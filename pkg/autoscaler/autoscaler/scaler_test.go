@@ -117,17 +117,17 @@ func TestNeedUpdateAfterPolicyEditOrRecreate(t *testing.T) {
 		{
 			name:      "homogeneous",
 			spec:      workload.AutoscalingPolicySpec{HomogeneousTarget: &workload.HomogeneousTarget{}},
-			newScaler: func(p *workload.AutoscalingPolicy) scaler { return NewAutoscaler(p) },
+			newScaler: func(p *workload.AutoscalingPolicy) scaler { return NewAutoscaler(p, nil) },
 		},
 		{
 			name:      "heterogeneous",
 			spec:      workload.AutoscalingPolicySpec{HeterogeneousTarget: &workload.HeterogeneousTarget{}},
-			newScaler: func(p *workload.AutoscalingPolicy) scaler { return NewOptimizer(p) },
+			newScaler: func(p *workload.AutoscalingPolicy) scaler { return NewOptimizer(p, nil) },
 		},
 		{
 			name:      "disaggregated",
 			spec:      workload.AutoscalingPolicySpec{DisaggregatedTarget: &workload.DisaggregatedTarget{}},
-			newScaler: func(p *workload.AutoscalingPolicy) scaler { return NewDisaggregatedAutoscaler(p) },
+			newScaler: func(p *workload.AutoscalingPolicy) scaler { return NewDisaggregatedAutoscaler(p, nil) },
 		},
 	}
 	for _, tt := range tests {

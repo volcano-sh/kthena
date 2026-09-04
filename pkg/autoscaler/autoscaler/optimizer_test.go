@@ -256,7 +256,7 @@ func TestHeterogeneousTargetsWithSameNameAcrossNamespaces(t *testing.T) {
 		},
 	})
 
-	optimizer := NewOptimizer(policy)
+	optimizer := NewOptimizer(policy, nil)
 
 	// Names are unique only within a namespace. The optimizer must preserve
 	// one metric collector for each separately addressable ModelServing target.
@@ -501,7 +501,7 @@ func TestOptimizeRecordsRawRecommendationInStabilizationWindows(t *testing.T) {
 	targetRef := corev1.ObjectReference{Kind: "ModelServing", Name: "backend-a"}
 	policy := newStabilizationTestPolicy(srv.URL, targetRef)
 
-	optimizer := NewOptimizer(policy)
+	optimizer := NewOptimizer(policy, nil)
 	podLister := corelister.NewPodLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
 	targetKey := HeterogeneousTargetKey(targetRef, policy.Namespace)
 	current := map[string]int32{targetKey: 10}
@@ -544,7 +544,7 @@ func TestOptimizeHoldsScaleDownWithEmptyHistory(t *testing.T) {
 
 	targetRef := corev1.ObjectReference{Kind: "ModelServing", Name: "backend-a"}
 	policy := newStabilizationTestPolicy(srv.URL, targetRef)
-	optimizer := NewOptimizer(policy)
+	optimizer := NewOptimizer(policy, nil)
 	podLister := corelister.NewPodLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
 	targetKey := HeterogeneousTargetKey(targetRef, policy.Namespace)
 
