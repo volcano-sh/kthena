@@ -35,9 +35,7 @@ import (
 
 // NIXLConnector implements high-performance distributed in-memory KV cache using NIXL
 type NIXLConnector struct {
-	name              string
-	prefillRequest    *http.Request
-	decodeRequestBody map[string]interface{}
+	name string
 }
 
 // NewNIXLConnector creates a new NIXL connector
@@ -65,13 +63,12 @@ func (n *NIXLConnector) Proxy(c *gin.Context, reqBody map[string]interface{}, pr
 
 	req := c.Request
 	prefillBody := cloneReqBody(reqBody)
-	var buildErr error
-	n.prefillRequest, buildErr = n.buildPrefillRequest(c, req, prefillBody)
+	prefillRequest, buildErr := n.buildPrefillRequest(c, req, prefillBody)
 	if buildErr != nil {
 		return 0, &NonRetryableError{Err: fmt.Errorf("failed to build prefill request: %w", buildErr)}
 	}
 	decodeBody := cloneReqBody(reqBody)
-	n.decodeRequestBody = AddTokenUsage(c, decodeBody)
+	decodeRequestBody := AddTokenUsage(c, decodeBody)
 
 	// --- Prefill phase ---
 	if metricsRecorder != nil {
@@ -83,7 +80,7 @@ func (n *NIXLConnector) Proxy(c *gin.Context, reqBody map[string]interface{}, pr
 	}
 
 	// 1. send prefill request
-	kvTransferParams, err := n.prefill(n.prefillRequest, prefillAddr, timeout, rt)
+	kvTransferParams, err := n.prefill(prefillRequest, prefillAddr, timeout, rt)
 
 	if hooks != nil && hooks.DecrPrefill != nil {
 		hooks.DecrPrefill()
@@ -102,7 +99,7 @@ func (n *NIXLConnector) Proxy(c *gin.Context, reqBody map[string]interface{}, pr
 	}
 
 	// 2. send decode request
-	decodeReq, buildErr := n.buildDecodeRequest(c, n.decodeRequestBody, kvTransferParams)
+	decodeReq, buildErr := n.buildDecodeRequest(c, decodeRequestBody, kvTransferParams)
 	if buildErr != nil {
 		return 0, &NonRetryableError{Err: fmt.Errorf("failed to build decode request: %w", buildErr)}
 	}
