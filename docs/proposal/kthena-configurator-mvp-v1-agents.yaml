@@ -1,0 +1,228 @@
+version: 1
+project: kthena-configurator-mvp-v1
+source_plan:
+  - docs/proposal/kthena-configurator-mvp-v1.md
+  - docs/proposal/kthena-configurator-mvp-v1-workbreakdown.md
+
+agents:
+  - id: A1-api-crd
+    name: Agent API/CRD
+    objective: 完成 V1 API 扩展与 ProfileBundle 资源定义，保证向后兼容
+    parallel_group: P0
+    work_packages:
+      - WP-01
+      - WP-02
+    scope_files:
+      - pkg/apis/workload/v1alpha1/autoscalingpolicy_types.go
+      - pkg/autoscaler/webhook/autoscalingpolicy_validator.go
+      - pkg/autoscaler/webhook/autoscalingpolicy_mutator.go
+      - docs/kthena/docs/reference/crd/workload.serving.volcano.sh.md
+    deliverables:
+      - AutoscalingPolicy 扩展字段 profileRef/objectivePolicy/fallbackPolicy
+      - ProfileBundle CRD 草案与校验规则
+      - API 变更说明与兼容性说明
+    done_criteria:
+      - 无 profileRef 时行为与现状一致
+      - 非法配置被 webhook 拒绝并返回可读错误
+      - make test 与 make lint 通过
+    depends_on: []
+    handoff_to:
+      - A2-gates-controller
+      - A5-autoscaler-integration
+
+  - id: A2-gates-controller
+    name: Agent FeatureGate/Controller
+    objective: 增加 feature gate 与控制器空路径接入，不改变默认行为
+    parallel_group: P0
+    work_packages:
+      - WP-03
+    scope_files:
+      - cmd/kthena-controller-manager/main.go
+      - pkg/controller/config.go
+      - pkg/controller/controller.go
+      - pkg/autoscaler/controller/autoscale_controller.go
+    deliverables:
+      - ConfiguratorHintsEnabled 开关
+      - CorrectionFeedbackEnabled 开关
+      - gate 关闭时完全兼容现网路径
+    done_criteria:
+      - gate 关闭回归测试通过
+      - gate 开启且无策略包时可安全回退
+    depends_on: []
+    handoff_to:
+      - A5-autoscaler-integration
+      - A7-qa-e2e
+
+  - id: A3-configurator-skeleton
+    name: Agent Configurator Skeleton
+    objective: 实现 Configurator 服务骨架、输入输出适配与 ProfileBundle 发布
+    parallel_group: P0
+    work_packages:
+      - WP-04
+    scope_files:
+      - cmd/
+      - pkg/
+      - docs/proposal/
+    deliverables:
+      - 可运行 configurator service
+      - 输入读取适配器（policy + profile data）
+      - 输出发布适配器（ProfileBundle）
+    done_criteria:
+      - 端到端可生成一份 ProfileBundle 示例
+      - 失败场景有错误分类与日志
+    depends_on: []
+    handoff_to:
+      - A4-strategy-engine
+      - A5-autoscaler-integration
+
+  - id: A4-strategy-engine
+    name: Agent Strategy Engine
+    objective: 实现 V1 策略生成算法（规则 + 插值 + 置信度）
+    parallel_group: P1
+    work_packages:
+      - WP-05
+    scope_files:
+      - pkg/
+      - docs/proposal/
+    deliverables:
+      - SLA 紧张度规则
+      - 硬件候选裁剪规则
+      - TTFT/ITL/吞吐插值估计
+      - 置信度与 reason code 输出
+    done_criteria:
+      - 输出包含可解释原因字段
+      - 单测覆盖关键边界分支
+    depends_on:
+      - A3-configurator-skeleton
+    handoff_to:
+      - A5-autoscaler-integration
+      - A6-correction-feedback
+
+  - id: A5-autoscaler-integration
+    name: Agent Autoscaler Integration
+    objective: 接入策略包 hints 到三条执行路径并实现回退保护
+    parallel_group: P1
+    work_packages:
+      - WP-06
+    scope_files:
+      - pkg/autoscaler/controller/autoscale_controller.go
+      - pkg/autoscaler/autoscaler/scaler.go
+      - pkg/autoscaler/autoscaler/optimizer.go
+      - pkg/autoscaler/autoscaler/disaggregated_scaler.go
+      - pkg/autoscaler/algorithm/
+    deliverables:
+      - homogeneous hints 接入
+      - heterogeneous hints 接入
+      - disaggregated hints 接入
+      - 低置信/过期/缺失策略自动回退
+    done_criteria:
+      - 三路径都可读取策略并受硬约束保护
+      - 回退逻辑在异常场景稳定生效
+    depends_on:
+      - A1-api-crd
+      - A2-gates-controller
+      - A3-configurator-skeleton
+      - A4-strategy-engine
+    handoff_to:
+      - A6-correction-feedback
+      - A7-qa-e2e
+
+  - id: A6-correction-feedback
+    name: Agent Correction Feedback
+    objective: 打通 correction 因子计算、回写与下一轮策略读取
+    parallel_group: P2
+    work_packages:
+      - WP-07
+    scope_files:
+      - pkg/autoscaler/
+      - pkg/
+      - docs/proposal/
+    deliverables:
+      - prefill/decode correction 因子计算
+      - correction 状态回写
+      - Configurator 读取 correction prior
+    done_criteria:
+      - correction 不可用时不影响主流程
+      - correction 可被下一轮策略消费
+    depends_on:
+      - A5-autoscaler-integration
+    handoff_to:
+      - A7-qa-e2e
+      - A8-release-benchmark
+
+  - id: A7-qa-e2e
+    name: Agent QA/E2E
+    objective: 完成单测、E2E 与 gate 关闭一致性回归
+    parallel_group: P2
+    work_packages:
+      - WP-08
+    scope_files:
+      - test/e2e/controller-manager/autoscaling_test.go
+      - pkg/autoscaler/
+      - pkg/apis/
+    deliverables:
+      - 单元测试补齐
+      - 3 个最小 E2E 场景
+      - gate 关闭回归报告
+    done_criteria:
+      - make test 与 make lint 全绿
+      - E2E 三场景通过
+    depends_on:
+      - A2-gates-controller
+      - A5-autoscaler-integration
+      - A6-correction-feedback
+    handoff_to:
+      - A8-release-benchmark
+
+  - id: A8-release-benchmark
+    name: Agent Release/Benchmark
+    objective: 完成基准对标、灰度发布与回滚手册
+    parallel_group: P3
+    work_packages:
+      - WP-09
+    scope_files:
+      - benchmark/
+      - docs/kthena/docs/
+      - docs/proposal/
+    deliverables:
+      - baseline vs v1 对标报告
+      - 灰度发布步骤
+      - 回滚流程与发布 checklist
+    done_criteria:
+      - SLA 达标率 >= baseline
+      - 过度扩容率下降 >= 10%
+      - 抖动次数下降 >= 10%
+    depends_on:
+      - A6-correction-feedback
+      - A7-qa-e2e
+    handoff_to: []
+
+execution_order:
+  - phase: P0
+    agents: [A1-api-crd, A2-gates-controller, A3-configurator-skeleton]
+  - phase: P1
+    agents: [A4-strategy-engine, A5-autoscaler-integration]
+  - phase: P2
+    agents: [A6-correction-feedback, A7-qa-e2e]
+  - phase: P3
+    agents: [A8-release-benchmark]
+
+global_guardrails:
+  - 所有代码改动必须在分支 aiconfigurator 上进行
+  - 每个 Agent 使用独立子分支并通过 PR 合入 aiconfigurator
+  - 涉及同一文件的 Agent 必须先做文件锁认领再开发
+  - gate 关闭时必须保持与现网一致
+  - 任何策略建议不得突破 min/max 等硬约束
+  - 策略缺失、过期、低置信必须自动回退
+  - 每个 Agent PR 必须附测试证据
+
+conflict_hotspots:
+  - file: pkg/autoscaler/controller/autoscale_controller.go
+    owners: [A2-gates-controller, A5-autoscaler-integration, A6-correction-feedback]
+    policy: A2 先提交 gate 骨架，A5/A6 基于最新 rebase 继续
+  - file: pkg/apis/workload/v1alpha1/autoscalingpolicy_types.go
+    owners: [A1-api-crd, A5-autoscaler-integration]
+    policy: A1 先冻结字段定义，A5 仅消费不改 schema
+  - file: docs/proposal/kthena-configurator-mvp-v1*.md
+    owners: [A1-api-crd, A8-release-benchmark]
+    policy: 文档改动最后集中合并，避免并发覆盖

@@ -62,9 +62,17 @@ type AutoscaleController struct {
 	optimizerMap                map[string]*autoscaler.Optimizer
 	disaggregatedScalerMap      map[string]*autoscaler.DisaggregatedAutoscaler
 	syncPeriodSeconds           int
+	configuratorHintsEnabled    bool
+	correctionFeedbackEnabled   bool
 }
 
-func NewAutoscaleController(kubeClient kubernetes.Interface, client clientset.Interface, syncPeriodSeconds int) *AutoscaleController {
+func NewAutoscaleController(
+	kubeClient kubernetes.Interface,
+	client clientset.Interface,
+	syncPeriodSeconds int,
+	configuratorHintsEnabled bool,
+	correctionFeedbackEnabled bool,
+) *AutoscaleController {
 	if syncPeriodSeconds <= 0 {
 		syncPeriodSeconds = util.AutoscalingSyncPeriodSeconds
 	}
@@ -96,6 +104,8 @@ func NewAutoscaleController(kubeClient kubernetes.Interface, client clientset.In
 		optimizerMap:                make(map[string]*autoscaler.Optimizer),
 		disaggregatedScalerMap:      make(map[string]*autoscaler.DisaggregatedAutoscaler),
 		syncPeriodSeconds:           syncPeriodSeconds,
+		configuratorHintsEnabled:    configuratorHintsEnabled,
+		correctionFeedbackEnabled:   correctionFeedbackEnabled,
 	}
 	return ac
 }
@@ -128,6 +138,12 @@ func (ac *AutoscaleController) Reconcile(ctx context.Context) {
 	klog.V(4).Info("start to reconcile")
 	ctx, cancel := context.WithTimeout(ctx, util.AutoscaleCtxTimeoutSeconds*time.Second)
 	defer cancel()
+
+	if ac.configuratorHintsEnabled || ac.correctionFeedbackEnabled {
+		// Placeholder branch for future configurator/correction integration.
+		// Keep this no-op so default and enabled paths preserve current behavior.
+	}
+
 	policies, err := ac.autoscalingPoliciesLister.List(labels.Everything())
 	if err != nil {
 		klog.Errorf("failed to list autoscaling policies, err: %v", err)

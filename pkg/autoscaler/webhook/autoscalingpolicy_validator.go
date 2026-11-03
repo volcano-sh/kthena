@@ -86,6 +86,8 @@ func (v *AutoscalingPolicyValidator) Handle(w http.ResponseWriter, r *http.Reque
 func (v *AutoscalingPolicyValidator) validateAutoscalingPolicy(policy *registryv1.AutoscalingPolicy) (bool, string) {
 	var allErrs field.ErrorList
 
+	allErrs = append(allErrs, v.validateProfileRef(policy)...)
+
 	// Validate metrics
 	allErrs = append(allErrs, v.validateMetrics(policy)...)
 
@@ -116,6 +118,18 @@ func (v *AutoscalingPolicyValidator) validateAutoscalingPolicy(policy *registryv
 		return false, fmt.Sprintf("validation failed:\n%s", strings.Join(messages, "\n"))
 	}
 	return true, ""
+}
+
+func (v *AutoscalingPolicyValidator) validateProfileRef(policy *registryv1.AutoscalingPolicy) field.ErrorList {
+	var allErrs field.ErrorList
+	if policy.Spec.ProfileRef != nil && policy.Spec.ProfileRef.Name == "" {
+		allErrs = append(allErrs, field.Invalid(
+			field.NewPath("spec").Child("profileRef").Child("name"),
+			policy.Spec.ProfileRef.Name,
+			"profileRef.name must be set when profileRef is provided",
+		))
+	}
+	return allErrs
 }
 
 // validateTarget validates the target configuration of an AutoscalingPolicy.

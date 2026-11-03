@@ -97,7 +97,13 @@ func SetupController(ctx context.Context, cc Config) {
 					klog.Info("LeaderWorkerSet CRD not found, LWS support disabled")
 				}
 			case AutoscalerController:
-				ac = autoscaler.NewAutoscaleController(kubeClient, client, cc.AutoscalingSyncPeriodSeconds)
+				ac = autoscaler.NewAutoscaleController(
+					kubeClient,
+					client,
+					cc.AutoscalingSyncPeriodSeconds,
+					cc.ConfiguratorHintsEnabled,
+					cc.CorrectionFeedbackEnabled,
+				)
 			}
 		}
 	}

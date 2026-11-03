@@ -175,6 +175,58 @@ func TestValidateAutoscalingPolicy_NoErrors(t *testing.T) {
 	assert.Empty(t, errorMsg)
 }
 
+func TestValidateAutoscalingPolicy_ProfileRefValidation(t *testing.T) {
+	validator := NewAutoscalingPolicyValidator()
+
+	basePolicy := &registryv1.AutoscalingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-policy", Namespace: "default"},
+		Spec: registryv1.AutoscalingPolicySpec{
+			TolerancePercent: 10,
+			Metrics: []registryv1.AutoscalingPolicyMetric{{
+				Name:        "cpu",
+				TargetValue: resource.MustParse("80"),
+			}},
+			HomogeneousTarget: &registryv1.HomogeneousTarget{
+				Target: registryv1.Target{TargetRef: corev1.ObjectReference{Kind: registryv1.ModelServingKind.Kind, Name: "test-target"}},
+			},
+		},
+	}
+
+	validPolicy := basePolicy.DeepCopy()
+	validPolicy.Spec.ProfileRef = &registryv1.AutoscalingProfileReference{Name: "default-profile"}
+	allowed, msg := validator.validateAutoscalingPolicy(validPolicy)
+	assert.True(t, allowed, msg)
+
+	invalidPolicy := basePolicy.DeepCopy()
+	invalidPolicy.Spec.ProfileRef = &registryv1.AutoscalingProfileReference{}
+	allowed, msg = validator.validateAutoscalingPolicy(invalidPolicy)
+	assert.False(t, allowed)
+	assert.Contains(t, msg, "profileRef.name must be set when profileRef is provided")
+}
+
+func TestValidateAutoscalingPolicy_EmptyObjectiveAndFallbackPolicyAllowed(t *testing.T) {
+	validator := NewAutoscalingPolicyValidator()
+
+	policy := &registryv1.AutoscalingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-policy", Namespace: "default"},
+		Spec: registryv1.AutoscalingPolicySpec{
+			TolerancePercent: 10,
+			Metrics: []registryv1.AutoscalingPolicyMetric{{
+				Name:        "cpu",
+				TargetValue: resource.MustParse("80"),
+			}},
+			HomogeneousTarget: &registryv1.HomogeneousTarget{
+				Target: registryv1.Target{TargetRef: corev1.ObjectReference{Kind: registryv1.ModelServingKind.Kind, Name: "test-target"}},
+			},
+			ObjectivePolicy: &registryv1.ObjectivePolicy{},
+			FallbackPolicy:  &registryv1.FallbackPolicy{},
+		},
+	}
+
+	allowed, msg := validator.validateAutoscalingPolicy(policy)
+	assert.True(t, allowed, msg)
+}
+
 func TestValidateAutoscalingPolicy_DisaggregatedTarget(t *testing.T) {
 	validator := NewAutoscalingPolicyValidator()
 

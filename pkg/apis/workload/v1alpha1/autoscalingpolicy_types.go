@@ -60,6 +60,42 @@ type AutoscalingPolicySpec struct {
 	// single ModelServing that uses disaggregated serving.
 	// +optional
 	DisaggregatedTarget *DisaggregatedTarget `json:"disaggregatedTarget,omitempty"`
+
+	// ProfileRef references a reusable autoscaling profile.
+	// When omitted, autoscaling keeps the current behavior.
+	// +optional
+	ProfileRef *AutoscalingProfileReference `json:"profileRef,omitempty"`
+
+	// ObjectivePolicy configures optional high-level scaling objectives.
+	// Empty object is allowed and means no additional objective constraints.
+	// +optional
+	ObjectivePolicy *ObjectivePolicy `json:"objectivePolicy,omitempty"`
+
+	// FallbackPolicy configures optional fallback behavior when advanced
+	// objective-driven logic is not applicable.
+	// Empty object is allowed and means using existing fallback behavior.
+	// +optional
+	FallbackPolicy *FallbackPolicy `json:"fallbackPolicy,omitempty"`
+}
+
+// AutoscalingProfileReference identifies an external autoscaling profile.
+type AutoscalingProfileReference struct {
+	// Name is the profile name to reference.
+	Name string `json:"name,omitempty"`
+}
+
+// ObjectivePolicy defines optional intent hints for autoscaling decisions.
+type ObjectivePolicy struct {
+	// Mode selects the objective strategy (for example, latency-first or cost-first).
+	// +optional
+	Mode string `json:"mode,omitempty"`
+}
+
+// FallbackPolicy defines optional behavior when objective policy cannot be applied.
+type FallbackPolicy struct {
+	// Strategy declares which fallback strategy should be used.
+	// +optional
+	Strategy string `json:"strategy,omitempty"`
 }
 
 // AutoscalingPolicyMetric defines a metric and its target value for scaling decisions.

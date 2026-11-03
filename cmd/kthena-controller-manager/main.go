@@ -95,6 +95,10 @@ func main() {
 		"Reconcile interval in seconds for the autoscaler. Smaller values react faster to traffic spikes but increase API server load. 0 falls back to the default (15).")
 	pflag.StringVar(&cc.ModelExpressServerAddress, "modelexpress-server-address", "",
 		"host:port of the ModelExpress server injected as MX_SERVER_ADDRESS into engine containers of ModelServings using bootstrapAccelerateStrategy. Empty leaves the variable unset.")
+	pflag.BoolVar(&cc.ConfiguratorHintsEnabled, "configurator-hints-enabled", false,
+		"Enable configurator hints feature gate. Default is false.")
+	pflag.BoolVar(&cc.CorrectionFeedbackEnabled, "correction-feedback-enabled", false,
+		"Enable correction feedback feature gate. Default is false.")
 	pflag.Parse()
 
 	cc.Controllers = parseControllers(controllers)

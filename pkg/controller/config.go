@@ -30,4 +30,6 @@ type Config struct {
 	// injected as MX_SERVER_ADDRESS into engine containers of ModelServings that
 	// enable bootstrapAccelerateStrategy. Empty leaves the variable unset.
 	ModelExpressServerAddress string
+	ConfiguratorHintsEnabled  bool
+	CorrectionFeedbackEnabled bool
 }
