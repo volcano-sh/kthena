@@ -119,6 +119,8 @@ type ServingGroup struct {
 	// -1 tolerates a failed or restarted Pod indefinitely: the controller never deletes it,
 	// including one that misses an in-place update deadline. A Pod deleted by others is
 	// still rebuilt according to recoveryPolicy. Values below -1 are rejected.
+	// When the same ServingGroup or Role instance fails repeatedly, the controller waits for the longer of
+	// this grace time and an exponential recovery backoff configured on the controller manager.
 	// +optional
 	// +kubebuilder:default=0
 	// +kubebuilder:validation:Minimum=-1

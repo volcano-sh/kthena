@@ -1196,7 +1196,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `restartGracePeriodSeconds` _integer_ | RestartGracePeriodSeconds defines the grace time for the controller to rebuild the ServingGroup when an error occurs<br />Defaults to 0 (ServingGroup will be rebuilt immediately after an error)<br />-1 tolerates a failed or restarted Pod indefinitely: the controller never deletes it,<br />including one that misses an in-place update deadline. A Pod deleted by others is<br />still rebuilt according to recoveryPolicy. Values below -1 are rejected. | 0 | Minimum: -1 <br /> |
+| `restartGracePeriodSeconds` _integer_ | RestartGracePeriodSeconds defines the grace time for the controller to rebuild the ServingGroup when an error occurs<br />Defaults to 0 (ServingGroup will be rebuilt immediately after an error)<br />-1 tolerates a failed or restarted Pod indefinitely: the controller never deletes it,<br />including one that misses an in-place update deadline. A Pod deleted by others is<br />still rebuilt according to recoveryPolicy. Values below -1 are rejected.<br />When the same ServingGroup or Role instance fails repeatedly, the controller waits for the longer of<br />this grace time and an exponential recovery backoff configured on the controller manager. | 0 | Minimum: -1 <br /> |
 | `gangPolicy` _[GangPolicy](#gangpolicy)_ | GangPolicy defines the gang scheduler config. |  |  |
 | `networkTopology` _[NetworkTopology](#networktopology)_ | NetworkTopology defines the network topology affinity scheduling policy for the roles of the `ServingGroup`,<br />it works only when the scheduler supports network topology-aware scheduling. |  |  |
 | `roles` _[Role](#role) array_ |  |  | MaxItems: 4 <br />MinItems: 1 <br /> |
