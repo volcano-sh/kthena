@@ -507,12 +507,26 @@ func TestScheduleStickyPod(t *testing.T) {
 
 // newDefaultTestChain builds the default global plugin chain, the same one
 // the router builds when no scheduler section is configured.
-func newDefaultTestChain(t *testing.T, store datastore.Store) *PluginChain {
+func newDefaultTestChain(t testing.TB, store datastore.Store) *PluginChain {
 	t.Helper()
 	m, err := NewPluginChainManager(store, nil)
 	require.NoError(t, err)
 	return m.globalChain
 }
+
+// testScheduleChain is a minimal ScheduleChain backed by explicit plugin lists.
+type testScheduleChain struct {
+	filters []framework.FilterPlugin
+	scores  []framework.WeightedScorePlugin
+}
+
+func (c *testScheduleChain) Filters() []framework.FilterPlugin { return c.filters }
+
+func (c *testScheduleChain) Scores() []framework.WeightedScorePlugin { return c.scores }
+
+func (c *testScheduleChain) PreScheduleHooks() []framework.PreScheduleHook { return nil }
+
+func (c *testScheduleChain) PostScheduleHooks() []framework.PostScheduleHook { return nil }
 
 // schedulerWithoutFilters returns a scheduler with no filter plugins. The
 // filter plugins take the PodInfo lock just before the sticky check, which
@@ -843,6 +857,11 @@ func (c *countingPlugin) Score(ctx *framework.Context, pods []*datastore.PodInfo
 // setupPDStore builds a 1P x 5D deployment where every decode shares one PD
 // group, so the PD scheduling loop sees repeated prefill sets.
 func setupPDStore(tb testing.TB) (datastore.Store, types.NamespacedName) {
+	return setupPDStoreWithPrefills(tb, 1)
+}
+
+// setupPDStoreWithPrefills builds an nP x 5D deployment in one PD group.
+func setupPDStoreWithPrefills(tb testing.TB, prefillCount int) (datastore.Store, types.NamespacedName) {
 	store := datastore.New()
 	modelServer := &aiv1alpha1.ModelServer{
 		ObjectMeta: metav1.ObjectMeta{Name: "pd-model", Namespace: "default"},
@@ -874,7 +893,9 @@ func setupPDStore(tb testing.TB) (datastore.Store, types.NamespacedName) {
 			tb.Fatal(err)
 		}
 	}
-	addPod("prefill-pod-0", "prefill")
+	for i := 0; i < prefillCount; i++ {
+		addPod(fmt.Sprintf("prefill-pod-%d", i), "prefill")
+	}
 	for i := 0; i < 5; i++ {
 		addPod(fmt.Sprintf("decode-pod-%d", i), "decode")
 	}
@@ -886,10 +907,8 @@ func setupPDStore(tb testing.TB) (datastore.Store, types.NamespacedName) {
 // identical prefill set per decode candidate.
 func TestPDScheduleRepeatedGroupCallsFilterScoreOnce(t *testing.T) {
 	store, modelServerName := setupPDStore(t)
-	scheduler := NewScheduler(store, nil).(*SchedulerImpl)
+	scheduler := NewScheduler(store)
 	counter := &countingPlugin{}
-	scheduler.filterPlugins = []framework.FilterPlugin{counter}
-	scheduler.scorePlugins = []*scorePlugin{{plugin: counter, weight: 1}}
 
 	ctx := &framework.Context{
 		Prompt:          &common.ChatMessage{},
@@ -898,6 +917,10 @@ func TestPDScheduleRepeatedGroupCallsFilterScoreOnce(t *testing.T) {
 			GroupKey:      "pd-group",
 			DecodeLabels:  map[string]string{"role": "decode"},
 			PrefillLabels: map[string]string{"role": "prefill"},
+		},
+		ScheduleChain: &testScheduleChain{
+			filters: []framework.FilterPlugin{counter},
+			scores:  []framework.WeightedScorePlugin{{Plugin: counter, Weight: 1}},
 		},
 	}
 	if err := scheduler.Schedule(ctx, nil); err != nil {
@@ -921,11 +944,67 @@ func TestPDScheduleRepeatedGroupCallsFilterScoreOnce(t *testing.T) {
 	}
 }
 
-// BenchmarkSchedulePDSameGroup measures the PD scheduling path where all topN
-// decode candidates share one PD group (the repeated prefill set case).
+// BenchmarkSchedulePDSameGroup measures one PD group shared by all topN decodes.
+// prefills=3 also exercises the per-decode rotation.
 func BenchmarkSchedulePDSameGroup(b *testing.B) {
-	store, modelServerName := setupPDStore(b)
-	scheduler := NewScheduler(store, nil).(*SchedulerImpl)
+	for _, prefills := range []int{1, 3} {
+		b.Run(fmt.Sprintf("prefills=%d", prefills), func(b *testing.B) {
+			store, modelServerName := setupPDStoreWithPrefills(b, prefills)
+			scheduler := NewScheduler(store)
+			ctx := &framework.Context{
+				Prompt:          &common.ChatMessage{},
+				ModelServerName: modelServerName,
+				PDGroup: &aiv1alpha1.PDGroup{
+					GroupKey:      "pd-group",
+					DecodeLabels:  map[string]string{"role": "decode"},
+					PrefillLabels: map[string]string{"role": "prefill"},
+				},
+				ScheduleChain: newDefaultTestChain(b, store),
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := scheduler.Schedule(ctx, nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// fixedScorePlugin returns deterministic scores and counts plugin calls.
+type fixedScorePlugin struct {
+	filterCalls atomic.Int64
+	scoreCalls  atomic.Int64
+	scores      map[string]int
+}
+
+func (p *fixedScorePlugin) Name() string { return "fixed-score" }
+
+func (p *fixedScorePlugin) Filter(ctx *framework.Context, pods []*datastore.PodInfo) []*datastore.PodInfo {
+	p.filterCalls.Add(1)
+	return pods
+}
+
+func (p *fixedScorePlugin) Score(ctx *framework.Context, pods []*datastore.PodInfo) map[*datastore.PodInfo]int {
+	p.scoreCalls.Add(1)
+	res := make(map[*datastore.PodInfo]int, len(pods))
+	for _, pod := range pods {
+		res[pod] = p.scores[pod.GetPodNamespacedName().Name]
+	}
+	return res
+}
+
+// TestPDScheduleRepeatedGroupRotatesPrefills verifies same-group decodes take
+// successive ranked prefills, starting with the best one.
+func TestPDScheduleRepeatedGroupRotatesPrefills(t *testing.T) {
+	store, modelServerName := setupPDStoreWithPrefills(t, 3)
+	scheduler := NewScheduler(store)
+	plugin := &fixedScorePlugin{scores: map[string]int{
+		"prefill-pod-0": 100,
+		"prefill-pod-1": 50,
+		"prefill-pod-2": 10,
+	}}
+
 	ctx := &framework.Context{
 		Prompt:          &common.ChatMessage{},
 		ModelServerName: modelServerName,
@@ -934,11 +1013,47 @@ func BenchmarkSchedulePDSameGroup(b *testing.B) {
 			DecodeLabels:  map[string]string{"role": "decode"},
 			PrefillLabels: map[string]string{"role": "prefill"},
 		},
+		ScheduleChain: &testScheduleChain{
+			filters: []framework.FilterPlugin{plugin},
+			scores:  []framework.WeightedScorePlugin{{Plugin: plugin, Weight: 1}},
+		},
 	}
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := scheduler.Schedule(ctx, nil); err != nil {
-			b.Fatal(err)
+	require.NoError(t, scheduler.Schedule(ctx, nil))
+	require.Len(t, ctx.DecodePods, 5)
+	require.Len(t, ctx.PrefillPods, 5)
+
+	// One decode pass + one shared prefill pass.
+	require.Equal(t, int64(2), plugin.filterCalls.Load())
+	require.Equal(t, int64(2), plugin.scoreCalls.Load())
+
+	// Ranked order is fixed by the scores; decodes rotate through it.
+	want := []string{"prefill-pod-0", "prefill-pod-1", "prefill-pod-2", "prefill-pod-0", "prefill-pod-1"}
+	for i, pod := range ctx.PrefillPods {
+		require.Equal(t, want[i], pod.GetPodNamespacedName().Name, "pair %d prefill", i)
+	}
+}
+
+// TestPDScheduleRepeatedGroupPrefillDiversity runs 3P5D with default plugins
+// many times: no schedule may pin every retry pair to one prefill.
+func TestPDScheduleRepeatedGroupPrefillDiversity(t *testing.T) {
+	store, modelServerName := setupPDStoreWithPrefills(t, 3)
+	scheduler := NewScheduler(store)
+	ctx := &framework.Context{
+		Prompt:          &common.ChatMessage{},
+		ModelServerName: modelServerName,
+		PDGroup: &aiv1alpha1.PDGroup{
+			GroupKey:      "pd-group",
+			DecodeLabels:  map[string]string{"role": "decode"},
+			PrefillLabels: map[string]string{"role": "prefill"},
+		},
+		ScheduleChain: newDefaultTestChain(t, store),
+	}
+	for i := 0; i < 1000; i++ {
+		require.NoError(t, scheduler.Schedule(ctx, nil))
+		seen := map[string]struct{}{}
+		for _, pod := range ctx.PrefillPods {
+			seen[pod.GetPodNamespacedName().Name] = struct{}{}
 		}
+		require.Greater(t, len(seen), 1, "run %d: every retry pair pinned one prefill", i)
 	}
 }
