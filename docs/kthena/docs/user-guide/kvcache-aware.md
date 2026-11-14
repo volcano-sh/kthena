@@ -55,7 +55,17 @@ Stale entries are garbage-collected in the router after 24 hours, and ownership 
 - **Engine KV events**: vLLM v1 with `VLLM_USE_V1=1` and ZMQ kv-events; or TensorRT-LLM with `kv_cache_config.enable_block_reuse=true` and `event_buffer_max_size>0`.
 - **SGLang v0.5.6 or later** (SGLang only): Earlier versions send no parent hash for the first page of each radix node and hash pages by their content alone, so only the first radix node of a prompt would match.
 - **Multi-pod inference deployment**: The plugin is meaningful only when multiple pods serve the same model.
-- **Tokenizer**: Prefer [`tokenizerService`](./tokenizer-service.md) for TensorRT-LLM (engine `/render` may be unavailable on 1.0.0). Set `blockSizeToHash` to the engine tokens-per-block (commonly **32** for TinyLlama on TensorRT-LLM).
+- **Tokenizer**: TensorRT-LLM **1.0.0** (the example image) has no `/v1/*/render` routes, so enable [`tokenizerService`](./tokenizer-service.md) or every tokenize call 404s. Engine-side `/render` needs a newer TensorRT-LLM build with `TRTLLM_ENABLE_RENDER_ENDPOINTS=1`. Set `blockSizeToHash` to the engine tokens-per-block (commonly **32** for TinyLlama). Router snippet for [`gpu-kvcache-aware-tensorrtllm.yaml`](https://github.com/volcano-sh/kthena/blob/main/examples/model-serving/gpu-kvcache-aware-tensorrtllm.yaml):
+
+  ```yaml
+  pluginConfig:
+    - name: kvcache-aware
+      args:
+        blockSizeToHash: 32
+        tokenizerService:
+          enabled: true
+          endpoint: http://tokenizer-service.kthena-system.svc.cluster.local:8080
+  ```
 
 > **Upgrading from a version before v1.2:** Starting with v1.2, a block's hash includes the blocks before it. Entries written before the upgrade can still give a pod credit for blocks it cannot reuse, until they are garbage-collected after 24 hours or evicted. Upgrade the router and the runtime sidecars together, and delete the old `matrix:kv:block:*`, `vllm:kv:block:*` and `sglang:kv:block:*` keys from Redis if you do not want to wait.
 
