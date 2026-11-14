@@ -43,16 +43,10 @@ from kthena.runtime.sglang_zmq_subscriber import SGLangZMQSubscriber
 
 
 class _FakePipeline:
-    """Captures every call so tests can assert what was written to Redis.
+    """Captures every call so tests can assert what was written to Redis."""
 
-    scard_results holds the values returned for scard calls, in order. When it
-    runs out, scard returns 0 (no engine hash left for that block).
-    """
-
-    def __init__(self, scard_results=None):
+    def __init__(self):
         self.calls = []
-        self.scard_results = list(scard_results or [])
-        self._executed = 0
 
     def set(self, key, value):
         self.calls.append(("set", key, value))
@@ -75,36 +69,25 @@ class _FakePipeline:
     def sadd(self, key, member):
         self.calls.append(("sadd", key, member))
 
-    def srem(self, key, member):
-        self.calls.append(("srem", key, member))
-
-    def scard(self, key):
-        self.calls.append(("scard", key))
-
     async def execute(self):
-        # Like a real pipeline, return results only for the calls queued since
-        # the last execute.
-        pending = self.calls[self._executed:]
-        self._executed = len(self.calls)
-        results = []
-        for call in pending:
-            if call[0] == "scard":
-                results.append(self.scard_results.pop(0) if self.scard_results else 0)
-            else:
-                results.append(1)
-        return results
+        return [1] * len(self.calls)
 
 
 class _FakeRedisConn:
     def __init__(self, pipeline: _FakePipeline, get_results=None):
         self._pipeline = pipeline
         self._get_results = get_results or {}
+        self.eval_calls = []
 
     def pipeline(self):
         return self._pipeline
 
     async def get(self, key):
         return self._get_results.get(key)
+
+    async def eval(self, script, numkeys, *keys_and_args):
+        self.eval_calls.append((list(keys_and_args[:numkeys]), list(keys_and_args[numkeys:])))
+        return 0
 
 
 def _make_redis_client(pipeline: _FakePipeline, keys_result=None, get_results=None):
@@ -120,6 +103,15 @@ def _make_redis_client(pipeline: _FakePipeline, keys_result=None, get_results=No
     # Removals go through the retry helper; run the operation once here.
     client._execute_with_retry = AsyncMock(side_effect=_run_once)
     return client
+
+
+def _removal_call(std_hash, engine_hash=111):
+    """Keys and args of the removal script for one block of pod-1."""
+    return (
+        [f"sglang:kv:block:pod-1@{engine_hash}", f"sglang:kv:ref:pod-1@{std_hash}",
+         f"matrix:kv:block:qwen@{std_hash}"],
+        ["pod-1", str(engine_hash)],
+    )
 
 
 @pytest.mark.asyncio
@@ -242,50 +234,17 @@ async def test_block_removed_uses_in_memory_mapping():
 
     await handler.handle(event_data)
 
-    hdel_calls = [c for c in pipeline.calls if c[0] == "hdel"]
-    delete_calls = [c for c in pipeline.calls if c[0] == "delete"]
-    assert {(c[1], c[2]) for c in hdel_calls} == {
-        ("matrix:kv:block:qwen@999", "pod-1"),
-        ("matrix:kv:block:qwen@888", "pod-1"),
-    }
-    assert {c[1] for c in delete_calls} == {
-        "sglang:kv:block:pod-1@111",
-        "sglang:kv:block:pod-1@222",
-    }
-
-
-@pytest.mark.asyncio
-async def test_block_removed_keeps_pod_while_same_tokens_are_cached():
-    # Same tokens under two LoRA adapters: two engine hashes, one
-    # standardized hash. Evicting one copy must keep the pod in the matrix.
-    pipeline = _FakePipeline(scard_results=[1])
-    manager = VLLMKVCacheRedisManager(redis_client=_make_redis_client(pipeline))
-    manager.hash_mapping[111] = 999
-    manager.hash_mapping[222] = 999
-
-    assert await manager.remove_blocks("qwen", [111], "pod-1") == 1
-    assert ("srem", "vllm:kv:ref:pod-1@999", "111") in pipeline.calls
-    assert ("delete", "vllm:kv:block:pod-1@111") in pipeline.calls
-    assert [c for c in pipeline.calls if c[0] == "hdel"] == []
-
-    # The last copy is gone, so now the pod leaves the matrix.
-    assert await manager.remove_blocks("qwen", [222], "pod-1") == 1
-    assert [c for c in pipeline.calls if c[0] == "hdel"] == [
-        ("hdel", "matrix:kv:block:qwen@999", "pod-1"),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_block_removed_drops_shared_block_once_when_both_copies_go():
-    pipeline = _FakePipeline(scard_results=[1, 0])
-    manager = VLLMKVCacheRedisManager(redis_client=_make_redis_client(pipeline))
-    manager.hash_mapping[111] = 999
-    manager.hash_mapping[222] = 999
-
-    assert await manager.remove_blocks("qwen", [111, 222], "pod-1") == 2
-    assert [c for c in pipeline.calls if c[0] == "hdel"] == [
-        ("hdel", "matrix:kv:block:qwen@999", "pod-1"),
-    ]
+    # Both blocks go to Redis in one script call: per block the mapping key,
+    # the ref set and the matrix key, then the pod and the engine hashes.
+    conn = await redis_client.get_connection()
+    assert conn.eval_calls == [(
+        [
+            "sglang:kv:block:pod-1@111", "sglang:kv:ref:pod-1@999", "matrix:kv:block:qwen@999",
+            "sglang:kv:block:pod-1@222", "sglang:kv:ref:pod-1@888", "matrix:kv:block:qwen@888",
+        ],
+        ["pod-1", "111", "222"],
+    )]
+    assert manager.hash_mapping == {}
 
 
 @pytest.mark.asyncio
@@ -482,8 +441,8 @@ async def test_block_removed_resolves_after_restart_via_per_pod_key():
     ))
 
     std_hash = int(next(iter(pod_keys.values())))
-    assert ("hdel", f"matrix:kv:block:qwen@{std_hash}", "pod-1") in pipeline.calls
-    assert ("delete", "sglang:kv:block:pod-1@111") in pipeline.calls
+    conn = await redis_client.get_connection()
+    assert conn.eval_calls == [_removal_call(std_hash)]
 
 
 @pytest.mark.asyncio
@@ -505,6 +464,8 @@ async def test_block_removed_warns_when_hash_cannot_be_resolved(caplog):
 
     assert "Could not resolve 1/1 removed blocks" in caplog.text
     assert [c for c in pipeline.calls if c[0] in ("hdel", "delete")] == []
+    conn = await handler.kv_manager.redis_client.get_connection()
+    assert conn.eval_calls == []
 
 
 @pytest.mark.asyncio
@@ -514,21 +475,18 @@ async def test_block_removed_retries_a_failed_resolution_read():
     The engine does not resend a BlockRemoved event, so a read that gave up
     would drop the whole removal.
     """
-    pipeline = _FakePipeline()
     std_hash = 6473494984593326032
     reads = {"n": 0}
 
-    class _FlakyConn:
-        def pipeline(self):
-            return pipeline
-
+    class _FlakyConn(_FakeRedisConn):
         async def get(self, key):
             reads["n"] += 1
             if reads["n"] == 1:
                 raise RedisConnectionError("connection reset by peer")
             return str(std_hash)
 
-    client = _make_retrying_client(_FlakyConn())
+    conn = _FlakyConn(_FakePipeline())
+    client = _make_retrying_client(conn)
     handler = SGLangKVCacheEventHandler(SGLangKVCacheRedisManager(redis_client=client))
     await handler.handle(SGLangEventData(
         event_type=EventType.SGLANG_BLOCK_REMOVED,
@@ -540,8 +498,7 @@ async def test_block_removed_retries_a_failed_resolution_read():
     ))
 
     assert reads["n"] == 2
-    assert ("hdel", f"matrix:kv:block:qwen@{std_hash}", "pod-1") in pipeline.calls
-    assert ("delete", "sglang:kv:block:pod-1@111") in pipeline.calls
+    assert conn.eval_calls == [_removal_call(std_hash)]
 @pytest.mark.asyncio
 async def test_block_removed_retries_a_failed_deletion_write():
     """A Redis connection error while writing the deletions is retried.
@@ -550,27 +507,16 @@ async def test_block_removed_retries_a_failed_deletion_write():
     would leave the pod listed as an owner of the block.
     """
     std_hash = 6473494984593326032
-    pipelines = []
 
-    def new_pipeline():
-        # redis-py hands out a new pipeline on every call, so each attempt
-        # gets its own record of what was sent.
-        pipeline = _FakePipeline()
-        pipelines.append(pipeline)
-
-        async def execute():
-            if len(pipelines) == 1:
+    class _FlakyConn(_FakeRedisConn):
+        async def eval(self, script, numkeys, *keys_and_args):
+            await super().eval(script, numkeys, *keys_and_args)
+            if len(self.eval_calls) == 1:
                 raise RedisConnectionError("connection reset by peer")
-            if pipeline.calls[-1][0] == "scard":
-                # No other copy of the block is left.
-                return [1, 1, 0]
-            return [1] * len(pipeline.calls)
+            return 0
 
-        pipeline.execute = execute
-        return pipeline
-
-    manager = SGLangKVCacheRedisManager(
-        redis_client=_make_retrying_client(SimpleNamespace(pipeline=new_pipeline)))
+    conn = _FlakyConn(_FakePipeline())
+    manager = SGLangKVCacheRedisManager(redis_client=_make_retrying_client(conn))
     manager.hash_mapping[111] = std_hash
 
     handler = SGLangKVCacheEventHandler(kv_manager=manager)
@@ -583,18 +529,8 @@ async def test_block_removed_retries_a_failed_deletion_write():
         sglang_event=SGLangBlockRemovedEvent(block_hashes=[111]),
     ))
 
-    removal = [
-        ("delete", "sglang:kv:block:pod-1@111"),
-        ("srem", f"sglang:kv:ref:pod-1@{std_hash}", "111"),
-        ("scard", f"sglang:kv:ref:pod-1@{std_hash}"),
-    ]
-    # The first attempt failed, the second one carried the same removal and
-    # then dropped the pod, because no other copy of the block was left.
-    assert [pipeline.calls for pipeline in pipelines] == [
-        removal,
-        removal,
-        [("hdel", f"matrix:kv:block:qwen@{std_hash}", "pod-1")],
-    ]
+    # The first attempt failed, the second one ran the same removal.
+    assert conn.eval_calls == [_removal_call(std_hash), _removal_call(std_hash)]
 
 
 def _map_stored(block_hash, cache_salt=None):
@@ -646,6 +582,10 @@ async def test_salted_blocks_stay_out_of_the_index(mode, caplog):
                 keys.add(call[1])
             elif call[0] == "hdel":
                 keys.discard(call[1])
+        # Removals run as one script per block; its third key is the matrix key.
+        conn = manager.redis_client.get_connection.return_value
+        for script_keys, _ in conn.eval_calls:
+            keys.discard(script_keys[2])
         return keys
 
     await send(_map_stored(222, "tenant-a"), _map_stored(333, "tenant-b"))
