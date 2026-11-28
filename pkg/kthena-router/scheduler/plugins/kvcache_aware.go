@@ -755,7 +755,12 @@ func (tbp *TokenBlockProcessor) MultiModalTokensToBlockHashes(
 			}
 			keys = append(keys, multiModalBlockKey{identifier: item.Identifier, offset: int64(item.Offset - blockStart)})
 		}
-		hashes[i] = computeStandardizedHash(chunk, keys...)
+		// Chained to the previous block as in computeBlockHashes.
+		var parent *uint64
+		if i > 0 && len(chunk) == tbp.blockSize {
+			parent = &hashes[i-1]
+		}
+		hashes[i] = computeStandardizedHashWithParent(chunk, parent, keys...)
 	}
 	return hashes
 }
@@ -768,19 +773,32 @@ type multiModalBlockKey struct {
 	offset     int64
 }
 
-// computeStandardizedHash generates a consistent hash for token sequences using SHA-256
-// Returns a 63-bit positive integer for Redis/database compatibility.
-// The media items overlapping the block, if any, follow the tokens in the
-// hashed bytes, each as the big-endian uint32 byte length of its identifier,
-// the identifier, and its offset as a big-endian int64. The runtime sidecar
-// hashes the blocks reported by the engine the same way, and both must change
-// together.
+// computeStandardizedHash hashes the first block of a sequence.
 func computeStandardizedHash(tokenIds []uint32, mmKeys ...multiModalBlockKey) uint64 {
+	return computeStandardizedHashWithParent(tokenIds, nil, mmKeys...)
+}
+
+// computeStandardizedHashWithParent generates a consistent hash for a token
+// block using SHA-256. Returns a 63-bit positive integer for Redis/database
+// compatibility.
+// The hashed bytes are the parent block's hash, if any, as a big-endian
+// uint64, then the tokens, then the media items overlapping the block, if
+// any, each as the big-endian uint32 byte length of its identifier, the
+// identifier, and its offset as a big-endian int64. The runtime sidecar
+// hashes the blocks reported by the engine the same way
+// (compute_standardized_hash in python/kthena/runtime/kv_cache_manager.py),
+// and both must change together.
+func computeStandardizedHashWithParent(tokenIds []uint32, parentHash *uint64, mmKeys ...multiModalBlockKey) uint64 {
 	if len(tokenIds) == 0 {
 		return 0
 	}
 
 	h := sha256.New()
+	if parentHash != nil {
+		var parentBytes [8]byte
+		binary.BigEndian.PutUint64(parentBytes[:], *parentHash)
+		h.Write(parentBytes[:])
+	}
 	var tokenBytes [4]byte
 	for _, tokenId := range tokenIds {
 		binary.BigEndian.PutUint32(tokenBytes[:], tokenId)
@@ -823,7 +841,13 @@ func (tbp *TokenBlockProcessor) chunkTokens(tokens []uint32, maxBlocks int) [][]
 func (tbp *TokenBlockProcessor) computeBlockHashes(chunks [][]uint32) []uint64 {
 	hashes := make([]uint64, len(chunks))
 	for i, chunk := range chunks {
-		hashes[i] = computeStandardizedHash(chunk)
+		// Engines cache only full blocks. A short last chunk is hashed without
+		// its parent, so its input is never as long as a cached block's.
+		if i == 0 || len(chunk) < tbp.blockSize {
+			hashes[i] = computeStandardizedHash(chunk)
+		} else {
+			hashes[i] = computeStandardizedHashWithParent(chunk, &hashes[i-1])
+		}
 	}
 	return hashes
 }

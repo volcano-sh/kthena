@@ -53,7 +53,10 @@ Stale entries are garbage-collected in the router after 24 hours, and ownership 
 - **Redis** (Redis backend only): A Redis instance accessible by both the router and the runtime sidecars. Deploy Redis using the provided [redis-standalone.yaml](../assets/examples/redis/redis-standalone.yaml) example. Memory mode does not need Redis.
 - **Kthena Runtime sidecar**: Must be deployed alongside each vLLM pod. The sidecar listens to vLLM's ZMQ `kv-events` stream and either writes token block hashes into Redis or streams them to registered routers.
 - **vLLM v1 with KV event support**: The vLLM engine must be running with `VLLM_USE_V1=1` and expose the ZMQ kv-events topic.
+- **SGLang v0.5.6 or later** (SGLang only): Earlier versions send no parent hash for the first page of each radix node and hash pages by their content alone, so only the first radix node of a prompt would match.
 - **Multi-pod inference deployment**: The plugin is meaningful only when multiple pods serve the same model.
+
+> **Upgrading from a version before v1.2:** Starting with v1.2, a block's hash includes the blocks before it. Entries written before the upgrade can still give a pod credit for blocks it cannot reuse, until they are garbage-collected after 24 hours or evicted. Upgrade the router and the runtime sidecars together, and delete the old `matrix:kv:block:*`, `vllm:kv:block:*` and `sglang:kv:block:*` keys from Redis if you do not want to wait.
 
 ## Architecture
 
