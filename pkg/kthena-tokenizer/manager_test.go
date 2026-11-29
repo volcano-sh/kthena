@@ -457,3 +457,55 @@ func TestRendererManagerBackoffResetOnRecovery(t *testing.T) {
 	assert.Equal(t, 0, r.consecutiveFailures,
 		"consecutiveFailures should reset to 0 after a successful ready transition")
 }
+
+// TestRendererManagerBackoffDelaysRestartAfterReadyCrash verifies the specific
+// FAUST-BENCHOU regression: when a renderer that reached StatusReady crashes,
+// the first restartCrashed tick must NOT immediately restart it. It must set
+// the backoff window and defer the restart to a later tick, so the renderer is
+// not relaunched before the window elapses.
+func TestRendererManagerBackoffDelaysRestartAfterReadyCrash(t *testing.T) {
+	cfg := testConfig(t, 18400, map[string]string{"served": "some/source"})
+	cfg.RendererMaxRestarts = 3
+	cfg.RendererBackoffBase = 500 * time.Millisecond
+	cfg.RendererBackoffMax = 5 * time.Second
+	m := NewRendererManager(cfg)
+	defer m.shutdown()
+
+	m.SetModels(map[string]struct{}{"served": {}})
+	// Wait until the renderer is ready.
+	waitForStatus(t, m, "served", StatusReady)
+
+	// Kill the subprocess to simulate a crash-after-ready.
+	m.mu.Lock()
+	r := m.renderers["served"]
+	m.mu.Unlock()
+	require.NotNil(t, r)
+	r.cancel()
+	// Wait for the subprocess exit to be recorded (done channel closed).
+	select {
+	case <-r.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("renderer subprocess did not exit after cancel")
+	}
+
+	// First restartCrashed tick: renderer is StatusReady, done is closed. The
+	// fix requires this tick to set nextRetryAfter and NOT append to toRestart.
+	m.restartCrashed()
+	infos := m.Snapshot()
+	require.Len(t, infos, 1)
+	assert.Equal(t, 0, infos[0].Restarts,
+		"first tick after ready crash must set backoff window and not restart immediately")
+	assert.Equal(t, string(StatusFailed), infos[0].Status,
+		"status must be StatusFailed after backoff window is set")
+
+	// After the window expires, the restart must proceed.
+	require.Eventually(t, func() bool {
+		m.restartCrashed()
+		for _, info := range m.Snapshot() {
+			if info.Model == "served" && info.Restarts >= 1 {
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, 50*time.Millisecond, "restart should proceed after backoff window elapses")
+}

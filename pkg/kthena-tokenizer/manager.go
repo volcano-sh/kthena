@@ -423,15 +423,20 @@ func (m *RendererManager) restartCrashed() {
 		if !r.nextRetryAfter.IsZero() && time.Now().Before(r.nextRetryAfter) {
 			continue
 		}
-		r.restarts++
-		r.budgetUsed++
 		// A ready renderer that crashes exits without going through setFailed,
-		// so set the backoff window here for that case. For renderers that went
-		// through setFailed (startup failures) the window was already set there.
+		// so we set the backoff window on the first crash tick and defer the
+		// actual restart to the next tick (after the window elapses). Renderers
+		// that went through setFailed (startup failures) have their window set
+		// already, so they fall through to the restart path immediately.
 		if r.status == StatusReady && m.config.RendererBackoffBase > 0 {
 			r.consecutiveFailures++
 			r.nextRetryAfter = time.Now().Add(rendererBackoffDelay(m.config, r.consecutiveFailures))
+			r.status = StatusFailed
+			r.lastErr = "renderer exited unexpectedly"
+			continue // wait for the backoff window; next tick will restart
 		}
+		r.restarts++
+		r.budgetUsed++
 		r.status = StatusLoading
 		toRestart = append(toRestart, r)
 	}
