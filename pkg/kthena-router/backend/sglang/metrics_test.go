@@ -46,6 +46,16 @@ func histogramMetricFamily(sum float64, count uint64) *dto.MetricFamily {
 	}
 }
 
+// gaugeSeries builds one gauge series carrying the given label name/value pairs.
+func gaugeSeries(value float64, labels ...string) *dto.Metric {
+	metric := &dto.Metric{Gauge: &dto.Gauge{Value: &value}}
+	for i := 0; i+1 < len(labels); i += 2 {
+		name, value := labels[i], labels[i+1]
+		metric.Label = append(metric.Label, &dto.LabelPair{Name: &name, Value: &value})
+	}
+	return metric
+}
+
 // multiSeries joins families into one, labelling each series with a data
 // parallel rank, which is what a pod started with --dp-size exposes.
 func multiSeries(families ...*dto.MetricFamily) *dto.MetricFamily {
@@ -323,4 +333,29 @@ func TestGetHistogramPodMetrics_OneRankResets(t *testing.T) {
 	// rank 0 restarted and counts whole: 10 over 10 samples. rank 1 gained 200
 	// over 50. Reading rank 1 alone would answer 4.
 	assert.InDelta(t, 3.5, got[utils.TPOT], 1e-9)
+}
+
+func TestGetCountMetricsInfo_IgnoresPriorityBreakdown(t *testing.T) {
+	engine := NewSglangEngine()
+
+	// Under priority scheduling each scheduler reports its total with an empty
+	// priority and repeats the same requests split by priority.
+	got := engine.GetCountMetricsInfo(map[string]*dto.MetricFamily{
+		RequestRunningNum: {Metric: []*dto.Metric{
+			gaugeSeries(3, "dp_rank", "0", "priority", ""),
+			gaugeSeries(1, "dp_rank", "0", "priority", "0"),
+			gaugeSeries(2, "dp_rank", "0", "priority", "7"),
+			gaugeSeries(13, "dp_rank", "1", "priority", ""),
+			gaugeSeries(13, "dp_rank", "1", "priority", "None"),
+		}},
+		KVCacheUsage: {Metric: []*dto.Metric{
+			gaugeSeries(0.1, "dp_rank", "0", "priority", ""),
+			gaugeSeries(0.9, "dp_rank", "1", "priority", ""),
+		}},
+	})
+
+	// Only the two totals count, so 16 rather than 32, and the average is over
+	// the two schedulers rather than every series.
+	assert.InDelta(t, 16.0, got[utils.RequestRunningNum], 1e-9)
+	assert.InDelta(t, 0.5, got[utils.KVCacheUsage], 1e-9)
 }

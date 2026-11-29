@@ -77,19 +77,49 @@ func (engine *sglangEngine) GetPodMetrics(pod *corev1.Pod, port uint32) (map[str
 	return allMetrics, nil
 }
 
+// priorityLabel carries the empty value on a scheduler's total and the priority
+// on the per-priority breakdown SGLang adds alongside it under priority
+// scheduling, so both series report the same requests.
+const priorityLabel = "priority"
+
+// schedulerTotals keeps one series per scheduler and drops the breakdown, which
+// would otherwise be counted a second time.
+func schedulerTotals(series []*dto.Metric) []*dto.Metric {
+	totals := make([]*dto.Metric, 0, len(series))
+	for _, metric := range series {
+		if !isBreakdown(metric) {
+			totals = append(totals, metric)
+		}
+	}
+	return totals
+}
+
+func isBreakdown(metric *dto.Metric) bool {
+	for _, label := range metric.GetLabel() {
+		if label.GetName() == priorityLabel && label.GetValue() != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (engine *sglangEngine) GetCountMetricsInfo(allMetrics map[string]*dto.MetricFamily) map[string]float64 {
 	wantMetrics := make(map[string]float64)
 	for _, metricName := range CounterAndGaugeMetrics {
 		metricInfo, exist := allMetrics[metricName]
-		if !exist || len(metricInfo.Metric) == 0 {
+		if !exist {
+			continue
+		}
+		series := schedulerTotals(metricInfo.Metric)
+		if len(series) == 0 {
 			continue
 		}
 		var total float64
-		for _, metric := range metricInfo.Metric {
+		for _, metric := range series {
 			total += metric.GetGauge().GetValue()
 		}
 		if metricName == KVCacheUsage {
-			total /= float64(len(metricInfo.Metric))
+			total /= float64(len(series))
 		}
 		wantMetrics[mapOfMetricsName[metricName]] = total
 	}
