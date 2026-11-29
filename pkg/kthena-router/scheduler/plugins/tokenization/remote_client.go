@@ -45,10 +45,18 @@ func newRetryableHTTPClient() *retryablehttp.Client {
 	retryClient.RetryWaitMax = 1 * time.Second
 	retryClient.HTTPClient.Timeout = defaultTimeout
 	retryClient.Logger = nil
-	// Do not retry 503 from the tokenizer service: it signals that the
-	// per-renderer in-flight limit is reached and the router should fall back
-	// to engine-side tokenization immediately rather than sleeping and retrying
-	// against a saturated renderer.
+	return retryClient
+}
+
+// newServiceTokenizerHTTPClient returns a retryable HTTP client configured for
+// calls to the tokenizer service. It does not retry 503 responses: a 503 from
+// the tokenizer service signals that the per-renderer in-flight limit is
+// reached and the router should fall back to engine-side tokenization
+// immediately rather than sleeping and retrying against a saturated renderer.
+// Engine-side tokenization calls (tokenizer.go) use newRetryableHTTPClient so
+// they still retry on transient 503s from the inference engine.
+func newServiceTokenizerHTTPClient() *retryablehttp.Client {
+	retryClient := newRetryableHTTPClient()
 	retryClient.CheckRetry = func(ctx context.Context, resp *http.Response, err error) (bool, error) {
 		if resp != nil && resp.StatusCode == http.StatusServiceUnavailable {
 			return false, nil
