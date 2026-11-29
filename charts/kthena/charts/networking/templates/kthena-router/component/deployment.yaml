@@ -138,6 +138,8 @@ spec:
             - name: ACCESS_LOG_OUTPUT
               value: {{ .Values.kthenaRouter.accessLog.output | quote }}
 
+            - name: SHUTDOWN_DELAY
+              value: {{ .Values.kthenaRouter.shutdownDelay | quote }}
             - name: DRAIN_TIMEOUT
               value: {{ .Values.kthenaRouter.drainTimeout | quote }}
             {{- with .Values.kthenaRouter.batch }}

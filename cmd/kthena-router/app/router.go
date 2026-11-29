@@ -17,6 +17,7 @@ limitations under the License.
 package app
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -100,10 +101,11 @@ func (s *Server) startRouter(ctx context.Context, router *router.Router, store d
 			tlsKeyFile:       s.TLSKeyFile,
 			tlsMissingMsg:    "",
 			defaultRouter:    router,
-			readyCheck:       s.HasSynced,
+			readyCheck:       s.ready,
 			exposeMetrics:    s.ExposeMetricsOnRouterPort,
 			activeRequests:   router.ActiveRequestCount,
 			drainTimeout:     s.drainTimeout,
+			draining:         s.draining.Load,
 			listeners:        &s.listeners,
 			requests:         &s.requests,
 			startLog:         fmt.Sprintf("Starting default server on port %s", s.Port),
@@ -225,6 +227,8 @@ type listenerConfig struct {
 	exposeMetrics  bool
 	activeRequests func() int64
 	drainTimeout   time.Duration
+	// draining reports whether the router is shutting down.
+	draining func() bool
 	// listeners tracks the listener until it has drained.
 	listeners *drainGroup
 	// requests tracks each request the listener serves until its handler has
@@ -254,7 +258,7 @@ func newListenerHandler(cfg listenerConfig) http.Handler {
 					return
 				}
 				if path == "/readyz" {
-					writeReadyzJSON(c, lm.server.HasSynced())
+					writeReadyzJSON(c, lm.server.ready())
 					c.Abort()
 					return
 				}
@@ -330,7 +334,7 @@ func startListenerWithHandler(
 	requestCtx, cancelRequests := context.WithCancelCause(context.Background())
 	srv := &http.Server{
 		Addr:        cfg.addr,
-		Handler:     cfg.requests.track(handler),
+		Handler:     cfg.requests.track(closeConnectionsWhile(cfg.draining, handler)),
 		BaseContext: func(net.Listener) context.Context { return requestCtx },
 	}
 
@@ -433,6 +437,80 @@ func (g *drainGroup) track(next http.Handler) http.Handler {
 		defer g.done()
 		next.ServeHTTP(w, r)
 	})
+}
+
+// closeConnectionsWhile returns a handler that, while draining reports true,
+// asks for each connection to be closed once its response has been written.
+// The client then opens its next connection, which kube-proxy or the load
+// balancer sends to another router. For HTTP/2, net/http sends a GOAWAY
+// instead.
+//
+// Draining is checked when the response headers are written, not when the
+// request arrives. That covers requests that were already running when
+// draining started, and overrides a Connection header copied from a backend.
+func closeConnectionsWhile(draining func() bool, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(&closeWhileDrainingWriter{ResponseWriter: w, draining: draining}, r)
+	})
+}
+
+// closeWhileDrainingWriter sets Connection: close on a response whose headers
+// are written while the router is draining.
+type closeWhileDrainingWriter struct {
+	http.ResponseWriter
+	draining    func() bool
+	wroteHeader bool
+}
+
+// beforeHeader runs once, just before the final response headers are written.
+func (w *closeWhileDrainingWriter) beforeHeader() {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	if w.draining() {
+		w.Header().Set("Connection", "close")
+	}
+}
+
+func (w *closeWhileDrainingWriter) WriteHeader(code int) {
+	// Informational (1xx) headers are not the final ones.
+	if code >= http.StatusOK {
+		w.beforeHeader()
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *closeWhileDrainingWriter) Write(b []byte) (int, error) {
+	w.beforeHeader()
+	return w.ResponseWriter.Write(b)
+}
+
+// gin calls Flush, CloseNotify and Hijack on the writer directly, so the
+// wrapper forwards them. Unwrap serves http.ResponseController.
+
+func (w *closeWhileDrainingWriter) Flush() {
+	w.beforeHeader()
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// CloseNotify is used by gin's Context.Stream.
+func (w *closeWhileDrainingWriter) CloseNotify() <-chan bool {
+	//nolint:staticcheck // gin still relies on http.CloseNotifier.
+	if cn, ok := w.ResponseWriter.(http.CloseNotifier); ok {
+		return cn.CloseNotify()
+	}
+	return nil
+}
+
+func (w *closeWhileDrainingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return http.NewResponseController(w.ResponseWriter).Hijack()
+}
+
+func (w *closeWhileDrainingWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 // ListenerConfig represents a single listener configuration
@@ -632,6 +710,7 @@ func (lm *ListenerManager) addListenerToPort(port int32, config ListenerConfig, 
 			exposeMetrics:    lm.server.ExposeMetricsOnRouterPort,
 			activeRequests:   lm.router.ActiveRequestCount,
 			drainTimeout:     lm.server.drainTimeout,
+			draining:         lm.server.draining.Load,
 			listeners:        &lm.server.listeners,
 			requests:         &lm.server.requests,
 			startLog:         fmt.Sprintf("Starting Gateway listener server on port %d", port),

@@ -48,8 +48,10 @@ kthenaRouter:
       memory: 128Mi
   # -- The router will drain all in-flight requests before forcefully closing connections
   terminationGracePeriodSeconds: 330
+  # -- How long the router keeps accepting requests after it is told to stop, before the drain starts. It gives kube-proxy and load balancers time to stop sending it new connections. A duration such as `5s`; `0s` starts the drain at once.
+  shutdownDelay: 5s
   # -- Drain timeout for kthena-router graceful shutdown.
-  # -- This should be less than terminationGracePeriodSeconds.
+  # -- shutdownDelay plus drainTimeout must be less than terminationGracePeriodSeconds, or the Pod is killed before the drain ends.
   drainTimeout: 5m
   # batch configures the OpenAI-compatible batch API; only the files endpoints exist so far
   batch:
