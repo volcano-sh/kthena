@@ -79,7 +79,9 @@ func (f *fakeSubscriberStore) remove(name string) {
 }
 
 // addModelServer registers a ModelServer in the default namespace; an empty
-// profile leaves its schedulerProfile unset.
+// profile leaves its schedulerProfile unset. It keeps the pod→ModelServer
+// index on each PodInfo in sync, mirroring the real store, so callers that
+// read PodInfo.GetModelServers (e.g. coveredByProfileChain) see real data.
 func (f *fakeSubscriberStore) addModelServer(name, profile string, podNames ...string) {
 	ms := &aiv1alpha1.ModelServer{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name}}
 	if profile != "" {
@@ -94,6 +96,18 @@ func (f *fakeSubscriberStore) addModelServer(name, profile string, podNames ...s
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// Remove this ModelServer from pods it no longer references, so a repeat
+	// call with a changed pod list does not leave stale referrers behind.
+	for _, info := range f.pods {
+		if info.HasModelServer(key) {
+			info.RemoveModelServer(key)
+		}
+	}
+	for _, podKey := range podKeys {
+		if info, ok := f.pods[podKey]; ok {
+			info.AddModelServer(key)
+		}
+	}
 	f.modelServers[key] = ms
 	f.msPods[key] = podKeys
 }
@@ -106,6 +120,26 @@ func (f *fakeSubscriberStore) GetAllModelServers() map[types.NamespacedName]*aiv
 		servers[name] = ms
 	}
 	return servers
+}
+
+func (f *fakeSubscriberStore) GetModelServersForSchedulerProfile(name types.NamespacedName) []types.NamespacedName {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []types.NamespacedName
+	for msKey, ms := range f.modelServers {
+		if msKey.Namespace != name.Namespace {
+			continue
+		}
+		if ms.Spec.TrafficPolicy == nil ||
+			ms.Spec.TrafficPolicy.LoadBalancer == nil ||
+			ms.Spec.TrafficPolicy.LoadBalancer.SchedulerProfile == nil {
+			continue
+		}
+		if *ms.Spec.TrafficPolicy.LoadBalancer.SchedulerProfile == name.Name {
+			out = append(out, msKey)
+		}
+	}
+	return out
 }
 
 func (f *fakeSubscriberStore) GetPodsByModelServer(name types.NamespacedName) ([]*datastore.PodInfo, error) {
@@ -568,6 +602,55 @@ func TestKVEventSubscriber_ScopesTargetsToProfileModelServers(t *testing.T) {
 		}
 	}
 	sidecar.expectNoStream(t, 100*time.Millisecond)
+}
+
+// The global chain streams from pods not fully covered by a profile chain: a
+// pod whose every referencing ModelServer has a profile is left to the profile
+// chains, while a pod referenced by a profile-less ModelServer (or none) is
+// streamed by the global chain.
+func TestKVEventSubscriber_GlobalChainSkipsProfileCoveredPods(t *testing.T) {
+	sidecar := newFakeSidecar(t)
+	pods := newFakeSubscriberStore()
+	pods.add("covered", "uid-c", "127.0.0.1", corev1.PodRunning)
+	pods.add("mixed", "uid-m", "127.0.0.2", corev1.PodRunning)
+	pods.add("free", "uid-f", "127.0.0.3", corev1.PodRunning)
+	// covered: both referrers have a profile -> owned by a profile chain.
+	pods.addModelServer("ms-covered-1", "cache-heavy", "covered")
+	pods.addModelServer("ms-covered-2", "cache-heavy", "covered")
+	// mixed: one referrer has a profile, one does not -> global keeps it.
+	pods.addModelServer("ms-mixed-1", "cache-heavy", "mixed")
+	pods.addModelServer("ms-mixed-2", "", "mixed")
+	// free: no referrer has a profile -> global streams it.
+	pods.addModelServer("ms-free", "", "free")
+
+	// Empty profile = global chain.
+	subscriber, _ := startTestSubscriber(t, pods, NewKVBlockMemoryIndex(0), types.NamespacedName{}, sidecar.port)
+
+	// The global chain streams mixed (2.0.0.2) and free (2.0.0.3), but skips
+	// covered (2.0.0.1), whose every ModelServer references a profile.
+	got := map[string]bool{}
+	for range 2 {
+		stream := sidecar.nextStream(t)
+		got[stream.host] = true
+	}
+	if got["127.0.0.1"] {
+		t.Errorf("global chain streamed profile-covered pod 127.0.0.1; it should be left to the profile chain")
+	}
+	if !got["127.0.0.2"] {
+		t.Errorf("global chain did not stream mixed-ownership pod 127.0.0.2")
+	}
+	if !got["127.0.0.3"] {
+		t.Errorf("global chain did not stream profile-less pod 127.0.0.3")
+	}
+	sidecar.expectNoStream(t, 100*time.Millisecond)
+
+	// Dropping the profile reference from ms-covered-1 uncovers the pod: the
+	// global chain picks it up on the next resync.
+	pods.addModelServer("ms-covered-1", "", "covered")
+	subscriber.onPodEvent(datastore.EventData{})
+	if stream := sidecar.nextStream(t); stream.host != "127.0.0.1" {
+		t.Fatalf("stream opened to %s, want uncovered pod 127.0.0.1", stream.host)
+	}
 }
 
 // Successive registrations of the same profile chain must not share a router
