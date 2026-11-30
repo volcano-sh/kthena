@@ -278,9 +278,9 @@ func waitForOwners(t *testing.T, idx *KVBlockMemoryIndex, model string, hash uin
 	t.Fatalf("owners of block %d of %s = %v, want %v", hash, model, got, want)
 }
 
-func startTestSubscriber(t *testing.T, pods subscriberStore, idx *KVBlockMemoryIndex, port int) (*kvEventSubscriber, context.CancelFunc) {
+func startTestSubscriber(t *testing.T, pods subscriberStore, idx *KVBlockMemoryIndex, profile types.NamespacedName, port int) (*kvEventSubscriber, context.CancelFunc) {
 	t.Helper()
-	subscriber := newKVEventSubscriber(pods, idx, types.NamespacedName{}, "kthena-system/router-0", port)
+	subscriber := newKVEventSubscriber(pods, idx, profile, "kthena-system/router-0", port)
 	subscriber.minBackoff = 10 * time.Millisecond
 	// macOS only assigns 127.0.0.1 on loopback, so always connect there. The
 	// request keeps the pod IP as its Host, which is how the fake sidecar
@@ -306,7 +306,7 @@ func TestKVEventSubscriber_AttributesEventsToDialedPod(t *testing.T) {
 	pods.add("pending", "uid-p", "127.0.0.3", corev1.PodPending)
 	pods.add("no-ip", "uid-n", "", corev1.PodRunning)
 	idx := NewKVBlockMemoryIndex(0)
-	startTestSubscriber(t, pods, idx, sidecar.port)
+	startTestSubscriber(t, pods, idx, types.NamespacedName{}, sidecar.port)
 
 	streams := map[string]*fakeStream{}
 	for range 2 {
@@ -329,7 +329,7 @@ func TestKVEventSubscriber_SkipsPodsSharingAnIP(t *testing.T) {
 	pods := newFakeSubscriberStore()
 	pods.add("host-1", "uid-1", "127.0.0.1", corev1.PodRunning)
 	pods.add("host-2", "uid-2", "127.0.0.1", corev1.PodRunning)
-	subscriber, _ := startTestSubscriber(t, pods, NewKVBlockMemoryIndex(0), sidecar.port)
+	subscriber, _ := startTestSubscriber(t, pods, NewKVBlockMemoryIndex(0), types.NamespacedName{}, sidecar.port)
 	sidecar.expectNoStream(t, 200*time.Millisecond)
 
 	pods.remove("host-2")
@@ -347,7 +347,7 @@ func TestKVEventSubscriber_ResyncsPodBackFromNotReady(t *testing.T) {
 	pods := newFakeSubscriberStore()
 	pods.add("pod-a", "uid-a", "127.0.0.1", corev1.PodRunning)
 	idx := NewKVBlockMemoryIndex(0)
-	subscriber, _ := startTestSubscriber(t, pods, idx, sidecar.port)
+	subscriber, _ := startTestSubscriber(t, pods, idx, types.NamespacedName{}, sidecar.port)
 
 	stream := sidecar.nextStream(t)
 	stream.send(t, storedEvent("qwen", 1))
@@ -374,7 +374,7 @@ func TestKVEventSubscriber_ReopensStreamOfReplacedPod(t *testing.T) {
 	pods := newFakeSubscriberStore()
 	pods.add("pod-a", "uid-1", "127.0.0.1", corev1.PodRunning)
 	idx := NewKVBlockMemoryIndex(0)
-	subscriber, _ := startTestSubscriber(t, pods, idx, sidecar.port)
+	subscriber, _ := startTestSubscriber(t, pods, idx, types.NamespacedName{}, sidecar.port)
 
 	old := sidecar.nextStream(t)
 	old.send(t, storedEvent("qwen", 1))
@@ -473,7 +473,7 @@ func TestKVEventSubscriber_DropsBlocksWhenStreamEnds(t *testing.T) {
 			pods := newFakeSubscriberStore()
 			pods.add("pod-a", "uid-a", "127.0.0.1", corev1.PodRunning)
 			idx := NewKVBlockMemoryIndex(0)
-			startTestSubscriber(t, pods, idx, sidecar.port)
+			startTestSubscriber(t, pods, idx, types.NamespacedName{}, sidecar.port)
 
 			stream := sidecar.nextStream(t)
 			stream.send(t, storedEvent("qwen", 1))
@@ -524,7 +524,7 @@ func TestKVEventSubscriber_StopsWithContext(t *testing.T) {
 	pods := newFakeSubscriberStore()
 	pods.add("pod-a", "uid-a", "127.0.0.1", corev1.PodRunning)
 	idx := NewKVBlockMemoryIndex(0)
-	_, cancel := startTestSubscriber(t, pods, idx, sidecar.port)
+	_, cancel := startTestSubscriber(t, pods, idx, types.NamespacedName{}, sidecar.port)
 
 	stream := sidecar.nextStream(t)
 	stream.send(t, storedEvent("qwen", 1))
@@ -569,11 +569,7 @@ func TestKVEventSubscriber_ScopesTargetsToProfileModelServers(t *testing.T) {
 	pods.addModelServer("ms-b", "", "pod-b")
 	profile := types.NamespacedName{Namespace: "default", Name: "cache-heavy"}
 
-	subscriber := newKVEventSubscriber(pods, NewKVBlockMemoryIndex(0), profile, "router-0", sidecar.port)
-	subscriber.minBackoff = 10 * time.Millisecond
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go subscriber.run(ctx)
+	subscriber, _ := startTestSubscriber(t, pods, NewKVBlockMemoryIndex(0), profile, sidecar.port)
 
 	streamA := sidecar.nextStream(t)
 	if streamA.host != "127.0.0.1" {
