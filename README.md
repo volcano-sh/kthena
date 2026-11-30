@@ -91,7 +91,7 @@ helm install kthena oci://ghcr.io/volcano-sh/charts/kthena --version v1.1.0 \
   --set workload.enabled=false
 ```
 
-For more details, please refer to [Kthena Architecture](https://kthena.volcano.sh/docs/architecture/architecture)
+For more details, please refer to [Kthena Architecture](https://kthena.volcano.sh/docs/architecture)
 
 > [!Note]
 > The router component is a reference implementation, because Gateway Inference Extension does not natively support prefill-decode disaggregation. The Kthena router is still under active iteration, and it can be deployed behind a standard API gateway.
