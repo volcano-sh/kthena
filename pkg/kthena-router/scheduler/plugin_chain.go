@@ -374,10 +374,17 @@ func (m *PluginChainManager) reconcileProfile(key types.NamespacedName, profileC
 
 	m.mu.RLock()
 	chain, hasChain := m.chains[key]
+	_, hasErr := m.buildErrs[key]
 	m.mu.RUnlock()
-	if hasChain && chain.builtFrom == profile {
-		// Already built from this exact object: a delayed callback carries an
-		// obsolete event, and rebuilding would only churn the serving chain.
+
+	if hasChain && reflect.DeepEqual(chain.builtFrom.Spec, profile.Spec) {
+		// The spec matches the serving chain: clear any stale build error.
+		if hasErr {
+			m.mu.Lock()
+			delete(m.buildErrs, key)
+			m.mu.Unlock()
+			m.notifyStatusNotify(key)
+		}
 		return
 	}
 

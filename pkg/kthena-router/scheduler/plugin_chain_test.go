@@ -138,6 +138,20 @@ func TestPluginChainManager_BuildStatusOnProfileEvents(t *testing.T) {
 	assert.Same(t, builtChain, stillServing, "a failed rebuild must keep the old chain serving")
 	stillServing.Release()
 
+	// Restoring the spec to the serving chain's spec skips the rebuild: the
+	// chain is unchanged, and the stale build error is cleared so the status
+	// reports success again instead of lingering on the old failure.
+	store.AddOrUpdateSchedulerProfile(validProfile("p1"))
+	waitUntil(t, 2*time.Second, func() bool {
+		ok, err := m.BuildStatus(key)
+		return ok && err == nil
+	}, "restored spec must clear the build error")
+	restored, acquireErr := m.AcquireProfile(newModelServerWithProfileRef("default", "ms", "p1"))
+	require.NoError(t, acquireErr)
+	assert.Same(t, builtChain, restored, "an unchanged spec must not rebuild the chain")
+	restored.Release()
+	assert.False(t, builtChain.retired.Load(), "the serving chain must not be retired by a no-op rebuild")
+
 	// Delete removes the chain.
 	store.DeleteSchedulerProfile(key)
 	waitUntil(t, 2*time.Second, func() bool {
