@@ -242,6 +242,10 @@ type Store interface {
 	// GetModelServerCountForSchedulerProfile returns the number of ModelServers
 	// that currently reference the SchedulerProfile.
 	GetModelServerCountForSchedulerProfile(name types.NamespacedName) int
+	// GetModelServersForSchedulerProfile returns the ModelServers that
+	// currently reference the SchedulerProfile. Callers must not mutate the
+	// returned slice.
+	GetModelServersForSchedulerProfile(name types.NamespacedName) []types.NamespacedName
 	GetPodsByModelServer(name types.NamespacedName) ([]*PodInfo, error)
 	// GetSchedulablePodsByModelServer returns pods eligible for traffic routing (excludes draining).
 	GetSchedulablePodsByModelServer(name types.NamespacedName) ([]*PodInfo, error)
@@ -1230,6 +1234,17 @@ func (s *store) GetModelServerCountForSchedulerProfile(name types.NamespacedName
 		return info.modelServers.Len()
 	}
 	return 0
+}
+
+// GetModelServersForSchedulerProfile returns the ModelServers that currently
+// reference the given SchedulerProfile.
+func (s *store) GetModelServersForSchedulerProfile(name types.NamespacedName) []types.NamespacedName {
+	s.schedulerProfilesMu.RLock()
+	defer s.schedulerProfilesMu.RUnlock()
+	if info := s.schedulerProfiles[name]; info != nil {
+		return info.modelServers.UnsortedList()
+	}
+	return nil
 }
 
 // GetPodsByModelServer returns all pods, including draining ones.

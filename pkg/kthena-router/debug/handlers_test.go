@@ -98,6 +98,14 @@ func (m *MockStore) GetModelServerCountForSchedulerProfile(name types.Namespaced
 	return args.Int(0)
 }
 
+func (m *MockStore) GetModelServersForSchedulerProfile(name types.NamespacedName) []types.NamespacedName {
+	args := m.Called(name)
+	if args.Get(0) == nil {
+		return nil
+	}
+	return args.Get(0).([]types.NamespacedName)
+}
+
 func (m *MockStore) GetPodsByModelServer(name types.NamespacedName) ([]*datastore.PodInfo, error) {
 	args := m.Called(name)
 	if args.Get(0) == nil {

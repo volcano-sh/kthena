@@ -84,6 +84,7 @@ type subscriberStore interface {
 	GetAllPods() map[types.NamespacedName]*datastore.PodInfo
 	GetAllModelServers() map[types.NamespacedName]*aiv1alpha1.ModelServer
 	GetPodsByModelServer(name types.NamespacedName) ([]*datastore.PodInfo, error)
+	GetModelServersForSchedulerProfile(name types.NamespacedName) []types.NamespacedName
 }
 
 // kvStreamTarget identifies one incarnation of a pod and the address of its
@@ -118,7 +119,8 @@ type kvEventSubscriber struct {
 	store subscriberStore
 	index *KVBlockMemoryIndex
 	// profile scopes the streams: a profile chain streams from the pods of
-	// the ModelServers referencing it; the global chain streams from all.
+	// the ModelServers referencing it; the global chain (empty profile) streams
+	// from the pods not fully covered by a profile chain.
 	profile     types.NamespacedName
 	routerID    string
 	runtimePort int
@@ -218,17 +220,14 @@ func (s *kvEventSubscriber) run(ctx context.Context) {
 	}
 }
 
-// scopedOwners returns the cache owners a profile chain streams from: the
-// pods of the ModelServers referencing its profile.
+// scopedOwners returns the pods of the ModelServers referencing this profile,
+// via the store's reverse profile index.
 func (s *kvEventSubscriber) scopedOwners() map[string]struct{} {
 	owners := make(map[string]struct{})
-	for name, ms := range s.store.GetAllModelServers() {
-		if name.Namespace != s.profile.Namespace || !servesProfile(ms, s.profile.Name) {
-			continue
-		}
-		pods, err := s.store.GetPodsByModelServer(name)
+	for _, msName := range s.store.GetModelServersForSchedulerProfile(s.profile) {
+		pods, err := s.store.GetPodsByModelServer(msName)
 		if err != nil {
-			klog.V(4).Infof("KVCacheAware: skipping ModelServer %s: %v", name.String(), err)
+			klog.V(4).Infof("KVCacheAware: skipping ModelServer %s: %v", msName.String(), err)
 			continue
 		}
 		for _, pod := range pods {
@@ -238,20 +237,28 @@ func (s *kvEventSubscriber) scopedOwners() map[string]struct{} {
 	return owners
 }
 
-// servesProfile reports whether ms references the named SchedulerProfile.
-func servesProfile(ms *aiv1alpha1.ModelServer, profile string) bool {
+// referencesAnyProfile reports whether ms references some SchedulerProfile
+// (a non-empty name).
+func referencesAnyProfile(ms *aiv1alpha1.ModelServer) bool {
 	return ms.Spec.TrafficPolicy != nil &&
 		ms.Spec.TrafficPolicy.LoadBalancer != nil &&
 		ms.Spec.TrafficPolicy.LoadBalancer.SchedulerProfile != nil &&
-		*ms.Spec.TrafficPolicy.LoadBalancer.SchedulerProfile == profile
+		*ms.Spec.TrafficPolicy.LoadBalancer.SchedulerProfile != ""
 }
 
 // targets returns the pods to stream KV events from. A profile chain streams
-// only from its profile's ModelServers; the global chain streams from all.
+// only from its profile's ModelServers; the global chain streams from the
+// pods not fully covered by a profile chain (pods whose every referencing
+// ModelServer has a profile are left to the profile chains).
 func (s *kvEventSubscriber) targets() map[string]kvStreamTarget {
-	var scoped map[string]struct{}
+	// Profile chains resolve scope from the reverse index once; global chains
+	// decide scope per pod while scanning, so GetAllPods is walked only once.
+	var profileScoped map[string]struct{}
+	var allModelServers map[types.NamespacedName]*aiv1alpha1.ModelServer
 	if s.profile != (types.NamespacedName{}) {
-		scoped = s.scopedOwners()
+		profileScoped = s.scopedOwners()
+	} else {
+		allModelServers = s.store.GetAllModelServers()
 	}
 	targets := make(map[string]kvStreamTarget)
 	pods := make(map[string][]string)
@@ -267,15 +274,20 @@ func (s *kvEventSubscriber) targets() map[string]kvStreamTarget {
 
 		owner := cacheOwnerIdentifier(name)
 		pods[ip.String()] = append(pods[ip.String()], owner)
-		if scoped != nil {
-			if _, ok := scoped[owner]; !ok {
+		if profileScoped != nil {
+			if _, ok := profileScoped[owner]; !ok {
 				continue
 			}
+		} else if s.coveredByProfileChain(info, allModelServers) {
+			// Global chain: every referencing ModelServer has a profile, so a
+			// profile chain owns this pod. A pod with no referencing ModelServer,
+			// or one referenced only by a now-deleted ModelServer, stays in scope.
+			continue
 		}
 		targets[owner] = kvStreamTarget{uid: pod.UID, ip: ip.String()}
 	}
 	// Pods sharing an IP (e.g. hostNetwork pods on the same node) cannot be
-	// told apart: a stream from that IP may come from either pod's sidecar.
+	// be told apart: a stream from that IP may come from either pod's sidecar.
 	for ip, owners := range pods {
 		if len(owners) > 1 {
 			klog.V(4).Infof("KVCacheAware: not streaming KV events from pods %v, they share IP %s", owners, ip)
@@ -285,6 +297,25 @@ func (s *kvEventSubscriber) targets() map[string]kvStreamTarget {
 		}
 	}
 	return targets
+}
+
+// coveredByProfileChain reports whether every ModelServer referencing the pod
+// has a SchedulerProfile, meaning a profile chain owns the pod and the global
+// chain should not stream from it. A ModelServer missing from the store
+// snapshot is treated as non-profile so a deleted ModelServer does not drop
+// its pods out of the global scope.
+func (s *kvEventSubscriber) coveredByProfileChain(info *datastore.PodInfo, allModelServers map[types.NamespacedName]*aiv1alpha1.ModelServer) bool {
+	referrers := info.GetModelServers()
+	if len(referrers) == 0 {
+		return false
+	}
+	for msKey := range referrers {
+		ms, ok := allModelServers[msKey]
+		if !ok || !referencesAnyProfile(ms) {
+			return false
+		}
+	}
+	return true
 }
 
 // sync opens a stream for every new pod, reopens the stream of a pod whose
