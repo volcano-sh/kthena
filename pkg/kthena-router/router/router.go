@@ -664,6 +664,7 @@ func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error 
 	}
 
 	ctx := &framework.Context{
+		RequestContext:  c.Request.Context(),
 		Model:           modelName,
 		Prompt:          prompt,
 		SessionID:       sessionID,

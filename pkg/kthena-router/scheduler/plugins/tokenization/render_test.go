@@ -17,11 +17,13 @@ limitations under the License.
 package tokenization
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -481,7 +483,7 @@ func TestTokenizerManagerRenderPrompt(t *testing.T) {
 		engineAddr := engine.Listener.Addr().(*net.TCPAddr)
 		pod := testutil.PodInfoWithEngine("pod-vllm", "default", engineAddr.IP.String(), EngineVLLM)
 
-		result, err := newManager(service.URL, true, engineAddr.Port).RenderPrompt("model", prompt, []*datastore.PodInfo{pod})
+		result, err := newManager(service.URL, true, engineAddr.Port).RenderPrompt(context.Background(), "model", prompt, []*datastore.PodInfo{pod})
 		require.NoError(t, err)
 		assert.Equal(t, []uint32{1, 2}, result.Tokens)
 		assert.Zero(t, engineRequests.Load())
@@ -497,7 +499,7 @@ func TestTokenizerManagerRenderPrompt(t *testing.T) {
 		}
 
 		for i := 0; i < 5; i++ {
-			result, err := newManager(service.URL, true, engineAddr.Port).RenderPrompt("model", prompt, pods)
+			result, err := newManager(service.URL, true, engineAddr.Port).RenderPrompt(context.Background(), "model", prompt, pods)
 			require.NoError(t, err)
 			assert.Equal(t, []uint32{9}, result.Tokens)
 		}
@@ -510,14 +512,37 @@ func TestTokenizerManagerRenderPrompt(t *testing.T) {
 		engineAddr := engine.Listener.Addr().(*net.TCPAddr)
 		pod := testutil.PodInfoWithEngine("pod-vllm", "default", engineAddr.IP.String(), EngineVLLM)
 
-		_, err := newManager(service.URL, false, engineAddr.Port).RenderPrompt("model", prompt, []*datastore.PodInfo{pod})
+		_, err := newManager(service.URL, false, engineAddr.Port).RenderPrompt(context.Background(), "model", prompt, []*datastore.PodInfo{pod})
 		assert.Error(t, err)
+		assert.Zero(t, engineRequests.Load())
+	})
+
+	t.Run("canceled request stops the render without falling back", func(t *testing.T) {
+		started, release := make(chan struct{}), make(chan struct{})
+		var startOnce sync.Once
+		service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			startOnce.Do(func() { close(started) })
+			<-release
+		}))
+		t.Cleanup(service.Close)
+		t.Cleanup(func() { close(release) })
+		engine, engineRequests := newRenderTestServer(t, []uint32{9}, http.StatusOK)
+		engineAddr := engine.Listener.Addr().(*net.TCPAddr)
+		pod := testutil.PodInfoWithEngine("pod-vllm", "default", engineAddr.IP.String(), EngineVLLM)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-started
+			cancel()
+		}()
+		_, err := newManager(service.URL, true, engineAddr.Port).RenderPrompt(ctx, "model", prompt, []*datastore.PodInfo{pod})
+		assert.ErrorIs(t, err, context.Canceled)
 		assert.Zero(t, engineRequests.Load())
 	})
 
 	t.Run("no vLLM pod returns error", func(t *testing.T) {
 		pod := testutil.PodInfoWithEngine("pod-sglang", "default", "127.0.0.1", EngineSGLang)
-		_, err := newManager("", true, 8000).RenderPrompt("model", prompt, []*datastore.PodInfo{pod})
+		_, err := newManager("", true, 8000).RenderPrompt(context.Background(), "model", prompt, []*datastore.PodInfo{pod})
 		assert.Error(t, err)
 	})
 
@@ -527,11 +552,11 @@ func TestTokenizerManagerRenderPrompt(t *testing.T) {
 		engineAddr := engine.Listener.Addr().(*net.TCPAddr)
 		pod := testutil.PodInfoWithEngine("pod-vllm", "default", engineAddr.IP.String(), EngineVLLM)
 
-		result, err := newManager(service.URL, true, engineAddr.Port).RenderPrompt("model", remotePrompt, []*datastore.PodInfo{pod})
+		result, err := newManager(service.URL, true, engineAddr.Port).RenderPrompt(context.Background(), "model", remotePrompt, []*datastore.PodInfo{pod})
 		require.NoError(t, err)
 		assert.Equal(t, []uint32{9}, result.Tokens)
 
-		_, err = newManager(service.URL, false, engineAddr.Port).RenderPrompt("model", remotePrompt, []*datastore.PodInfo{pod})
+		_, err = newManager(service.URL, false, engineAddr.Port).RenderPrompt(context.Background(), "model", remotePrompt, []*datastore.PodInfo{pod})
 		assert.Error(t, err)
 
 		assert.Zero(t, serviceRequests.Load())
@@ -553,7 +578,7 @@ func TestTokenizerManagerRenderPrompt(t *testing.T) {
 		responsesPrompt.Request = map[string]interface{}{"input": []interface{}{map[string]interface{}{"role": "user", "content": []interface{}{
 			map[string]interface{}{"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
 		}}}}
-		_, err := newManager("", true, engineAddr.Port).RenderPrompt("model", responsesPrompt, []*datastore.PodInfo{pod})
+		_, err := newManager("", true, engineAddr.Port).RenderPrompt(context.Background(), "model", responsesPrompt, []*datastore.PodInfo{pod})
 		require.NoError(t, err)
 		assert.Equal(t, "/v1/responses/render", path.Load())
 	})
@@ -563,7 +588,7 @@ func TestTokenizerManagerRenderPrompt(t *testing.T) {
 		engineAddr := engine.Listener.Addr().(*net.TCPAddr)
 		pod := testutil.PodInfoWithEngine("pod-vllm", "default", engineAddr.IP.String(), EngineVLLM)
 
-		_, err := newManager("", true, engineAddr.Port).RenderPrompt("model", &common.ChatMessage{Text: "hi"}, []*datastore.PodInfo{pod})
+		_, err := newManager("", true, engineAddr.Port).RenderPrompt(context.Background(), "model", &common.ChatMessage{Text: "hi"}, []*datastore.PodInfo{pod})
 		assert.ErrorIs(t, err, errNotRenderable)
 		assert.Zero(t, engineRequests.Load())
 	})

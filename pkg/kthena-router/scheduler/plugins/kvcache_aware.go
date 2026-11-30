@@ -301,7 +301,11 @@ func (t *KVCacheAware) renderPrompt(ctx *framework.Context, pods []*datastore.Po
 	if t.tokenizerManager == nil {
 		return nil, nil, fmt.Errorf("tokenizer manager not available")
 	}
-	result, err := t.tokenizerManager.RenderPrompt(ctx.UpstreamModel, ctx.Prompt, pods)
+	requestCtx := ctx.RequestContext
+	if requestCtx == nil {
+		requestCtx = context.Background()
+	}
+	result, err := t.tokenizerManager.RenderPrompt(requestCtx, ctx.UpstreamModel, ctx.Prompt, pods)
 	if err != nil {
 		return nil, nil, err
 	}

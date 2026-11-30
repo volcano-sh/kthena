@@ -36,6 +36,10 @@ import (
 // the request expanded into placeholder tokens.
 const vllmChatRenderPath = "/v1/chat/completions/render"
 
+// renderTimeout bounds a render request, which includes fetching the media the
+// prompt passes by URL.
+const renderTimeout = 10 * time.Second
+
 // vllmRenderPaths are the vLLM render endpoints of the APIs whose requests are
 // rendered as sent. Each endpoint prepares a request the way the engine does
 // for inference on that API, for example the Responses endpoint turns
@@ -203,7 +207,8 @@ func parseVLLMRenderResponse(data []byte) (*RenderResult, error) {
 // RenderPrompt renders a chat prompt the way a vLLM engine renders the request
 // it came from, media included. It uses the tokenizer service when it is
 // enabled, falling back to a vLLM pod as configured. Only vLLM pods are used,
-// since the render endpoints are specific to vLLM.
+// since the render endpoints are specific to vLLM. Rendering stops when ctx is
+// done, without falling back.
 //
 // Rendering fetches the media passed by URL. The tokenizer service can run in
 // the router pod, where a client-provided URL could reach endpoints that are
@@ -211,6 +216,7 @@ func parseVLLMRenderResponse(data []byte) (*RenderResult, error) {
 // media is rendered on a vLLM pod, which fetches the media for inference
 // anyway.
 func (m *TokenizerManager) RenderPrompt(
+	ctx context.Context,
 	model string,
 	prompt *common.ChatMessage,
 	pods []*datastore.PodInfo,
@@ -226,11 +232,11 @@ func (m *TokenizerManager) RenderPrompt(
 				return nil, fmt.Errorf("prompt for model %s holds media passed by URL, which the tokenizer service does not render", model)
 			}
 		} else {
-			result, err := m.renderWith(m.config.Service.Endpoint, path, request)
+			result, err := m.renderWith(ctx, m.config.Service.Endpoint, path, request)
 			if err == nil {
 				return result, nil
 			}
-			if !m.config.Service.FallbackToEngine {
+			if !m.config.Service.FallbackToEngine || ctx.Err() != nil {
 				return nil, fmt.Errorf("tokenizer service failed to render prompt for model %s: %w", model, err)
 			}
 			klog.V(2).Infof("TokenizerManager: tokenizer service failed to render prompt for model %s, falling back to engine: %v", model, err)
@@ -241,7 +247,7 @@ func (m *TokenizerManager) RenderPrompt(
 	if !ok {
 		return nil, fmt.Errorf("no vLLM pod to render prompt for model %s", model)
 	}
-	return m.renderWith(endpoint, path, request)
+	return m.renderWith(ctx, endpoint, path, request)
 }
 
 // mediaURLFields are the content part fields vLLM fetches media from. vLLM
@@ -345,8 +351,8 @@ func isDataURL(url string) bool {
 	return len(url) >= len("data:") && strings.EqualFold(url[:len("data:")], "data:")
 }
 
-func (m *TokenizerManager) renderWith(endpoint, path string, request interface{}) (*RenderResult, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func (m *TokenizerManager) renderWith(ctx context.Context, endpoint, path string, request interface{}) (*RenderResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, renderTimeout)
 	defer cancel()
 	data, err := newHTTPClient(endpoint, m.client).Post(ctx, path, request)
 	if err != nil {
