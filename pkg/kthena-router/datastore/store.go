@@ -1017,12 +1017,12 @@ func (s *store) AddOrUpdateModelServer(ms *aiv1alpha1.ModelServer, pods sets.Set
 			optionalProfileRef(newProfileRef, hasNewProfileRef))
 		modelServerObj.mutex.Unlock()
 	}
-	s.modelServer.Store(name, modelServerObj)
 	if created {
 		newProfileRef, hasNewProfileRef := schedulerProfileReference(ms)
 		s.updateSchedulerProfileReferences(name, nil,
 			optionalProfileRef(newProfileRef, hasNewProfileRef))
 	}
+	s.modelServer.Store(name, modelServerObj)
 	return nil
 }
 
