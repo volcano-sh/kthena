@@ -60,6 +60,13 @@ func auxiliaryFixture(t *testing.T) (*ModelServingController, *kubefake.Clientse
 	return c, client, ms, service
 }
 
+// occupyEntryServiceName makes the headless-service Role sync fail for that Role.
+func occupyEntryServiceName(t *testing.T, client *kubefake.Clientset, ms *workload.ModelServing, name string) {
+	t.Helper()
+	_, err := client.CoreV1().Services(ms.Namespace).Create(context.Background(), &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ms.Namespace}}, metav1.CreateOptions{})
+	require.NoError(t, err)
+}
+
 func TestCleanupRetrySurvivesImmediatePodCallback(t *testing.T) {
 	for _, sg := range []bool{false, true} {
 		t.Run(fmt.Sprintf("group=%t", sg), func(t *testing.T) {
@@ -198,7 +205,7 @@ func TestCleanupCapturesServiceUIDBeforePodDeleteCallback(t *testing.T) {
 	require.Equal(t, types.UID("replacement-service"), actual.UID)
 }
 
-func TestMigrationErrorDoesNotBlockAnotherRoleShrink(t *testing.T) {
+func TestRoleSyncErrorDoesNotBlockAnotherRoleShrink(t *testing.T) {
 	c, client, ms, _ := auxiliaryFixture(t)
 	ms.Spec.Replicas = ptr.To[int32](1)
 	blocked := workload.Role{Name: "blocked", Replicas: ptr.To[int32](1), WorkerReplicas: 1, WorkerTemplate: &workload.PodTemplateSpec{}}
@@ -212,20 +219,21 @@ func TestMigrationErrorDoesNotBlockAnotherRoleShrink(t *testing.T) {
 		c.store.AddRole(utils.GetNamespaceName(ms), "cleanup-0", role.Name, role.Name+"-0", utils.ModelServingRevision(ms), "hash")
 		for n := int32(0); n <= role.WorkerReplicas; n++ {
 			name := utils.GeneratePodName("cleanup-0", role.Name+"-0", int(n))
-			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ms.Namespace, UID: types.UID(name), Labels: map[string]string{workload.ModelServingNameLabelKey: ms.Name, workload.GroupNameLabelKey: "cleanup-0", workload.RoleLabelKey: role.Name, workload.RoleIDKey: role.Name + "-0", workload.EntryLabelKey: fmt.Sprint(n == 0), workload.RevisionLabelKey: revision}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ms, workload.ModelServingKind)}}, Spec: corev1.PodSpec{Subdomain: utils.GeneratePodName("cleanup-0", role.Name+"-0", 0)}}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ms.Namespace, UID: types.UID(name), Labels: map[string]string{workload.ModelServingNameLabelKey: ms.Name, workload.GroupNameLabelKey: "cleanup-0", workload.RoleLabelKey: role.Name, workload.RoleIDKey: role.Name + "-0", workload.EntryLabelKey: fmt.Sprint(n == 0), workload.RevisionLabelKey: revision}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ms, workload.ModelServingKind)}}}
 			_, err := client.CoreV1().Pods(ms.Namespace).Create(context.Background(), pod, metav1.CreateOptions{})
 			require.NoError(t, err)
 			require.NoError(t, c.podsInformer.GetIndexer().Add(pod))
 		}
 	}
-	require.ErrorContains(t, c.syncRoleReplicas(c.withRevisionHistory(context.Background(), ms), ms, revision, nil), "MigrationRequired")
+	occupyEntryServiceName(t, client, ms, "cleanup-0-blocked-0-0")
+	require.ErrorContains(t, c.syncRoleReplicas(c.withRevisionHistory(context.Background(), ms), ms, revision, nil), "occupied")
 	_, err := client.CoreV1().Pods(ms.Namespace).Get(context.Background(), "cleanup-0-shrink-0-0", metav1.GetOptions{})
 	require.True(t, apierrors.IsNotFound(err))
 	_, err = client.CoreV1().Pods(ms.Namespace).Get(context.Background(), "cleanup-0-blocked-0-1", metav1.GetOptions{})
 	require.NoError(t, err)
 }
 
-func TestMigrationErrorDoesNotBlockRestartOrphanCleanup(t *testing.T) {
+func TestRoleSyncErrorDoesNotBlockRestartOrphanCleanup(t *testing.T) {
 	c, client, ms, orphan := auxiliaryFixture(t)
 	ms.Spec.Replicas = ptr.To[int32](1)
 	ms.Spec.Template.Roles = []workload.Role{{Name: "blocked", Replicas: ptr.To[int32](1), WorkerReplicas: 1, WorkerTemplate: &workload.PodTemplateSpec{}}}
@@ -238,14 +246,15 @@ func TestMigrationErrorDoesNotBlockRestartOrphanCleanup(t *testing.T) {
 		name := utils.GeneratePodName("cleanup-0", "blocked-0", n)
 		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ms.Namespace, UID: types.UID(name), Labels: map[string]string{
 			workload.ModelServingNameLabelKey: ms.Name, workload.GroupNameLabelKey: "cleanup-0", workload.RoleLabelKey: "blocked", workload.RoleIDKey: "blocked-0", workload.EntryLabelKey: fmt.Sprint(n == 0),
-		}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ms, workload.ModelServingKind)}}, Spec: corev1.PodSpec{Subdomain: "cleanup-0-blocked-0-0"}}
+		}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ms, workload.ModelServingKind)}}}
 		_, err := client.CoreV1().Pods(ms.Namespace).Create(context.Background(), pod, metav1.CreateOptions{})
 		require.NoError(t, err)
 		require.NoError(t, c.podsInformer.GetIndexer().Add(pod))
 	}
-	require.ErrorContains(t, c.syncModelServing(context.Background(), "default/cleanup"), "MigrationRequired")
+	occupyEntryServiceName(t, client, ms, "cleanup-0-blocked-0-0")
+	require.ErrorContains(t, c.syncModelServing(context.Background(), "default/cleanup"), "occupied")
 	_, err := client.CoreV1().Services(ms.Namespace).Get(context.Background(), orphan.Name, metav1.GetOptions{})
-	require.True(t, apierrors.IsNotFound(err), "migration errors must not starve independent orphan cleanup")
+	require.True(t, apierrors.IsNotFound(err), "Role sync errors must not starve independent orphan cleanup")
 	for n := 0; n < 2; n++ {
 		name := utils.GeneratePodName("cleanup-0", "blocked-0", n)
 		pod, err := client.CoreV1().Pods(ms.Namespace).Get(context.Background(), name, metav1.GetOptions{})

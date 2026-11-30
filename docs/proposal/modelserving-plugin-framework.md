@@ -244,7 +244,7 @@ A small plugin manager composes plugins and runs them in order. Every lifecycle 
 The built-in `headless-service` plugin maintains two Headless Services for each in-scope Role instance with a non-nil `workerTemplate`:
 
 - An entry-only Service keeps the historical name and `ENTRY_ADDRESS=<entry-service>.<namespace>` semantics. Its selector includes the Entry label so the address cannot resolve to Worker members.
-- A separate discovery Service selects all members of the same Role instance. Newly created Entry and Worker Pods use their generated Pod names as hostnames and this Service as subdomain, producing individual member DNS records. The generated Service name is stable and respects Kubernetes name limits. Both Services publish NotReady addresses for distributed initialization.
+- A separate discovery Service selects all members of the same Role instance. Newly created Entry and Worker Pods use their generated Pod names as hostnames and this Service as subdomain, producing individual member DNS records; a Pod whose template or earlier plugin (such as the LWS plugin) already set a subdomain keeps its hostname and subdomain. The generated Service name is stable and respects Kubernetes name limits. Both Services publish NotReady addresses for distributed initialization.
 
 `OnRoleSync` ensures the Services before any Pod of the Role is created and restores missing desired Services, reading them through the Service lister; `OnPodCreate` only injects the DNS settings; `OnRoleDelete` requests cleanup. `scope.roles` may restrict Roles, but `scope.target` must be `All` or omitted. A nil worker template disables the plugin's effects for that Role, while zero worker replicas with a non-nil worker template still qualifies. Services remain optional auxiliary state and never decide whether a Role or ServingGroup exists. Missing Services are restored without rolling healthy Pods.
 
@@ -254,7 +254,7 @@ This layout separates entry rendezvous from member discovery while preserving th
 
 Ordinary ModelServings without the plugin no longer receive core-generated Services, `ENTRY_ADDRESS`, or hostname/subdomain on future Pod creation. Plugin immutability prevents adding `headless-service` to those existing objects. Migration uses a new ModelServing and verified traffic cutover, rather than an implicit plugin insertion or forced child replacement.
 
-Existing managed entry-only Services can be reconciled while retaining their names and UIDs. An old all-member Service with live Pods using its name as subdomain needs a different path: narrowing its selector would remove Worker DNS records, and creating another Service cannot change those Pods' immutable subdomains or environments. Report `MigrationRequired`, preserve the current Pods and Service layout, and block creation/selector changes that depend on the new layout until migration is arranged. Do not claim transparent in-place DNS migration or automatically rebuild healthy Pods to achieve it.
+Existing managed entry-only Services can be reconciled while retaining their names and UIDs. Role sync does not inspect Pods for an older all-member layout: the plugin is opt-in and immutable, so every Pod of a ModelServing with the plugin was created with the plugin's DNS settings, and no released controller set a Worker's subdomain to the entry Service. Do not claim transparent in-place DNS migration or automatically rebuild healthy Pods to achieve it.
 
 New ModelBooster and LWS conversions declare the plugin from creation and keep it stable as worker counts change. ModelBooster uses a nil worker template at zero workers, so entry-only Roles get no plugin DNS resources. LWS retains a worker template at size 1 and therefore still receives both Services and DNS settings. Existing generated objects lacking the plugin cannot bypass immutability. These changes cover Kthena Role DNS only; full native LWS/Dynamo hostname and shared-subdomain compatibility requires separate integration work and verification.
 
@@ -275,7 +275,7 @@ The plugin declaration and rollout history serve different purposes. Cleanup or 
 - Real cluster verification:
   - query entry and individual Worker DNS, including NotReady initialization
   - preserve upstream entry-only Service names and Pod UIDs during reconciliation
-  - detect the old all-member/subdomain layout before destructive selector changes
+  - keep a subdomain preset by the Pod template or the LWS plugin
   - verify cleanup retries and same-name replacement protection with recorded UIDs
 
 ### Alternatives

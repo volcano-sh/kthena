@@ -26,7 +26,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
@@ -76,13 +75,15 @@ func DiscoveryServiceName(entryName string) string {
 }
 
 // OnPodCreate only mutates the Pod; the controller runs OnRoleSync to ensure the
-// Services before it creates any Pod of the Role.
+// Services before it creates any Pod of the Role. A subdomain already set by the
+// Pod template or an earlier plugin (e.g. the LWS shared Service) is kept, since
+// values such as LWS_LEADER_ADDRESS may already be derived from it.
 func (p *HeadlessServicePlugin) OnPodCreate(_ context.Context, req *HookRequest) error {
 	if req == nil || req.ModelServing == nil || req.Pod == nil || !requiresHeadlessService(req.Role) {
 		return nil
 	}
 	entry := utils.GeneratePodName(req.ServingGroup, req.RoleID, 0)
-	if !req.lwsPodDNS {
+	if req.Pod.Spec.Subdomain == "" {
 		req.Pod.Spec.Hostname = req.Pod.Name
 		req.Pod.Spec.Subdomain = DiscoveryServiceName(entry)
 	}
@@ -193,15 +194,6 @@ func (p *HeadlessServicePlugin) ensureService(ctx context.Context, req *HookRequ
 	}
 	ms := req.ModelServing
 	entry := utils.GeneratePodName(req.ServingGroup, req.RoleID, 0)
-	pods, err := req.KubeClient.CoreV1().Pods(ms.Namespace).List(ctx, metav1.ListOptions{LabelSelector: labels.SelectorFromSet(roleSelector(req)).String()})
-	if err != nil {
-		return err
-	}
-	for _, pod := range pods.Items {
-		if utils.IsOwnedByModelServingWithUID(&pod, ms.UID) && pod.Spec.Subdomain == entry && pod.Labels[workloadv1alpha1.EntryLabelKey] != "true" {
-			return fmt.Errorf("MigrationRequired: Role %s/%s still has worker %s using legacy subdomain %s; create a new ModelServing and migrate traffic", req.ServingGroup, req.RoleID, pod.Name, entry)
-		}
-	}
 	services := req.KubeClient.CoreV1().Services(ms.Namespace)
 	cachedServices := req.ServiceLister.Services(ms.Namespace)
 	for _, name := range []string{entry, DiscoveryServiceName(entry)} {

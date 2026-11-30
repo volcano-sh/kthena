@@ -265,14 +265,13 @@ The plugin maintains two Services for each matching Role instance with a
 Entry Pod, and supplies `ENTRY_ADDRESS=<entry-service>.<namespace>`. A separate
 discovery Service selects Entry and Worker Pods. Newly created Pods use their
 generated Pod name as hostname and the discovery Service as subdomain, allowing
-individual member DNS queries before the Pods become Ready.
+individual member DNS queries before the Pods become Ready. A Pod whose template
+already sets `subdomain` keeps its own hostname and subdomain.
 
 Without the plugin, these Services and DNS settings are not created or recovered.
 The plugin chain is immutable after creation, including adding the first plugin
 to an older object. Existing workloads without the plugin require a new
-ModelServing and traffic migration. Workloads using an older all-member Service
-as their Pod subdomain report `MigrationRequired` instead of silently losing
-Worker DNS records. See [plugin configuration and migration](modelserving-plugin-framework.md#upgrade-and-migration)
+ModelServing and traffic migration. See [plugin configuration and migration](modelserving-plugin-framework.md#upgrade-and-migration)
 for the compatibility boundaries and converter behavior.
 
 ### GPU PD Disaggregation

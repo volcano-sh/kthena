@@ -142,7 +142,8 @@ Read the [examples](https://github.com/volcano-sh/kthena/tree/main/examples/mode
 
 The `headless-service` plugin also maintains a separate discovery Service for
 individual Entry and Worker DNS records. New Pods use their generated names as
-hostnames and that discovery Service as their subdomain. Both Services publish
+hostnames and that discovery Service as their subdomain, unless their template or
+an earlier plugin already set a subdomain. Both Services publish
 addresses before readiness. Configure the plugin at ModelServing creation;
 existing plugin chains cannot be added, removed, or substantively changed in
 place. See [plugin configuration and migration](../user-guide/modelserving-plugin-framework.md#upgrade-and-migration).
