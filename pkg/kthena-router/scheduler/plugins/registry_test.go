@@ -141,7 +141,7 @@ func TestRegisterPlugin(t *testing.T) {
 	if !ok || p.ValidateArgs == nil {
 		t.Fatal("RegisterPlugin must make the plugin retrievable")
 	}
-	if IsKnownPlugin(fake) != true {
+	if !IsKnownPlugin(fake) {
 		t.Error("a registered plugin must be known")
 	}
 
