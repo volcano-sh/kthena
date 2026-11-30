@@ -3814,9 +3814,9 @@ func TestProxy_ForwardsUpstream4xx(t *testing.T) {
 
 	router.HandlerFunc()(c)
 
-	assert.Equal(t, http.StatusBadRequest, w.Code, "must forward the upstream 400, not retry into 503")
+	assert.Equal(t, http.StatusBadRequest, w.Code, "must forward the last upstream 400, not retry into 503")
 	assert.Contains(t, w.Body.String(), "maximum context length exceeded")
-	assert.Len(t, receivedBodies, 1, "a deterministic 4xx must not be retried across pods")
+	assert.Len(t, receivedBodies, 2, "all candidate pods must be attempted before forwarding")
 }
 
 // With no timeout configured the request is bounded only by its context
@@ -4311,7 +4311,7 @@ func TestRouter_ProxyToPDDisaggregated_DecodeUpstreamError(t *testing.T) {
 		assert.Equal(t, `{"id":"resp_429_retry"}`, w.Body.String())
 	})
 
-	t.Run("short-circuits a request-content 4xx such as 400", func(t *testing.T) {
+	t.Run("retries a 400 and succeeds on the second pair (mixed-limit recovery)", func(t *testing.T) {
 		store := datastore.New()
 		router := NewRouter(store, "../scheduler/testdata/configmap.yaml", common.NewTransportRegistry())
 		ctx := &framework.Context{
@@ -4322,11 +4322,17 @@ func TestRouter_ProxyToPDDisaggregated_DecodeUpstreamError(t *testing.T) {
 
 		mockConnector := &mockKVConnector{}
 		mockConnector.proxyHandler = func(c *gin.Context, reqBody map[string]interface{}, prefillAddr, decodeAddr string, hooks *connectors.OnFlightHooks) (int, error) {
-			return 0, &connectors.DecodeUpstreamError{
-				StatusCode: http.StatusBadRequest,
-				Header:     http.Header{},
-				Body:       []byte(`{"error":"maximum context length exceeded"}`),
+			// First pair rejects with 400 (older/smaller context limit), second pair succeeds.
+			if mockConnector.calls.Load() == 1 {
+				return 0, &connectors.DecodeUpstreamError{
+					StatusCode: http.StatusBadRequest,
+					Header:     http.Header{},
+					Body:       []byte(`{"error":"maximum context length exceeded"}`),
+				}
 			}
+			c.Writer.WriteHeader(http.StatusOK)
+			_, _ = c.Writer.Write([]byte(`{"id":"resp_429_retry"}`))
+			return 7, nil
 		}
 
 		w := httptest.NewRecorder()
@@ -4335,11 +4341,10 @@ func TestRouter_ProxyToPDDisaggregated_DecodeUpstreamError(t *testing.T) {
 
 		err := router.proxyToPDDisaggregated(c, c.Request, ctx, mockConnector, ModelRequest{"model": "responses-model"}, 8000, 2*time.Second)
 
-		var respErr *connectors.DecodeUpstreamError
-		assert.ErrorAs(t, err, &respErr)
-		assert.Equal(t, int32(1), mockConnector.calls.Load(), "a request-content 400 must not be retried")
-		assert.Equal(t, http.StatusBadRequest, w.Code)
-		assert.Equal(t, `{"error":"maximum context length exceeded"}`, w.Body.String())
+		assert.NoError(t, err)
+		assert.Equal(t, int32(2), mockConnector.calls.Load(), "a 400 from one pair must be retried on the next pair")
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, `{"id":"resp_429_retry"}`, w.Body.String())
 	})
 }
 

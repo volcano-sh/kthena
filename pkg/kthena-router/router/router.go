@@ -1076,11 +1076,8 @@ func (r *Router) proxy(
 			}
 			var upstreamErr *connectors.DecodeUpstreamError
 			if errors.As(err, &upstreamErr) {
-				// Request-content 4xx is deterministic; pod-state 4xx (404/408/429) retries below.
-				if connectors.IsDeterministicClientError(upstreamErr.StatusCode) {
-					upstreamErr.WriteTo(c)
-					return upstreamErr
-				}
+				// Retry all 4xx like 5xx: a 400 can still succeed on another
+				// pod (e.g. mixed max_model_len during a rollout).
 				lastUpstreamErr = upstreamErr
 			}
 			continue
@@ -1673,11 +1670,8 @@ func (r *Router) proxyToPDDisaggregated(
 			}
 			var responsesErr *connectors.DecodeUpstreamError
 			if errors.As(err, &responsesErr) {
-				// Request-content 4xx is deterministic; pod-state 4xx (404/408/429) retries below.
-				if connectors.IsDeterministicClientError(responsesErr.StatusCode) {
-					responsesErr.WriteTo(c)
-					return responsesErr
-				}
+				// Retry all 4xx like 5xx: a 400 can still succeed on another
+				// pair (e.g. mixed max_model_len during a rollout).
 				lastResponsesErr = responsesErr
 			}
 			continue
