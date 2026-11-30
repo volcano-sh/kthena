@@ -69,7 +69,7 @@ func (r *Random) Score(ctx *framework.Context, pods []*datastore.PodInfo) map[*d
 
 // ValidateRandomArgs validates the random plugin arguments: the plugin takes
 // no arguments, so any non-empty args are rejected.
-func ValidateRandomArgs(pluginArg runtime.RawExtension) error {
+func ValidateRandomArgs(pluginArg runtime.RawExtension, _ bool) error {
 	if !noPluginArgs(pluginArg) {
 		return fmt.Errorf("random plugin takes no arguments")
 	}

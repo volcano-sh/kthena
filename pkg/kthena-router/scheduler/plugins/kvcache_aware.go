@@ -899,13 +899,17 @@ func (tbp *TokenBlockProcessor) computeBlockHashes(chunks [][]uint32) []uint64 {
 // ValidateKVCacheAwareArgs validates the kvcache-aware plugin arguments:
 // indexMode must be "redis" or "memory", the tokenizer/runtime ports must be
 // within [0, 65535], and size knobs must not be negative.
-func ValidateKVCacheAwareArgs(pluginArg runtime.RawExtension) error {
+func ValidateKVCacheAwareArgs(pluginArg runtime.RawExtension, strict bool) error {
 	if len(pluginArg.Raw) == 0 {
 		return nil
 	}
 
 	var args KVCacheAwareArgs
-	if err := yaml.UnmarshalStrict(pluginArg.Raw, &args); err != nil {
+	decoder := yaml.Unmarshal
+	if strict {
+		decoder = yaml.UnmarshalStrict
+	}
+	if err := decoder(pluginArg.Raw, &args); err != nil {
 		return fmt.Errorf("unmarshal kvcache-aware arguments: %w", err)
 	}
 
