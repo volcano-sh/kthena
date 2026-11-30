@@ -96,7 +96,7 @@ func SessionStickySelectedPodAfterChatURLHeaders(t *testing.T, kube kubernetes.I
 // SessionStickySelectedBackendAfterChatURLHeaders sends a chat request and reads selected_pod + model_server from router logs.
 func SessionStickySelectedBackendAfterChatURLHeaders(t *testing.T, kube kubernetes.Interface, kthenaNamespace, url, modelName string, messages []ChatMessage, extra map[string]string) SessionStickyBackend {
 	t.Helper()
-	backend := selectedBackendAfterChatURLHeaders(t, kube, kthenaNamespace, url, modelName, messages, extra)
+	backend := selectedBackendAfterChatURLHeaders(t, kube, kthenaNamespace, url, modelName, messages, extra, DefaultChatMaxTokens)
 	return SessionStickyBackend{Pod: backend.pod, ModelServer: backend.modelServer}
 }
 

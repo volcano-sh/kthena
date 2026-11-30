@@ -46,17 +46,24 @@ type selectedBackend struct {
 // SelectedPodAfterChatURLHeaders sends a chat request and reads selected_pod from router logs.
 func SelectedPodAfterChatURLHeaders(t *testing.T, kube kubernetes.Interface, kthenaNamespace, url, modelName string, messages []ChatMessage, extra map[string]string) string {
 	t.Helper()
-	return selectedBackendAfterChatURLHeaders(t, kube, kthenaNamespace, url, modelName, messages, extra).pod
+	return selectedBackendAfterChatURLHeaders(t, kube, kthenaNamespace, url, modelName, messages, extra, DefaultChatMaxTokens).pod
 }
 
-func selectedBackendAfterChatURLHeaders(t *testing.T, kube kubernetes.Interface, kthenaNamespace, url, modelName string, messages []ChatMessage, extra map[string]string) selectedBackend {
+// SelectedPodAfterChatURLMaxTokens is SelectedPodAfterChatURLHeaders with the
+// request's max_tokens. Echo-mode mocks reject prompts longer than max_tokens.
+func SelectedPodAfterChatURLMaxTokens(t *testing.T, kube kubernetes.Interface, kthenaNamespace, url, modelName string, messages []ChatMessage, maxTokens int) string {
+	t.Helper()
+	return selectedBackendAfterChatURLHeaders(t, kube, kthenaNamespace, url, modelName, messages, nil, maxTokens).pod
+}
+
+func selectedBackendAfterChatURLHeaders(t *testing.T, kube kubernetes.Interface, kthenaNamespace, url, modelName string, messages []ChatMessage, extra map[string]string, maxTokens int) selectedBackend {
 	t.Helper()
 	requestID := "e2e-router-" + RandomString(16)
 	headers := map[string]string{"x-request-id": requestID}
 	for k, v := range extra {
 		headers[k] = v
 	}
-	_ = CheckChatCompletionsWithURLAndHeaders(t, url, modelName, messages, headers)
+	_ = checkChatCompletions(t, url, modelName, messages, headers, maxTokens)
 
 	ctx := context.Background()
 	deadline := time.Now().Add(45 * time.Second)
