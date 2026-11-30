@@ -17,6 +17,7 @@ limitations under the License.
 package plugins
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 
@@ -168,6 +169,17 @@ func ValidatePluginArgs(name string, pluginArg runtime.RawExtension) error {
 		return nil
 	}
 	return plugin.ValidateArgs(pluginArg)
+}
+
+// noPluginArgs reports whether arg carries no arguments: it is empty, or an
+// empty object (e.g. {}, { }). Plugins that take no arguments accept this;
+// any other content is rejected.
+func noPluginArgs(arg runtime.RawExtension) bool {
+	if len(arg.Raw) == 0 {
+		return true
+	}
+	var obj map[string]json.RawMessage
+	return json.Unmarshal(arg.Raw, &obj) == nil && len(obj) == 0
 }
 
 // knownPluginNames returns the names of all registered scheduler plugins.

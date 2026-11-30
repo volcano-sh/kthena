@@ -83,6 +83,13 @@ func TestValidatePluginArgs(t *testing.T) {
 		{name: LeastLatencyPluginName, args: `{"TTFTTPOTWeightFactor": 0.5}`},
 		{name: LeastLatencyPluginName, args: `{"TTFTTPOTWeightFactor": 1.1}`, wantErr: "must be a finite value"},
 		{name: RandomPluginName, args: `{"x": 1}`, wantErr: "takes no arguments"},
+		{name: RandomPluginName, args: `{}`},
+		{name: RandomPluginName, args: `{ }`},
+		{name: RandomPluginName, args: "{\n\t}"},
+		{name: LoraAffinityPluginName, args: `{}`},
+		{name: LoraAffinityPluginName, args: `{"x": 1}`, wantErr: "takes no arguments"},
+		{name: GPUCacheUsagePluginName, args: `{}`},
+		{name: GPUCacheUsagePluginName, args: `{"x": 1}`, wantErr: "takes no arguments"},
 		{name: "no-such-plugin", wantErr: "unknown plugin"},
 	}
 	for _, tt := range tests {

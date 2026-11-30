@@ -53,7 +53,7 @@ func (l *LoraAffinity) Filter(ctx *framework.Context, pods []*datastore.PodInfo)
 // ValidateLoraAffinityArgs validates the lora-affinity plugin arguments: the
 // plugin takes no arguments, so any non-empty args are rejected.
 func ValidateLoraAffinityArgs(pluginArg runtime.RawExtension) error {
-	if len(pluginArg.Raw) > 0 {
+	if !noPluginArgs(pluginArg) {
 		return fmt.Errorf("lora-affinity plugin takes no arguments")
 	}
 	return nil
