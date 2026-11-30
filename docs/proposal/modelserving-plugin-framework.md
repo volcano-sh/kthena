@@ -137,8 +137,8 @@ Initial hook points:
 Optional Role lifecycle hooks:
 
 - `OnRoleSync`
-  - Called from the existing active-Role management loop.
-  - Idempotently ensures auxiliary resources owned by one Role replica.
+  - Called before a Role's Pods are created or recreated, and from the existing active-Role management loop.
+  - Idempotently ensures auxiliary resources owned by one Role replica; an error blocks Pod creation for that Role.
 - `OnRoleDelete`
   - Called from the existing Role and ServingGroup deletion paths.
   - Issues cleanup for auxiliary Role resources without adding those resources to core deletion-completion checks.
@@ -246,7 +246,7 @@ The built-in `headless-service` plugin maintains two Headless Services for each 
 - An entry-only Service keeps the historical name and `ENTRY_ADDRESS=<entry-service>.<namespace>` semantics. Its selector includes the Entry label so the address cannot resolve to Worker members.
 - A separate discovery Service selects all members of the same Role instance. Newly created Entry and Worker Pods use their generated Pod names as hostnames and this Service as subdomain, producing individual member DNS records. The generated Service name is stable and respects Kubernetes name limits. Both Services publish NotReady addresses for distributed initialization.
 
-`OnPodCreate` injects the DNS settings and ensures initial resources; `OnRoleSync` recovers missing desired Services; `OnRoleDelete` requests cleanup. `scope.roles` may restrict Roles, but `scope.target` must be `All` or omitted. A nil worker template disables the plugin's effects for that Role, while zero worker replicas with a non-nil worker template still qualifies. Services remain optional auxiliary state and never decide whether a Role or ServingGroup exists. Missing Services are restored without rolling healthy Pods.
+`OnRoleSync` ensures the Services before any Pod of the Role is created and restores missing desired Services, reading them through the Service lister; `OnPodCreate` only injects the DNS settings; `OnRoleDelete` requests cleanup. `scope.roles` may restrict Roles, but `scope.target` must be `All` or omitted. A nil worker template disables the plugin's effects for that Role, while zero worker replicas with a non-nil worker template still qualifies. Services remain optional auxiliary state and never decide whether a Role or ServingGroup exists. Missing Services are restored without rolling healthy Pods.
 
 This layout separates entry rendezvous from member discovery while preserving the historical entry address. A single all-member Service with an explicit Entry Pod FQDN is a valid alternative for new workloads, but changing only newly generated environment variables would not preserve running Pods that still use the original Service name as their entry address.
 

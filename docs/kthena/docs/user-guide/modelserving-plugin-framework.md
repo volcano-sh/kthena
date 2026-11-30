@@ -39,7 +39,7 @@ flowchart LR
 3. Plugins can modify Pod labels, annotations, env, volumes, nodeSelector, affinity, etc.
 4. The mutated Pod is created in the cluster
 5. When the Pod is ready, the `OnPodReady` hook is triggered (for logging, metrics, etc.)
-6. The Plugin Manager invokes `OnRoleSync` and `OnRoleDelete` inside the controller's existing Role lifecycle paths. Plugins that do not need these events implement them as no-ops.
+6. The Plugin Manager invokes `OnRoleSync` before a Role's Pods are created or recreated and on every active-Role sync, and `OnRoleDelete` from the Role deletion paths. Plugins that do not need these events implement them as no-ops.
 
 ## When to Use Plugins
 
