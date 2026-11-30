@@ -10251,3 +10251,140 @@ func TestSyncModelServingPluginHook(t *testing.T) {
 		})
 	}
 }
+
+func TestModelServingLevelServiceListerAndEventFilter(t *testing.T) {
+	const (
+		pluginName = "service-lister-test-plugin"
+		msSvcName  = "svc-lister-ms-service"
+	)
+
+	ms := createStandardModelServing("svc-lister-ms", 1, 1)
+	ms.UID = types.UID("svc-lister-ms-uid")
+	ms.Spec.Plugins = []workloadv1alpha1.PluginSpec{
+		{Name: pluginName, Type: workloadv1alpha1.PluginTypeBuiltIn},
+	}
+
+	h := newTestController(t, ms)
+
+	expectedReq, err := labels.NewRequirement(workloadv1alpha1.ModelServingNameLabelKey, selection.Exists, nil)
+	require.NoError(t, err)
+	var serviceListSelectors []string
+	for _, action := range h.kubeClient.Actions() {
+		listAction, ok := action.(kubetesting.ListAction)
+		if !ok || listAction.GetResource().Resource != "services" {
+			continue
+		}
+		serviceListSelectors = append(serviceListSelectors, listAction.GetListRestrictions().Labels.String())
+	}
+	require.NotEmpty(t, serviceListSelectors, "services informer must list services on startup")
+	assert.Contains(t, serviceListSelectors, expectedReq.String(), "services informer must filter by ModelServingNameLabelKey")
+
+	var (
+		mu       sync.Mutex
+		observed bool
+	)
+	registry := plugins.NewRegistry()
+	registry.Register(pluginName, func(spec workloadv1alpha1.PluginSpec) (plugins.Plugin, error) {
+		return &modelServingSyncTestPlugin{
+			name: spec.Name,
+			onSync: func(_ context.Context, req *plugins.HookRequest) plugins.HookResult {
+				if req.ServiceLister != nil {
+					svc, getErr := req.ServiceLister.Services(req.ModelServing.Namespace).Get(msSvcName)
+					mu.Lock()
+					observed = getErr == nil && svc != nil && svc.Name == msSvcName
+					mu.Unlock()
+				}
+				return plugins.HookResult{}
+			},
+		}, nil
+	})
+	h.controller.pluginsRegistry = registry
+
+	ownerRef := metav1.OwnerReference{
+		APIVersion: workloadv1alpha1.SchemeGroupVersion.String(),
+		Kind:       workloadv1alpha1.ModelServingKind.Kind,
+		Name:       ms.Name,
+		UID:        ms.UID,
+		Controller: ptr.To(true),
+	}
+
+	// Create a ModelServing-level Service without GroupNameLabelKey.
+	msSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      msSvcName,
+			Namespace: ms.Namespace,
+			Labels: map[string]string{
+				workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
+			},
+			OwnerReferences: []metav1.OwnerReference{ownerRef},
+		},
+		Spec: corev1.ServiceSpec{
+			Ports: []corev1.ServicePort{{Name: "http", Port: 8000}},
+		},
+	}
+	_, err = h.kubeClient.CoreV1().Services(ms.Namespace).Create(h.ctx, msSvc, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	// Verify servicesLister caches the ModelServing-level Service despite missing group-name.
+	require.Eventually(t, func() bool {
+		svc, getErr := h.controller.servicesLister.Services(ms.Namespace).Get(msSvcName)
+		return getErr == nil && svc != nil && svc.Name == msSvcName
+	}, 5*time.Second, 10*time.Millisecond, "servicesLister must cache ModelServing-level Services")
+
+	drainWorkqueue(t, h.controller.workqueue)
+
+	// Verify OnModelServingSync receives the ModelServing-level Service through req.ServiceLister.
+	require.NoError(t, h.controller.syncModelServing(h.ctx, namespacedKey(ms.Namespace, ms.Name)))
+	mu.Lock()
+	gotObserved := observed
+	mu.Unlock()
+	assert.True(t, gotObserved, "OnModelServingSync should see ModelServing-level Service via ServiceLister")
+
+	require.Eventually(t, func() bool {
+		_, getErr := h.controller.podsLister.Pods(ms.Namespace).Get(fmt.Sprintf("%s-0-prefill-0-0", ms.Name))
+		return getErr == nil
+	}, 5*time.Second, 10*time.Millisecond)
+	drainWorkqueue(t, h.controller.workqueue)
+
+	// Updating and deleting the ModelServing-level Service (without group-name) must NOT enqueue ModelServing.
+	updatedSvc := msSvc.DeepCopy()
+	updatedSvc.Annotations = map[string]string{"updated": "true"}
+	_, err = h.kubeClient.CoreV1().Services(ms.Namespace).Update(h.ctx, updatedSvc, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, h.kubeClient.CoreV1().Services(ms.Namespace).Delete(h.ctx, msSvcName, metav1.DeleteOptions{}))
+
+	require.Eventually(t, func() bool {
+		_, getErr := h.controller.servicesLister.Services(ms.Namespace).Get(msSvcName)
+		return getErr != nil
+	}, 5*time.Second, 10*time.Millisecond, "deleted ModelServing-level Service should be removed from cache")
+
+	assert.Never(t, func() bool {
+		return h.controller.workqueue.Len() > 0
+	}, 100*time.Millisecond, 10*time.Millisecond, "ModelServing-level Service update/delete must not enqueue ModelServing")
+
+	// Deleting a group-scoped Service (with group-name) must still enqueue ModelServing.
+	groupSvcName := fmt.Sprintf("%s-0-prefill-0", ms.Name)
+	groupSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      groupSvcName,
+			Namespace: ms.Namespace,
+			Labels: map[string]string{
+				workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
+				workloadv1alpha1.GroupNameLabelKey:        fmt.Sprintf("%s-0", ms.Name),
+				workloadv1alpha1.RoleLabelKey:             "prefill",
+				workloadv1alpha1.RoleIDKey:                "prefill-0",
+			},
+			OwnerReferences: []metav1.OwnerReference{ownerRef},
+		},
+	}
+	_, err = h.kubeClient.CoreV1().Services(ms.Namespace).Create(h.ctx, groupSvc, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		_, getErr := h.controller.servicesLister.Services(ms.Namespace).Get(groupSvcName)
+		return getErr == nil
+	}, 5*time.Second, 10*time.Millisecond)
+	drainWorkqueue(t, h.controller.workqueue)
+
+	require.NoError(t, h.kubeClient.CoreV1().Services(ms.Namespace).Delete(h.ctx, groupSvcName, metav1.DeleteOptions{}))
+	h.expectQueuedKey(namespacedKey(ms.Namespace, ms.Name))
+}
