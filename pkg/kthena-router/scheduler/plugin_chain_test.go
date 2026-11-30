@@ -116,21 +116,17 @@ func TestPluginChainManager_BuildStatusOnProfileEvents(t *testing.T) {
 	assert.NoError(t, buildErr)
 
 	// A failed rebuild keeps serving the previously built chain, but the
-	// failure must be visible in the status: two settles = the add and the
-	// failed rebuild both processed.
+	// failure must be visible in the status.
 	builtChain, acquireErr := m.AcquireProfile(newModelServerWithProfileRef("default", "ms", "p1"))
 	require.NoError(t, acquireErr)
 	require.NotNil(t, builtChain)
 	defer builtChain.Release()
 
 	store.AddOrUpdateSchedulerProfile(failedProfile("p1"))
-	for i := 0; i < 2; i++ {
-		select {
-		case <-m.StatusNotify():
-		case <-time.After(2 * time.Second):
-			t.Fatal("expected the add and the failed rebuild to settle")
-		}
-	}
+	waitUntil(t, 2*time.Second, func() bool {
+		_, err := m.BuildStatus(key)
+		return err != nil
+	}, "failed rebuild must settle")
 	built, buildErr = m.BuildStatus(key)
 	assert.False(t, built, "a failed rebuild must be reported even while the old chain serves")
 	require.Error(t, buildErr, "the current spec failed to build; status must expose it")
