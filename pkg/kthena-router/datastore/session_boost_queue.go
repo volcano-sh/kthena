@@ -410,6 +410,10 @@ func (pq *RequestPriorityQueue) tryBackpressureDequeueAbove(ctx context.Context,
 			return
 		}
 
+		// runSessionBoostMode is the only consumer of pq.heap for this queue, so
+		// nothing else can empty the heap between this check and popWhenAvailable.
+		// A second consumer would make popWhenAvailable block here until the next
+		// arrival.
 		pq.mu.RLock()
 		queueLen := len(pq.heap)
 		pq.mu.RUnlock()
