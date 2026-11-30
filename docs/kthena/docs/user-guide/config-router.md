@@ -16,7 +16,7 @@ Plugin Configuration (PluginConfig):
 
 | Plugin Name   | Parameters                                                                              | Description                                                                                                                                                                                               |
 | ------------- | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| least-request | maxWaitingRequests                                                                      | Sets the maximum number of waiting requests. Must not be negative; 0 or omitted uses the default of 10.                                                                                                                                                             |
+| least-request | maxWaitingRequests<br />pendingRequestWeight                                            | Sets the maximum number of waiting requests (must not be negative; 0 or omitted uses the default of 10) and the weight of requests that are in flight but not yet running (see below). |
 | least-latency | TTFTTPOTWeightFactor                                                                    | Sets the TTFT weight factor. Must be between `0.0` and `1.0`.                                                                                                                                             |
 | prefix-cache  | blockSizeToHash<br />maxBlocksToMatch<br />maxHashCacheSize<br />topKMatches            | Configures prefix cache parameters. See the [Prefix Cache Plugin](./prefix-cache) guide for their meaning and tuning.                                                                                     |
 | kvcache-aware | blockSizeToHash<br />maxBlocksToMatch<br />indexMode<br />runtimePort                   | Configures KV cache aware token-block matching parameters. Requires the Kthena Runtime sidecar; uses Redis (`indexMode: redis`, default) or an in-memory index streamed from the runtimes (`indexMode: memory`). |
@@ -28,6 +28,8 @@ Plugin Configuration (PluginConfig):
 - `1.0` prioritizes TTFT.
 
 The router exits with a configuration error when this value is outside the `0.0` to `1.0` range, or is non-finite.
+
+`pendingRequestWeight` controls how the least-request plugin counts requests that the router has sent to a pod but that the pod does not report as running yet. A pod's load is `onFlight + pendingRequestWeight × max(onFlight - running, 0)`, and the pod with the lowest load gets the highest score. `running` comes from the last metrics scrape (`METRICS_SCRAPE_INTERVAL`), so a pod that has just received requests can look queued, while a busy pod whose last sample is already high does not. With a long scrape interval, the default of `100` can keep sending requests to busy pods. A smaller value such as `1` reduces this, and `0` uses `onFlight` alone. It must be a non-negative integer; the router exits with a configuration error otherwise.
 
 Filter Plugins (Filter):
 

@@ -17,6 +17,7 @@ limitations under the License.
 package plugins
 
 import (
+	"math"
 	"slices"
 	"testing"
 
@@ -120,6 +121,93 @@ func TestLeastRequestScore(t *testing.T) {
 	}
 }
 
+func TestLeastRequestScorePendingRequestWeight(t *testing.T) {
+	// pod-a has just received a request that its last metrics sample does not
+	// count as running yet. pod-b has the most requests, but its last sample
+	// already shows all of them as running.
+	newPods := func() []*datastore.PodInfo {
+		return []*datastore.PodInfo{
+			makePodWithRunning("pod-a", 1, 0),   // pending 1
+			makePodWithRunning("pod-b", 10, 10), // pending 0
+			makePodWithRunning("pod-c", 8, 5),   // pending 3
+		}
+	}
+	defaultScores := map[string]int{"pod-a": 67, "pod-b": 96, "pod-c": 0}
+
+	tests := []struct {
+		name           string
+		args           string
+		expectedScores map[string]int
+	}{
+		{
+			// base: pod-a 1+100*1=101, pod-b 10, pod-c 8+100*3=308.
+			name:           "omitted keeps the weight of 100",
+			args:           `{}`,
+			expectedScores: defaultScores,
+		},
+		{
+			name:           "explicit 100 matches the default",
+			args:           "pendingRequestWeight: 100",
+			expectedScores: defaultScores,
+		},
+		{
+			// base: pod-a 1+1=2, pod-b 10, pod-c 8+3=11.
+			name:           "weight 1 prefers the pod with the fewest requests",
+			args:           "pendingRequestWeight: 1",
+			expectedScores: map[string]int{"pod-a": 81, "pod-b": 9, "pod-c": 0},
+		},
+		{
+			// base: pod-a 1, pod-b 10, pod-c 8.
+			name:           "weight 0 scores on onFlight alone",
+			args:           "pendingRequestWeight: 0",
+			expectedScores: map[string]int{"pod-a": 90, "pod-b": 0, "pod-c": 20},
+		},
+		{
+			name:           "negative falls back to the default",
+			args:           "pendingRequestWeight: -1",
+			expectedScores: defaultScores,
+		},
+		{
+			name:           "unparsable arguments fall back to the default",
+			args:           "pendingRequestWeight: abc",
+			expectedScores: defaultScores,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pods := newPods()
+			plugin := NewLeastRequest(runtime.RawExtension{Raw: []byte(tt.args)})
+			scores := plugin.Score(nil, pods)
+
+			for _, pod := range pods {
+				podName := pod.Pod.Name
+				if got, want := scores[pod], tt.expectedScores[podName]; got != want {
+					t.Errorf("pod %s: expected score %d, got %d", podName, want, got)
+				}
+			}
+		})
+	}
+}
+
+func TestLeastRequestScoreZeroWeightIgnoresRunning(t *testing.T) {
+	// With pendingRequestWeight 0 the running sample is not used at all, so
+	// even an unusable sample does not change the scores.
+	pods := []*datastore.PodInfo{
+		makePodWithRunning("pod-1", 1, math.NaN()),
+		makePodWithRunning("pod-2", 2, 0),
+	}
+	plugin := NewLeastRequest(runtime.RawExtension{Raw: []byte("pendingRequestWeight: 0")})
+	scores := plugin.Score(nil, pods)
+
+	expected := map[string]int{"pod-1": 50, "pod-2": 0}
+	for _, pod := range pods {
+		if got, want := scores[pod], expected[pod.Pod.Name]; got != want {
+			t.Errorf("pod %s: expected score %d, got %d", pod.Pod.Name, want, got)
+		}
+	}
+}
+
 func makePodWithWaiting(name string, waiting float64) *datastore.PodInfo {
 	return &datastore.PodInfo{
 		Pod:               &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name}},
@@ -141,6 +229,16 @@ func TestLeastRequestFilterMaxWaitingRequests(t *testing.T) {
 		{
 			name:      "positive value is honoured",
 			args:      "maxWaitingRequests: 1",
+			wantNames: []string{"idle"},
+		},
+		{
+			name:      "pendingRequestWeight alone keeps the default",
+			args:      "pendingRequestWeight: 1",
+			wantNames: []string{"idle", "light"},
+		},
+		{
+			name:      "honoured next to pendingRequestWeight",
+			args:      "maxWaitingRequests: 1\npendingRequestWeight: 1",
 			wantNames: []string{"idle"},
 		},
 	}

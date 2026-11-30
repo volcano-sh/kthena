@@ -17,6 +17,7 @@ limitations under the License.
 package router
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -27,6 +28,8 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -52,6 +55,8 @@ const (
 	gpuCacheUsageLoadWaitTimeout   = 90 * time.Second
 	gpuCacheUsageLoadConcurrency   = 2
 	gpuCacheUsageLoadMaxTokens     = 256
+	pendingFixtureAppLabel         = "router-plugin-pending-mock"
+	pendingFixtureRequestCount     = 10
 	kvCacheFixtureName             = "router-plugin-kvcache-mock"
 	kvCacheFixtureAppLabel         = kvCacheFixtureName
 	kvCacheOwnershipWaitTimeout    = 90 * time.Second
@@ -112,6 +117,144 @@ func setupKVCacheFixture(t *testing.T, kube kubernetes.Interface, namespace, red
 	}, 5*time.Minute, time.Second, "KV-cache fixture should have %d ready pods", pluginMockReplicaCount)
 	pods := utils.ListReadyPodsByLabel(t, kube, namespace, "app="+kvCacheFixtureAppLabel)
 	require.Len(t, pods, pluginMockReplicaCount, "KV-cache fixture needs %d mock pods", pluginMockReplicaCount)
+	return pods
+}
+
+// setupPendingWeightFixture deploys the two mocks for the least-request
+// pendingRequestWeight test and returns the light pod (reports running=0) and
+// the busy pod (reports running=10).
+func setupPendingWeightFixture(t *testing.T, kube kubernetes.Interface, namespace string) (corev1.Pod, corev1.Pod) {
+	t.Helper()
+	ctx := context.Background()
+	kinds := []string{"light", "busy"}
+	deployments := make([]*appsv1.Deployment, 0, len(kinds))
+	for _, kind := range kinds {
+		deployment := utils.LoadYAMLFromFile[appsv1.Deployment](filepath.Join(plugincontext.TestDataDir, "LLM-Mock-plugins-pending-"+kind+".yaml"))
+		deployment.Namespace = namespace
+		deployments = append(deployments, deployment)
+	}
+	t.Cleanup(func() {
+		foreground := metav1.DeletePropagationForeground
+		for _, deployment := range deployments {
+			_ = kube.AppsV1().Deployments(namespace).Delete(context.Background(), deployment.Name, metav1.DeleteOptions{PropagationPolicy: &foreground})
+		}
+		require.Eventually(t, func() bool {
+			list, err := kube.CoreV1().Pods(namespace).List(context.Background(), metav1.ListOptions{LabelSelector: "app=" + pendingFixtureAppLabel})
+			return err == nil && len(list.Items) == 0
+		}, 2*time.Minute, time.Second, "pendingRequestWeight mock pods should be deleted")
+	})
+	for _, deployment := range deployments {
+		_, err := kube.AppsV1().Deployments(namespace).Create(ctx, deployment, metav1.CreateOptions{})
+		require.NoError(t, err, "create %s", deployment.Name)
+	}
+
+	pods := map[string]corev1.Pod{}
+	for _, kind := range kinds {
+		require.Eventually(t, func() bool {
+			list, err := kube.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: "router-plugin-pending=" + kind})
+			if err != nil || len(list.Items) != 1 || !utils.IsPodReady(list.Items[0]) {
+				return false
+			}
+			pods[kind] = list.Items[0]
+			return true
+		}, 5*time.Minute, time.Second, "%s mock should have one ready pod", kind)
+	}
+	return pods["light"], pods["busy"]
+}
+
+// waitForRunningSamples waits until the router's running count for each mock
+// equals the given value.
+func waitForRunningSamples(t *testing.T, kube kubernetes.Interface, kthenaNamespace string, want map[*corev1.Pod]float64) {
+	t.Helper()
+	routerPod := utils.GetRouterPod(t, kube, kthenaNamespace)
+	localPort := utils.AllocateLocalPort(t)
+	pf, err := utils.SetupPortForwardToPod(routerPod.Namespace, routerPod.Name, localPort, utils.RouterDebugPort)
+	require.NoError(t, err, "port-forward to router debug API")
+	defer pf.Close()
+
+	debugBaseURL := fmt.Sprintf("http://127.0.0.1:%s", localPort)
+	require.Eventually(t, func() bool {
+		for pod, running := range want {
+			got, ok := fetchRouterPodMetricsViaDebug(t, debugBaseURL, *pod)
+			if !ok || got.RequestRunningNum != running {
+				return false
+			}
+		}
+		return true
+	}, 60*time.Second, time.Second, "router should see the running count each mock reports")
+}
+
+// sendHeldRouterRequests sends count requests through the router, startEvery
+// apart, with request IDs requestIDPrefix-0, requestIDPrefix-1, and so on. The
+// mocks hold each request for several seconds, so every request is scheduled
+// while the earlier ones are still in flight. It returns the status of each
+// response, or 0 when a request failed.
+func sendHeldRouterRequests(t *testing.T, chatURL, model, requestIDPrefix string, count int, startEvery time.Duration) []int {
+	t.Helper()
+	body, err := json.Marshal(utils.ChatCompletionsRequest{
+		Model:     model,
+		Messages:  []utils.ChatMessage{utils.NewChatMessage("user", "hi")},
+		MaxTokens: utils.DefaultChatMaxTokens,
+	})
+	require.NoError(t, err)
+
+	client := &http.Client{Timeout: 60 * time.Second}
+	codes := make([]int, count)
+	var wg sync.WaitGroup
+	for i := 0; i < count; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			req, err := http.NewRequest(http.MethodPost, chatURL, bytes.NewReader(body))
+			if err != nil {
+				t.Logf("held request %d: %v", i, err)
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-request-id", fmt.Sprintf("%s-%d", requestIDPrefix, i))
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Logf("held request %d: %v", i, err)
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			codes[i] = resp.StatusCode
+		}(i)
+		if i < count-1 {
+			time.Sleep(startEvery)
+		}
+	}
+	wg.Wait()
+	return codes
+}
+
+// heldRequestPods returns the pod the router logged for each request ID
+// requestIDPrefix-0 .. requestIDPrefix-(count-1), in that order, or "" for a
+// request it has not logged. It does not fail the test, so it can be polled.
+func heldRequestPods(kube kubernetes.Interface, routerPod *corev1.Pod, since metav1.Time, requestIDPrefix string, count int) []string {
+	pods := make([]string, count)
+	raw, err := kube.CoreV1().Pods(routerPod.Namespace).GetLogs(routerPod.Name, &corev1.PodLogOptions{SinceTime: &since}).Do(context.Background()).Raw()
+	if err != nil {
+		return pods
+	}
+	byID := map[string]string{}
+	for _, line := range strings.Split(string(raw), "\n") {
+		entry, ok := utils.ParseRouterAccessLogLine([]byte(line))
+		if !ok || entry.SelectedPod == "" {
+			continue
+		}
+		// A retried request also raised another pod's onFlight count, so
+		// mark it instead of counting it for the pod chosen first.
+		if entry.UpstreamAttempts != 1 {
+			byID[entry.RequestID] = fmt.Sprintf("%s after %d attempts", entry.SelectedPod, entry.UpstreamAttempts)
+			continue
+		}
+		byID[entry.RequestID] = entry.SelectedPod
+	}
+	for i := range pods {
+		pods[i] = byID[fmt.Sprintf("%s-%d", requestIDPrefix, i)]
+	}
 	return pods
 }
 
@@ -614,6 +757,22 @@ const (
     Filter:
       enabled:
         - least-request
+    Score:
+      enabled:
+        - name: least-request
+          weight: 1`
+
+	// schedulerLeastRequestPendingWeight1 scores with least-request alone,
+	// with pendingRequestWeight 1.
+	schedulerLeastRequestPendingWeight1 = `scheduler:
+  pluginConfig:
+  - name: least-request
+    args:
+      maxWaitingRequests: 10
+      pendingRequestWeight: 1
+  plugins:
+    Filter:
+      enabled: []
     Score:
       enabled:
         - name: least-request

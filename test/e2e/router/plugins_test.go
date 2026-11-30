@@ -19,6 +19,8 @@ package router
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -297,6 +299,56 @@ func TestSchedulerPluginPrefixCache(t *testing.T) {
 	require.GreaterOrEqual(t, float64(maxCount)/float64(routed), 0.9)
 
 	waitForSchedulerPluginInMetrics(t, metricsURL, plugins.PrefixCachePluginName, "score")
+}
+
+// TestSchedulerPluginLeastRequestPendingRequestWeight checks that
+// pendingRequestWeight set in the router ConfigMap reaches the least-request
+// score. The light mock always reports running=0 and the busy mock running=10,
+// like a stale sample taken before the light pod's requests started and after
+// the busy pod's. Ten held requests are sent one after another. With
+// pendingRequestWeight: 1 the light pod gets three or four of them. With the
+// default weight of 100 it would get one, because each of its in-flight
+// requests would count as 100.
+func TestSchedulerPluginLeastRequestPendingRequestWeight(t *testing.T) {
+	ctx := context.Background()
+	lightPod, busyPod := setupPendingWeightFixture(t, testCtx.KubeClient, testNamespace)
+	_ = utils.CreateModelServerFromFile(t, ctx, testCtx.KthenaClient, plugincontext.TestDataDir, testNamespace, "ModelServer-plugins-pending.yaml")
+
+	chatURL, _, restoreCfg := utils.ApplySchedulerConfig(t, testCtx.KubeClient, testCtx.KthenaClient, kthenaNamespace, testNamespace,
+		schedulerLeastRequestPendingWeight1, pendingFixtureAppLabel, plugincontext.ModelName)
+	t.Cleanup(restoreCfg)
+
+	route := utils.CreateModelRouteFromFile(t, ctx, testCtx.KthenaClient, plugincontext.TestDataDir, testNamespace, "ModelRoute-plugins-pending.yaml")
+	model := route.Spec.ModelName
+	utils.WaitForChatModelReady(t, chatURL, model, []utils.ChatMessage{utils.NewChatMessage("user", "hi")}, 2*time.Minute)
+	waitForRunningSamples(t, testCtx.KubeClient, kthenaNamespace, map[*corev1.Pod]float64{&lightPod: 0, &busyPod: 10})
+
+	since := metav1.NewTime(time.Now())
+	requestIDPrefix := "e2e-pending-" + utils.RandomString(8)
+	codes := sendHeldRouterRequests(t, chatURL, model, requestIDPrefix, pendingFixtureRequestCount, 500*time.Millisecond)
+	for i, code := range codes {
+		require.Equal(t, http.StatusOK, code, "held request %d", i)
+	}
+
+	routerPod := utils.GetRouterPod(t, testCtx.KubeClient, kthenaNamespace)
+	var selected []string
+	require.Eventually(t, func() bool {
+		selected = heldRequestPods(testCtx.KubeClient, routerPod, since, requestIDPrefix, pendingFixtureRequestCount)
+		return !slices.Contains(selected, "")
+	}, 30*time.Second, time.Second, "every held request should be in the access log")
+	lightCount, busyCount := 0, 0
+	for _, pod := range selected {
+		switch pod {
+		case lightPod.Name:
+			lightCount++
+		case busyPod.Name:
+			busyCount++
+		}
+	}
+	t.Logf("least-request pendingRequestWeight 1: light %d, busy %d, order %v", lightCount, busyCount, selected)
+	require.Equal(t, pendingFixtureRequestCount, lightCount+busyCount, "every held request should go to a fixture pod")
+	require.GreaterOrEqual(t, lightCount, 3, "requests sent to the light pod")
+	require.LessOrEqual(t, lightCount, 4, "requests sent to the light pod")
 }
 
 // TestSchedulerPluginLeastRequest verifies least-request Filter avoids saturated replicas.
