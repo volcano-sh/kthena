@@ -54,7 +54,7 @@ func (g *GPUCacheUsage) Score(ctx *framework.Context, pods []*datastore.PodInfo)
 
 // ValidateGPUCacheUsageArgs validates the gpu-usage plugin arguments: the
 // plugin takes no arguments, so any non-empty args are rejected.
-func ValidateGPUCacheUsageArgs(pluginArg runtime.RawExtension) error {
+func ValidateGPUCacheUsageArgs(pluginArg runtime.RawExtension, _ bool) error {
 	if !noPluginArgs(pluginArg) {
 		return fmt.Errorf("gpu-usage plugin takes no arguments")
 	}

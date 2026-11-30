@@ -322,13 +322,17 @@ func (p *PrefixCache) hashPrompt(model string, segments []utils.PromptSegment) [
 
 // ValidatePrefixCacheArgs validates the prefix-cache plugin arguments:
 // all values must be non-negative; zero means "use the default".
-func ValidatePrefixCacheArgs(pluginArg runtime.RawExtension) error {
+func ValidatePrefixCacheArgs(pluginArg runtime.RawExtension, strict bool) error {
 	if len(pluginArg.Raw) == 0 {
 		return nil
 	}
 
 	var prefixCacheArgs PrefixCacheArgs
-	if err := yaml.UnmarshalStrict(pluginArg.Raw, &prefixCacheArgs); err != nil {
+	decoder := yaml.Unmarshal
+	if strict {
+		decoder = yaml.UnmarshalStrict
+	}
+	if err := decoder(pluginArg.Raw, &prefixCacheArgs); err != nil {
 		return fmt.Errorf("unmarshal prefix-cache arguments: %w", err)
 	}
 

@@ -30,11 +30,12 @@ import (
 
 type ScorePluginBuilder = func(buildCtx BuildContext) (framework.ScorePlugin, error)
 type FilterPluginBuilder = func(buildCtx BuildContext) (framework.FilterPlugin, error)
+type ValidateArgsFunc = func(pluginArg runtime.RawExtension, strict bool) error
 
 // SchedulerPlugin describes a scheduler plugin: how to build it for each
 // role it serves, and how to validate its configured arguments.
 type SchedulerPlugin struct {
-	ValidateArgs func(runtime.RawExtension) error
+	ValidateArgs ValidateArgsFunc
 	NewScore     ScorePluginBuilder
 	NewFilter    FilterPluginBuilder
 }
@@ -158,9 +159,17 @@ func IsKnownPlugin(name string) bool {
 	return ok
 }
 
-// ValidatePluginArgs validates the arguments of the named plugin. It returns
-// an error for unknown plugins as well, so callers get a single entry point.
+// ValidatePluginArgs validates plugin arguments with strict.
 func ValidatePluginArgs(name string, pluginArg runtime.RawExtension) error {
+	return validatePluginArgs(name, pluginArg, true)
+}
+
+// ValidatePluginArgsLenient validates plugin arguments with lenient.
+func ValidatePluginArgsLenient(name string, pluginArg runtime.RawExtension) error {
+	return validatePluginArgs(name, pluginArg, false)
+}
+
+func validatePluginArgs(name string, pluginArg runtime.RawExtension, strict bool) error {
 	plugin, ok := GetPlugin(name)
 	if !ok {
 		return fmt.Errorf("unknown plugin %q, known plugins: %v", name, knownPluginNames())
@@ -168,7 +177,7 @@ func ValidatePluginArgs(name string, pluginArg runtime.RawExtension) error {
 	if plugin.ValidateArgs == nil {
 		return nil
 	}
-	return plugin.ValidateArgs(pluginArg)
+	return plugin.ValidateArgs(pluginArg, strict)
 }
 
 // noPluginArgs reports whether arg carries no arguments: it is empty, or an

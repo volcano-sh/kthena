@@ -625,7 +625,7 @@ func buildGlobalPluginChain(store datastore.Store, routerConfig *conf.RouterConf
 
 	for name, arg := range pluginsArgMap {
 		if name == plugins.LeastLatencyPluginName || name == plugins.LeastRequestPluginName {
-			if err := plugins.ValidatePluginArgs(name, arg); err != nil {
+			if err := plugins.ValidatePluginArgsLenient(name, arg); err != nil {
 				return nil, fmt.Errorf("invalid %s plugin configuration: %w", name, err)
 			}
 		}

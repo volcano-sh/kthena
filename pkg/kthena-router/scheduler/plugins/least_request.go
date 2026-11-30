@@ -46,15 +46,18 @@ type LeastRequestArgs struct {
 	MaxWaitingRequests int `yaml:"maxWaitingRequests,omitempty"`
 }
 
-// ValidateLeastRequestArgs validates least-request plugin arguments supplied
-// through router configuration.
-func ValidateLeastRequestArgs(pluginArg runtime.RawExtension) error {
+// ValidateLeastRequestArgs validates least-request plugin arguments.
+func ValidateLeastRequestArgs(pluginArg runtime.RawExtension, strict bool) error {
 	if len(pluginArg.Raw) == 0 {
 		return nil
 	}
 
 	var leastRequestArgs LeastRequestArgs
-	if err := yaml.UnmarshalStrict(pluginArg.Raw, &leastRequestArgs); err != nil {
+	decoder := yaml.Unmarshal
+	if strict {
+		decoder = yaml.UnmarshalStrict
+	}
+	if err := decoder(pluginArg.Raw, &leastRequestArgs); err != nil {
 		return fmt.Errorf("unmarshal least-request arguments: %w", err)
 	}
 

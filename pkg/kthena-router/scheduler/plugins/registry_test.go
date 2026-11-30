@@ -76,24 +76,36 @@ func TestValidatePluginArgs(t *testing.T) {
 	tests := []struct {
 		name    string
 		args    string
+		strict  bool
 		wantErr string
 	}{
-		{name: LeastRequestPluginName, args: `{"maxWaitingRequests": 10}`},
-		{name: LeastRequestPluginName, args: `{"maxWaitingRequests": -1}`, wantErr: "must not be negative"},
-		{name: LeastLatencyPluginName, args: `{"TTFTTPOTWeightFactor": 0.5}`},
-		{name: LeastLatencyPluginName, args: `{"TTFTTPOTWeightFactor": 1.1}`, wantErr: "must be a finite value"},
-		{name: RandomPluginName, args: `{"x": 1}`, wantErr: "takes no arguments"},
-		{name: RandomPluginName, args: `{}`},
-		{name: RandomPluginName, args: `{ }`},
-		{name: RandomPluginName, args: "{\n\t}"},
-		{name: LoraAffinityPluginName, args: `{}`},
-		{name: LoraAffinityPluginName, args: `{"x": 1}`, wantErr: "takes no arguments"},
-		{name: GPUCacheUsagePluginName, args: `{}`},
-		{name: GPUCacheUsagePluginName, args: `{"x": 1}`, wantErr: "takes no arguments"},
+		{name: LeastRequestPluginName, args: `{"maxWaitingRequests": 10}`, strict: true},
+		{name: LeastRequestPluginName, args: `{"maxWaitingRequests": -1}`, strict: true, wantErr: "must not be negative"},
+		{name: LeastLatencyPluginName, args: `{"TTFTTPOTWeightFactor": 0.5}`, strict: true},
+		{name: LeastLatencyPluginName, args: `{"TTFTTPOTWeightFactor": 1.1}`, strict: true, wantErr: "must be a finite value"},
+		// Strict rejects unknown fields; lenient (global ConfigMap) ignores them.
+		{name: LeastRequestPluginName, args: `{"maxWaitingRequests": 4, "legacyField": 1}`, strict: true, wantErr: "unmarshal least-request arguments"},
+		{name: LeastRequestPluginName, args: `{"maxWaitingRequests": 4, "legacyField": 1}`, strict: false},
+		{name: LeastLatencyPluginName, args: `{"TTFTTPOTWeightFactor": 0.5, "legacyField": 1}`, strict: true, wantErr: "unmarshal least-latency arguments"},
+		{name: LeastLatencyPluginName, args: `{"TTFTTPOTWeightFactor": 0.5, "legacyField": 1}`, strict: false},
+		// Value checks apply in both modes.
+		{name: LeastRequestPluginName, args: `{"maxWaitingRequests": -1, "legacyField": 1}`, strict: false, wantErr: "must not be negative"},
+		{name: RandomPluginName, args: `{"x": 1}`, strict: true, wantErr: "takes no arguments"},
+		{name: RandomPluginName, args: `{}`, strict: true},
+		{name: RandomPluginName, args: `{ }`, strict: true},
+		{name: RandomPluginName, args: "{\n\t}", strict: true},
+		{name: LoraAffinityPluginName, args: `{}`, strict: true},
+		{name: LoraAffinityPluginName, args: `{"x": 1}`, strict: true, wantErr: "takes no arguments"},
+		{name: GPUCacheUsagePluginName, args: `{}`, strict: true},
+		{name: GPUCacheUsagePluginName, args: `{"x": 1}`, strict: true, wantErr: "takes no arguments"},
 		{name: "no-such-plugin", wantErr: "unknown plugin"},
 	}
 	for _, tt := range tests {
-		err := ValidatePluginArgs(tt.name, runtime.RawExtension{Raw: []byte(tt.args)})
+		validate := ValidatePluginArgs
+		if !tt.strict {
+			validate = ValidatePluginArgsLenient
+		}
+		err := validate(tt.name, runtime.RawExtension{Raw: []byte(tt.args)})
 		if tt.wantErr == "" {
 			if err != nil {
 				t.Errorf("%q with %q: expected no error, got %v", tt.name, tt.args, err)
@@ -142,7 +154,7 @@ func TestRegisterPlugin(t *testing.T) {
 	}()
 
 	RegisterPlugin(fake, SchedulerPlugin{
-		ValidateArgs: func(runtime.RawExtension) error { return nil },
+		ValidateArgs: func(runtime.RawExtension, bool) error { return nil },
 	})
 	p, ok := GetPlugin(fake)
 	if !ok || p.ValidateArgs == nil {
