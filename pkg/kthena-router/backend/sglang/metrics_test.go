@@ -290,19 +290,6 @@ func TestGetHistogramPodMetrics_StoredHistogramContent(t *testing.T) {
 	assert.Equal(t, uint64(15), stored.GetSampleCount())
 }
 
-func TestGetCountMetricsInfo_EveryRank(t *testing.T) {
-	engine := NewSglangEngine()
-
-	got := engine.GetCountMetricsInfo(map[string]*dto.MetricFamily{
-		RequestRunningNum: multiSeries(gaugeMetricFamily(3), gaugeMetricFamily(13)),
-		KVCacheUsage:      multiSeries(gaugeMetricFamily(0.1), gaugeMetricFamily(0.9)),
-	})
-
-	// Running requests add up across ranks; cache usage is a fraction, so it averages.
-	assert.InDelta(t, 16.0, got[utils.RequestRunningNum], 1e-9)
-	assert.InDelta(t, 0.5, got[utils.KVCacheUsage], 1e-9)
-}
-
 func TestGetHistogramPodMetrics_TwoScrapes(t *testing.T) {
 	engine := NewSglangEngine()
 
@@ -335,27 +322,77 @@ func TestGetHistogramPodMetrics_OneRankResets(t *testing.T) {
 	assert.InDelta(t, 3.5, got[utils.TPOT], 1e-9)
 }
 
-func TestGetCountMetricsInfo_IgnoresPriorityBreakdown(t *testing.T) {
+func TestGetCountMetricsInfo_Aggregation(t *testing.T) {
 	engine := NewSglangEngine()
 
-	// Under priority scheduling each scheduler reports its total with an empty
-	// priority and repeats the same requests split by priority.
-	got := engine.GetCountMetricsInfo(map[string]*dto.MetricFamily{
-		RequestRunningNum: {Metric: []*dto.Metric{
-			gaugeSeries(3, "dp_rank", "0", "priority", ""),
-			gaugeSeries(1, "dp_rank", "0", "priority", "0"),
-			gaugeSeries(2, "dp_rank", "0", "priority", "7"),
-			gaugeSeries(13, "dp_rank", "1", "priority", ""),
-			gaugeSeries(13, "dp_rank", "1", "priority", "None"),
-		}},
-		KVCacheUsage: {Metric: []*dto.Metric{
-			gaugeSeries(0.1, "dp_rank", "0", "priority", ""),
-			gaugeSeries(0.9, "dp_rank", "1", "priority", ""),
-		}},
-	})
+	tests := []struct {
+		name       string
+		allMetrics map[string]*dto.MetricFamily
+		want       map[string]float64
+	}{
+		{
+			// Data parallel ranks serve requests of their own.
+			name: "data parallel ranks are added up",
+			allMetrics: map[string]*dto.MetricFamily{
+				RequestRunningNum: {Metric: []*dto.Metric{
+					gaugeSeries(3, "dp_rank", "0"),
+					gaugeSeries(13, "dp_rank", "1"),
+				}},
+				KVCacheUsage: {Metric: []*dto.Metric{
+					gaugeSeries(0.1, "dp_rank", "0"),
+					gaugeSeries(0.9, "dp_rank", "1"),
+				}},
+			},
+			want: map[string]float64{utils.RequestRunningNum: 16.0, utils.KVCacheUsage: 0.5},
+		},
+		{
+			// Every pipeline rank runs the same batch and reports it.
+			name: "pipeline ranks are counted once",
+			allMetrics: map[string]*dto.MetricFamily{
+				RequestRunningNum: {Metric: []*dto.Metric{
+					gaugeSeries(3, "dp_rank", "0", "pp_rank", "0"),
+					gaugeSeries(3, "dp_rank", "0", "pp_rank", "1"),
+					gaugeSeries(13, "dp_rank", "1", "pp_rank", "0"),
+					gaugeSeries(13, "dp_rank", "1", "pp_rank", "1"),
+				}},
+			},
+			want: map[string]float64{utils.RequestRunningNum: 16.0},
+		},
+		{
+			// --enable-metrics-for-all-schedulers, and no data parallelism.
+			name: "tensor ranks without a dp rank are one group",
+			allMetrics: map[string]*dto.MetricFamily{
+				RequestWaitingNum: {Metric: []*dto.Metric{
+					gaugeSeries(4, "tp_rank", "0"),
+					gaugeSeries(4, "tp_rank", "1"),
+					gaugeSeries(4, "tp_rank", "2"),
+				}},
+			},
+			want: map[string]float64{utils.RequestWaitingNum: 4.0},
+		},
+		{
+			// Priority scheduling repeats each total split by priority.
+			name: "priority breakdown is ignored",
+			allMetrics: map[string]*dto.MetricFamily{
+				RequestRunningNum: {Metric: []*dto.Metric{
+					gaugeSeries(3, "dp_rank", "0", "priority", ""),
+					gaugeSeries(1, "dp_rank", "0", "priority", "0"),
+					gaugeSeries(2, "dp_rank", "0", "priority", "7"),
+					gaugeSeries(13, "dp_rank", "1", "priority", ""),
+					gaugeSeries(13, "dp_rank", "1", "priority", "None"),
+				}},
+			},
+			want: map[string]float64{utils.RequestRunningNum: 16.0},
+		},
+	}
 
-	// Only the two totals count, so 16 rather than 32, and the average is over
-	// the two schedulers rather than every series.
-	assert.InDelta(t, 16.0, got[utils.RequestRunningNum], 1e-9)
-	assert.InDelta(t, 0.5, got[utils.KVCacheUsage], 1e-9)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := engine.GetCountMetricsInfo(tt.allMetrics)
+			require.Len(t, got, len(tt.want))
+			for name, want := range tt.want {
+				assert.InDelta(t, want, got[name], 1e-9)
+			}
+		})
+	}
 }

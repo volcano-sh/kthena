@@ -77,30 +77,53 @@ func (engine *sglangEngine) GetPodMetrics(pod *corev1.Pod, port uint32) (map[str
 	return allMetrics, nil
 }
 
-// priorityLabel carries the empty value on a scheduler's total and the priority
-// on the per-priority breakdown SGLang adds alongside it under priority
-// scheduling, so both series report the same requests.
-const priorityLabel = "priority"
+const (
+	// priorityLabel is empty on a scheduler's total and carries the priority on
+	// the breakdown SGLang reports beside it under priority scheduling, which
+	// repeats requests the total already counts.
+	priorityLabel = "priority"
+	// dpRankLabel marks the only rank that holds requests of its own. Schedulers
+	// differing by pipeline or tensor rank all report the same batch.
+	dpRankLabel = "dp_rank"
+)
 
-// schedulerTotals keeps one series per scheduler and drops the breakdown, which
-// would otherwise be counted a second time.
+func labelValue(metric *dto.Metric, name string) string {
+	for _, label := range metric.GetLabel() {
+		if label.GetName() == name {
+			return label.GetValue()
+		}
+	}
+	return ""
+}
+
+// schedulerTotals drops the per-priority breakdown, leaving each scheduler's total.
 func schedulerTotals(series []*dto.Metric) []*dto.Metric {
 	totals := make([]*dto.Metric, 0, len(series))
 	for _, metric := range series {
-		if !isBreakdown(metric) {
+		if labelValue(metric, priorityLabel) == "" {
 			totals = append(totals, metric)
 		}
 	}
 	return totals
 }
 
-func isBreakdown(metric *dto.Metric) bool {
-	for _, label := range metric.GetLabel() {
-		if label.GetName() == priorityLabel && label.GetValue() != "" {
-			return true
+// dataParallelTotals keeps one series per data parallel rank, so counts that
+// every pipeline and tensor rank repeats are added up once. Which series stands
+// for a rank does not matter as they report the same batch, only that the same
+// one is picked every scrape. A pod without the label is a single rank.
+func dataParallelTotals(series []*dto.Metric) []*dto.Metric {
+	byRank := make(map[string]*dto.Metric, len(series))
+	for _, metric := range series {
+		rank := labelValue(metric, dpRankLabel)
+		if seen, ok := byRank[rank]; !ok || metrics.SeriesKey("", metric) < metrics.SeriesKey("", seen) {
+			byRank[rank] = metric
 		}
 	}
-	return false
+	totals := make([]*dto.Metric, 0, len(byRank))
+	for _, metric := range byRank {
+		totals = append(totals, metric)
+	}
+	return totals
 }
 
 func (engine *sglangEngine) GetCountMetricsInfo(allMetrics map[string]*dto.MetricFamily) map[string]float64 {
@@ -114,12 +137,18 @@ func (engine *sglangEngine) GetCountMetricsInfo(allMetrics map[string]*dto.Metri
 		if len(series) == 0 {
 			continue
 		}
-		var total float64
-		for _, metric := range series {
-			total += metric.GetGauge().GetValue()
-		}
 		if metricName == KVCacheUsage {
-			total /= float64(len(series))
+			// A ratio of each scheduler's own pool, so every one of them counts.
+			var sum float64
+			for _, metric := range series {
+				sum += metric.GetGauge().GetValue()
+			}
+			wantMetrics[mapOfMetricsName[metricName]] = sum / float64(len(series))
+			continue
+		}
+		var total float64
+		for _, metric := range dataParallelTotals(series) {
+			total += metric.GetGauge().GetValue()
 		}
 		wantMetrics[mapOfMetricsName[metricName]] = total
 	}
