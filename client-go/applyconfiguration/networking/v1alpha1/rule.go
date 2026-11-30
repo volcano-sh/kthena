@@ -31,6 +31,10 @@ type RuleApplyConfiguration struct {
 	// Empty `modelMatch` means matching all requests.
 	ModelMatch   *ModelMatchApplyConfiguration     `json:"modelMatch,omitempty"`
 	TargetModels []*networkingv1alpha1.TargetModel `json:"targetModels,omitempty"`
+	// Rewrite changes the path of the request sent to the target model after
+	// this rule matches. The client-facing path is kept for access logs and
+	// metrics. If unset, the original path is forwarded.
+	Rewrite *HTTPRewriteApplyConfiguration `json:"rewrite,omitempty"`
 }
 
 // RuleApplyConfiguration constructs a declarative configuration of the Rule type for use with
@@ -65,5 +69,13 @@ func (b *RuleApplyConfiguration) WithTargetModels(values ...**networkingv1alpha1
 		}
 		b.TargetModels = append(b.TargetModels, *values[i])
 	}
+	return b
+}
+
+// WithRewrite sets the Rewrite field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Rewrite field is set to the value of the last call.
+func (b *RuleApplyConfiguration) WithRewrite(value *HTTPRewriteApplyConfiguration) *RuleApplyConfiguration {
+	b.Rewrite = value
 	return b
 }

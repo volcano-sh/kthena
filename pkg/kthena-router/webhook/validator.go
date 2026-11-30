@@ -266,6 +266,7 @@ func ValidateModelRoute(modelRoute *networkingv1alpha1.ModelRoute) (bool, string
 				}
 			}
 		}
+		allErrs = append(allErrs, validateRewrite(rule.Rewrite, ruleField.Child("rewrite"))...)
 	}
 
 	if len(allErrs) > 0 {
@@ -276,6 +277,27 @@ func ValidateModelRoute(modelRoute *networkingv1alpha1.ModelRoute) (bool, string
 		return false, fmt.Sprintf("validation failed:\n%s", strings.Join(messages, "\n"))
 	}
 	return true, ""
+}
+
+func validateRewrite(rw *networkingv1alpha1.HTTPRewrite, rwField *field.Path) field.ErrorList {
+	var allErrs field.ErrorList
+	if rw == nil {
+		return allErrs
+	}
+	if (rw.URI != nil) == (rw.URIRegexRewrite != nil) {
+		allErrs = append(allErrs, field.Invalid(rwField, "", "exactly one of uri or uriRegexRewrite must be set"))
+	}
+	if rw.URI != nil && !strings.HasPrefix(*rw.URI, "/") {
+		allErrs = append(allErrs, field.Invalid(rwField.Child("uri"), *rw.URI, "must start with '/'"))
+	}
+	if rr := rw.URIRegexRewrite; rr != nil {
+		if rr.Match == "" {
+			allErrs = append(allErrs, field.Required(rwField.Child("uriRegexRewrite").Child("match"), "match must not be empty"))
+		} else if _, err := regexp.Compile(rr.Match); err != nil {
+			allErrs = append(allErrs, field.Invalid(rwField.Child("uriRegexRewrite").Child("match"), rr.Match, err.Error()))
+		}
+	}
+	return allErrs
 }
 
 func validateSessionSticky(ss *networkingv1alpha1.SessionSticky, ssField *field.Path) field.ErrorList {

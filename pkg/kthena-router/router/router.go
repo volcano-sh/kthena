@@ -528,6 +528,14 @@ func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error 
 		// router-owned endpoints keep a bounded label instead of "other".
 		setRequestPathLabel(c, modelRouteURIMatchValue(matchedRule))
 
+		// Apply the matched rule's rewrite to the upstream request. The access
+		// log and the metrics label above keep the client-facing path.
+		if newPath := rewriteModelRoutePath(matchedRule, c.Request.URL.Path); newPath != c.Request.URL.Path {
+			klog.V(4).Infof("ModelRoute rule rewrote path from %s to %s", c.Request.URL.Path, newPath)
+			c.Request.URL.Path = newPath
+			c.Request.URL.RawPath = ""
+		}
+
 		if modelTarget.Kind == datastore.ModelTargetKindExternalModelProvider {
 			provider := r.store.GetExternalModelProvider(modelTarget.Name)
 			if provider == nil {

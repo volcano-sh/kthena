@@ -296,6 +296,55 @@ spec:
 
 **NOTE**: Deploy [ModelServing](https://github.com/volcano-sh/kthena/blob/main/examples/kthena-router/ModelServing-ds1.5b-pd-disaggregation.yaml) with PD roles first, then apply [ModelServer](https://github.com/volcano-sh/kthena/blob/main/examples/kthena-router/ModelServer-ds1.5b-pd-disaggregation.yaml) and [ModelRoute](https://github.com/volcano-sh/kthena/blob/main/examples/kthena-router/ModelRoute-ds1.5b-pd-disaggregation.yaml).
 
+### 6. Path Rewrite
+
+**Scenario**: Clients call a public path that differs from the path the inference engine serves, for example a per-tenant path in front of a vLLM server.
+
+**Traffic Processing**: A rule's optional `rewrite` changes the path of the request sent to the target model after the rule matches. It has the shape of an Istio VirtualService HTTP rewrite, and exactly one of its fields must be set:
+
+- `uri`: if the rule matches the URI by `prefix`, or has no `uri` match (an implicit `/` prefix), the matched prefix is replaced. If the rule matches the URI by `exact` or `regex`, the whole path is replaced. The value must start with `/`.
+- `uriRegexRewrite`: every part of the path that matches the RE2 expression `match` is replaced with `rewrite`. Use `\1` to `\9` to insert capture groups.
+
+The query string is kept. Access logs and the `path` metric label keep the client-facing path. When `rewrite` is omitted, the original path is forwarded.
+
+```yaml
+apiVersion: networking.serving.volcano.sh/v1alpha1
+kind: ModelRoute
+metadata:
+  name: deepseek-tenant-a
+  namespace: default
+spec:
+  modelName: "deepseek-r1"
+  rules:
+  - name: "tenant-a"
+    modelMatch:
+      uri:
+        prefix: /v1/tenant-a
+    rewrite:
+      uri: /v1
+    targetModels:
+    - modelServerName: "deepseek-r1-1-5b"
+```
+
+**Flow Description**:
+1. A client sends `POST /v1/tenant-a/chat/completions`
+2. The rule matches the `/v1/tenant-a` prefix
+3. The router replaces the prefix with `/v1` and sends `POST /v1/chat/completions` to the selected pod
+
+The same rewrite with a regular expression, which strips any tenant name:
+
+```yaml
+    modelMatch:
+      uri:
+        regex: ^/v1/tenants/[^/]+/
+    rewrite:
+      uriRegexRewrite:
+        match: ^/v1/tenants/[^/]+/(.*)$
+        rewrite: /v1/\1
+```
+
+**NOTE**: The router applies ModelRoute rules only to request paths that start with `/v1/`, so the public path must also start with `/v1/`.
+
 ## OpenAI Responses API
 
 Kthena Router routes `POST /v1/responses` the same way it routes `/v1/chat/completions` and `/v1/completions`: through the same `ModelRoute` matching, scheduling, authentication, rate limiting, and access logging described throughout this guide. The Router forwards Responses requests as received — it does not translate a Responses request into Chat Completions or vice versa — so the selected upstream model server must natively implement `POST /v1/responses`. A backend that only implements `/v1/chat/completions` will not work here, even if the request carries a `model` field; that field is still required for `ModelRoute` matching, as with any other protocol.

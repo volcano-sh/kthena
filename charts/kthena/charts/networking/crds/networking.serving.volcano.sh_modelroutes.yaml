@@ -323,6 +323,43 @@ spec:
                     name:
                       description: Name is the name of the rule.
                       type: string
+                    rewrite:
+                      description: |-
+                        Rewrite changes the path of the request sent to the target model after
+                        this rule matches. The client-facing path is kept for access logs and
+                        metrics. If unset, the original path is forwarded.
+                      properties:
+                        uri:
+                          description: |-
+                            URI replaces the path, or the matched prefix of it. If the rule matches
+                            the URI by prefix, or has no URI match (an implicit "/" prefix), only the
+                            matched prefix is replaced. If the rule matches the URI exactly or by
+                            regex, the whole path is replaced.
+                          pattern: ^/
+                          type: string
+                        uriRegexRewrite:
+                          description: |-
+                            URIRegexRewrite replaces every part of the path that matches a regular
+                            expression.
+                          properties:
+                            match:
+                              description: Match is an RE2 regular expression matched
+                                against the request path.
+                              minLength: 1
+                              type: string
+                            rewrite:
+                              description: |-
+                                Rewrite replaces each match of Match. Use \1 to \9 to insert capture
+                                groups, as in Istio.
+                              type: string
+                          required:
+                          - match
+                          - rewrite
+                          type: object
+                      type: object
+                      x-kubernetes-validations:
+                      - message: exactly one of uri or uriRegexRewrite must be set
+                        rule: has(self.uri) != has(self.uriRegexRewrite)
                     targetModels:
                       items:
                         description: LLM inference traffic target model.

@@ -66,6 +66,38 @@ type Rule struct {
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=16
 	TargetModels []*TargetModel `json:"targetModels"`
+	// Rewrite changes the path of the request sent to the target model after
+	// this rule matches. The client-facing path is kept for access logs and
+	// metrics. If unset, the original path is forwarded.
+	// +optional
+	Rewrite *HTTPRewrite `json:"rewrite,omitempty"`
+}
+
+// HTTPRewrite rewrites the path of the upstream request, following the shape of
+// the Istio VirtualService HTTP rewrite.
+// +kubebuilder:validation:XValidation:rule="has(self.uri) != has(self.uriRegexRewrite)",message="exactly one of uri or uriRegexRewrite must be set"
+type HTTPRewrite struct {
+	// URI replaces the path, or the matched prefix of it. If the rule matches
+	// the URI by prefix, or has no URI match (an implicit "/" prefix), only the
+	// matched prefix is replaced. If the rule matches the URI exactly or by
+	// regex, the whole path is replaced.
+	// +optional
+	// +kubebuilder:validation:Pattern=`^/`
+	URI *string `json:"uri,omitempty"`
+	// URIRegexRewrite replaces every part of the path that matches a regular
+	// expression.
+	// +optional
+	URIRegexRewrite *RegexRewrite `json:"uriRegexRewrite,omitempty"`
+}
+
+// RegexRewrite describes a regular expression substitution on the request path.
+type RegexRewrite struct {
+	// Match is an RE2 regular expression matched against the request path.
+	// +kubebuilder:validation:MinLength=1
+	Match string `json:"match"`
+	// Rewrite replaces each match of Match. Use \1 to \9 to insert capture
+	// groups, as in Istio.
+	Rewrite string `json:"rewrite"`
 }
 
 // ModelMatch defines the predicate used to match LLM inference requests to a given

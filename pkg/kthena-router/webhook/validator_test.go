@@ -1427,3 +1427,75 @@ func TestValidateExternalModelProvider(t *testing.T) {
 func ptrString(value string) *string {
 	return &value
 }
+
+func TestValidateModelRouteRewrite(t *testing.T) {
+	routeWithRewrite := func(rw *networkingv1alpha1.HTTPRewrite) *networkingv1alpha1.ModelRoute {
+		return &networkingv1alpha1.ModelRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-route", Namespace: "default"},
+			Spec: networkingv1alpha1.ModelRouteSpec{
+				ModelName: "test-model",
+				Rules: []*networkingv1alpha1.Rule{{
+					TargetModels: []*networkingv1alpha1.TargetModel{{ModelServerName: "test-server"}},
+					Rewrite:      rw,
+				}},
+			},
+		}
+	}
+	uri := func(s string) *string { return &s }
+
+	tests := []struct {
+		name       string
+		rewrite    *networkingv1alpha1.HTTPRewrite
+		wantValid  bool
+		wantReason string
+	}{
+		{name: "no rewrite", rewrite: nil, wantValid: true},
+		{name: "uri rewrite", rewrite: &networkingv1alpha1.HTTPRewrite{URI: uri("/v1/")}, wantValid: true},
+		{
+			name: "regex rewrite",
+			rewrite: &networkingv1alpha1.HTTPRewrite{URIRegexRewrite: &networkingv1alpha1.RegexRewrite{
+				Match: `^/api/[^/]+/(.*)$`, Rewrite: `/\1`,
+			}},
+			wantValid: true,
+		},
+		{
+			name:       "empty rewrite",
+			rewrite:    &networkingv1alpha1.HTTPRewrite{},
+			wantReason: "spec.rules[0].rewrite: Invalid value: \"\": exactly one of uri or uriRegexRewrite must be set",
+		},
+		{
+			name: "both uri and regex rewrite",
+			rewrite: &networkingv1alpha1.HTTPRewrite{
+				URI:             uri("/v1/"),
+				URIRegexRewrite: &networkingv1alpha1.RegexRewrite{Match: "^/a", Rewrite: "/b"},
+			},
+			wantReason: "exactly one of uri or uriRegexRewrite must be set",
+		},
+		{
+			name:       "uri without leading slash",
+			rewrite:    &networkingv1alpha1.HTTPRewrite{URI: uri("v1/")},
+			wantReason: "spec.rules[0].rewrite.uri: Invalid value: \"v1/\": must start with '/'",
+		},
+		{
+			name:       "empty regex match",
+			rewrite:    &networkingv1alpha1.HTTPRewrite{URIRegexRewrite: &networkingv1alpha1.RegexRewrite{Rewrite: "/b"}},
+			wantReason: "spec.rules[0].rewrite.uriRegexRewrite.match: Required value",
+		},
+		{
+			name:       "invalid regex match",
+			rewrite:    &networkingv1alpha1.HTTPRewrite{URIRegexRewrite: &networkingv1alpha1.RegexRewrite{Match: "[", Rewrite: "/b"}},
+			wantReason: "spec.rules[0].rewrite.uriRegexRewrite.match: Invalid value: \"[\": error parsing regexp",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			allowed, reason := ValidateModelRoute(routeWithRewrite(tt.rewrite))
+			assert.Equal(t, tt.wantValid, allowed, reason)
+			if tt.wantValid {
+				assert.Empty(t, reason)
+			} else {
+				assert.Contains(t, reason, tt.wantReason)
+			}
+		})
+	}
+}

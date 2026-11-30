@@ -178,6 +178,24 @@ _Appears in:_
 | `redis` _[RedisConfig](#redisconfig)_ | Redis contains configuration for Redis-based global rate limiting. |  |  |
 
 
+#### HTTPRewrite
+
+
+
+HTTPRewrite rewrites the path of the upstream request, following the shape of
+the Istio VirtualService HTTP rewrite.
+
+
+
+_Appears in:_
+- [Rule](#rule)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `uri` _string_ | URI replaces the path, or the matched prefix of it. If the rule matches<br />the URI by prefix, or has no URI match (an implicit "/" prefix), only the<br />matched prefix is replaced. If the rule matches the URI exactly or by<br />regex, the whole path is replaced. |  | Pattern: `^/` <br /> |
+| `uriRegexRewrite` _[RegexRewrite](#regexrewrite)_ | URIRegexRewrite replaces every part of the path that matches a regular<br />expression. |  |  |
+
+
 #### InferenceEngine
 
 _Underlying type:_ _string_
@@ -571,6 +589,23 @@ _Appears in:_
 | `address` _string_ | Address is the Redis server address in the format "host:port". |  | Required: \{\} <br /> |
 
 
+#### RegexRewrite
+
+
+
+RegexRewrite describes a regular expression substitution on the request path.
+
+
+
+_Appears in:_
+- [HTTPRewrite](#httprewrite)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `match` _string_ | Match is an RE2 regular expression matched against the request path. |  | MinLength: 1 <br /> |
+| `rewrite` _string_ | Rewrite replaces each match of Match. Use \1 to \9 to insert capture<br />groups, as in Istio. |  |  |
+
+
 #### Retry
 
 
@@ -603,6 +638,7 @@ _Appears in:_
 | `name` _string_ | Name is the name of the rule. |  |  |
 | `modelMatch` _[ModelMatch](#modelmatch)_ | Match conditions to be satisfied for the rule to be activated.<br />Empty `modelMatch` means matching all requests. |  |  |
 | `targetModels` _[TargetModel](#targetmodel) array_ |  |  | MaxItems: 16 <br />MinItems: 1 <br /> |
+| `rewrite` _[HTTPRewrite](#httprewrite)_ | Rewrite changes the path of the request sent to the target model after<br />this rule matches. The client-facing path is kept for access logs and<br />metrics. If unset, the original path is forwarded. |  |  |
 
 
 #### SchedulerProfile
