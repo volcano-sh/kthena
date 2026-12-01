@@ -77,6 +77,8 @@ func startBatch(ctx context.Context, r *router.Router) <-chan struct{} {
 	if !options.enabled {
 		return nil
 	}
+	// The batch pipeline is a gin engine built before startRouter sets release mode, so it sets it first, as the router runs.
+	gin.SetMode(gin.ReleaseMode)
 	store := batch.NewRedisStore(utils.NewRedisClient(), "")
 	service := batch.NewService(store, batch.NewFSStore(options.storagePath), batch.Config{
 		MaxFileBytes:   options.maxFileBytes,
@@ -85,9 +87,10 @@ func startBatch(ctx context.Context, r *router.Router) <-chan struct{} {
 		Dispatcher:     batch.NewHandlerDispatcher(newBatchPipeline(r)),
 		Holder:         os.Getenv("POD_NAME"),
 	})
+	// The worker's lines read the extension through HandlerFunc, so it is in place before the worker starts.
+	r.SetAPIExtension(service)
 	// The storage check runs in the background: requests answer 503 and no batch runs until it passes, and the listeners never wait for it.
 	done := service.Start(ctx)
-	r.SetAPIExtension(service)
 	klog.Infof("Batch API enabled, files under %s", options.storagePath)
 	return done
 }

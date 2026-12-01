@@ -218,6 +218,23 @@ func TestBatchAPIIsOffUnlessEnabled(t *testing.T) {
 	}
 }
 
+// Run starts the batch API before startRouter puts gin in release mode, and gin logs its routes until then.
+func TestStartingTheBatchAPILogsNoGinDebugLines(t *testing.T) {
+	enableBatch(t)
+	mode, writer := gin.Mode(), gin.DefaultWriter
+	var logged bytes.Buffer
+	gin.SetMode(gin.DebugMode)
+	gin.DefaultWriter = &logged
+	t.Cleanup(func() {
+		gin.SetMode(mode)
+		gin.DefaultWriter = writer
+	})
+
+	newBatchRouter(t, testRouterConfig)
+
+	assert.NotContains(t, logged.String(), "[GIN-debug]")
+}
+
 func TestBatchFilesAPIThroughTheListener(t *testing.T) {
 	tests := []struct {
 		name     string
