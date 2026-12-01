@@ -22,6 +22,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -65,7 +66,7 @@ func (s *Service) serveBatches(c *gin.Context) {
 }
 
 func (s *Service) createBatch(c *gin.Context) {
-	request, param, message, status := readCreateRequest(c)
+	request, param, message, status := s.readCreateRequest(c)
 	if message == "" {
 		param, message = checkCreateRequest(request)
 		status = http.StatusBadRequest
@@ -116,19 +117,28 @@ func (s *Service) createJob(ctx context.Context, job *Job) error {
 }
 
 // readCreateRequest decodes exactly one JSON object with known parameters, and says what is wrong otherwise.
-func readCreateRequest(c *gin.Context) (*createBatchRequest, string, string, int) {
-	body := http.MaxBytesReader(c.Writer, c.Request.Body, maxCreateBody)
+func (s *Service) readCreateRequest(c *gin.Context) (*createBatchRequest, string, string, int) {
+	// A body that sends nothing for a while is cut off, as an upload is.
+	body := &stallGuard{ReadCloser: http.MaxBytesReader(c.Writer, c.Request.Body, maxCreateBody), rc: http.NewResponseController(c.Writer), idle: s.uploadIdle}
 	decoder := json.NewDecoder(body)
 	decoder.DisallowUnknownFields()
 	request := &createBatchRequest{}
 	err := decoder.Decode(request)
-	if err == nil && decoder.Decode(&struct{}{}) != io.EOF {
-		err = errors.New("the body holds more than one JSON value")
+	if err == nil {
+		// Raw bytes take any second value, so unknown fields in it are not reported as parameters.
+		var extra json.RawMessage
+		if err = decoder.Decode(&extra); err == nil {
+			err = errors.New("the body holds more than one JSON value")
+		} else if err == io.EOF {
+			err = nil
+		}
 	}
 	var tooBig *http.MaxBytesError
 	switch {
 	case err == nil:
 		return request, "", "", 0
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		return nil, "", "the request stopped sending data", http.StatusRequestTimeout
 	case errors.As(err, &tooBig):
 		return nil, "", "the request body is larger than " + strconv.Itoa(maxCreateBody) + " bytes", http.StatusRequestEntityTooLarge
 	case strings.HasPrefix(err.Error(), "json: unknown field "):

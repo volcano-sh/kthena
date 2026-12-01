@@ -200,6 +200,52 @@ func TestABatchRunsThroughTheRouter(t *testing.T) {
 	}
 }
 
+// The router has sent a 200 by the time the model server cuts its answer off, so the line itself must tell.
+func TestACutOffAnswerFailsItsLine(t *testing.T) {
+	enableBatch(t)
+	t.Setenv("ACCESS_LOG_ENABLED", "false")
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, buffered, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = buffered.WriteString("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n" + `{"id":"chatcmpl-1","choices":[`)
+		_ = buffered.Flush()
+	}))
+	t.Cleanup(backend.Close)
+	r := NewRouter(routedStore(t, backend, ""), testRouterConfig, common.NewTransportRegistry())
+	done := startBatch(t.Context(), r)
+	require.NotNil(t, done)
+	t.Cleanup(func() { waitForBatch(done, 15*time.Second) })
+	handler := defaultListener(t, r)
+
+	uploaded := serve(handler, uploadRequest(t, batchLine("q1"), ""))
+	require.Equal(t, http.StatusOK, uploaded.Code, uploaded.Body.String())
+	input, _ := decodeBody(t, uploaded)["id"].(string)
+	create := httptest.NewRequest(http.MethodPost, "/v1/batches", bytes.NewBufferString(`{"input_file_id":"`+input+`","endpoint":"/v1/chat/completions","completion_window":"24h"}`))
+	create.Header.Set("Content-Type", "application/json")
+	created := serve(handler, create)
+	require.Equal(t, http.StatusOK, created.Code, created.Body.String())
+	id, _ := decodeBody(t, created)["id"].(string)
+	var job map[string]any
+	require.Eventually(t, func() bool {
+		job = decodeBody(t, serve(handler, request(http.MethodGet, "/v1/batches/"+id, "")))
+		return job["status"] == "completed"
+	}, 30*time.Second, 20*time.Millisecond)
+
+	assert.Equal(t, map[string]any{"total": float64(1), "completed": float64(0), "failed": float64(1)}, job["request_counts"])
+	assert.Nil(t, job["output_file_id"], "a cut-off answer is never in the output file")
+	errors := serve(handler, request(http.MethodGet, "/v1/files/"+job["error_file_id"].(string)+"/content", ""))
+	var line struct {
+		Response any               `json:"response"`
+		Error    map[string]string `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(errors.Body.Bytes(), &line), errors.Body.String())
+	assert.Nil(t, line.Response)
+	assert.Equal(t, "invalid_response", line.Error["code"])
+}
+
 func TestBatchIdentityStandsInForAuthentication(t *testing.T) {
 	quietGin(t)
 	engine := gin.New()

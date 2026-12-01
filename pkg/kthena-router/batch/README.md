@@ -32,6 +32,7 @@ later closes it again until a check passes.
    the router's request handling. The batch's owner and listener travel in the Go context, never in a
    header, so a line is routed, rate limited and logged like a request from its owner. A line carries no session key,
    so session stickiness does not apply to it, and it counts in the router's request metrics like any request.
+   It carries none of the client's headers either, so a ModelRoute rule that matches on headers does not match it.
 4. Answers go to a new output file and a new error file. When every line is answered, both files are
    made durable. Then one Redis step records them with purpose `batch_output` and moves the batch to
    `completed`, so a client never lists result files of a batch that is not completed.
@@ -48,7 +49,7 @@ error line instead of failing the whole batch, and the 24 hour window is recorde
 | File | What it does |
 | --- | --- |
 | `api_files.go` | HTTP handlers for `/v1/files`: upload, list, get, download and delete, and the routing between them. An upload that sends nothing for a minute is cut off with 408. |
-| `api_batches.go` | HTTP handlers for `/v1/batches`: create and get, with the OpenAI limits on the request and the OpenAI batch object. |
+| `api_batches.go` | HTTP handlers for `/v1/batches`: create and get, with the OpenAI limits on the request and the OpenAI batch object. A create that sends nothing for a minute is cut off with 408, as an upload is. |
 | `tenant.go` | Works out who owns a request from the verified token's issuer and subject. A verified token without a subject is refused, since all such tokens would share one owner. Without authentication every caller is `anonymous`. |
 | `errors.go` | Writes errors in the OpenAI error shape. |
 | `types.go` | The file and batch records, the batch statuses and the constants for purposes. |

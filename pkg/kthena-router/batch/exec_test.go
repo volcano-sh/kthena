@@ -209,6 +209,8 @@ func TestRunTurnsBadLinesIntoErrorLines(t *testing.T) {
 		{"a body that is not an object", `{"custom_id":"x","method":"POST","url":"/v1/chat/completions","body":[1]}`, "x", "invalid_request", "body must be a JSON object"},
 		{"no body", `{"custom_id":"x","method":"POST","url":"/v1/chat/completions"}`, "x", "invalid_request", "body must be a JSON object"},
 		{"streaming", `{"custom_id":"x","method":"POST","url":"/v1/chat/completions","body":{"stream":true}}`, "x", "invalid_request", "cannot stream"},
+		{"streaming beside a Stream key", `{"custom_id":"x","method":"POST","url":"/v1/chat/completions","body":{"stream":true,"Stream":false}}`, "x", "invalid_request", "cannot stream"},
+		{"stream that is not a boolean", `{"custom_id":"x","method":"POST","url":"/v1/chat/completions","body":{"stream":"true"}}`, "x", "invalid_request", "cannot stream"},
 		{"too long", `{"custom_id":"x","method":"POST","url":"/v1/chat/completions","body":{"p":"` + strings.Repeat("a", 200) + `"}}`, nil, "line_too_long", "longer than 150 bytes"},
 	}
 	for _, tc := range cases {
@@ -232,11 +234,16 @@ func TestRunTurnsBadLinesIntoErrorLines(t *testing.T) {
 	}
 }
 
-func TestRunStreamFalseIsFine(t *testing.T) {
-	f := newRunFixture(t)
-	_, lease := f.claimBatch(t, `{"custom_id":"x","method":"POST","url":"/v1/chat/completions","body":{"stream":false}}`+"\n")
-	require.NoError(t, f.exec.run(context.Background(), lease))
-	assert.Equal(t, int64(1), f.job(t).Completed)
+// The router streams only when the exact key stream is true, so the check reads that key and no other.
+func TestRunSendsLinesThatDoNotStream(t *testing.T) {
+	for _, body := range []string{`{"stream":false}`, `{"stream":null}`, `{"Stream":true}`} {
+		t.Run(body, func(t *testing.T) {
+			f := newRunFixture(t)
+			_, lease := f.claimBatch(t, `{"custom_id":"x","method":"POST","url":"/v1/chat/completions","body":`+body+`}`+"\n")
+			require.NoError(t, f.exec.run(context.Background(), lease))
+			assert.Equal(t, int64(1), f.job(t).Completed)
+		})
+	}
 }
 
 func TestRunSkipsBlankLinesAndAByteOrderMark(t *testing.T) {

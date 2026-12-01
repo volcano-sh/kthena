@@ -307,9 +307,7 @@ func parseLine(raw []byte, endpoint string) ([]byte, string, string) {
 		return nil, "", "the line is not a JSON object with custom_id, method, url and body"
 	}
 	body := bytes.TrimSpace(line.Body)
-	var options struct {
-		Stream bool `json:"stream"`
-	}
+	var fields map[string]json.RawMessage
 	switch {
 	case line.CustomID == "":
 		return nil, "", "custom_id is required"
@@ -319,10 +317,19 @@ func parseLine(raw []byte, endpoint string) ([]byte, string, string) {
 		return nil, line.CustomID, "url must be " + endpoint + ", the endpoint of the batch"
 	case len(body) == 0 || body[0] != '{':
 		return nil, line.CustomID, "body must be a JSON object"
-	case json.Unmarshal(body, &options) != nil || options.Stream:
+	case json.Unmarshal(body, &fields) != nil || streams(fields["stream"]):
 		return nil, line.CustomID, "a batch request cannot stream; leave stream out or set it to false"
 	}
 	return body, line.CustomID, ""
+}
+
+// streams reads the value of the exact key stream, as the router does; only no value, false or null do not stream.
+func streams(value json.RawMessage) bool {
+	if value == nil {
+		return false
+	}
+	var stream *bool
+	return json.Unmarshal(value, &stream) != nil || (stream != nil && *stream)
 }
 
 // lineReader yields the non-blank lines of a file, never holding more than max bytes of one.

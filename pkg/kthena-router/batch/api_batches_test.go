@@ -116,6 +116,8 @@ func TestCreateBatchChecksTheRequest(t *testing.T) {
 		{"not JSON", `input_file_id=file-1`, http.StatusBadRequest, nil},
 		{"a JSON array", `[]`, http.StatusBadRequest, nil},
 		{"two objects", createBody("INPUT") + `{}`, http.StatusBadRequest, nil},
+		{"two whole requests", createBody("INPUT") + createBody("INPUT"), http.StatusBadRequest, nil},
+		{"text after the object", createBody("INPUT") + `x`, http.StatusBadRequest, nil},
 		{"an unknown parameter", `{"input_file_id":"INPUT","endpoint":"/v1/chat/completions","completion_window":"24h","output_expires_after":{"anchor":"created_at","seconds":3600}}`, http.StatusBadRequest, "output_expires_after"},
 		{"no input file", `{"endpoint":"/v1/chat/completions","completion_window":"24h"}`, http.StatusBadRequest, "input_file_id"},
 		{"another endpoint", `{"input_file_id":"INPUT","endpoint":"/v1/embeddings","completion_window":"24h"}`, http.StatusBadRequest, "endpoint"},
@@ -278,6 +280,48 @@ func (s lostCreateReply) CreateJob(ctx context.Context, job *Job) error {
 		return err
 	}
 	return errors.New("i/o timeout")
+}
+
+// A create that stops sending, inside its object or after it, must not hold a handler and a connection forever.
+func TestAStalledCreateIsCutOff(t *testing.T) {
+	cases := []struct {
+		name string
+		sent string
+	}{
+		{"inside the object", `{"input_file_id":`},
+		{"after the object", createBody("file-1")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newTestAPI(t)
+			api.service.uploadIdle = 200 * time.Millisecond
+			conn := dialService(t, api)
+			_, err := fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: kthena\r\nContent-Type: application/json\r\nContent-Length: 100000\r\n\r\n%s", batchesPath, tc.sent)
+			require.NoError(t, err)
+
+			assert.Equal(t, http.StatusRequestTimeout, readStatus(t, conn, 3*time.Second))
+		})
+	}
+}
+
+func TestAStalledCreateOverHTTP2IsCutOff(t *testing.T) {
+	api := newTestAPI(t)
+	api.service.uploadIdle = 200 * time.Millisecond
+	server := http2Service(t, api)
+	body, sender := io.Pipe()
+	t.Cleanup(func() { _ = sender.Close() })
+	go func() { _, _ = io.WriteString(sender, `{"input_file_id":`) }()
+	req, err := http.NewRequest(http.MethodPost, server.URL+batchesPath, body)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	client := server.Client()
+	client.Timeout = 5 * time.Second
+
+	resp, err := client.Do(req)
+	require.NoError(t, err, "the stalled create must be answered")
+	defer resp.Body.Close()
+	require.Equal(t, "HTTP/2.0", resp.Proto)
+	assert.Equal(t, http.StatusRequestTimeout, resp.StatusCode)
 }
 
 func TestACreateWhoseAnswerWasLostStillAnswersTheBatch(t *testing.T) {
