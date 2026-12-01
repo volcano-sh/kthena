@@ -17,6 +17,8 @@ limitations under the License.
 package framework
 
 import (
+	"context"
+
 	"k8s.io/apimachinery/pkg/types"
 
 	aiv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
@@ -27,6 +29,11 @@ import (
 
 // Context stores information which maybe useful in Filter or Score plugins.
 type Context struct {
+	// RequestContext is the context of the client request. It is canceled when
+	// the client disconnects, so that plugins stop the work they do for it.
+	// A nil value is treated as context.Background().
+	RequestContext context.Context
+
 	// Model is the name the client sent, which selects the ModelRoute.
 	Model  string
 	Prompt *common.ChatMessage
@@ -57,6 +64,14 @@ type Context struct {
 
 	// MetricsRecorder for recording scheduler plugin metrics
 	MetricsRecorder *metrics.RequestMetricsRecorder
+
+	// KVCacheBlockHashes holds the KV block hashes kvcache-aware computed for
+	// the prompt once KVCacheBlockHashesComputed is set. PD scheduling scores
+	// pods several times for one request, and the prompt is tokenized, or
+	// rendered with its media, on the first call only. It is empty when the
+	// prompt could not be tokenized.
+	KVCacheBlockHashes         []uint64
+	KVCacheBlockHashesComputed bool
 }
 
 type ScorePlugin interface {
