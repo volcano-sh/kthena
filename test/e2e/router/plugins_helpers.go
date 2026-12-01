@@ -25,6 +25,7 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -130,10 +131,18 @@ func setupKVCacheRedisClient(t *testing.T, redisNamespace string) *redis.Client 
 
 func kvCachePromptHashes(t *testing.T, pod corev1.Pod, model, prompt string) []string {
 	t.Helper()
+	tokenize := newKVCacheTokenizer(t, pod, model)
+	return kvCacheBlockHashes(tokenize(prompt), true)
+}
+
+// newKVCacheTokenizer returns a function that tokenizes a chat prompt the way
+// the router does, through one port-forward to pod.
+func newKVCacheTokenizer(t *testing.T, pod corev1.Pod, model string) func(prompt string) []uint32 {
+	t.Helper()
 	tokenizerPort := utils.AllocateLocalPort(t)
 	tokenizerPF, err := utils.SetupPortForwardToPod(pod.Namespace, pod.Name, tokenizerPort, "8000")
 	require.NoError(t, err, "port-forward to tokenizer")
-	defer tokenizerPF.Close()
+	t.Cleanup(tokenizerPF.Close)
 
 	tokenizer, err := tokenization.NewRemoteTokenizer(tokenization.RemoteTokenizerConfig{
 		Engine:   tokenization.EngineVLLM,
@@ -144,24 +153,43 @@ func kvCachePromptHashes(t *testing.T, pod corev1.Pod, model, prompt string) []s
 	extendedTokenizer, ok := tokenizer.(tokenization.ExtendedTokenizer)
 	require.True(t, ok, "vLLM tokenizer must support chat templates")
 
-	tokenizeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	result, err := extendedTokenizer.TokenizeWithOptions(tokenizeCtx, tokenization.TokenizeInput{
-		Type:                tokenization.ChatInput,
-		Messages:            []common.Message{{Role: "user", Content: prompt}},
-		AddGenerationPrompt: true,
-	})
-	cancel()
-	require.NoError(t, err, "tokenize KV-cache prompt")
-	require.GreaterOrEqual(t, len(result.Tokens), kvCacheBlockSize, "KV-cache prompt must contain a complete block")
+	return func(prompt string) []uint32 {
+		t.Helper()
+		tokenizeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		result, err := extendedTokenizer.TokenizeWithOptions(tokenizeCtx, tokenization.TokenizeInput{
+			Type:                tokenization.ChatInput,
+			Messages:            []common.Message{{Role: "user", Content: prompt}},
+			AddGenerationPrompt: true,
+		})
+		require.NoError(t, err, "tokenize KV-cache prompt")
+		require.GreaterOrEqual(t, len(result.Tokens), kvCacheBlockSize, "KV-cache prompt must contain a complete block")
+		tokens := make([]uint32, len(result.Tokens))
+		for i, tokenID := range result.Tokens {
+			tokens[i] = uint32(tokenID)
+		}
+		return tokens
+	}
+}
 
-	hashes := make([]string, 0, len(result.Tokens)/kvCacheBlockSize)
-	for start := 0; start+kvCacheBlockSize <= len(result.Tokens); start += kvCacheBlockSize {
-		tokenBytes := make([]byte, kvCacheBlockSize*4)
-		for i, tokenID := range result.Tokens[start : start+kvCacheBlockSize] {
-			binary.BigEndian.PutUint32(tokenBytes[i*4:], uint32(tokenID))
+// kvCacheBlockHashes returns the standardized hashes of the complete blocks of
+// tokens. chained includes the previous block's hash, as Kthena does now;
+// without it each block is hashed by its tokens alone, as earlier versions did.
+func kvCacheBlockHashes(tokens []uint32, chained bool) []string {
+	hashes := make([]string, 0, len(tokens)/kvCacheBlockSize)
+	var parentHash uint64
+	tokenBytes := make([]byte, 0, 8+kvCacheBlockSize*4)
+	for start := 0; start+kvCacheBlockSize <= len(tokens); start += kvCacheBlockSize {
+		tokenBytes = tokenBytes[:0]
+		if chained && start > 0 {
+			tokenBytes = binary.BigEndian.AppendUint64(tokenBytes, parentHash)
+		}
+		for _, tokenID := range tokens[start : start+kvCacheBlockSize] {
+			tokenBytes = binary.BigEndian.AppendUint32(tokenBytes, tokenID)
 		}
 		sum := sha256.Sum256(tokenBytes)
-		hashes = append(hashes, fmt.Sprintf("%d", binary.BigEndian.Uint64(sum[:8])&0x7FFFFFFFFFFFFFFF))
+		parentHash = binary.BigEndian.Uint64(sum[:8]) & 0x7FFFFFFFFFFFFFFF
+		hashes = append(hashes, fmt.Sprintf("%d", parentHash))
 	}
 	return hashes
 }
@@ -171,7 +199,8 @@ func waitForKVCacheOwnership(t *testing.T, pod corev1.Pod, client *redis.Client,
 	return waitForKVCacheHashOwnership(t, pod, client, model, prompt, kvCachePromptHashes(t, pod, model, prompt)[0])
 }
 
-func waitForKVCacheHashOwnership(t *testing.T, pod corev1.Pod, client *redis.Client, model, prompt, expectedHash string) kvCacheOwnership {
+// waitForKVCacheHashOwnership waits until pod owns one of expectedHashes.
+func waitForKVCacheHashOwnership(t *testing.T, pod corev1.Pod, client *redis.Client, model, prompt string, expectedHashes ...string) kvCacheOwnership {
 	t.Helper()
 	owner := pod.Name + "." + pod.Namespace
 	mappingPattern := fmt.Sprintf("%s:%s@*", kvCacheMappingPrefix, owner)
@@ -193,7 +222,7 @@ func waitForKVCacheHashOwnership(t *testing.T, pod corev1.Pod, client *redis.Cli
 				continue
 			}
 			observedMappings[mappingKey] = standardHash
-			if standardHash != expectedHash {
+			if !slices.Contains(expectedHashes, standardHash) {
 				continue
 			}
 
@@ -213,8 +242,8 @@ func waitForKVCacheHashOwnership(t *testing.T, pod corev1.Pod, client *redis.Cli
 		time.Sleep(time.Second)
 	}
 	require.FailNowf(t, "KV-cache ownership not found",
-		"owner=%s expected standardized hash=%s observed engine mappings=%v last Redis error=%v",
-		owner, expectedHash, observedMappings, lastRedisErr)
+		"owner=%s expected standardized hashes=%v observed engine mappings=%v last Redis error=%v",
+		owner, expectedHashes, observedMappings, lastRedisErr)
 	return kvCacheOwnership{}
 }
 

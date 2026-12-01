@@ -19,6 +19,7 @@ package router
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -537,4 +538,86 @@ func TestSchedulerPluginRandom(t *testing.T) {
 	}
 
 	waitForSchedulerPluginInMetrics(t, metricsURL, plugins.RandomPluginName, "score")
+}
+
+// TestSchedulerPluginKVCacheAwareIgnoresBlocksAfterDifferentPrefix checks that a
+// pod gets no credit for blocks it cached after a different prefix (#2131).
+// One pod caches A+X and B+Y, another caches A and the first half of Y, and the
+// request is A+Y. Engines can reuse only the first pod's A, so the second pod
+// must win. With block hashes that ignore the blocks before them, the first
+// pod's Y blocks from B+Y matched as well and it won instead.
+func TestSchedulerPluginKVCacheAwareIgnoresBlocksAfterDifferentPrefix(t *testing.T) {
+	ctx := context.Background()
+	var redisClient *redis.Client
+	defer func() {
+		logKVCacheDiagnostics(t, testCtx.KubeClient, redisClient, testNamespace, kthenaNamespace, plugincontext.ModelName)
+	}()
+	redisCleanup := ensureRedis(t, testCtx.KubeClient, kthenaNamespace)
+	t.Cleanup(redisCleanup)
+
+	pods := setupKVCacheFixture(t, testCtx.KubeClient, testNamespace, kthenaNamespace)
+	redisClient = setupKVCacheRedisClient(t, kthenaNamespace)
+	_ = utils.CreateModelServerFromFile(t, ctx, testCtx.KthenaClient, plugincontext.TestDataDir, testNamespace, "ModelServer-plugins-kvcache.yaml")
+	chatURL, _, restoreCfg := utils.ApplySchedulerConfig(t, testCtx.KubeClient, testCtx.KthenaClient, kthenaNamespace, testNamespace, schedulerKVCacheAware, kvCacheFixtureName, plugincontext.ModelName)
+	t.Cleanup(restoreCfg)
+	route := utils.CreateModelRouteFromFile(t, ctx, testCtx.KthenaClient, plugincontext.TestDataDir, testNamespace, "ModelRoute-plugins-kvcache.yaml")
+	model := route.Spec.ModelName
+
+	// The Y blocks of A+Y and B+Y only have equal token-only hashes when A
+	// and B both end on a block boundary, so pad them with filler words.
+	// The echo-mode mock rejects prompts longer than max_tokens, which is 32
+	// for DirectChatToPod, so keep every prompt short.
+	tokenize := newKVCacheTokenizer(t, pods[0], model)
+	const x = "marble statues and copper bells ringing in a quiet mountain town"
+	const y = "the quick brown fox jumps over the lazy dog near the old stone bridge in the cold morning"
+	yHalf := y[:len(y)/2]
+	// leading counts the request's blocks, from the first, that a pod caching
+	// prompts owns.
+	leading := func(request []uint32, chained bool, prompts ...[]uint32) int {
+		owned := map[string]bool{}
+		for _, prompt := range prompts {
+			for _, hash := range kvCacheBlockHashes(prompt, chained) {
+				owned[hash] = true
+			}
+		}
+		n := 0
+		for _, hash := range kvCacheBlockHashes(request, chained) {
+			if !owned[hash] {
+				break
+			}
+			n++
+		}
+		return n
+	}
+	var a, b string
+	var request, aX, bY, aHalfY []uint32
+	found := false
+	for padA := 0; padA < kvCacheBlockSize && !found; padA++ {
+		for padB := 0; padB < kvCacheBlockSize && !found; padB++ {
+			a = "notes about apples" + strings.Repeat(" ok", padA)
+			b = "notes about rivers" + strings.Repeat(" ok", padB)
+			request, aX, bY, aHalfY = tokenize(a+" "+y), tokenize(a+" "+x), tokenize(b+" "+y), tokenize(a+" "+yHalf)
+			// Without chaining the first pod would lead; with it the second must.
+			found = leading(request, false, aX, bY) > leading(request, false, aHalfY) &&
+				leading(request, true, aHalfY) > leading(request, true, aX, bY)
+		}
+	}
+	require.True(t, found, "no padding makes A and B end on a block boundary")
+
+	// Wait for the last complete block of each prompt in either hash format,
+	// so the test runs unchanged against a router and runtime without chaining.
+	lastBlock := func(tokens []uint32) []string {
+		chained, unchained := kvCacheBlockHashes(tokens, true), kvCacheBlockHashes(tokens, false)
+		return []string{chained[len(chained)-1], unchained[len(unchained)-1]}
+	}
+	decoyPod, prefixPod := pods[0], pods[1]
+	waitForKVCacheHashOwnership(t, decoyPod, redisClient, model, a+" "+x, lastBlock(aX)...)
+	waitForKVCacheHashOwnership(t, decoyPod, redisClient, model, b+" "+y, lastBlock(bY)...)
+	waitForKVCacheHashOwnership(t, prefixPod, redisClient, model, a+" "+yHalf, lastBlock(aHalfY)...)
+
+	messages := []utils.ChatMessage{utils.NewChatMessage("user", a+" "+y)}
+	for i := 0; i < 5; i++ {
+		selectedPod := utils.SelectedPodAfterChatURLMaxTokens(t, testCtx.KubeClient, kthenaNamespace, chatURL, model, messages, 32)
+		require.Equal(t, prefixPod.Name, selectedPod, "request %d went to a pod whose matching blocks follow a different prefix", i)
+	}
 }

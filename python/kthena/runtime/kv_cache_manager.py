@@ -45,13 +45,16 @@ MAPPING_KEY_TTL_SECONDS = 86400
 
 
 def compute_standardized_hash(token_ids: List[int],
-                              mm_keys: Optional[List[Tuple[str, int]]] = None) -> int:
+                              mm_keys: Optional[List[Tuple[str, int]]] = None,
+                              parent_std_hash: Optional[int] = None) -> int:
     """Hash a block of tokens the way the router does.
 
-    The media items in the block, if any, follow the tokens in the hashed
-    bytes, each as the big-endian uint32 byte length of its identifier, the
-    identifier and its offset relative to the block as a big-endian int64.
-    computeStandardizedHash in pkg/kthena-router/scheduler/plugins/kvcache_aware.go
+    The hashed bytes are parent_std_hash, the standardized hash of the block
+    before it, if any, as a big-endian uint64, then the tokens, then the media
+    items in the block, if any, each as the big-endian uint32 byte length of
+    its identifier, the identifier and its offset relative to the block as a
+    big-endian int64.
+    computeStandardizedHashWithParent in pkg/kthena-router/scheduler/plugins/kvcache_aware.go
     must hash the same way; change both together.
     """
     if not token_ids:
@@ -61,7 +64,10 @@ def compute_standardized_hash(token_ids: List[int],
         encoded = identifier.encode()
         token_bytes += len(encoded).to_bytes(4, byteorder='big') + encoded
         token_bytes += offset.to_bytes(8, byteorder='big', signed=True)
-    hash_obj = hashlib.sha256(token_bytes)
+    hash_obj = hashlib.sha256()
+    if parent_std_hash is not None:
+        hash_obj.update(parent_std_hash.to_bytes(8, byteorder='big'))
+    hash_obj.update(token_bytes)
     full_hash = int.from_bytes(hash_obj.digest()[:8], byteorder='big')
     result = full_hash & 0x7FFFFFFFFFFFFFFF
     # Token ids are detokenizable prompt content, so they must never reach the logs.
@@ -89,11 +95,12 @@ def multimodal_block_keys(block_extra_keys: Optional[List[Any]]) -> List[Tuple[s
 
 def standardize_block_hashes(engine_hashes: List[int],
                              token_ids: List[int],
-                             extra_keys: Optional[List[Any]] = None
+                             extra_keys: Optional[List[Any]] = None,
+                             parent_std_hash: Optional[int] = None
                              ) -> Optional[List[Tuple[int, int]]]:
     """Split token_ids evenly across engine_hashes and pair each engine hash
-    with the standardized hash of its token block and of the media items the
-    engine reports in its extra keys.
+    with its standardized prefix hash, continuing from parent_std_hash and
+    covering the media items the engine reports in its extra keys.
 
     Returns None when the token count does not divide evenly across the hashes,
     or when the extra keys are not one entry per hash.
@@ -116,10 +123,9 @@ def standardize_block_hashes(engine_hashes: List[int],
     pairs: List[Tuple[int, int]] = []
     for i, engine_hash in enumerate(engine_hashes):
         block_tokens = token_ids[i * block_size:(i + 1) * block_size]
-        if not block_tokens:
-            continue
         mm_keys = multimodal_block_keys(extra_keys[i]) if extra_keys else None
-        pairs.append((engine_hash, compute_standardized_hash(block_tokens, mm_keys)))
+        parent_std_hash = compute_standardized_hash(block_tokens, mm_keys, parent_std_hash=parent_std_hash)
+        pairs.append((engine_hash, parent_std_hash))
     return pairs
 
 
@@ -141,7 +147,8 @@ class VLLMKVCacheRedisManager:
 
     async def add_blocks(self, model_name: str, block_hashes: List[int],
                          pod_identifier: str, token_ids: Optional[List[int]] = None,
-                         extra_keys: Optional[List[Any]] = None) -> bool:
+                         extra_keys: Optional[List[Any]] = None,
+                         parent_block_hash: Optional[int] = None) -> bool:
         if not block_hashes or not model_name or not pod_identifier:
             return not block_hashes
 
@@ -150,12 +157,19 @@ class VLLMKVCacheRedisManager:
 
         try:
             client = await self.redis_client.get_connection()
+            parent_std_hash = None
+            if parent_block_hash is not None:
+                parent_std_hash = await self._get_std_hash(client, parent_block_hash, pod_identifier)
+                if parent_std_hash is None:
+                    logger.warning("Skipping BlockStored for %s on %s: unknown parent %s",
+                                   model_name, pod_identifier, parent_block_hash)
+                    return False
             pipe = client.pipeline()
             timestamp = str(int(time.time()))
 
             success = await self._process_token_blocks_with_mapping(
                 model_name, block_hashes, token_ids, pod_identifier, timestamp, pipe,
-                extra_keys)
+                extra_keys, parent_std_hash=parent_std_hash)
 
             if not success:
                 return False
@@ -174,8 +188,9 @@ class VLLMKVCacheRedisManager:
     async def _process_token_blocks_with_mapping(self, model_name: str, engine_hashes: List[int],
                                                  token_ids: List[int], pod_identifier: str,
                                                  timestamp: str, pipe,
-                                                 extra_keys: Optional[List[Any]] = None) -> bool:
-        pairs = standardize_block_hashes(engine_hashes, token_ids, extra_keys)
+                                                 extra_keys: Optional[List[Any]] = None,
+                                                 parent_std_hash: Optional[int] = None) -> bool:
+        pairs = standardize_block_hashes(engine_hashes, token_ids, extra_keys, parent_std_hash=parent_std_hash)
         if pairs is None:
             return False
 
@@ -247,10 +262,11 @@ class VLLMKVCacheRedisManager:
     @staticmethod
     async def get_standardized_hashes(token_blocks: List[List[int]]) -> List[int]:
         std_hashes = []
+        parent_std_hash = None
         for token_block in token_blocks:
             if len(token_block) > 0:
-                std_hash = compute_standardized_hash(token_block)
-                std_hashes.append(std_hash)
+                parent_std_hash = compute_standardized_hash(token_block, parent_std_hash=parent_std_hash)
+                std_hashes.append(parent_std_hash)
 
         return std_hashes
 
@@ -360,6 +376,7 @@ class VLLMKVCacheEventHandler(EventHandler):
             pod_identifier=event_data.pod_identifier,
             token_ids=block_event.token_ids,
             extra_keys=block_event.extra_keys,
+            parent_block_hash=block_event.parent_block_hash,
         )
 
     async def _handle_block_removed(self, event_data: VLLMEventData) -> None:
@@ -432,6 +449,7 @@ class SGLangKVCacheEventHandler(EventHandler):
             block_hashes=block_event.block_hashes,
             pod_identifier=event_data.pod_identifier,
             token_ids=block_event.token_ids,
+            parent_block_hash=block_event.parent_block_hash,
         )
 
     async def _handle_block_removed(self, event_data: SGLangEventData) -> None:
