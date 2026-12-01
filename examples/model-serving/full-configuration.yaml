@@ -6,6 +6,7 @@ metadata:
 spec:
   replicas: 2
   schedulerName: volcano
+  # RoleRecreate (default), ServingGroupRecreate or None.
   recoveryPolicy: RoleRecreate
   revisionHistoryLimit: 10
   # Optional plugin chain that mutates serving pods, executed in list order.
@@ -22,20 +23,44 @@ spec:
       scope:
         roles: ["prefill", "decode"]
         target: All
+  # Optional source-aware creation of role replicas for peer-to-peer model weight loading.
+  # bootstrapAccelerateStrategy:
+  #   provider: ModelExpress
+  #   roles:
+  #     - name: prefill
+  #       initialSeedReplicas: 1
+  #     - name: decode
+  #       initialSeedReplicas: "50%"
+  #   # Optional environment injection for the engine containers. If unset, configure the engine environment yourself.
+  #   modelExpress:
+  #     engineContainers: ["leader", "worker"]
+  #     readyURL: http://localhost:8000/health
   rolloutStrategy:
     type: ServingGroupRollingUpdate
     # Recreate (default) or InPlace.
     updateMethod: Recreate
-    ## For use with Inplace only.
+    # Used only when updateMethod is InPlace.
     progressDeadlineSeconds: 1800
     # With RoleRollingUpdate, remove this block and set the same fields inline on each Role instead.
     rollingUpdateConfiguration:
       maxUnavailable: 1
       maxSurge: 0
       partition: 0
+    # Cross-role coordination, used only with RoleRollingUpdate. Its presence and policy are immutable after creation.
+    # roleCoordination:
+    #   roles: ["prefill", "decode"]
+    #   maxSkew: "10%"
+    #   dependencies:
+    #     - role: decode
+    #       dependsOn: ["prefill"]
     evictionStrategy:
       protectionLevel: ServingGroup
+      # minAvailable and maxUnavailable are mutually exclusive.
       minAvailable: 1
+      # maxUnavailable: 1
+      # roleMinAvailable:
+      #   prefill: 1
+      #   decode: "50%"
   template:
     restartGracePeriodSeconds: 60
     gangPolicy:
