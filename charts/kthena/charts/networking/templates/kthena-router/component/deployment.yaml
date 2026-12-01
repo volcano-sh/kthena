@@ -201,6 +201,9 @@ spec:
               value: {{ .port | quote }}
             - name: MAX_TOKENIZERS
               value: {{ .maxTokenizers | quote }}
+            # Keep tokenizing for the requests the router still serves after SIGTERM.
+            - name: SHUTDOWN_DELAY
+              value: {{ $.Values.kthenaRouter.shutdownDelay | quote }}
             {{- with .models }}
             - name: MODEL_TOKENIZERS
               value: {{ toJson . | quote }}

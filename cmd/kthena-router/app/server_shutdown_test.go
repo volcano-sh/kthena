@@ -989,6 +989,82 @@ func TestDrainingClosesPDConnections(t *testing.T) {
 	}
 }
 
+// TestDrainingRetiresHTTP2Connections checks that over HTTP/2 a response
+// written while draining makes the server send GOAWAY: a stream already open
+// on the connection still completes, and then the connection is closed, so
+// the client's next request needs a new one.
+func TestDrainingRetiresHTTP2Connections(t *testing.T) {
+	var draining atomic.Bool
+	release := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-release
+		_, _ = io.WriteString(w, "done")
+	})
+	mux.HandleFunc("/ok", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	})
+	srv := httptest.NewUnstartedServer(closeConnectionsWhile(draining.Load, mux))
+	srv.EnableHTTP2 = true
+	// After a GOAWAY the server closes the connection once its last stream
+	// is done. Waiting for that close does not depend on when the client
+	// reads the GOAWAY.
+	connClosed := make(chan struct{})
+	markClosed := sync.OnceFunc(func() { close(connClosed) })
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			markClosed()
+		}
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	// Runs before srv.Close, which waits for the stream handler to return.
+	releaseStream := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseStream)
+	client := srv.Client()
+	t.Cleanup(client.CloseIdleConnections)
+
+	get := func(path string) (*http.Response, net.Conn) {
+		t.Helper()
+		var conn net.Conn
+		trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { conn = info.Conn }}
+		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace),
+			http.MethodGet, srv.URL+path, nil)
+		require.NoError(t, err)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		return resp, conn
+	}
+	readBody := func(resp *http.Response) string {
+		t.Helper()
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		return string(body)
+	}
+
+	// The stream's headers go out before the drain starts.
+	stream, streamConn := get("/stream")
+	require.Equal(t, 2, stream.ProtoMajor, "the test needs HTTP/2")
+
+	draining.Store(true)
+	resp, conn := get("/ok")
+	require.Equal(t, "ok", readBody(resp))
+	require.True(t, conn == streamConn, "the first request while draining should share the stream's connection")
+
+	releaseStream()
+	require.Equal(t, "done", readBody(stream), "the open stream must complete")
+
+	select {
+	case <-connClosed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the router kept the HTTP/2 connection open after draining started")
+	}
+}
+
 // TestServerRunServesDuringShutdownDelay checks the router through Server.Run:
 // during the shutdown delay it fails /readyz but still serves new connections
 // and kept-alive ones, and asks the client to close them. Once the delay has

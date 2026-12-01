@@ -179,7 +179,9 @@ kthenaRouter:
 
 When a router Pod stops (rollout, scale-down, node drain), it keeps serving new
 requests for `shutdownDelay`, so traffic that still reaches it is not dropped.
-Then it finishes in-flight requests for up to `drainTimeout`.
+Then it finishes in-flight requests for up to `drainTimeout`. A tokenizer
+sidecar (`tokenizerService.mode: sidecar`) keeps serving for the same
+`shutdownDelay`.
 
 ```yaml
 kthenaRouter:

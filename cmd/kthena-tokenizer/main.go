@@ -51,6 +51,10 @@ func main() {
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 		<-sigCh
+		if cfg.ShutdownDelay > 0 {
+			klog.Infof("Shutdown signal received, still serving for %v", cfg.ShutdownDelay)
+			time.Sleep(cfg.ShutdownDelay)
+		}
 		klog.Info("Shutting down tokenizer service")
 		cancel()
 	}()

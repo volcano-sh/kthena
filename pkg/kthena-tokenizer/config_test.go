@@ -24,6 +24,7 @@ import (
 )
 
 func TestConfigFromEnvDefaults(t *testing.T) {
+	t.Setenv("SHUTDOWN_DELAY", "")
 	cfg := ConfigFromEnv()
 	assert.Equal(t, "0.0.0.0", cfg.Host)
 	assert.Equal(t, 8100, cfg.Port)
@@ -34,6 +35,7 @@ func TestConfigFromEnvDefaults(t *testing.T) {
 	assert.Equal(t, 10*time.Minute, cfg.RendererStartupTimeout)
 	assert.Equal(t, 5*time.Second, cfg.ProxyTimeout)
 	assert.Equal(t, int64(10<<20), cfg.MaxRequestBodyBytes)
+	assert.Zero(t, cfg.ShutdownDelay)
 }
 
 func TestConfigFromEnvOverrides(t *testing.T) {
@@ -41,11 +43,13 @@ func TestConfigFromEnvOverrides(t *testing.T) {
 	t.Setenv("MODEL_TOKENIZERS", `{"deepseek-v3": "deepseek-ai/DeepSeek-V3", "empty": ""}`)
 	t.Setenv("VLLM_RENDER_EXTRA_ARGS", "--trust-remote-code")
 	t.Setenv("MAX_REQUEST_BODY_BYTES", "67108864")
+	t.Setenv("SHUTDOWN_DELAY", "1m30s")
 	cfg := ConfigFromEnv()
 	assert.Equal(t, 9000, cfg.Port)
 	assert.Equal(t, map[string]string{"deepseek-v3": "deepseek-ai/DeepSeek-V3"}, cfg.ModelTokenizers)
 	assert.Equal(t, []string{"--trust-remote-code"}, cfg.RendererExtraArgs)
 	assert.Equal(t, int64(64<<20), cfg.MaxRequestBodyBytes)
+	assert.Equal(t, 90*time.Second, cfg.ShutdownDelay)
 }
 
 func TestConfigFromEnvInvalidValues(t *testing.T) {
@@ -54,4 +58,23 @@ func TestConfigFromEnvInvalidValues(t *testing.T) {
 	cfg := ConfigFromEnv()
 	assert.Equal(t, 8100, cfg.Port)
 	assert.Empty(t, cfg.ModelTokenizers)
+}
+
+func TestConfigFromEnvShutdownDelay(t *testing.T) {
+	tests := []struct {
+		value string
+		want  time.Duration
+	}{
+		{value: "5s", want: 5 * time.Second},
+		{value: "500ms", want: 500 * time.Millisecond},
+		{value: "0s", want: 0},
+		{value: "-1s", want: 0},
+		{value: "5", want: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.value, func(t *testing.T) {
+			t.Setenv("SHUTDOWN_DELAY", tt.value)
+			assert.Equal(t, tt.want, ConfigFromEnv().ShutdownDelay)
+		})
+	}
 }

@@ -81,6 +81,11 @@ type Config struct {
 	// clients send; larger requests are rejected and the router falls back
 	// to engine-side rendering. Non-positive means the default.
 	MaxRequestBodyBytes int64
+	// ShutdownDelay is how long the service keeps serving after SIGTERM
+	// before it shuts down. As a sidecar of the router it gets SIGTERM at the
+	// same time as the router, which keeps routing requests for its own
+	// shutdown delay.
+	ShutdownDelay time.Duration
 }
 
 // ConfigFromEnv builds the service configuration from environment variables,
@@ -101,6 +106,7 @@ func ConfigFromEnv() Config {
 		RendererStableWindow:   time.Duration(envInt("RENDERER_STABLE_WINDOW_SECONDS", 600)) * time.Second,
 		ProxyTimeout:           time.Duration(envInt("PROXY_TIMEOUT_SECONDS", 5)) * time.Second,
 		MaxRequestBodyBytes:    int64(envInt("MAX_REQUEST_BODY_BYTES", defaultMaxRequestBody)),
+		ShutdownDelay:          envDuration("SHUTDOWN_DELAY", 0),
 	}
 }
 
@@ -122,6 +128,20 @@ func envInt(name string, def int) int {
 		return def
 	}
 	return n
+}
+
+// envDuration reads a duration such as "5s". Negative values are invalid.
+func envDuration(name string, def time.Duration) time.Duration {
+	v := os.Getenv(name)
+	if v == "" {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		klog.Warningf("Invalid %s value %q, using default %v", name, v, def)
+		return def
+	}
+	return d
 }
 
 // envFields splits a command-style env var on whitespace (no quoting support).
