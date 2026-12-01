@@ -205,9 +205,9 @@ func (s *lostBatch) Progress(context.Context, *Lease, int64, int64, int64) error
 	return ErrNotOwner
 }
 
-func (s *lostBatch) Release(ctx context.Context, lease *Lease) error {
+func (s *lostBatch) Release(ctx context.Context, lease *Lease, last bool) error {
 	s.releases.Add(1)
-	return s.Store.Release(ctx, lease)
+	return s.Store.Release(ctx, lease, last)
 }
 
 func TestAWorkerThatLostTheBatchDoesNotHandItBack(t *testing.T) {
@@ -251,6 +251,21 @@ func TestAFailedRunGoesBackToTheQueue(t *testing.T) {
 	assert.Equal(t, StatusInProgress, statusOf(t, store, id))
 	volume.broken.Store(false)
 	require.Eventually(t, func() bool { return statusOf(t, store, id) == StatusCompleted }, eventually, 5*time.Millisecond)
+}
+
+func TestABatchThatKeepsFailingDoesNotHoldUpTheQueue(t *testing.T) {
+	_, store := newTestStore(t)
+	files, _ := newTestFileStore(t)
+	broken := queueBatch(t, store, files, "1", chat("a"))
+	// Without its input every run of the older batch fails at once.
+	require.NoError(t, files.Remove(context.Background(), tenantID("", "alice"), "file-in-1"))
+	good := queueBatch(t, store, files, "2", chat("b"))
+	service := newWorkerService(store, files, &fakeModel{}, "pod-a")
+	service.worker.runners = 1
+	startService(t, service)
+
+	require.Eventually(t, func() bool { return statusOf(t, store, good) == StatusCompleted }, eventually, 5*time.Millisecond, "a newer batch still runs")
+	assert.Equal(t, StatusInProgress, statusOf(t, store, broken))
 }
 
 func TestAServiceWithoutADispatcherRunsNoBatches(t *testing.T) {
@@ -305,4 +320,120 @@ func TestARunnerKeepsItsFenceAfterAClaimWithoutAnAnswer(t *testing.T) {
 	lost.mu.Lock()
 	defer lost.mu.Unlock()
 	assert.Equal(t, lost.fences[0], lost.fences[1], "the retry asks with the same fence")
+}
+
+// shutdownOnLostClaim starts the shutdown when a claim loses its answer, before the runner can ask again.
+type shutdownOnLostClaim struct {
+	lostClaimReply
+	stop context.CancelFunc
+}
+
+func (s *shutdownOnLostClaim) Claim(ctx context.Context, holder, fence string) (*Lease, error) {
+	lease, err := s.lostClaimReply.Claim(ctx, holder, fence)
+	if err != nil {
+		s.stop()
+	}
+	return lease, err
+}
+
+func TestShutdownHandsBackABatchWhoseClaimGotNoAnswer(t *testing.T) {
+	mini, store := newTestStore(t)
+	files, _ := newTestFileStore(t)
+	id := queueBatch(t, store, files, "1", chat("a"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lost := &shutdownOnLostClaim{lostClaimReply: lostClaimReply{Store: store}, stop: cancel}
+	service := newWorkerService(lost, files, &fakeModel{}, "pod-a")
+	service.worker.runners = 1
+	select {
+	case <-service.Start(ctx):
+	case <-time.After(eventually):
+		t.Fatal("the batch service did not stop")
+	}
+
+	job, err := store.GetJob(context.Background(), id)
+	require.NoError(t, err)
+	assert.Empty(t, job.Fence, "no run holds the batch after the shutdown")
+	score, err := mini.ZScore(store.queueKey(), id)
+	require.NoError(t, err, "the batch waits in the queue")
+	assert.Equal(t, float64(job.CreatedAt), score, "at its old place")
+	require.Len(t, lost.fences, 2)
+	assert.Equal(t, lost.fences[0], lost.fences[1], "the runner asks once more with the same fence")
+}
+
+// volumeFailsOnLostClaim takes the storage down when a claim loses its answer, and leaves the next unanswered claims without one.
+type volumeFailsOnLostClaim struct {
+	lostClaimReply
+	down       *atomic.Bool
+	gate       *readiness
+	unanswered atomic.Int32
+}
+
+func (s *volumeFailsOnLostClaim) Claim(ctx context.Context, holder, fence string) (*Lease, error) {
+	if s.down.Load() && s.unanswered.Add(-1) >= 0 {
+		s.mu.Lock()
+		s.fences = append(s.fences, fence)
+		s.mu.Unlock()
+		return nil, errors.New("i/o timeout")
+	}
+	lease, err := s.lostClaimReply.Claim(ctx, holder, fence)
+	if err != nil {
+		s.down.Store(true)
+		s.gate.ready.Store(false)
+	}
+	return lease, err
+}
+
+// The note that answers a retried claim expires, so the runner settles the claim while the storage is down instead of waiting.
+func TestARunnerHandsBackALostClaimWhileTheStorageIsDown(t *testing.T) {
+	cases := []struct {
+		name       string
+		unanswered int32
+		uses       int
+	}{
+		{"the settling is answered", 0, 2},
+		{"the first settling gets no answer", 1, 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mini, store := newTestStore(t)
+			files, _ := newTestFileStore(t)
+			id := queueBatch(t, store, files, "1", chat("a"))
+			var down atomic.Bool
+			lost := &volumeFailsOnLostClaim{lostClaimReply: lostClaimReply{Store: store}, down: &down}
+			lost.unanswered.Store(tc.unanswered)
+			service := newWorkerService(lost, files, &fakeModel{}, "pod-a")
+			lost.gate = service.gate
+			service.recheckEvery = 5 * time.Millisecond
+			service.gate.check = func(context.Context) error {
+				if down.Load() {
+					return errors.New("the volume is gone")
+				}
+				return nil
+			}
+			service.worker.runners = 1
+			startService(t, service)
+
+			require.Eventually(t, down.Load, eventually, time.Millisecond, "the claim took the batch and lost its answer")
+			require.Eventually(t, func() bool {
+				job, err := store.GetJob(context.Background(), id)
+				return err == nil && job.Fence == ""
+			}, eventually, 5*time.Millisecond, "the batch is handed back")
+			_, err := mini.ZScore(store.queueKey(), id)
+			assert.NoError(t, err, "it waits in the queue")
+			assert.False(t, service.gate.ready.Load(), "while the storage is still down")
+
+			down.Store(false)
+			require.Eventually(t, func() bool { return statusOf(t, store, id) == StatusCompleted }, eventually, 5*time.Millisecond, "it runs once the storage is back")
+			lost.mu.Lock()
+			defer lost.mu.Unlock()
+			used := 0
+			for _, fence := range lost.fences {
+				if fence == lost.fences[0] {
+					used++
+				}
+			}
+			assert.Equal(t, tc.uses, used, "the fence is used by the claim and each try to settle it, never again")
+		})
+	}
 }

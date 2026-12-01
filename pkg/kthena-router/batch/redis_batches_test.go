@@ -280,6 +280,20 @@ func TestProgressIsWrittenOnlyByTheOwner(t *testing.T) {
 	assert.Equal(t, []int64{10, 4, 1}, []int64{job.Total, job.Completed, job.Failed})
 }
 
+func TestALateProgressWriteKeepsTheFinalCounts(t *testing.T) {
+	_, store := newTestStore(t)
+	ctx := context.Background()
+	queueJob(t, store, "batch_1", 1000)
+	lease, err := store.Claim(ctx, "pod-a", newFence())
+	require.NoError(t, err)
+	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusCompleted, map[string]string{"total": "10", "completed": "9", "failed": "1"}, nil))
+
+	assert.ErrorIs(t, store.Progress(ctx, lease, 10, 4, 1), ErrStatusChanged, "counts sent while running that arrive after the end are refused")
+	job, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, []int64{10, 9, 1}, []int64{job.Total, job.Completed, job.Failed})
+}
+
 func TestTransitionMovesOnlyTheOwnersBatchOnward(t *testing.T) {
 	mini, store := newTestStore(t)
 	ctx := context.Background()
@@ -358,8 +372,8 @@ func TestReleaseHandsTheBatchBackAtItsPlace(t *testing.T) {
 	lease, err := store.Claim(ctx, "pod-a", newFence())
 	require.NoError(t, err)
 
-	require.NoError(t, store.Release(ctx, lease))
-	require.NoError(t, store.Release(ctx, lease), "a retry finds the batch queued")
+	require.NoError(t, store.Release(ctx, lease, false))
+	require.NoError(t, store.Release(ctx, lease, false), "a retry finds the batch queued")
 	score, err := mini.ZScore(store.queueKey(), "batch_1")
 	require.NoError(t, err)
 	assert.Equal(t, float64(1000), score, "a released batch keeps its place in the queue")
@@ -373,7 +387,7 @@ func TestReleaseHandsTheBatchBackAtItsPlace(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, next)
 	assert.Equal(t, "batch_1", next.JobID)
-	assert.ErrorIs(t, store.Release(ctx, lease), ErrNotOwner, "the old run cannot hand back a batch it lost")
+	assert.ErrorIs(t, store.Release(ctx, lease, false), ErrNotOwner, "the old run cannot hand back a batch it lost")
 }
 
 func TestReleaseLeavesAFinishingBatchAlone(t *testing.T) {
@@ -384,6 +398,21 @@ func TestReleaseLeavesAFinishingBatchAlone(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusFinalizing, nil, nil))
 
-	assert.ErrorIs(t, store.Release(ctx, lease), ErrStatusChanged)
+	assert.ErrorIs(t, store.Release(ctx, lease, false), ErrStatusChanged)
 	assert.False(t, mini.Exists(store.queueKey()), "a batch past its lines is not run again")
+}
+
+func TestReleaseAfterAFailedRunPutsTheBatchLast(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	queueJob(t, store, "batch_1", 1000)
+	lease, err := store.Claim(ctx, "pod-a", newFence())
+	require.NoError(t, err)
+	mini.SetTime(time.Unix(5000, 0))
+
+	require.NoError(t, store.Release(ctx, lease, true))
+	require.NoError(t, store.Release(ctx, lease, true), "a retry finds the batch queued")
+	score, err := mini.ZScore(store.queueKey(), "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, float64(5000), score, "behind every batch created before the failure")
 }

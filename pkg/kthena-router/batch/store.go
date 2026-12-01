@@ -36,12 +36,12 @@ type Store interface {
 	GetJob(ctx context.Context, id string) (*Job, error)
 	// Claim takes the oldest queued batch for holder under fence, or returns nil when none is waiting; a call with the same fence returns the same batch.
 	Claim(ctx context.Context, holder, fence string) (*Lease, error)
-	// Progress records the counts of a run, or returns ErrNotOwner.
+	// Progress records the counts of a run, or returns ErrNotOwner, or ErrStatusChanged once the batch is no longer in_progress.
 	Progress(ctx context.Context, lease *Lease, total, completed, failed int64) error
 	// Transition moves the batch from one status to the next, sets fields and records the result files in the same step; a final status lets go of the input file.
 	Transition(ctx context.Context, lease *Lease, from, to Status, fields map[string]string, results []*File) error
-	// Release hands a running batch back to the queue at its original place.
-	Release(ctx context.Context, lease *Lease) error
+	// Release hands a running batch back to the queue, at its original place or, after a run that failed, last.
+	Release(ctx context.Context, lease *Lease, last bool) error
 }
 
 // FileQuery selects one page of a tenant's files.

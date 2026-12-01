@@ -99,9 +99,13 @@ func (s *RedisStore) Transition(ctx context.Context, lease *Lease, from, to Stat
 	return fencedResult(res, err, lease.JobID)
 }
 
-// Release hands the running batch of lease back to the queue at its original place.
-func (s *RedisStore) Release(ctx context.Context, lease *Lease) error {
-	res, err := releaseJobScript.Run(ctx, s.client, []string{s.jobKey(lease.JobID), s.queueKey()}, lease.Fence, lease.JobID).Text()
+// Release hands the running batch of lease back to the queue, at its original place or last.
+func (s *RedisStore) Release(ctx context.Context, lease *Lease, last bool) error {
+	place := "0"
+	if last {
+		place = "1"
+	}
+	res, err := releaseJobScript.Run(ctx, s.client, []string{s.jobKey(lease.JobID), s.queueKey()}, lease.Fence, lease.JobID, place).Text()
 	return fencedResult(res, err, lease.JobID)
 }
 

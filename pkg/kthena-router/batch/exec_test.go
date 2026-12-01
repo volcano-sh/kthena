@@ -495,7 +495,7 @@ func TestAPublishWhoseLastStepFailsCanBeHandedBack(t *testing.T) {
 			assert.Equal(t, StatusInProgress, f.job(t).Status)
 			assert.Empty(t, f.listedResults(t), "no result file of a batch that is not completed can be listed")
 			assert.Equal(t, tc.bytesLeft, f.storedBytes(t), tc.because)
-			assert.NoError(t, f.store.Release(context.Background(), lease), "the worker can hand it back")
+			assert.NoError(t, f.store.Release(context.Background(), lease, false), "the worker can hand it back")
 		})
 	}
 }

@@ -36,7 +36,9 @@ later closes it again until a check passes.
    made durable. Then one Redis step records them with purpose `batch_output` and moves the batch to
    `completed`, so a client never lists result files of a batch that is not completed.
 5. On shutdown a run stops, throws its files away and hands the batch back to the queue at its old
-   place; the router waits up to 15 seconds for that. The next run starts from the first line.
+   place; the router waits up to 15 seconds for that. A run that fails hands its batch back last
+   instead, so a batch that keeps failing does not hold up the others. The next run starts from the first line,
+   and the counts of the batch start again from zero.
 
 Not there yet: a batch whose pod dies stays `in_progress` until the takeover comes, a bad line becomes an
 error line instead of failing the whole batch, and the 24 hour window is recorded but not enforced.

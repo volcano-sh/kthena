@@ -60,8 +60,17 @@ func (w *worker) run(ctx context.Context) {
 
 func (w *worker) loop(ctx context.Context) {
 	fence := ""
+	defer func() {
+		if fence != "" {
+			w.settleClaim(ctx, fence)
+		}
+	}()
 	for ctx.Err() == nil {
 		if !w.gate.ready.Load() {
+			// The note that answers a retried claim expires, so a claim without an answer is settled now, not when the storage is back.
+			if fence != "" && w.settleClaim(ctx, fence) {
+				fence = ""
+			}
 			w.wait(ctx)
 			continue
 		}
@@ -89,12 +98,29 @@ func (w *worker) loop(ctx context.Context) {
 	}
 }
 
+// settleClaim asks once more with the fence of a claim that got no answer, hands back the batch it took, and reports whether Redis answered.
+func (w *worker) settleClaim(ctx context.Context, fence string) bool {
+	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+	defer cancel()
+	lease, err := w.store.Claim(settle, w.holder, fence)
+	if err == nil && lease != nil {
+		err = w.store.Release(settle, lease, false)
+	}
+	if err != nil {
+		klog.Errorf("batch: cannot hand back the batch a claim without an answer may have taken: %v", err)
+		return false
+	}
+	return true
+}
+
 // runOne runs one batch and hands it back to the queue when it did not finish, also on shutdown.
 func (w *worker) runOne(ctx context.Context, lease *Lease) error {
 	err := w.exec.run(ctx, lease)
 	if err == nil {
 		return nil
 	}
+	// A run that failed goes last, so a batch that keeps failing does not hold up the ones behind it.
+	last := false
 	switch {
 	case ctx.Err() != nil:
 		klog.V(2).Infof("batch: %s stops for shutdown and goes back to the queue", lease.JobID)
@@ -102,11 +128,12 @@ func (w *worker) runOne(ctx context.Context, lease *Lease) error {
 		klog.V(2).Infof("batch: %s is no longer run here: %v", lease.JobID, err)
 		return err
 	default:
-		klog.Errorf("batch: running %s failed, it goes back to the queue: %v", lease.JobID, err)
+		last = true
+		klog.Errorf("batch: running %s failed, it goes to the end of the queue: %v", lease.JobID, err)
 	}
 	release, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
 	defer cancel()
-	if releaseErr := w.store.Release(release, lease); releaseErr != nil {
+	if releaseErr := w.store.Release(release, lease, last); releaseErr != nil {
 		klog.Errorf("batch: cannot hand %s back to the queue: %v", lease.JobID, releaseErr)
 	}
 	return err
