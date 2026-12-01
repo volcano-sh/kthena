@@ -480,9 +480,9 @@ func New(opts ...Option) Store {
 		initialSynced:       &atomic.Bool{},
 		requestWaitingQueue: sync.Map{},
 		// Create token tracker with environment-based configuration
-		tokenTracker:          createTokenTracker(),
-		podRuntimeInspector:   realPodRuntimeInspector{},
-		fairnessQueueConfig:   createFairnessQueueConfig(),
+		tokenTracker:              createTokenTracker(),
+		podRuntimeInspector:       realPodRuntimeInspector{},
+		fairnessQueueConfig:       createFairnessQueueConfig(),
 		metricsScrapeInterval:     parseMetricsScrapeInterval(),
 		podScrapeFailureThreshold: parsePodScrapeFailureThreshold(),
 	}
