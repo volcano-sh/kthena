@@ -219,3 +219,35 @@ func TestServerReadyzWaitsForSync(t *testing.T) {
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
 }
+
+// TestServerProxyCancelsOnClientDisconnect verifies the renderer call is bound
+// to the caller's request: when the client gives up, the upstream request is
+// cancelled instead of running until ProxyTimeout.
+func TestServerProxyCancelsOnClientDisconnect(t *testing.T) {
+	upstreamCancelled := make(chan struct{})
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Drain the body like a real renderer; the server only notices a
+		// dropped connection once the body has been consumed.
+		_, _ = io.ReadAll(r.Body)
+		select {
+		case <-r.Context().Done():
+			close(upstreamCancelled)
+		case <-time.After(10 * time.Second):
+		}
+	}))
+	defer backend.Close()
+
+	frontend := httptest.NewServer(newTestServer(t, backend).Handler())
+	defer frontend.Close()
+
+	client := &http.Client{Timeout: 200 * time.Millisecond}
+	_, err := client.Post(frontend.URL+"/tokenize", "application/json",
+		strings.NewReader(`{"model": "served", "prompt": "hello"}`))
+	require.Error(t, err)
+
+	select {
+	case <-upstreamCancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("renderer request was not cancelled after the client gave up")
+	}
+}
