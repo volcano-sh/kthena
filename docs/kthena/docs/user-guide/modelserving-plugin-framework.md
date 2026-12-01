@@ -39,7 +39,7 @@ flowchart LR
 3. Plugins can modify Pod labels, annotations, env, volumes, nodeSelector, affinity, etc.
 4. The mutated Pod is created in the cluster
 5. When the Pod is ready, the `OnPodReady` hook is triggered (for logging, metrics, etc.)
-6. The Plugin Manager invokes `OnRoleSync` and `OnRoleDelete` inside the controller's existing Role lifecycle paths. Plugins that do not need these events implement them as no-ops.
+6. The Plugin Manager invokes `OnRoleSync` before a Role's Pods are created or recreated and on every active-Role sync, and `OnRoleDelete` from the Role deletion paths. Plugins that do not need these events implement them as no-ops.
 
 ## When to Use Plugins
 
@@ -143,7 +143,7 @@ For each in-scope Role instance with a `workerTemplate`, the plugin maintains tw
 | Entry Service | Only the Entry Pod | Preserves the existing Service name and `ENTRY_ADDRESS=<entry-service>.<namespace>`; workers resolve the Entry address rather than the whole member set |
 | Discovery Service | Entry and all Worker Pods in the same Role instance | Provides individual Pod records under a separate, stable Service name |
 
-For LWS-converted workloads, the plugin preserves the shared subdomain and hostnames set by the LWS plugin. For other workloads, it sets each newly created Pod's hostname to its generated Pod name and its subdomain to the discovery Service. A member's address is `<pod-hostname>.<discovery-service>.<namespace>`. Services publish addresses before readiness so members can initialize together. Inspect the Pod's `spec.subdomain` for the generated discovery name rather than deriving it from `ENTRY_ADDRESS`.
+If a new Pod already has a subdomain, from its template or from an earlier plugin such as the LWS plugin's shared Service, the plugin keeps that hostname and subdomain. Otherwise it sets the Pod's hostname to its generated Pod name and its subdomain to the discovery Service. A member's address is `<pod-hostname>.<discovery-service>.<namespace>`. Services publish addresses before readiness so members can initialize together. Inspect the Pod's `spec.subdomain` for the generated discovery name rather than deriving it from `ENTRY_ADDRESS`.
 
 The plugin accepts `scope.roles`; `scope.target` must be omitted or `All`. A Role without `workerTemplate` gets neither these Services nor the generated DNS settings. A non-nil `workerTemplate` still qualifies when `workerReplicas` is zero. Desired Services are recovered after accidental deletion. They are auxiliary resources: their presence, absence, or terminating state does not establish whether a Role or ServingGroup exists.
 
@@ -153,7 +153,7 @@ Deletion retries retain the original Pod and Service UIDs. If a new Pod has reus
 
 Older controller versions created Entry Services and injected `ENTRY_ADDRESS` without an explicit plugin. With the opt-in model, an existing ModelServing without `headless-service` does not receive these settings when Pods are later recreated. Adding the plugin to that existing object is an immutable-field change: create a new object with the required chain and migrate traffic after verifying readiness.
 
-An existing managed entry-only Service can retain its name and UID. A different migration is required for workloads that already used an all-member Service as their Pod subdomain. Changing that Service to entry-only would remove the old Worker DNS records, while a new discovery Service cannot change running Pods' immutable subdomains or environment. The controller reports `MigrationRequired` and preserves the existing layout instead of silently changing its selector or creating Pods that depend on the new layout. Use a new ModelServing and controlled traffic migration; this plugin does not automatically rebuild those Pods to migrate DNS.
+An existing managed entry-only Service retains its name and UID; the plugin reconciles its labels and selector in place.
 
 ModelBooster and LWS converters declare `headless-service` when creating new ModelServings and keep the declaration stable as worker counts change. ModelBooster omits `workerTemplate` when there are no workers, so those Roles receive no plugin DNS resources. LWS keeps its worker template at size 1, so its single-Pod Role still receives the two Services and generated DNS settings. Existing converted ModelServings without this plugin also require migration; the converter cannot bypass plugin immutability. This behavior supplies Kthena Role DNS and does not by itself implement native LWS hostname, shared-subdomain, or `LWS_LEADER_ADDRESS` conventions.
 

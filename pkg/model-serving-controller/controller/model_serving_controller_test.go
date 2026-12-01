@@ -10079,6 +10079,45 @@ func TestRoleCreatePersistsTargetBeforePodWrite(t *testing.T) {
 	}
 }
 
+func TestCreatePodsByRoleSyncsRolePluginsBeforePods(t *testing.T) {
+	for _, occupied := range []bool{false, true} {
+		t.Run(fmt.Sprintf("occupied=%t", occupied), func(t *testing.T) {
+			ctx := context.Background()
+			c, client, ms := historicalPluginFixture(t)
+			ms.Spec.Template.Roles[0].WorkerReplicas = 2
+			ms.Spec.Template.Roles[0].WorkerTemplate = &workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "worker"}}}}
+			role := ms.Spec.Template.Roles[0]
+			if occupied {
+				_, err := client.CoreV1().Services(ms.Namespace).Create(ctx, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "history-0-infer-0-0", Namespace: ms.Namespace}}, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+			client.ClearActions()
+
+			err := c.CreatePodsByRole(ctx, role, ms, 0, 0, utils.ModelServingRevision(ms), utils.CalRoleTemplateHash(role))
+			serviceCreates, podCreates := 0, 0
+			for _, action := range client.Actions() {
+				switch {
+				case action.Matches("create", "services"):
+					require.Zero(t, podCreates, "Role Services must be ensured before any Pod of the Role is created")
+					serviceCreates++
+				case action.Matches("create", "pods"):
+					podCreates++
+				case action.Matches("get", "services"):
+					require.True(t, occupied, "only a create conflict may bypass the Service lister")
+				}
+			}
+			if occupied {
+				require.ErrorContains(t, err, "occupied")
+				require.Zero(t, podCreates, "a failed Role sync must block every Pod of the Role")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, 2, serviceCreates, "entry and discovery Services are ensured once per Role, not per Pod")
+			require.Equal(t, 3, podCreates)
+		})
+	}
+}
+
 func TestRoleTargetRejectsForeignSnapshotReuseRace(t *testing.T) {
 	ctx := context.Background()
 	kube := kubefake.NewSimpleClientset()

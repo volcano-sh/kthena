@@ -94,7 +94,6 @@ func (p *LWSLabelsPlugin) OnPodCreate(_ context.Context, req *HookRequest) error
 		req.Pod.Annotations[leaderworkerset.LeaderPodNameAnnotationKey] = leaderHostname
 	}
 	req.Pod.Spec.Subdomain = lwsName
-	req.lwsPodDNS = true
 
 	return lwspodutils.AddLWSVariables(req.Pod)
 }

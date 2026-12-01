@@ -26,7 +26,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
@@ -75,15 +74,16 @@ func DiscoveryServiceName(entryName string) string {
 	return fmt.Sprintf("discovery-%x", sum[:24])
 }
 
-func (p *HeadlessServicePlugin) OnPodCreate(ctx context.Context, req *HookRequest) error {
+// OnPodCreate only mutates the Pod; the controller runs OnRoleSync to ensure the
+// Services before it creates any Pod of the Role. A subdomain already set by the
+// Pod template or an earlier plugin (e.g. the LWS shared Service) is kept, since
+// values such as LWS_LEADER_ADDRESS may already be derived from it.
+func (p *HeadlessServicePlugin) OnPodCreate(_ context.Context, req *HookRequest) error {
 	if req == nil || req.ModelServing == nil || req.Pod == nil || !requiresHeadlessService(req.Role) {
 		return nil
 	}
-	if err := p.ensureService(ctx, req, req.RoleIndex); err != nil {
-		return err
-	}
 	entry := utils.GeneratePodName(req.ServingGroup, req.RoleID, 0)
-	if !req.lwsPodDNS {
+	if req.Pod.Spec.Subdomain == "" {
 		req.Pod.Spec.Hostname = req.Pod.Name
 		req.Pod.Spec.Subdomain = DiscoveryServiceName(entry)
 	}
@@ -95,7 +95,7 @@ func (p *HeadlessServicePlugin) OnRoleSync(ctx context.Context, req *HookRequest
 	if req == nil || !requiresHeadlessService(req.Role) {
 		return nil
 	}
-	return p.ensureService(ctx, req, req.RoleIndex)
+	return p.ensureService(ctx, req)
 }
 
 func roleSelector(req *HookRequest) map[string]string {
@@ -182,25 +182,20 @@ func (p *HeadlessServicePlugin) OnRoleDelete(ctx context.Context, req *HookReque
 	return nil
 }
 
-func (p *HeadlessServicePlugin) ensureService(ctx context.Context, req *HookRequest, _ int) error {
+func (p *HeadlessServicePlugin) ensureService(ctx context.Context, req *HookRequest) error {
 	if req == nil || req.ModelServing == nil {
 		return nil
 	}
 	if req.KubeClient == nil {
 		return fmt.Errorf("Kubernetes client is not initialized")
 	}
+	if req.ServiceLister == nil {
+		return fmt.Errorf("Service lister is not initialized")
+	}
 	ms := req.ModelServing
 	entry := utils.GeneratePodName(req.ServingGroup, req.RoleID, 0)
-	pods, err := req.KubeClient.CoreV1().Pods(ms.Namespace).List(ctx, metav1.ListOptions{LabelSelector: labels.SelectorFromSet(roleSelector(req)).String()})
-	if err != nil {
-		return err
-	}
-	for _, pod := range pods.Items {
-		if utils.IsOwnedByModelServingWithUID(&pod, ms.UID) && pod.Spec.Subdomain == entry && pod.Labels[workloadv1alpha1.EntryLabelKey] != "true" {
-			return fmt.Errorf("MigrationRequired: Role %s/%s still has worker %s using legacy subdomain %s; create a new ModelServing and migrate traffic", req.ServingGroup, req.RoleID, pod.Name, entry)
-		}
-	}
 	services := req.KubeClient.CoreV1().Services(ms.Namespace)
+	cachedServices := req.ServiceLister.Services(ms.Namespace)
 	for _, name := range []string{entry, DiscoveryServiceName(entry)} {
 		selector := roleSelector(req)
 		if name == entry {
@@ -209,13 +204,15 @@ func (p *HeadlessServicePlugin) ensureService(ctx context.Context, req *HookRequ
 		managedLabels := roleSelector(req)
 		managedLabels[workloadv1alpha1.ModelServingNameLabelKey] = ms.Name
 		managedLabels[HeadlessServicePluginLabelKey] = HeadlessServicePluginName
-		service, err := services.Get(ctx, name, metav1.GetOptions{})
+		service, err := cachedServices.Get(name)
 		if apierrors.IsNotFound(err) {
 			service, err = services.Create(ctx, &corev1.Service{
 				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ms.Namespace, Labels: managedLabels, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ms, workloadv1alpha1.ModelServingKind)}},
 				Spec:       corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone, Selector: selector, PublishNotReadyAddresses: true},
 			}, metav1.CreateOptions{})
 			if apierrors.IsAlreadyExists(err) {
+				// The cache can lag behind a recent create and never holds Services
+				// without the ModelServing label, so classify the conflict with a live read.
 				service, err = services.Get(ctx, name, metav1.GetOptions{})
 			}
 		}

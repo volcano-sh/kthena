@@ -1564,27 +1564,15 @@ func (c *ModelServingController) manageRoleReplicasPerGroup(
 				continue
 			}
 		}
+		if err := c.runRoleSyncPlugins(ctx, applicableChain, applicable, groupName, &roleToApply, roleObj.Name); err != nil {
+			return fmt.Errorf("sync plugins for Role %s/%s in ServingGroup %s: %w", targetRole.Name, roleObj.Name, groupName, err)
+		}
 		expectedPods := 1 + int(roleToApply.WorkerReplicas)
 		if !rolePodsComplete(ms, groupName, roleObj.Name, roleToApply, revisionToUse, pods, false) {
 			klog.V(2).Infof("manageRoleReplicasPerGroup: role %s/%s in ServingGroup %s is missing pods (%d/%d), recreating", targetRole.Name, roleObj.Name, groupName, len(pods), expectedPods)
 			_, roleIndex := utils.GetParentNameAndOrdinal(roleObj.Name)
 			if err := c.createPodsByRoleWithContext(ctx, roleToApply, applicable, roleIndex, servingGroupOrdinal, revisionToUse, hashToUse, applicableChain); err != nil {
 				return fmt.Errorf("manageRoleReplicasPerGroup: failed to recreate pods for role %s/%s in ServingGroup %s: %w", targetRole.Name, roleObj.Name, groupName, err)
-			}
-		}
-		if applicableChain != nil {
-			_, roleIndex := utils.GetParentNameAndOrdinal(roleObj.Name)
-			if err := applicableChain.OnRoleSync(ctx, &plugins.HookRequest{
-				ModelServing:  applicable,
-				ServingGroup:  groupName,
-				RoleName:      targetRole.Name,
-				RoleID:        roleObj.Name,
-				RoleIndex:     roleIndex,
-				Role:          roleToApply.DeepCopy(),
-				KubeClient:    c.kubeClientSet,
-				ServiceLister: c.servicesLister,
-			}); err != nil {
-				return fmt.Errorf("sync plugins for Role %s/%s in ServingGroup %s: %w", targetRole.Name, roleObj.Name, groupName, err)
 			}
 		}
 	}
@@ -3241,7 +3229,35 @@ func (c *ModelServingController) createPodsByRole(ctx context.Context, role work
 	if err != nil {
 		return "", err
 	}
+	servingGroupName := utils.GenerateServingGroupName(applicable.Name, servingGroupOrdinal)
+	roleID := utils.GenerateRoleID(role.Name, roleIndex)
+	if err := c.runRoleSyncPlugins(ctx, chain, applicable, servingGroupName, &role, roleID); err != nil {
+		return "", fmt.Errorf("sync plugins for Role %s/%s in ServingGroup %s: %w", role.Name, roleID, servingGroupName, err)
+	}
 	return hash, c.createPodsByRoleWithContext(ctx, role, applicable, roleIndex, servingGroupOrdinal, revision, hash, chain)
+}
+
+// runRoleSyncPlugins ensures Role-scoped resources, such as headless Services,
+// exist before any Pod of the Role is created or recreated.
+func (c *ModelServingController) runRoleSyncPlugins(ctx context.Context, chain *plugins.Chain, ms *workloadv1alpha1.ModelServing, servingGroupName string, role *workloadv1alpha1.Role, roleID string) error {
+	if chain == nil {
+		return nil
+	}
+	_, roleIndex := utils.GetParentNameAndOrdinal(roleID)
+	if err := chain.OnRoleSync(ctx, &plugins.HookRequest{
+		ModelServing:  ms,
+		ServingGroup:  servingGroupName,
+		RoleName:      role.Name,
+		RoleID:        roleID,
+		RoleIndex:     roleIndex,
+		Role:          role.DeepCopy(),
+		KubeClient:    c.kubeClientSet,
+		ServiceLister: c.servicesLister,
+	}); err != nil {
+		c.emitRoleStatusEvent(ms, corev1.EventTypeWarning, "PluginError", err.Error())
+		return err
+	}
+	return nil
 }
 
 func (c *ModelServingController) createPodsByRoleWithContext(ctx context.Context, role workloadv1alpha1.Role, ms *workloadv1alpha1.ModelServing, roleIndex, servingGroupOrdinal int, revision, roleTemplateHash string, chain *plugins.Chain) error {

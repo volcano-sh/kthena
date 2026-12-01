@@ -32,8 +32,11 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	listerv1 "k8s.io/client-go/listers/core/v1"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
@@ -78,6 +81,8 @@ func TestHeadlessServicePluginLifecycle(t *testing.T) {
 		KubeClient:    kubeClient,
 		ServiceLister: serviceInformer.Lister(),
 	}
+	require.NoError(t, plugin.OnRoleSync(ctx, req))
+	kubeClient.ClearActions()
 	require.NoError(t, plugin.OnPodCreate(ctx, req))
 	entryAddress := "test-ms-0-prefill-0-0.default"
 	assert.Equal(t, entryAddress, envMap(req.Pod.Spec.Containers[0].Env)[workloadv1alpha1.EntryAddressEnv])
@@ -101,6 +106,7 @@ func TestHeadlessServicePluginLifecycle(t *testing.T) {
 	assert.Equal(t, entryAddress, envMap(workerPod.Spec.Containers[0].Env)[workloadv1alpha1.EntryAddressEnv])
 	assert.Equal(t, workerPod.Name, workerPod.Spec.Hostname)
 	assert.Equal(t, DiscoveryServiceName(req.Pod.Name), workerPod.Spec.Subdomain)
+	assert.Empty(t, kubeClient.Actions(), "OnPodCreate must only mutate the Pod; OnRoleSync owns the Services")
 
 	serviceName := utils.GeneratePodName(req.ServingGroup, req.RoleID, 0)
 	service, err := kubeClient.CoreV1().Services(ms.Namespace).Get(ctx, serviceName, metav1.GetOptions{})
@@ -173,21 +179,38 @@ func TestHeadlessServicePluginSetsPodDNSWithZeroWorkerReplicas(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	require.NoError(t, plugin.OnPodCreate(ctx, &HookRequest{
-		ModelServing: ms,
-		ServingGroup: "test-ms-0",
-		RoleName:     role.Name,
-		RoleID:       "prefill-0",
-		Role:         role,
-		IsEntry:      true,
-		Pod:          pod,
-		KubeClient:   kubeClient,
-	}))
+	req := &HookRequest{
+		ModelServing:  ms,
+		ServingGroup:  "test-ms-0",
+		RoleName:      role.Name,
+		RoleID:        "prefill-0",
+		Role:          role,
+		IsEntry:       true,
+		Pod:           pod,
+		KubeClient:    kubeClient,
+		ServiceLister: serviceCache(t, kubeClient),
+	}
+	require.NoError(t, plugin.OnRoleSync(ctx, req))
+	require.NoError(t, plugin.OnPodCreate(ctx, req))
 	assert.Equal(t, pod.Name, pod.Spec.Hostname)
 	assert.Equal(t, DiscoveryServiceName(pod.Name), pod.Spec.Subdomain)
 	assert.Equal(t, pod.Name+".default", envMap(pod.Spec.Containers[0].Env)[workloadv1alpha1.EntryAddressEnv])
 	_, err = kubeClient.CoreV1().Services(ms.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 	require.NoError(t, err)
+}
+
+func TestHeadlessServicePluginKeepsPresetSubdomain(t *testing.T) {
+	req := headlessTestRequest()
+	req.Pod = &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-ms-0-serve-0-1"}, Spec: corev1.PodSpec{
+		Hostname: "custom-host", Subdomain: "custom-svc", Containers: []corev1.Container{{Name: "worker"}},
+	}}
+	plugin, err := NewHeadlessServicePlugin(workloadv1alpha1.PluginSpec{Name: HeadlessServicePluginName})
+	require.NoError(t, err)
+
+	require.NoError(t, plugin.OnPodCreate(context.Background(), req))
+	assert.Equal(t, "custom-host", req.Pod.Spec.Hostname)
+	assert.Equal(t, "custom-svc", req.Pod.Spec.Subdomain)
+	assert.Equal(t, "test-ms-0-serve-0-0.default", envMap(req.Pod.Spec.Containers[0].Env)[workloadv1alpha1.EntryAddressEnv])
 }
 
 func TestHeadlessServicePluginSkipsUnsupportedRoles(t *testing.T) {
@@ -380,6 +403,18 @@ func headlessTestRequest() *HookRequest {
 	return &HookRequest{ModelServing: ms, ServingGroup: "test-ms-0", RoleName: "serve", RoleID: "serve-0", Role: &workloadv1alpha1.Role{Name: "serve", WorkerReplicas: 1, WorkerTemplate: &workloadv1alpha1.PodTemplateSpec{}}, Cleanup: &RoleCleanup{}}
 }
 
+// serviceCache snapshots the client's current Services into a lister, like a synced informer.
+func serviceCache(t *testing.T, client kubernetes.Interface) listerv1.ServiceLister {
+	t.Helper()
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	services, err := client.CoreV1().Services(metav1.NamespaceAll).List(context.Background(), metav1.ListOptions{})
+	require.NoError(t, err)
+	for i := range services.Items {
+		require.NoError(t, indexer.Add(&services.Items[i]))
+	}
+	return listerv1.NewServiceLister(indexer)
+}
+
 func headlessTestService(req *HookRequest) *corev1.Service {
 	return &corev1.Service{ObjectMeta: metav1.ObjectMeta{
 		Name: utils.GeneratePodName(req.ServingGroup, req.RoleID, 0), Namespace: req.ModelServing.Namespace, UID: "service-old", ResourceVersion: "1",
@@ -401,36 +436,6 @@ func TestDiscoveryServiceNameBoundaries(t *testing.T) {
 	}
 }
 
-func TestHeadlessLegacyWorkerSubdomainBlocksBeforeServiceWrites(t *testing.T) {
-	for _, existing := range []bool{false, true} {
-		t.Run(fmt.Sprintf("existing service %t", existing), func(t *testing.T) {
-			req := headlessTestRequest()
-			oldService := headlessTestService(req)
-			oldService.Spec.Selector = roleSelector(req)
-			oldWorker := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "old-worker", Namespace: req.ModelServing.Namespace, UID: "worker-old", Labels: roleSelector(req), OwnerReferences: oldService.OwnerReferences}, Spec: corev1.PodSpec{Hostname: "old-worker", Subdomain: oldService.Name}, Status: corev1.PodStatus{Phase: corev1.PodRunning}}
-			objects := []runtime.Object{oldWorker}
-			if existing {
-				objects = append(objects, oldService)
-			}
-			client := kubefake.NewSimpleClientset(objects...)
-			req.KubeClient = client
-			req.Pod = &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "new-worker"}}
-			plugin, err := NewHeadlessServicePlugin(workloadv1alpha1.PluginSpec{Name: HeadlessServicePluginName})
-			require.NoError(t, err)
-			require.ErrorContains(t, plugin.OnRoleSync(context.Background(), req), "MigrationRequired")
-			require.ErrorContains(t, plugin.OnPodCreate(context.Background(), req), "MigrationRequired")
-			assert.Empty(t, req.Pod.Spec.Subdomain)
-			assert.Empty(t, req.Pod.Spec.Hostname)
-			for _, action := range client.Actions() {
-				assert.NotContains(t, []string{"create", "update", "patch", "delete"}, action.GetVerb())
-			}
-			current, err := client.CoreV1().Pods(req.ModelServing.Namespace).Get(context.Background(), oldWorker.Name, metav1.GetOptions{})
-			require.NoError(t, err)
-			assert.Equal(t, oldWorker, current)
-		})
-	}
-}
-
 func TestHeadlessServiceAdoptsLegacyShapeInPlace(t *testing.T) {
 	req := headlessTestRequest()
 	service := headlessTestService(req)
@@ -440,6 +445,7 @@ func TestHeadlessServiceAdoptsLegacyShapeInPlace(t *testing.T) {
 	service.Spec.Selector = roleSelector(req)
 	client := kubefake.NewSimpleClientset(service)
 	req.KubeClient = client
+	req.ServiceLister = serviceCache(t, client)
 	plugin, err := NewHeadlessServicePlugin(workloadv1alpha1.PluginSpec{Name: HeadlessServicePluginName})
 	require.NoError(t, err)
 	require.NoError(t, plugin.OnRoleSync(context.Background(), req))
@@ -451,10 +457,12 @@ func TestHeadlessServiceAdoptsLegacyShapeInPlace(t *testing.T) {
 	assert.Equal(t, "preserved", current.Labels["user"])
 	assert.Equal(t, "true", current.Spec.Selector[workloadv1alpha1.EntryLabelKey])
 	assert.True(t, current.Spec.PublishNotReadyAddresses)
+	req.ServiceLister = serviceCache(t, client)
 	client.ClearActions()
 	require.NoError(t, plugin.OnRoleSync(context.Background(), req))
 	for _, action := range client.Actions() {
 		assert.NotContains(t, []string{"create", "update", "patch", "delete"}, action.GetVerb())
+		assert.False(t, action.Matches("get", "services"), "a synced cache must serve Service reads")
 	}
 }
 
@@ -476,6 +484,7 @@ func TestHeadlessServiceStrictIdentity(t *testing.T) {
 			tc.change(service)
 			client := kubefake.NewSimpleClientset(service)
 			req.KubeClient = client
+			req.ServiceLister = serviceCache(t, client)
 			plugin, err := NewHeadlessServicePlugin(workloadv1alpha1.PluginSpec{Name: HeadlessServicePluginName})
 			require.NoError(t, err)
 			require.ErrorContains(t, plugin.OnRoleSync(context.Background(), req), "occupied")
@@ -536,6 +545,7 @@ func TestHeadlessServiceRestoresMissingDiscoveryWithoutChangingEntry(t *testing.
 	req := headlessTestRequest()
 	client := kubefake.NewSimpleClientset()
 	req.KubeClient = client
+	req.ServiceLister = serviceCache(t, client)
 	plugin, err := NewHeadlessServicePlugin(workloadv1alpha1.PluginSpec{Name: HeadlessServicePluginName})
 	require.NoError(t, err)
 	require.NoError(t, plugin.OnRoleSync(context.Background(), req))
@@ -543,6 +553,7 @@ func TestHeadlessServiceRestoresMissingDiscoveryWithoutChangingEntry(t *testing.
 	entry, err := client.CoreV1().Services(req.ModelServing.Namespace).Get(context.Background(), entryName, metav1.GetOptions{})
 	require.NoError(t, err)
 	require.NoError(t, client.CoreV1().Services(req.ModelServing.Namespace).Delete(context.Background(), DiscoveryServiceName(entryName), metav1.DeleteOptions{}))
+	req.ServiceLister = serviceCache(t, client)
 	client.ClearActions()
 	require.NoError(t, plugin.OnRoleSync(context.Background(), req))
 	discovery, err := client.CoreV1().Services(req.ModelServing.Namespace).Get(context.Background(), DiscoveryServiceName(entryName), metav1.GetOptions{})
@@ -552,8 +563,6 @@ func TestHeadlessServiceRestoresMissingDiscoveryWithoutChangingEntry(t *testing.
 	require.NoError(t, err)
 	assert.Equal(t, entry, current)
 	for _, action := range client.Actions() {
-		if action.GetResource().Resource == "pods" {
-			assert.Equal(t, "list", action.GetVerb(), "restoring discovery must not modify Pods")
-		}
+		assert.NotEqual(t, "pods", action.GetResource().Resource, "Role sync must not read or modify Pods")
 	}
 }
