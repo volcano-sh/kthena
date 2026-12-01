@@ -300,3 +300,12 @@ func TestRendererManagerRestartBudgetIsNotRestoredByFlapping(t *testing.T) {
 		"an exhausted renderer was relaunched after the window passed with it dead")
 	assert.Equal(t, cfg.RendererMaxRestarts, infos[0].Restarts)
 }
+
+func TestAllocatePortSkipsFrontendPort(t *testing.T) {
+	m := NewRendererManager(Config{Port: 8200, RendererBasePort: 8200})
+	first := m.allocatePortLocked()
+	assert.Equal(t, 8201, first, "renderer must not reuse the frontend port")
+
+	m.renderers["a"] = &renderer{model: "a", port: first}
+	assert.Equal(t, 8202, m.allocatePortLocked())
+}

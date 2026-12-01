@@ -220,9 +220,14 @@ func (m *RendererManager) shutdown() {
 }
 
 func (m *RendererManager) allocatePortLocked() int {
-	used := make(map[int]struct{}, len(m.renderers))
+	used := make(map[int]struct{}, len(m.renderers)+1)
 	for _, r := range m.renderers {
 		used[r.port] = struct{}{}
+	}
+	// The frontend listens on config.Port on all interfaces; a renderer given
+	// the same port could never bind and would crash loop.
+	if m.config.Port > 0 {
+		used[m.config.Port] = struct{}{}
 	}
 	port := m.config.RendererBasePort
 	for {
