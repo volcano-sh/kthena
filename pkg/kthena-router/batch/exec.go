@@ -22,7 +22,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -430,10 +429,9 @@ type resultPart struct {
 	id     string
 	field  string
 	suffix string
-	size   int64
 }
 
-// publish makes the result files durable, records them, and moves the batch to completed in one fenced step.
+// publish makes the result files durable, then records them and completes the batch in one fenced step, so a client lists only the files of a completed batch.
 func (e *executor) publish(ctx context.Context, lease *Lease, job *Job, total int64, out *results) error {
 	// The answers are paid for, so a shutdown that starts now does not throw them away.
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), publishTimeout)
@@ -450,62 +448,41 @@ func (e *executor) publish(ctx context.Context, lease *Lease, job *Job, total in
 		}
 		parts = append(parts, part)
 	}
-	// Every file is durable before any is recorded, so a failure here leaves nothing a client can list.
-	for i := range parts {
-		size, err := parts[i].writer.Commit()
+	records := make([]*File, 0, len(parts))
+	for i, part := range parts {
+		size, err := part.writer.Commit()
 		if err != nil {
-			e.forget(finish, job, parts[:i], nil)
+			e.remove(finish, job, parts[:i])
 			return err
 		}
-		parts[i].size = size
-	}
-	out.published = true
-	for i, part := range parts {
 		now := e.now()
-		record := &File{ID: part.id, Tenant: job.Tenant, Filename: job.ID + "_" + part.suffix + ".jsonl", Purpose: PurposeBatchOutput, Status: FileProcessed, Bytes: part.size, CreatedAt: now.Unix(), ExpiresAt: now.Add(resultExpiration).Unix()}
-		if err := e.store.CreateFile(finish, record); err != nil {
-			e.forget(finish, job, parts[i+1:], parts[:i])
-			e.settle(finish, job, part, err)
-			return fmt.Errorf("batch: cannot record the %s file of %s: %w", part.suffix, job.ID, err)
-		}
+		records = append(records, &File{ID: part.id, Tenant: job.Tenant, Filename: job.ID + "_" + part.suffix + ".jsonl", Purpose: PurposeBatchOutput, Status: FileProcessed, Bytes: size, CreatedAt: now.Unix(), ExpiresAt: now.Add(resultExpiration).Unix()})
 		fields[part.field] = part.id
 	}
-	err := e.store.Transition(finish, lease, StatusInProgress, StatusCompleted, fields)
+	out.published = true
+	err := e.store.Transition(finish, lease, StatusInProgress, StatusCompleted, fields, records)
 	if err == nil {
 		return nil
+	}
+	// A refused step never lands, so no record can ever point at these bytes.
+	if errors.Is(err, ErrNotOwner) || errors.Is(err, ErrStatusChanged) {
+		e.remove(finish, job, parts)
+		return err
 	}
 	// The step may have landed with only its answer lost; a batch finished under this fence is published.
 	if current, getErr := e.store.GetJob(finish, job.ID); getErr == nil && current.Status == StatusCompleted && current.Fence == lease.Fence {
 		return nil
 	}
+	// The step may still land and point at these bytes, so they stay for the cleanup; without records no client lists them.
+	klog.Errorf("batch: the result files of %s are kept in case its last step still lands: %v", job.ID, err)
 	return err
 }
 
-// forget removes the result files of a run that is not published: no batch points at them yet.
-func (e *executor) forget(ctx context.Context, job *Job, unrecorded, recorded []resultPart) {
-	for _, part := range recorded {
-		if _, err := e.store.DeleteFile(ctx, part.id); err != nil {
-			klog.Errorf("batch: cannot take back the result file %s of %s: %v", part.id, job.ID, err)
-			continue
-		}
-		unrecorded = append(unrecorded, part)
-	}
-	for _, part := range unrecorded {
+// remove deletes the bytes of result files that no record points at.
+func (e *executor) remove(ctx context.Context, job *Job, parts []resultPart) {
+	for _, part := range parts {
 		if err := e.files.Remove(ctx, job.Tenant, part.id); err != nil && !errors.Is(err, ErrNotFound) {
 			klog.Errorf("batch: removing the result bytes of %s: %v", part.id, err)
 		}
 	}
-}
-
-// settle handles a result record that failed to write: a sure refusal frees the bytes, and a record that may still land keeps them.
-func (e *executor) settle(ctx context.Context, job *Job, part resultPart, err error) {
-	if errors.Is(err, ErrRefused) {
-		e.forget(ctx, job, []resultPart{part}, nil)
-		return
-	}
-	if _, lookupErr := e.store.GetFile(ctx, part.id); lookupErr == nil {
-		e.forget(ctx, job, nil, []resultPart{part})
-		return
-	}
-	klog.Errorf("batch: the record of %s may still be written, so its bytes are kept: %v", part.id, err)
 }

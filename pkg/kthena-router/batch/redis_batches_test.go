@@ -291,15 +291,15 @@ func TestTransitionMovesOnlyTheOwnersBatchOnward(t *testing.T) {
 	mini.SetTime(time.Unix(5000, 0))
 
 	stale := &Lease{JobID: "batch_1", Holder: "pod-b", Fence: "0123"}
-	assert.ErrorIs(t, store.Transition(ctx, stale, StatusInProgress, StatusFinalizing, nil), ErrNotOwner)
-	assert.ErrorIs(t, store.Transition(ctx, lease, StatusValidating, StatusFinalizing, nil), ErrStatusChanged)
-	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusFinalizing, nil))
-	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusFinalizing, nil), "a retry finds the step done")
+	assert.ErrorIs(t, store.Transition(ctx, stale, StatusInProgress, StatusFinalizing, nil, nil), ErrNotOwner)
+	assert.ErrorIs(t, store.Transition(ctx, lease, StatusValidating, StatusFinalizing, nil, nil), ErrStatusChanged)
+	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusFinalizing, nil, nil))
+	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusFinalizing, nil, nil), "a retry finds the step done")
 
 	holders, err := mini.Members(store.fileRefsKey(job.InputFileID))
 	require.NoError(t, err)
 	assert.Equal(t, []string{"batch_1"}, holders, "the input is held until the batch ends")
-	require.NoError(t, store.Transition(ctx, lease, StatusFinalizing, StatusCompleted, map[string]string{"output_file_id": "file-out", "completed": "3"}))
+	require.NoError(t, store.Transition(ctx, lease, StatusFinalizing, StatusCompleted, map[string]string{"output_file_id": "file-out", "completed": "3"}, nil))
 
 	got, err := store.GetJob(ctx, "batch_1")
 	require.NoError(t, err)
@@ -309,6 +309,46 @@ func TestTransitionMovesOnlyTheOwnersBatchOnward(t *testing.T) {
 	assert.Equal(t, "file-out", got.OutputFileID)
 	assert.Equal(t, int64(3), got.Completed)
 	assert.False(t, mini.Exists(store.fileRefsKey(job.InputFileID)), "a finished batch lets go of its input")
+}
+
+func TestTransitionRecordsTheResultFilesInTheSameStep(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	queueJob(t, store, "batch_1", 1000)
+	lease, err := store.Claim(ctx, "pod-a", newFence())
+	require.NoError(t, err)
+	result := func(id string) *File {
+		return &File{ID: id, Tenant: "alice", Filename: "batch_1_output.jsonl", Purpose: PurposeBatchOutput, Status: FileProcessed, Bytes: 42, CreatedAt: 3000, ExpiresAt: 4000}
+	}
+	listed := func() []string {
+		files, _, err := store.ListFiles(ctx, FileQuery{Tenant: "alice", Purpose: PurposeBatchOutput, Limit: 10})
+		require.NoError(t, err)
+		return idsOf(files)
+	}
+	record := func(id string) map[string]string {
+		fields, err := store.client.HGetAll(ctx, store.fileKey(id)).Result()
+		require.NoError(t, err)
+		delete(fields, "id")
+		return fields
+	}
+
+	stale := &Lease{JobID: "batch_1", Holder: "pod-b", Fence: "0123"}
+	assert.ErrorIs(t, store.Transition(ctx, stale, StatusInProgress, StatusCompleted, nil, []*File{result("file-stale")}), ErrNotOwner)
+	assert.False(t, mini.Exists(store.fileKey("file-stale")), "a refused step records nothing")
+	assert.Empty(t, listed())
+
+	fields := map[string]string{"output_file_id": "file-out", "error_file_id": "file-err"}
+	results := []*File{result("file-out"), result("file-err")}
+	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusCompleted, fields, results))
+	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusCompleted, fields, results), "a retry finds the step done")
+	assert.ElementsMatch(t, []string{"file-out", "file-err"}, listed())
+	job, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, StatusCompleted, job.Status)
+	assert.Equal(t, "file-out", job.OutputFileID)
+
+	require.NoError(t, store.CreateFile(ctx, result("file-uploaded")))
+	assert.Equal(t, record("file-uploaded"), record("file-out"), "a result record is stored as any other file record")
 }
 
 func TestReleaseHandsTheBatchBackAtItsPlace(t *testing.T) {
@@ -342,7 +382,7 @@ func TestReleaseLeavesAFinishingBatchAlone(t *testing.T) {
 	queueJob(t, store, "batch_1", 1000)
 	lease, err := store.Claim(ctx, "pod-a", newFence())
 	require.NoError(t, err)
-	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusFinalizing, nil))
+	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusFinalizing, nil, nil))
 
 	assert.ErrorIs(t, store.Release(ctx, lease), ErrStatusChanged)
 	assert.False(t, mini.Exists(store.queueKey()), "a batch past its lines is not run again")

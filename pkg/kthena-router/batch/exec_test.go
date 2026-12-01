@@ -412,15 +412,15 @@ func TestRunLineLimitIsExact(t *testing.T) {
 	}
 }
 
-// shutdownOnPublish starts the shutdown the moment the first result file is recorded.
+// shutdownOnPublish starts the shutdown the moment the result files are recorded.
 type shutdownOnPublish struct {
 	Store
 	stop context.CancelFunc
 }
 
-func (s shutdownOnPublish) CreateFile(ctx context.Context, file *File) error {
+func (s shutdownOnPublish) Transition(ctx context.Context, lease *Lease, from, to Status, fields map[string]string, results []*File) error {
 	s.stop()
-	return s.Store.CreateFile(ctx, file)
+	return s.Store.Transition(ctx, lease, from, to, fields, results)
 }
 
 func TestAShutdownWhilePublishingStillFinishesTheBatch(t *testing.T) {
@@ -435,24 +435,24 @@ func TestAShutdownWhilePublishingStillFinishesTheBatch(t *testing.T) {
 	assert.Len(t, f.resultLines(t, done.OutputFileID), 1)
 }
 
-// stepStore counts transitions and can fail the final one, after or instead of running it.
+// stepStore counts transitions and can fail the final one, after running it or with failFinal instead of running it.
 type stepStore struct {
 	Store
 	steps        atomic.Int32
-	failFinal    bool
+	failFinal    error
 	landThenFail bool
 }
 
-func (s *stepStore) Transition(ctx context.Context, lease *Lease, from, to Status, fields map[string]string) error {
+func (s *stepStore) Transition(ctx context.Context, lease *Lease, from, to Status, fields map[string]string, results []*File) error {
 	s.steps.Add(1)
 	if to == StatusCompleted && s.landThenFail {
-		_ = s.Store.Transition(ctx, lease, from, to, fields)
+		_ = s.Store.Transition(ctx, lease, from, to, fields, results)
 		return errors.New("i/o timeout")
 	}
-	if to == StatusCompleted && s.failFinal {
-		return errors.New("i/o timeout")
+	if to == StatusCompleted && s.failFinal != nil {
+		return s.failFinal
 	}
-	return s.Store.Transition(ctx, lease, from, to, fields)
+	return s.Store.Transition(ctx, lease, from, to, fields, results)
 }
 
 func TestPublishFinishesTheBatchInOneStep(t *testing.T) {
@@ -467,13 +467,37 @@ func TestPublishFinishesTheBatchInOneStep(t *testing.T) {
 	assert.Equal(t, done.CompletedAt, done.FinalizingAt)
 }
 
+// answerOKOrBad answers a line 400 when its prompt is "bad", so a run fills both result files.
+func answerOKOrBad(_ context.Context, request *Request) *Response {
+	if strings.Contains(string(request.Body), `"bad"`) {
+		return &Response{StatusCode: http.StatusBadRequest, Body: []byte(`{}`)}
+	}
+	return &Response{StatusCode: http.StatusOK, Body: []byte(`{}`)}
+}
+
 func TestAPublishWhoseLastStepFailsCanBeHandedBack(t *testing.T) {
-	f := newRunFixture(t)
-	f.exec.store = &stepStore{Store: f.store, failFinal: true}
-	_, lease := f.claimBatch(t, chat("a"))
-	require.Error(t, f.exec.run(context.Background(), lease))
-	assert.Equal(t, StatusInProgress, f.job(t).Status)
-	assert.NoError(t, f.store.Release(context.Background(), lease), "the worker can hand it back")
+	cases := []struct {
+		name      string
+		err       error
+		bytesLeft int
+		because   string
+	}{
+		{"a refused step", ErrNotOwner, 1, "a refused step never lands, so only the input is left"},
+		{"a step whose answer was lost", errors.New("i/o timeout"), 3, "the step may still land, so the bytes it would point at stay"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRunFixture(t)
+			f.exec.store = &stepStore{Store: f.store, failFinal: tc.err}
+			f.model.answer = answerOKOrBad
+			_, lease := f.claimBatch(t, chat("ok")+chat("bad"))
+			require.Error(t, f.exec.run(context.Background(), lease))
+			assert.Equal(t, StatusInProgress, f.job(t).Status)
+			assert.Empty(t, f.listedResults(t), "no result file of a batch that is not completed can be listed")
+			assert.Equal(t, tc.bytesLeft, f.storedBytes(t), tc.because)
+			assert.NoError(t, f.store.Release(context.Background(), lease), "the worker can hand it back")
+		})
+	}
 }
 
 func TestAFinalStepWhoseAnswerWasLostStillCounts(t *testing.T) {
@@ -481,7 +505,9 @@ func TestAFinalStepWhoseAnswerWasLostStillCounts(t *testing.T) {
 	f.exec.store = &stepStore{Store: f.store, landThenFail: true}
 	_, lease := f.claimBatch(t, chat("a"))
 	require.NoError(t, f.exec.run(context.Background(), lease), "a batch finished under this fence is published")
-	assert.Equal(t, StatusCompleted, f.job(t).Status)
+	done := f.job(t)
+	assert.Equal(t, StatusCompleted, done.Status)
+	assert.Equal(t, []string{done.OutputFileID}, f.listedResults(t))
 }
 
 func TestRunFailsALineWhoseAnswerIsNotJSON(t *testing.T) {
@@ -524,20 +550,6 @@ func TestRunKeepsGoingWhenTheCountsCannotBeWritten(t *testing.T) {
 	assert.Equal(t, int64(3), done.Completed, "publishing writes the final counts")
 }
 
-// refusedRecords lets the first result record through and answers the second with err, writing nothing.
-type refusedRecords struct {
-	Store
-	calls atomic.Int32
-	err   error
-}
-
-func (s *refusedRecords) CreateFile(ctx context.Context, file *File) error {
-	if file.Purpose == PurposeBatchOutput && s.calls.Add(1) == 2 {
-		return s.err
-	}
-	return s.Store.CreateFile(ctx, file)
-}
-
 func (f *runFixture) listedResults(t *testing.T) []string {
 	t.Helper()
 	files, _, err := f.store.ListFiles(context.Background(), FileQuery{Tenant: tenantID("", "alice"), Purpose: PurposeBatchOutput, Limit: 10})
@@ -550,35 +562,6 @@ func (f *runFixture) storedBytes(t *testing.T) int {
 	entries, err := os.ReadDir(filepath.Join(f.root, tenantID("", "alice")))
 	require.NoError(t, err)
 	return len(entries)
-}
-
-func TestAFailedPublishLeavesNothingListed(t *testing.T) {
-	cases := []struct {
-		name       string
-		err        error
-		bytesLeft  int
-		becauseMsg string
-	}{
-		{"a refused record", fmt.Errorf("%w: OOM command not allowed", ErrRefused), 1, "only the input is left"},
-		{"a record that may still land", errors.New("i/o timeout"), 2, "the bytes a late record could point at are kept"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newRunFixture(t)
-			f.exec.store = &refusedRecords{Store: f.store, err: tc.err}
-			f.model.answer = func(_ context.Context, request *Request) *Response {
-				if strings.Contains(string(request.Body), `"bad"`) {
-					return &Response{StatusCode: http.StatusBadRequest, Body: []byte(`{}`)}
-				}
-				return &Response{StatusCode: http.StatusOK, Body: []byte(`{}`)}
-			}
-			_, lease := f.claimBatch(t, chat("ok")+chat("bad"))
-			require.Error(t, f.exec.run(context.Background(), lease))
-			assert.Empty(t, f.listedResults(t), "no result file a client can list")
-			assert.Equal(t, tc.bytesLeft, f.storedBytes(t), tc.becauseMsg)
-			assert.Equal(t, StatusInProgress, f.job(t).Status)
-		})
-	}
 }
 
 // secondCommitFails makes the second result file of a run fail to commit.
@@ -605,12 +588,7 @@ func (v *secondCommitFails) NewWriter(ctx context.Context, tenant, id string) (F
 func TestAFailedCommitRemovesTheOtherResultFile(t *testing.T) {
 	f := newRunFixture(t)
 	f.exec.files = &secondCommitFails{FileStore: f.files}
-	f.model.answer = func(_ context.Context, request *Request) *Response {
-		if strings.Contains(string(request.Body), `"bad"`) {
-			return &Response{StatusCode: http.StatusBadRequest, Body: []byte(`{}`)}
-		}
-		return &Response{StatusCode: http.StatusOK, Body: []byte(`{}`)}
-	}
+	f.model.answer = answerOKOrBad
 	_, lease := f.claimBatch(t, chat("ok")+chat("bad"))
 	require.Error(t, f.exec.run(context.Background(), lease))
 	assert.Empty(t, f.listedResults(t))

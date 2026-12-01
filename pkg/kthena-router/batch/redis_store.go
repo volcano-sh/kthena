@@ -111,11 +111,8 @@ func indexMember(file *File) string {
 	return fmt.Sprintf("%020d:%s", file.IndexedAt, file.ID)
 }
 
-// CreateFile stores a file record and indexes it for its tenant in one step.
-func (s *RedisStore) CreateFile(ctx context.Context, file *File) error {
-	if file == nil || file.ID == "" {
-		return errors.New("batch: file id is required")
-	}
+// fileRecord fills in what the store sets on a new file and returns its index member followed by its fields.
+func (s *RedisStore) fileRecord(file *File) []any {
 	if file.Status == "" {
 		file.Status = FileUploaded
 	}
@@ -123,9 +120,16 @@ func (s *RedisStore) CreateFile(ctx context.Context, file *File) error {
 		file.CreatedAt = s.now().Unix()
 	}
 	file.IndexedAt = s.indexTime(file.CreatedAt)
+	return append([]any{indexMember(file)}, file.toHash()...)
+}
+
+// CreateFile stores a file record and indexes it for its tenant in one step.
+func (s *RedisStore) CreateFile(ctx context.Context, file *File) error {
+	if file == nil || file.ID == "" {
+		return errors.New("batch: file id is required")
+	}
 	keys := []string{s.fileKey(file.ID), s.fileIndexKey(file.Tenant)}
-	args := append([]any{indexMember(file)}, file.toHash()...)
-	err := createFileScript.Run(ctx, s.once, keys, args...).Err()
+	err := createFileScript.Run(ctx, s.once, keys, s.fileRecord(file)...).Err()
 	if refused(err) {
 		return fmt.Errorf("%w: %w", ErrRefused, err)
 	}

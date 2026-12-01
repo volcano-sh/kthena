@@ -38,8 +38,8 @@ type Store interface {
 	Claim(ctx context.Context, holder, fence string) (*Lease, error)
 	// Progress records the counts of a run, or returns ErrNotOwner.
 	Progress(ctx context.Context, lease *Lease, total, completed, failed int64) error
-	// Transition moves the batch from one status to the next and sets fields; a final status lets go of the input file.
-	Transition(ctx context.Context, lease *Lease, from, to Status, fields map[string]string) error
+	// Transition moves the batch from one status to the next, sets fields and records the result files in the same step; a final status lets go of the input file.
+	Transition(ctx context.Context, lease *Lease, from, to Status, fields map[string]string, results []*File) error
 	// Release hands a running batch back to the queue at its original place.
 	Release(ctx context.Context, lease *Lease) error
 }

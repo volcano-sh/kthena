@@ -69,8 +69,8 @@ func (s *RedisStore) Progress(ctx context.Context, lease *Lease, total, complete
 	return fencedResult(res, err, lease.JobID)
 }
 
-// Transition moves the batch of lease from one status to the next; a final status lets go of the input file.
-func (s *RedisStore) Transition(ctx context.Context, lease *Lease, from, to Status, fields map[string]string) error {
+// Transition moves the batch of lease from one status to the next and records its result files in the same step; a final status lets go of the input file.
+func (s *RedisStore) Transition(ctx context.Context, lease *Lease, from, to Status, fields map[string]string, results []*File) error {
 	job, err := s.GetJob(ctx, lease.JobID)
 	if err != nil {
 		return err
@@ -84,11 +84,17 @@ func (s *RedisStore) Transition(ctx context.Context, lease *Lease, from, to Stat
 	if from == StatusInProgress && to.terminal() {
 		stamps = StatusFinalizing.stampField() + "," + stamps
 	}
+	keys := []string{s.jobKey(lease.JobID), s.fileRefsKey(job.InputFileID), s.fileIndexKey(job.Tenant)}
 	args := []any{lease.Fence, string(from), string(to), stamps, release, lease.JobID}
+	for _, file := range results {
+		record := s.fileRecord(file)
+		keys = append(keys, s.fileKey(file.ID))
+		args = append(args, len(record))
+		args = append(args, record...)
+	}
 	for name, value := range fields {
 		args = append(args, name, value)
 	}
-	keys := []string{s.jobKey(lease.JobID), s.fileRefsKey(job.InputFileID)}
 	res, err := transitionJobScript.Run(ctx, s.client, keys, args...).Text()
 	return fencedResult(res, err, lease.JobID)
 }

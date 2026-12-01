@@ -33,7 +33,8 @@ later closes it again until a check passes.
    header, so a line is routed, rate limited and logged like a request from its owner. A line carries no session key,
    so session stickiness does not apply to it, and it counts in the router's request metrics like any request.
 4. Answers go to a new output file and a new error file. When every line is answered, both files are
-   made durable, recorded with purpose `batch_output`, and the batch moves to `completed`.
+   made durable. Then one Redis step records them with purpose `batch_output` and moves the batch to
+   `completed`, so a client never lists result files of a batch that is not completed.
 5. On shutdown a run stops, throws its files away and hands the batch back to the queue at its old
    place; the router waits up to 15 seconds for that. The next run starts from the first line.
 
