@@ -149,7 +149,15 @@ func (s *Server) proxy(path string) http.HandlerFunc {
 			return
 		}
 
-		resp, err := s.client.Post(endpoint+path, "application/json", bytes.NewReader(body))
+		// Bind the upstream call to the caller's request so a client that
+		// gives up (router timeout, disconnect) also cancels the renderer call.
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, endpoint+path, bytes.NewReader(body))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to build renderer request")
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := s.client.Do(req)
 		if err != nil {
 			klog.Warningf("Proxy to renderer for model %s failed: %v", payload.Model, err)
 			writeError(w, http.StatusBadGateway,
