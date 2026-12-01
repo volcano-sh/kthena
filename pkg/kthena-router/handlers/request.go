@@ -28,7 +28,6 @@ import (
 // Define a minimal local struct here because this handler only needs the model field.
 type OpenAIRequestBody struct {
 	Model string `json:"model"`
-	_     interface{}
 }
 
 // Function to parse the OpenAI request body
