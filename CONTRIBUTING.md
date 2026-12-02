@@ -40,13 +40,17 @@ git checkout -b feat/<short-description>
 * Follow Go best practices and respect existing module structure under `pkg/` and `cmd/`
 * Maintain backwards compatibility for user-facing APIs (CRDs, CLI, HTTP schemas)
 * Add unit tests in the relevant `*_test.go` files or integration tests under `test/`
-* Run `make lint` and `make test` before submitting your changes
+* Run `make lint`, `make test`, and `make build` before submitting code changes; follow the additional checks below for API, E2E, or documentation changes
 
 ### 5. Commit Conventions
 
 * Use clear, descriptive commit messages: `component: summary`
 * Reference issues with `Fixes #<issue-number>` or `Refs #<issue-number>` when applicable
 * Sign off your commits if required by your employer/company policies
+* Keep implementation (including unit tests), E2E tests, and documentation in separate commits; do not combine these categories unless explicitly requested by maintainers
+* Include required runtime artifacts such as CRDs, generated clients, and chart changes with the implementation; keep inline code comments and API generation markers with the code they describe
+* Put E2E scenarios, fixtures, and their supporting harness or CI changes in E2E commits; put human-facing documentation, generated reference docs, and documentation examples in documentation commits
+* Run generators normally, then group their output by purpose. Keep the completed commit series reproducible and implementation commits independently testable; do not create empty commits for unaffected categories
 
 ### 6. Keep Your Branch Up to Date
 
@@ -93,11 +97,18 @@ To make it easier for your PR to receive reviews, consider the reviewers will ne
 ##  Coding Standards
 
 * Follow Go `gofmt` formatting automatically (run `go fmt ./...`)
+* Keep functions focused, propagate `context.Context` for cancellable operations, and handle errors with actionable context, using `%w` when wrapping errors
+* For newly defined structs, document their purpose and explain important fields, including unexported fields. Include units, defaults, zero/nil semantics, valid ranges, ownership, or concurrency rules where relevant; avoid comments that merely repeat field names
 * Maintain consistent log semantics via the shared logging packages under `pkg/`
 * Keep public API changes backward compatible; update CRDs and generated clients when fields change (`make generate`)
+* Follow the [Kubernetes API conventions](https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md) for field naming, validation, defaulting, and spec/status separation; keep API comments, generation markers, and generated artifacts synchronized
+* Keep reconciliation idempotent and safe under retries, conflicts, deletion, and partial failures. Never mutate cached objects directly; take a `DeepCopy` first
+* Use owner references, retry-safe finalizers, status subresources, conditions, and events appropriately; keep RBAC permissions minimal
 * Document new features under `docs/` and update READMEs/examples when behavior changes
 
 ##  AI Guidance
+
+Repository-wide coding-agent guidance lives in [AGENTS.md](./AGENTS.md). The [Kthena development skill](./.agents/skills/kthena-development/SKILL.md) provides task-specific implementation, testing, documentation, and commit-organization workflows. These instructions supplement this contributor guide and do not override the policies below.
 
 Using AI tools to help write your PR is acceptable, but as the author, you are responsible for understanding every change. If you used AI tools in preparing your PR, you must disclose this in the description of your PR. For example, including "This PR was written in part with the assistance of generative AI," in the PR description is sufficient.
 
@@ -114,9 +125,16 @@ When responding to review comments, you must do so without relying on AI tools. 
 ##  Testing Guidelines
 
 * Unit tests are mandatory for new functionality and bug fixes
-* Use table-driven tests where appropriate for clarity
+* Prefer table-driven unit tests with named cases and `t.Run`, covering normal behavior, meaningful boundaries, invalid input, and relevant failure paths. A standalone test is appropriate when a table would obscure a distinct lifecycle
+* Use `github.com/stretchr/testify/assert` for result comparisons and independent checks, with expected values before actual values. Use `github.com/stretchr/testify/require` for setup or prerequisites when continuing would be unsafe or misleading
+* Prefer semantic assertions, such as `assert.ErrorIs` for error identity and `assert.ElementsMatch` only when order is irrelevant; avoid brittle full error-string comparisons
+* Isolate fixtures per case, register cleanup with `t.Cleanup`, and use `t.Parallel` only when cases do not share mutable state or external resources
+* Bug fixes should include a regression test that fails without the fix; do not weaken assertions, skip failing scenarios, or add arbitrary sleeps to hide failures
 * For concurrency-sensitive code, add race detector checks (`go test -race ./...`)
 * Integration tests should target scenarios under `test/` or `examples/`
+* For E2E changes, follow [test/e2e/README.md](./test/e2e/README.md), reuse the existing framework and Helm-based setup, and run the matching `make test-e2e-*` category
+* Use bounded condition-based waits in E2E tests and collect useful failure diagnostics. Clean up owned test resources even on failure; use the same `CLUSTER_NAME` for setup and `make test-e2e-cleanup`, and never delete another user's cluster
+* For API or generated-artifact changes, run `make generate` and verify the completed, clean commit series with `make gen-check`. Both `make test` and `make gen-check` run generation; inspect resulting changes and do not discard unrelated work to make checks pass
 
 ##  Documentation Expectations
 
@@ -124,6 +142,7 @@ When responding to review comments, you must do so without relying on AI tools. 
 * Provide getting-started examples if introducing new CRDs or CLI commands
 * Refresh charts/examples under `examples/` when changing deployments
 * Include release notes summary for significant changes (tag `release-note`) in PRs
+* Run `make test-docs` when changing the published documentation; edits only to contributor guidance or skills do not require a Go build or E2E cluster
 
 ##  Governance and Ownership
 
@@ -137,7 +156,9 @@ When responding to review comments, you must do so without relying on AI tools. 
 * `make test` runs unit tests
 * `make build` produces controller binaries under `bin/`
 * `make generate` regenerates codegen artifacts (CRDs, clients)
-* `make gen-docs` builds documentation (Docusaurus)
+* `make gen-check` regenerates artifacts and fails if the tracked working tree differs
+* `make gen-docs` generates CRD, CLI, and Helm reference documentation
+* `make test-docs` type-checks and builds the Docusaurus site and checks internationalization
 
 ##  Security Reporting
 
