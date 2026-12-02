@@ -5164,6 +5164,118 @@ func TestRouter_ProxyToPDDisaggregated_DecodeUpstreamError(t *testing.T) {
 	})
 }
 
+// TestRouter_ProxyToPDDisaggregated_PrefillUpstreamError drives the real HTTP
+// connector against one backend that plays prefill and decode for two pod pairs.
+// A prefill error response is retried on the other pair like a decode one, and
+// once every pair has failed the client gets the last upstream response instead
+// of a generic 500.
+func TestRouter_ProxyToPDDisaggregated_PrefillUpstreamError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const errBody = `{"error":{"message":"maximum context length exceeded","type":"BadRequestError"}}`
+
+	tests := []struct {
+		name string
+		// prefillStatuses is the status of each prefill call, in order.
+		prefillStatuses  []int
+		wantStatus       int
+		wantBody         string
+		wantPrefillErr   bool
+		wantPrefillCalls int32
+		wantDecodeCalls  int32
+	}{
+		{
+			name:             "prefill 400 on every pair is forwarded",
+			prefillStatuses:  []int{http.StatusBadRequest, http.StatusBadRequest},
+			wantStatus:       http.StatusBadRequest,
+			wantBody:         errBody,
+			wantPrefillErr:   true,
+			wantPrefillCalls: 2,
+		},
+		{
+			name:             "prefill 503 on every pair is forwarded",
+			prefillStatuses:  []int{http.StatusServiceUnavailable, http.StatusServiceUnavailable},
+			wantStatus:       http.StatusServiceUnavailable,
+			wantBody:         errBody,
+			wantPrefillErr:   true,
+			wantPrefillCalls: 2,
+		},
+		{
+			name:             "prefill 400 on one pair still tries the other",
+			prefillStatuses:  []int{http.StatusBadRequest, http.StatusOK},
+			wantStatus:       http.StatusOK,
+			wantBody:         `{}`,
+			wantPrefillCalls: 2,
+			wantDecodeCalls:  1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var prefillCalls, decodeCalls atomic.Int32
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				// The HTTP connector caps the prefill request at one output token.
+				if !strings.Contains(string(body), `"max_tokens":1`) {
+					decodeCalls.Add(1)
+					_, _ = w.Write([]byte(`{}`))
+					return
+				}
+				status := tt.prefillStatuses[prefillCalls.Add(1)-1]
+				w.WriteHeader(status)
+				if status == http.StatusOK {
+					_, _ = w.Write([]byte(`{}`))
+					return
+				}
+				_, _ = w.Write([]byte(errBody))
+			}))
+			defer backend.Close()
+
+			backendURL, err := url.Parse(backend.URL)
+			require.NoError(t, err)
+			backendPort, err := strconv.Atoi(backendURL.Port())
+			require.NoError(t, err)
+
+			var infos []*datastore.PodInfo
+			for _, name := range []string{"pd-pod-1", "pd-pod-2"} {
+				infos = append(infos, &datastore.PodInfo{Pod: &corev1.Pod{
+					ObjectMeta: v1.ObjectMeta{Name: name, Namespace: "default"},
+					Status:     corev1.PodStatus{PodIP: backendURL.Hostname()},
+				}})
+			}
+			store := datastore.New()
+			router := NewRouter(store, "../scheduler/testdata/configmap.yaml", common.NewTransportRegistry())
+			ctx := &framework.Context{
+				Model:       "pd-model",
+				PrefillPods: infos,
+				DecodePods:  infos,
+			}
+
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request, _ = http.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"pd-model"}`))
+			modelRequest := ModelRequest{
+				"model":    "pd-model",
+				"messages": []interface{}{map[string]interface{}{"role": "user", "content": "hello"}},
+			}
+
+			err = router.proxyToPDDisaggregated(c, c.Request, ctx, connectors.NewHTTPConnector(), modelRequest, int32(backendPort), 5*time.Second)
+
+			if tt.wantPrefillErr {
+				var prefillErr *connectors.PrefillUpstreamError
+				assert.ErrorAs(t, err, &prefillErr)
+				assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantStatus, w.Code)
+			assert.Equal(t, tt.wantBody, w.Body.String())
+			assert.Equal(t, tt.wantPrefillCalls, prefillCalls.Load(), "prefill calls")
+			assert.Equal(t, tt.wantDecodeCalls, decodeCalls.Load(), "decode calls")
+		})
+	}
+}
+
 func TestRouter_ProxyToPDDisaggregated_NonRetryableError(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

@@ -87,11 +87,49 @@ func prefillerProxy(req *http.Request, timeout time.Duration, rt http.RoundTripp
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("prefill request failed with status %d", resp.StatusCode)
+		return newPrefillUpstreamError(resp)
 	}
 
 	klog.V(4).Infof("Prefill request completed successfully")
 	return nil
+}
+
+// UpstreamResponseError is a non-2xx prefill or decode response that a connector
+// captured without writing it to the client. The PD retry loop keeps the last one
+// and forwards it with WriteTo once no other prefill/decode pair is left to try.
+type UpstreamResponseError interface {
+	error
+	WriteTo(c *gin.Context)
+}
+
+// PrefillUpstreamError carries a non-2xx prefill response, so the client can
+// receive the model server's status and message (for example, a prompt over the
+// context length) instead of a generic error. Like DecodeUpstreamError, it is
+// returned without writing anything, leaving the retry decision to the caller.
+type PrefillUpstreamError struct {
+	StatusCode int
+	Header     http.Header
+	Body       []byte
+}
+
+func (e *PrefillUpstreamError) Error() string {
+	return fmt.Sprintf("prefill request failed with status %d", e.StatusCode)
+}
+
+// WriteTo forwards the captured upstream status, headers, and body to the client.
+func (e *PrefillUpstreamError) WriteTo(c *gin.Context) {
+	copyResponseHeaders(c, e.Header)
+	c.Status(e.StatusCode)
+	_, _ = c.Writer.Write(e.Body)
+}
+
+// newPrefillUpstreamError reads a non-2xx prefill response into a PrefillUpstreamError.
+func newPrefillUpstreamError(resp *http.Response) error {
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("failed to read prefill error response with status %d: %w", resp.StatusCode, err)
+	}
+	return &PrefillUpstreamError{StatusCode: resp.StatusCode, Header: resp.Header.Clone(), Body: body}
 }
 
 // DecodeUpstreamError carries a non-2xx decode-request upstream response without
