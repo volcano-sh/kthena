@@ -102,7 +102,7 @@ func TestModelRouteMultimodalPrefixCacheShared(
 	beforeSharedImage := readPrefixCacheMatchSnapshot(t, model)
 	for i := range multimodalPrefixProbeCount {
 		require.Equal(t, http.StatusOK,
-			multimodalChatStatus(t, model, image, fmt.Sprintf("%s Question %d", multimodalBasePrompt, i)))
+			multimodalChatStatus(t, model, image, fmt.Sprintf("Question %02d: describe the attached image.", i)))
 	}
 	afterSharedImage := readPrefixCacheMatchSnapshot(t, model)
 	require.Equal(t, beforeSharedImage.count+multimodalPrefixProbeCount, afterSharedImage.count)
