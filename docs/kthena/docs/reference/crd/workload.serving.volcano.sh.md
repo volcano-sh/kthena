@@ -663,6 +663,7 @@ _Appears in:_
 | `replicas` _integer_ | Number of ServingGroups. That is the number of instances that run serving tasks<br />Default to 1. | 1 |  |
 | `schedulerName` _string_ | SchedulerName defines the name of the scheduler used by ModelServing | volcano |  |
 | `plugins` _[PluginSpec](#pluginspec) array_ | Plugins defines optional plugins that customize serving pods or manage<br />auxiliary resources through controller lifecycle hooks. |  |  |
+| `runtime` _[RuntimeSpec](#runtimespec)_ | Runtime enables the kvcache-aware runtime sidecar on serving pods. |  |  |
 | `bootstrapAccelerateStrategy` _[BootstrapAccelerateStrategy](#bootstrapacceleratestrategy)_ | BootstrapAccelerateStrategy creates role replicas in source-aware batches<br />for peer-to-peer model weight loading. If unset, creation is unchanged. |  |  |
 | `template` _[ServingGroup](#servinggroup)_ | Template defines the template for ServingGroup |  |  |
 | `rolloutStrategy` _[RolloutStrategy](#rolloutstrategy)_ | RolloutStrategy defines the strategy that will be applied to update replicas |  |  |
@@ -1163,6 +1164,46 @@ _Appears in:_
 | --- | --- |
 | `ServingGroupRollingUpdate` | `ServingGroupRollingUpdate` indicates that ServingGroup replicas will be updated one by one.<br /> |
 | `RoleRollingUpdate` | `RoleRollingUpdate` indicates that Role replicas will be updated one by one.<br /> |
+
+
+#### RuntimeSpec
+
+
+
+RuntimeSpec configures the runtime sidecar.
+
+
+
+_Appears in:_
+- [ModelServingSpec](#modelservingspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `enabled` _boolean_ | Enabled turns on sidecar injection. |  |  |
+| `port` _integer_ | Port is the sidecar HTTP port; must equal the router plugin's runtimePort. | 9000 | Maximum: 65535 <br />Minimum: 1 <br /> |
+| `syncMode` _[RuntimeSyncMode](#runtimesyncmode)_ | SyncMode selects memory or redis KV event sync. | memory | Enum: [memory redis] <br /> |
+| `image` _string_ | Image overrides the sidecar image. |  |  |
+| `metricsPath` _string_ | MetricsPath is the engine metrics path. | /metrics |  |
+| `model` _string_ | Model overrides the derived model name. |  |  |
+| `engine` _string_ | Engine overrides the derived engine type (vllm\|sglang). |  |  |
+| `resources` _[ResourceRequirements](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#resourcerequirements-v1-core)_ | Resources configures the sidecar resources. |  |  |
+
+
+#### RuntimeSyncMode
+
+_Underlying type:_ _string_
+
+RuntimeSyncMode selects how the runtime sidecar syncs KV events.
+
+
+
+_Appears in:_
+- [RuntimeSpec](#runtimespec)
+
+| Field | Description |
+| --- | --- |
+| `redis` |  |
+| `memory` |  |
 
 
 #### SelectPolicyType
