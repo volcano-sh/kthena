@@ -1938,3 +1938,29 @@ func TestValidGeneratedNameLengthCountsSurgeOrdinals(t *testing.T) {
 	roleSurgeFits.Spec.Template.Roles[0].Replicas = ptr.To[int32](8)
 	assert.Empty(t, validGeneratedNameLength(roleSurgeFits), "the last surge Role is prefill-9")
 }
+
+func TestValidateRuntime(t *testing.T) {
+	tests := []struct {
+		name    string
+		runtime *workloadv1alpha1.RuntimeSpec
+		wantErr bool
+	}{
+		{"nil", nil, false},
+		{"disabled", &workloadv1alpha1.RuntimeSpec{Enabled: false, Port: 99999}, false},
+		{"default port", &workloadv1alpha1.RuntimeSpec{Enabled: true}, false},
+		{"valid", &workloadv1alpha1.RuntimeSpec{Enabled: true, Port: 9000, SyncMode: workloadv1alpha1.RuntimeSyncModeMemory}, false},
+		{"bad port", &workloadv1alpha1.RuntimeSpec{Enabled: true, Port: 70000}, true},
+		{"bad mode", &workloadv1alpha1.RuntimeSpec{Enabled: true, SyncMode: "bogus"}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ms := &workloadv1alpha1.ModelServing{Spec: workloadv1alpha1.ModelServingSpec{Runtime: tt.runtime}}
+			errs := validateRuntime(ms)
+			if tt.wantErr {
+				assert.NotEmpty(t, errs)
+				return
+			}
+			assert.Empty(t, errs)
+		})
+	}
+}

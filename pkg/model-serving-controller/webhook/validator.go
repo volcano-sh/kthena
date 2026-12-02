@@ -144,7 +144,27 @@ func modelServingValidationErrors(modelServing *workloadv1alpha1.ModelServing) f
 	allErrs = append(allErrs, validateRecoveryPolicyAndRolloutStrategy(modelServing)...)
 	allErrs = append(allErrs, validateEvictionStrategy(modelServing)...)
 	allErrs = append(allErrs, validateBootstrapAccelerateStrategy(modelServing)...)
+	allErrs = append(allErrs, validateRuntime(modelServing)...)
 
+	return allErrs
+}
+
+// validateRuntime checks the optional runtime sidecar configuration.
+func validateRuntime(ms *workloadv1alpha1.ModelServing) field.ErrorList {
+	var allErrs field.ErrorList
+	rt := ms.Spec.Runtime
+	if rt == nil || !rt.Enabled {
+		return allErrs
+	}
+	path := field.NewPath("spec").Child("runtime")
+	if rt.Port != 0 && (rt.Port < 1 || rt.Port > 65535) {
+		allErrs = append(allErrs, field.Invalid(path.Child("port"), rt.Port, "port must be within [1, 65535]"))
+	}
+	switch rt.SyncMode {
+	case "", workloadv1alpha1.RuntimeSyncModeMemory, workloadv1alpha1.RuntimeSyncModeRedis:
+	default:
+		allErrs = append(allErrs, field.Invalid(path.Child("syncMode"), rt.SyncMode, "syncMode must be memory or redis"))
+	}
 	return allErrs
 }
 
