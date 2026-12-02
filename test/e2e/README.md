@@ -23,13 +23,19 @@ When multiple Score plugins are enabled, the Router adds each plugin score multi
 | Test | Signal | Main assertion |
 |------|--------|----------------|
 | KV-cache aware | Redis block ownership | A cache-hit prompt prefers the owning replica, while misses do not pin to one replica |
-| Prefix cache | Router prefix history | Repeated prompts prefer the replica with the matching prefix |
+| Prefix cache | Router prefix history and match ratio | Repeated prompts prefer the replica with the matching prefix; images participate in the prefix identity |
 | Least request | Waiting requests | Traffic avoids saturated replicas |
 | GPU usage | Backend KV-cache utilization | Traffic prefers the replica with lower cache utilization |
 | Least latency | Observed TTFT and TPOT | Traffic prefers the faster backend pool |
 | LoRA affinity | Loaded adapters | Traffic is filtered to a replica with the requested adapter |
 | Random | Random score | Traffic is distributed across ready replicas |
 | Mixed weights | KV-cache ownership and GPU usage | Changing the relative plugin weights changes the selected replica |
+
+The multimodal prefix-cache test sends Chat Completions requests with `image_url`
+content to the existing three-replica `llm-d-inference-sim` fixture. It verifies
+that repeating the same image is a full prefix-cache hit, changing text after
+the image keeps the media prefix, and the same text with different images is a
+miss. The test runs in both the Router and Gateway API categories.
 
 #### KV-cache-aware fixture
 
