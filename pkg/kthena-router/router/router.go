@@ -93,6 +93,46 @@ func markRequestContextCancellation(err error) error {
 	return err
 }
 
+func classifyRequestContextCancellation(c *gin.Context, requestErr error) {
+	if errors.Is(context.Cause(c.Request.Context()), ErrForcedDrain) {
+		klog.V(4).Infof(
+			"request cancelled by forced drain reqID: %s: %v",
+			c.Request.Header.Get("x-request-id"),
+			requestErr,
+		)
+
+		c.Set("finishReason", serverShutdownFinishReason)
+		if !c.Writer.Written() {
+			c.Status(http.StatusServiceUnavailable)
+		}
+		accesslog.SetError(c, serverShutdownFinishReason, requestErr.Error())
+		accesslog.SetErrorOrigin(c, "router")
+		return
+	}
+
+	klog.V(4).Infof(
+		"client request cancelled reqID: %s: %v",
+		c.Request.Header.Get("x-request-id"),
+		requestErr,
+	)
+
+	c.Set("finishReason", clientCancelledFinishReason)
+	if !c.Writer.Written() {
+		c.Status(clientCancelledStatusCode)
+	}
+	accesslog.SetError(c, clientCancelledFinishReason, requestErr.Error())
+	accesslog.SetErrorOrigin(c, "client")
+}
+
+func markClientRequestCancellation(c *gin.Context) error {
+	requestErr := c.Request.Context().Err()
+	if !errors.Is(requestErr, context.Canceled) {
+		return nil
+	}
+
+	return markRequestContextCancellation(requestErr)
+}
+
 // renderableAPIs maps the paths of the APIs the engine can render a prompt of
 // to those APIs.
 var renderableAPIs = map[string]common.API{
@@ -561,6 +601,11 @@ func (r *Router) HandlerFunc() gin.HandlerFunc {
 		}
 
 		if err := r.handleFairnessScheduling(c, modelRequest, requestID, modelName); err != nil {
+			var requestCancellation *requestContextCancellationError
+			if errors.As(err, &requestCancellation) {
+				return
+			}
+
 			accesslog.SetError(c, "scheduling", err.Error())
 			c.Set("finishReason", "scheduling")
 			return
@@ -623,6 +668,12 @@ func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error 
 			}
 			accesslog.SetRequestRouting(c, modelRouteName, "", "")
 			if err := r.proxyExternalProvider(c, c.Request, provider, modelRequest, modelName); err != nil {
+				var requestCancellation *requestContextCancellationError
+				if errors.As(err, &requestCancellation) {
+					classifyRequestContextCancellation(c, requestCancellation.err)
+					return requestCancellation
+				}
+
 				klog.Errorf("external provider request failed reqID: %s: %v", c.Request.Header.Get("x-request-id"), err)
 				var proxyErr *externalProxyError
 				if errors.As(err, &proxyErr) {
@@ -864,37 +915,7 @@ func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error 
 		var requestCancellation *requestContextCancellationError
 		if errors.As(err, &requestCancellation) {
 			requestErr := requestCancellation.err
-
-			if errors.Is(context.Cause(c.Request.Context()), ErrForcedDrain) {
-				klog.V(4).Infof(
-					"request cancelled by forced drain reqID: %s: %v",
-					c.Request.Header.Get("x-request-id"),
-					requestErr,
-				)
-
-				c.Set("finishReason", serverShutdownFinishReason)
-				if !c.Writer.Written() {
-					c.Status(http.StatusServiceUnavailable)
-				}
-
-				accesslog.SetError(c, serverShutdownFinishReason, requestErr.Error())
-				accesslog.SetErrorOrigin(c, "router")
-				return requestErr
-			}
-
-			klog.V(4).Infof(
-				"client request cancelled reqID: %s: %v",
-				c.Request.Header.Get("x-request-id"),
-				requestErr,
-			)
-
-			c.Set("finishReason", clientCancelledFinishReason)
-			if !c.Writer.Written() {
-				c.Status(clientCancelledStatusCode)
-			}
-
-			accesslog.SetError(c, clientCancelledFinishReason, requestErr.Error())
-			accesslog.SetErrorOrigin(c, "client")
+			classifyRequestContextCancellation(c, requestErr)
 			return requestErr
 		}
 
@@ -1543,8 +1564,28 @@ func proxyExternalRequest(
 	providerName string,
 	onUsage func(u providers.TokenUsage),
 ) error {
-	resp, err := providers.Do(req, insecureSkipVerify)
+	return proxyExternalRequestWithDo(
+		c, req, parser, insecureSkipVerify, stream,
+		providerName, onUsage, providers.Do,
+	)
+}
+
+func proxyExternalRequestWithDo(
+	c *gin.Context,
+	req *http.Request,
+	parser providers.ResponseUsageParser,
+	insecureSkipVerify bool,
+	stream bool,
+	providerName string,
+	onUsage func(u providers.TokenUsage),
+	do func(*http.Request, bool) (*http.Response, error),
+) error {
+	resp, err := do(req, insecureSkipVerify)
 	if err != nil {
+		if cancellationErr := markClientRequestCancellation(c); cancellationErr != nil {
+			return cancellationErr
+		}
+
 		klog.Errorf("external provider %s transport request failed: %v", providerName, err)
 		statusCode := http.StatusBadGateway
 		if isTimeoutError(err) {
@@ -1562,6 +1603,9 @@ func proxyExternalRequest(
 	}
 
 	if err := forwardResponseWithUsageParser(c, resp, stream, parser, onUsage); err != nil {
+		if cancellationErr := markClientRequestCancellation(c); cancellationErr != nil {
+			return cancellationErr
+		}
 		return newExternalProxyError(http.StatusBadGateway, "response_forwarding", fmt.Sprintf("failed to forward response from external provider %s", providerName))
 	}
 	return nil
@@ -1950,23 +1994,7 @@ func (r *Router) handleFairnessScheduling(c *gin.Context, modelRequest ModelRequ
 		return fmt.Errorf("failed to enqueue request: %v", err)
 	}
 
-	select {
-	case <-queueReq.NotifyChan:
-		if queueReq.Release != nil {
-			defer queueReq.Release()
-		}
-		klog.V(4).Infof("%s request dequeued: reqID=%s user=%s model=%s sessionBoost=%v waitTime=%v",
-			logPrefix, requestID, userId, modelName, queueReq.SessionBoost, time.Since(queueReq.RequestTime))
-		lbErr := r.doLoadbalance(c, modelRequest)
-
-		// After a successful proxy, mark the session request as completed so follow-up
-		// requests from the same session get priority boost for prefix cache. Skip on
-		// failure: a failed request did not warm any backend prefix cache.
-		if lbErr == nil && sessionID != "" {
-			r.store.MarkSessionRequestCompleted(modelName, sessionID)
-		}
-		return nil
-	case <-reqCtx.Done():
+	handleQueueCancellation := func() error {
 		// Abandon() atomically coordinates with the dequeue loop: if admission raced
 		// in first it releases the inflight permit we own; otherwise it marks the
 		// request abandoned so the loop skips admission and no permit can leak.
@@ -1987,15 +2015,46 @@ func (r *Router) handleFairnessScheduling(c *gin.Context, modelRequest ModelRequ
 			c.AbortWithStatusJSON(http.StatusGatewayTimeout, "Request processing timed out in queue")
 			return fmt.Errorf("request processing timed out in queue")
 		}
+
+		if errors.Is(context.Cause(c.Request.Context()), ErrForcedDrain) {
+			requestErr := fmt.Errorf("request cancelled while waiting in queue: %w", reqCtx.Err())
+			classifyRequestContextCancellation(c, requestErr)
+			return markRequestContextCancellation(requestErr)
+		}
+
 		if queueClosed.Load() {
 			klog.V(2).Infof("%s request rejected because the queue closed: reqID=%s sessionID=%s user=%s model=%s",
 				logPrefix, requestID, sessionID, userId, modelName)
 			c.AbortWithStatusJSON(http.StatusServiceUnavailable, "Request queue closed while waiting")
 			return fmt.Errorf("request queue closed while waiting")
 		}
-		klog.V(4).Infof("%s request cancelled (client disconnected): reqID=%s sessionID=%s user=%s model=%s",
-			logPrefix, requestID, sessionID, userId, modelName)
-		c.AbortWithStatusJSON(http.StatusServiceUnavailable, "Client disconnected while waiting in queue")
-		return fmt.Errorf("client disconnected while waiting in queue")
+
+		requestErr := fmt.Errorf("request cancelled while waiting in queue: %w", reqCtx.Err())
+		classifyRequestContextCancellation(c, requestErr)
+		return markRequestContextCancellation(requestErr)
+	}
+
+	select {
+	case <-queueReq.NotifyChan:
+		if queueReq.Release != nil {
+			defer queueReq.Release()
+		}
+
+		if reqCtx.Err() != nil {
+			return handleQueueCancellation()
+		}
+		klog.V(4).Infof("%s request dequeued: reqID=%s user=%s model=%s sessionBoost=%v waitTime=%v",
+			logPrefix, requestID, userId, modelName, queueReq.SessionBoost, time.Since(queueReq.RequestTime))
+		lbErr := r.doLoadbalance(c, modelRequest)
+
+		// After a successful proxy, mark the session request as completed so follow-up
+		// requests from the same session get priority boost for prefix cache. Skip on
+		// failure: a failed request did not warm any backend prefix cache.
+		if lbErr == nil && sessionID != "" {
+			r.store.MarkSessionRequestCompleted(modelName, sessionID)
+		}
+		return nil
+	case <-reqCtx.Done():
+		return handleQueueCancellation()
 	}
 }

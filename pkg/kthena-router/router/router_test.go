@@ -4105,6 +4105,105 @@ func TestRouter_HandlerFunc_ClientCancellation(t *testing.T) {
 	assert.Equal(t, requestsBefore+1, requestsAfter)
 }
 
+func TestRouter_HandlerFunc_FairnessQueueClientCancellation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	router, store, backend := setupFairnessTestRouter(t, http.NotFoundHandler())
+	defer backend.Close()
+
+	previousFairness := EnableFairnessScheduling
+	previousSessionBoost := EnableSessionBoost
+	EnableFairnessScheduling = true
+	EnableSessionBoost = false
+	defer func() {
+		EnableFairnessScheduling = previousFairness
+		EnableSessionBoost = previousSessionBoost
+	}()
+
+	enqueued := make(chan struct{}, 1)
+	router.store = &signalingBlockingEnqueueStore{
+		Store:    store,
+		enqueued: enqueued,
+	}
+	router.queueTimeout = 10 * time.Second
+
+	before := requestCounterValue(
+		t,
+		router,
+		"fair-model",
+		"/v1/chat/completions",
+		strconv.Itoa(clientCancelledStatusCode),
+		clientCancelledFinishReason,
+	)
+
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	defer cancelRequest()
+
+	req, err := http.NewRequestWithContext(
+		requestCtx,
+		http.MethodPost,
+		"http://router/v1/chat/completions",
+		bytes.NewBufferString(`{"model":"fair-model","prompt":"hi"}`),
+	)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = req
+
+	accessCtx := accesslog.NewAccessLogContext(
+		"req-fairness-client-cancellation",
+		http.MethodPost,
+		"/v1/chat/completions",
+		"HTTP/1.1",
+		"fair-model",
+	)
+	c.Set(accesslog.AccessLogContextKey, accessCtx)
+
+	handlerDone := make(chan struct{})
+	go func() {
+		router.HandlerFunc()(c)
+		close(handlerDone)
+	}()
+
+	select {
+	case <-enqueued:
+	case <-time.After(5 * time.Second):
+		t.Fatal("request was not enqueued")
+	}
+
+	cancelRequest()
+
+	select {
+	case <-handlerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not return after client cancellation")
+	}
+
+	c.Writer.WriteHeaderNow()
+
+	assert.Equal(t, clientCancelledStatusCode, w.Code)
+
+	reason, exists := c.Get("finishReason")
+	require.True(t, exists)
+	assert.Equal(t, clientCancelledFinishReason, reason)
+
+	require.NotNil(t, accessCtx.Error)
+	assert.Equal(t, clientCancelledFinishReason, accessCtx.Error.Type)
+	assert.Equal(t, "client", accessCtx.ErrorOrigin)
+
+	after := requestCounterValue(
+		t,
+		router,
+		"fair-model",
+		"/v1/chat/completions",
+		strconv.Itoa(clientCancelledStatusCode),
+		clientCancelledFinishReason,
+	)
+	assert.Equal(t, before+1, after)
+}
+
 func TestRouter_HandlerFunc_ForcedDrain(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -4284,8 +4383,8 @@ func TestHandleFairnessScheduling(t *testing.T) {
 			storeWrapper:    func(real datastore.Store) datastore.Store { return &blockingEnqueueStore{Store: real} },
 			cancelAfter:     50 * time.Millisecond,
 			wantErr:         true,
-			wantErrMsg:      "client disconnected",
-			wantHTTPStatus:  http.StatusServiceUnavailable,
+			wantErrMsg:      "request cancelled",
+			wantHTTPStatus:  clientCancelledStatusCode,
 		},
 		{
 			name:            "queue closed while waiting returns 503 distinct from client disconnect",
@@ -4315,6 +4414,18 @@ func TestHandleFairnessScheduling(t *testing.T) {
 			wantErr:             true,
 			wantErrMsg:          "timed out",
 			wantHTTPStatus:      http.StatusGatewayTimeout,
+		},
+		{
+			name:                "session boost client disconnect before dispatch",
+			fairnessTimeout:     10 * time.Second,
+			setUserID:           true,
+			storeWrapper:        func(real datastore.Store) datastore.Store { return &blockingEnqueueStore{Store: real} },
+			cancelAfter:         50 * time.Millisecond,
+			enableSessionBoost:  true,
+			sessionBoostTimeout: 10 * time.Second,
+			wantErr:             true,
+			wantErrMsg:          "request cancelled",
+			wantHTTPStatus:      clientCancelledStatusCode,
 		},
 	}
 
@@ -4382,12 +4493,177 @@ func TestHandleFairnessScheduling(t *testing.T) {
 			} else {
 				assert.NoError(t, err)
 			}
+			c.Writer.WriteHeaderNow()
 			assert.Equal(t, tt.wantHTTPStatus, w.Code)
 			if tt.wantBodyContains != "" {
 				assert.Contains(t, w.Body.String(), tt.wantBodyContains)
 			}
 		})
 	}
+}
+
+func TestHandleFairnessScheduling_CancelAfterAdmissionDoesNotDispatch(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	var backendCalls atomic.Int32
+	backendHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backendCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	router, store, backend := setupFairnessTestRouter(t, backendHandler)
+	defer backend.Close()
+
+	previousSessionBoost := EnableSessionBoost
+	EnableSessionBoost = false
+	defer func() { EnableSessionBoost = previousSessionBoost }()
+
+	router.queueTimeout = 5 * time.Second
+
+	clientCtx, cancelClient := context.WithCancel(context.Background())
+	defer cancelClient()
+
+	router.store = &cancelAfterAdmissionStore{
+		Store:  store,
+		cancel: cancelClient,
+	}
+
+	storeCtx, stopStore := context.WithCancel(context.Background())
+	defer stopStore()
+	router.store.Run(storeCtx)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+
+	reqBody := `{"model":"fair-model","prompt":"hello fairness"}`
+	var err error
+	c.Request, err = http.NewRequestWithContext(
+		clientCtx,
+		http.MethodPost,
+		"/v1/chat/completions",
+		bytes.NewBufferString(reqBody),
+	)
+	require.NoError(t, err)
+
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set(accesslog.AccessLogContextKey, accesslog.NewAccessLogContext(
+		"req-test",
+		c.Request.Method,
+		c.Request.URL.Path,
+		c.Request.Proto,
+		"",
+	))
+
+	modelRequest, err := ParseModelRequest(c)
+	require.NoError(t, err)
+
+	prompt, err := utils.ParsePrompt(modelRequest)
+	require.NoError(t, err)
+
+	c.Set(PromptKey, prompt)
+	c.Set(common.UserIdKey, "user-test")
+	c.Set("metricsRecorder", metrics.NewRequestMetricsRecorder(
+		router.metrics,
+		"fair-model",
+		"/v1/chat/completions",
+	))
+
+	err = router.handleFairnessScheduling(c, modelRequest, "req-test", "fair-model")
+
+	require.ErrorIs(t, err, context.Canceled)
+
+	c.Writer.WriteHeaderNow()
+	assert.Equal(t, clientCancelledStatusCode, w.Code)
+	assert.Zero(t, backendCalls.Load())
+
+	finishReason, exists := c.Get("finishReason")
+	require.True(t, exists)
+	assert.Equal(t, clientCancelledFinishReason, finishReason)
+
+	accessCtx := accesslog.GetAccessLogContext(c)
+	require.NotNil(t, accessCtx)
+	require.NotNil(t, accessCtx.Error)
+	assert.Equal(t, clientCancelledFinishReason, accessCtx.Error.Type)
+	assert.Equal(t, "client", accessCtx.ErrorOrigin)
+}
+
+func TestHandleFairnessScheduling_ForcedDrainTakesPrecedenceOverQueueClosure(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	router, store, backend := setupFairnessTestRouter(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+
+	previousSessionBoost := EnableSessionBoost
+	EnableSessionBoost = false
+	defer func() { EnableSessionBoost = previousSessionBoost }()
+
+	router.queueTimeout = 5 * time.Second
+
+	clientCtx, cancelClient := context.WithCancelCause(context.Background())
+	defer cancelClient(context.Canceled)
+
+	router.store = &forcedDrainAndQueueClosingStore{
+		Store:  store,
+		cancel: cancelClient,
+	}
+
+	storeCtx, stopStore := context.WithCancel(context.Background())
+	defer stopStore()
+	router.store.Run(storeCtx)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+
+	var err error
+	c.Request, err = http.NewRequestWithContext(
+		clientCtx,
+		http.MethodPost,
+		"/v1/chat/completions",
+		bytes.NewBufferString(`{"model":"fair-model","prompt":"hello fairness"}`),
+	)
+	require.NoError(t, err)
+
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set(accesslog.AccessLogContextKey, accesslog.NewAccessLogContext(
+		"req-forced-drain",
+		c.Request.Method,
+		c.Request.URL.Path,
+		c.Request.Proto,
+		"",
+	))
+
+	modelRequest, err := ParseModelRequest(c)
+	require.NoError(t, err)
+
+	prompt, err := utils.ParsePrompt(modelRequest)
+	require.NoError(t, err)
+
+	c.Set(PromptKey, prompt)
+	c.Set(common.UserIdKey, "user-test")
+	c.Set("metricsRecorder", metrics.NewRequestMetricsRecorder(
+		router.metrics,
+		"fair-model",
+		"/v1/chat/completions",
+	))
+
+	err = router.handleFairnessScheduling(c, modelRequest, "req-forced-drain", "fair-model")
+
+	require.ErrorIs(t, err, context.Canceled)
+
+	c.Writer.WriteHeaderNow()
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+
+	finishReason, exists := c.Get("finishReason")
+	require.True(t, exists)
+	assert.Equal(t, serverShutdownFinishReason, finishReason)
+
+	accessCtx := accesslog.GetAccessLogContext(c)
+	require.NotNil(t, accessCtx)
+	require.NotNil(t, accessCtx.Error)
+	assert.Equal(t, serverShutdownFinishReason, accessCtx.Error.Type)
+	assert.Equal(t, "router", accessCtx.ErrorOrigin)
 }
 
 // --- Test helper: store wrapper that accepts Enqueue but never notifies ---
@@ -4400,6 +4676,50 @@ type blockingEnqueueStore struct {
 
 func (s *blockingEnqueueStore) Enqueue(req *datastore.Request) error {
 	// Accept the request but never signal NotifyChan — simulates a full queue.
+	return nil
+}
+
+type signalingBlockingEnqueueStore struct {
+	datastore.Store
+	enqueued chan struct{}
+}
+
+func (s *signalingBlockingEnqueueStore) Enqueue(*datastore.Request) error {
+	select {
+	case s.enqueued <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+type cancelAfterAdmissionStore struct {
+	datastore.Store
+	cancel context.CancelFunc
+}
+
+func (s *cancelAfterAdmissionStore) Enqueue(req *datastore.Request) error {
+	if err := s.Store.Enqueue(req); err != nil {
+		return err
+	}
+	select {
+	case <-req.NotifyChan:
+		// The real queue has dequeued and notified the request.
+		// Cancel before returning so both select channels are ready.
+		s.cancel()
+		return nil
+	case <-time.After(5 * time.Second):
+		return fmt.Errorf("timed out waiting for request admission")
+	}
+}
+
+type forcedDrainAndQueueClosingStore struct {
+	datastore.Store
+	cancel context.CancelCauseFunc
+}
+
+func (s *forcedDrainAndQueueClosingStore) Enqueue(req *datastore.Request) error {
+	s.cancel(ErrForcedDrain)
+	req.Cancel()
 	return nil
 }
 

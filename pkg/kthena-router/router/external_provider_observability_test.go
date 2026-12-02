@@ -521,6 +521,544 @@ func TestExternalProviderObservabilityTransportFailure(t *testing.T) {
 	assertExternalMetricsExposed(t, fixture, path, http.StatusBadGateway, "upstream_transport", accessCtx.InputTokens, 0)
 }
 
+func TestExternalProviderObservabilityClientCancellation(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer upstream.Close()
+	defer close(release)
+
+	fixture := newExternalObservabilityFixture(t, "client-cancellation", aiv1alpha1.OpenAI, upstream.URL)
+
+	path := "/v1/chat/completions"
+	requestBody := addModelToRequestBody(
+		`{"messages":[{"role":"user","content":"hello"}]}`,
+		fixture.clientModel,
+	)
+
+	before := observeExternalMetrics(
+		t,
+		fixture,
+		path,
+		clientCancelledStatusCode,
+		clientCancelledFinishReason,
+	)
+
+	clientCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+
+	c.Request, _ = http.NewRequestWithContext(
+		clientCtx,
+		http.MethodPost,
+		path,
+		bytes.NewBufferString(requestBody),
+	)
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	accessCtx := accesslog.NewAccessLogContext(
+		"external-client-cancellation",
+		http.MethodPost,
+		path,
+		c.Request.Proto,
+		fixture.clientModel,
+	)
+	c.Set(accesslog.AccessLogContextKey, accessCtx)
+
+	done := make(chan struct{})
+	go func() {
+		fixture.router.HandlerFunc()(c)
+		c.Writer.WriteHeaderNow()
+		close(done)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for external provider request")
+	}
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cancelled request")
+	}
+
+	assert.Equal(t, clientCancelledStatusCode, w.Code)
+	assert.Zero(t, w.Body.Len())
+
+	reason, exists := c.Get("finishReason")
+	require.True(t, exists)
+	assert.Equal(t, clientCancelledFinishReason, reason)
+
+	require.NotNil(t, accessCtx.Error)
+	assert.Equal(t, clientCancelledFinishReason, accessCtx.Error.Type)
+	assert.Equal(t, "client", accessCtx.ErrorOrigin)
+	assertExternalMetricDeltas(
+		t,
+		fixture,
+		path,
+		clientCancelledStatusCode,
+		clientCancelledFinishReason,
+		before,
+		accessCtx.InputTokens,
+		0,
+	)
+}
+
+func TestExternalProviderCancellationDoesNotCompleteSession(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer upstream.Close()
+	defer close(release)
+
+	fixture := newExternalObservabilityFixture(
+		t,
+		"cancelled-session",
+		aiv1alpha1.OpenAI,
+		upstream.URL,
+	)
+
+	trackingStore := &sessionCompletionTrackingStore{
+		Store: fixture.store,
+	}
+	fixture.router.store = trackingStore
+
+	previousFairness := EnableFairnessScheduling
+	previousSessionBoost := EnableSessionBoost
+	EnableFairnessScheduling = false
+	EnableSessionBoost = true
+	defer func() {
+		EnableFairnessScheduling = previousFairness
+		EnableSessionBoost = previousSessionBoost
+	}()
+
+	clientCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	path := "/v1/chat/completions"
+	requestBody := addModelToRequestBody(
+		`{"messages":[{"role":"user","content":"hello"}]}`,
+		fixture.clientModel,
+	)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request, _ = http.NewRequestWithContext(
+		clientCtx,
+		http.MethodPost,
+		path,
+		bytes.NewBufferString(requestBody),
+	)
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Request.Header.Set("X-Session-ID", "session-123")
+
+	accessCtx := accesslog.NewAccessLogContext(
+		"external-cancelled-session",
+		http.MethodPost,
+		path,
+		c.Request.Proto,
+		fixture.clientModel,
+	)
+	c.Set(accesslog.AccessLogContextKey, accessCtx)
+
+	done := make(chan struct{})
+	go func() {
+		fixture.router.HandlerFunc()(c)
+		c.Writer.WriteHeaderNow()
+		close(done)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for external provider request")
+	}
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cancelled request")
+	}
+
+	assert.Equal(t, clientCancelledStatusCode, w.Code)
+	assert.Equal(t, 1, trackingStore.enqueueCalls)
+	assert.Equal(t, "session-123", trackingStore.enqueuedSessionID)
+	assert.Empty(t, trackingStore.completedSessions)
+
+	reason, exists := c.Get("finishReason")
+	require.True(t, exists)
+	assert.Equal(t, clientCancelledFinishReason, reason)
+
+	require.NotNil(t, accessCtx.Error)
+	assert.Equal(t, clientCancelledFinishReason, accessCtx.Error.Type)
+	assert.Equal(t, "client", accessCtx.ErrorOrigin)
+}
+
+func TestExternalProviderObservabilityForcedDrain(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer upstream.Close()
+	defer close(release)
+
+	fixture := newExternalObservabilityFixture(t, "forced-drain", aiv1alpha1.OpenAI, upstream.URL)
+
+	path := "/v1/chat/completions"
+	requestBody := addModelToRequestBody(
+		`{"messages":[{"role":"user","content":"hello"}]}`,
+		fixture.clientModel,
+	)
+
+	clientCtx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(context.Canceled)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+
+	c.Request, _ = http.NewRequestWithContext(
+		clientCtx,
+		http.MethodPost,
+		path,
+		bytes.NewBufferString(requestBody),
+	)
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	accessCtx := accesslog.NewAccessLogContext(
+		"external-forced-drain",
+		http.MethodPost,
+		path,
+		c.Request.Proto,
+		fixture.clientModel,
+	)
+	c.Set(accesslog.AccessLogContextKey, accessCtx)
+
+	done := make(chan struct{})
+	go func() {
+		fixture.router.HandlerFunc()(c)
+		c.Writer.WriteHeaderNow()
+		close(done)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for external provider request")
+	}
+
+	cancel(ErrForcedDrain)
+	require.ErrorIs(t, c.Request.Context().Err(), context.Canceled)
+	require.ErrorIs(t, context.Cause(c.Request.Context()), ErrForcedDrain)
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for forced-drain request")
+	}
+
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	assert.Zero(t, w.Body.Len())
+
+	reason, exists := c.Get("finishReason")
+	require.True(t, exists)
+	assert.Equal(t, serverShutdownFinishReason, reason)
+
+	require.NotNil(t, accessCtx.Error)
+	assert.Equal(t, serverShutdownFinishReason, accessCtx.Error.Type)
+	assert.Equal(t, "router", accessCtx.ErrorOrigin)
+}
+
+func TestExternalProviderObservabilityStreamingClientCancellation(t *testing.T) {
+	release := make(chan struct{})
+
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n")
+		w.(http.Flusher).Flush()
+
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer upstream.Close()
+	defer close(release)
+
+	fixture := newExternalObservabilityFixture(t, "streaming-client-cancellation", aiv1alpha1.OpenAI, upstream.URL)
+	path := "/v1/chat/completions"
+	requestBody := addModelToRequestBody(
+		`{"messages":[{"role":"user","content":"hello"}],"stream":true}`,
+		fixture.clientModel,
+	)
+	before := observeExternalMetrics(
+		t,
+		fixture,
+		path,
+		http.StatusOK,
+		clientCancelledFinishReason,
+	)
+
+	clientCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	w := &writeNotifyingRecorder{
+		closeNotifyRecorder: &closeNotifyRecorder{
+			ResponseRecorder: httptest.NewRecorder(),
+			closeCh:          make(chan bool),
+		},
+		firstWrite: make(chan struct{}, 1),
+	}
+
+	c, _ := gin.CreateTestContext(w)
+	c.Request, _ = http.NewRequestWithContext(
+		clientCtx,
+		http.MethodPost,
+		path,
+		bytes.NewBufferString(requestBody),
+	)
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	accessCtx := accesslog.NewAccessLogContext(
+		"external-stream-cancellation",
+		http.MethodPost,
+		path,
+		c.Request.Proto,
+		fixture.clientModel,
+	)
+	c.Set(accesslog.AccessLogContextKey, accessCtx)
+
+	done := make(chan struct{})
+	go func() {
+		fixture.router.HandlerFunc()(c)
+		close(done)
+	}()
+
+	select {
+	case <-w.firstWrite:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the first streamed response chunk")
+	}
+
+	cancel()
+	close(w.closeCh)
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cancelled streaming request")
+	}
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), "hello")
+
+	reason, exists := c.Get("finishReason")
+	require.True(t, exists)
+	assert.Equal(t, clientCancelledFinishReason, reason)
+
+	require.NotNil(t, accessCtx.Error)
+	assert.Equal(t, clientCancelledFinishReason, accessCtx.Error.Type)
+	assert.Equal(t, "client", accessCtx.ErrorOrigin)
+	assertExternalMetricDeltas(
+		t,
+		fixture,
+		path,
+		http.StatusOK,
+		clientCancelledFinishReason,
+		before,
+		accessCtx.InputTokens,
+		0,
+	)
+}
+
+func TestExternalProviderObservabilityNonStreamingClientCancellation(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, `{"id":"response-1","choices":[]}`)
+	}))
+	defer upstream.Close()
+
+	fixture := newExternalObservabilityFixture(t, "nonstream-client-cancellation", aiv1alpha1.OpenAI, upstream.URL)
+
+	path := "/v1/chat/completions"
+	requestBody := addModelToRequestBody(
+		`{"messages":[{"role":"user","content":"hello"}]}`,
+		fixture.clientModel,
+	)
+
+	clientCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	w := &cancelOnWriteRecorder{
+		ResponseRecorder: httptest.NewRecorder(),
+		cancel:           cancel,
+	}
+
+	c, _ := gin.CreateTestContext(w)
+	c.Request, _ = http.NewRequestWithContext(
+		clientCtx,
+		http.MethodPost,
+		path,
+		bytes.NewBufferString(requestBody),
+	)
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	accessCtx := accesslog.NewAccessLogContext(
+		"external-nonstream-cancellation",
+		http.MethodPost,
+		path,
+		c.Request.Proto,
+		fixture.clientModel,
+	)
+	c.Set(accesslog.AccessLogContextKey, accessCtx)
+
+	fixture.router.HandlerFunc()(c)
+	c.Writer.WriteHeaderNow()
+
+	assert.Equal(t, http.StatusOK, w.Code)
+
+	reason, exists := c.Get("finishReason")
+	require.True(t, exists)
+	assert.Equal(t, clientCancelledFinishReason, reason)
+
+	require.NotNil(t, accessCtx.Error)
+	assert.Equal(t, clientCancelledFinishReason, accessCtx.Error.Type)
+	assert.Equal(t, "client", accessCtx.ErrorOrigin)
+}
+
+func TestProxyExternalRequest_UpstreamCancellationIsNotClientCancellation(t *testing.T) {
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	err := proxyExternalRequestWithDo(
+		c,
+		c.Request,
+		nil,
+		false,
+		false,
+		"default/test-provider",
+		nil,
+		func(*http.Request, bool) (*http.Response, error) {
+			return nil, context.Canceled
+		},
+	)
+
+	require.Error(t, err)
+
+	var proxyErr *externalProxyError
+	require.ErrorAs(t, err, &proxyErr)
+
+	assert.Equal(t, http.StatusBadGateway, proxyErr.statusCode)
+	assert.Equal(t, "upstream_transport", proxyErr.reason)
+	assert.Equal(t, "router", proxyErr.origin)
+
+	assert.NoError(t, c.Request.Context().Err())
+
+	var cancellationErr *requestContextCancellationError
+	assert.False(t, errors.As(err, &cancellationErr))
+}
+
+func TestProxyExternalRequest_UpstreamTimeoutIsNotClientCancellation(t *testing.T) {
+	tests := []struct {
+		name            string
+		expiredDeadline bool
+	}{
+		{
+			name: "upstream timeout while client context is active",
+		},
+		{
+			name:            "upstream timeout with expired client deadline",
+			expiredDeadline: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var requestCtx context.Context
+			var cancel context.CancelFunc
+
+			if tt.expiredDeadline {
+				requestCtx, cancel = context.WithDeadline(
+					context.Background(),
+					time.Now().Add(-time.Second),
+				)
+			} else {
+				requestCtx, cancel = context.WithCancel(context.Background())
+			}
+			defer cancel()
+
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(
+				http.MethodPost,
+				"/v1/chat/completions",
+				nil,
+			).WithContext(requestCtx)
+
+			err := proxyExternalRequestWithDo(
+				c,
+				c.Request,
+				nil,
+				false,
+				false,
+				"default/test-provider",
+				nil,
+				func(*http.Request, bool) (*http.Response, error) {
+					return nil, context.DeadlineExceeded
+				},
+			)
+
+			require.Error(t, err)
+
+			var proxyErr *externalProxyError
+			require.ErrorAs(t, err, &proxyErr)
+
+			assert.Equal(t, http.StatusGatewayTimeout, proxyErr.statusCode)
+			assert.Equal(t, "upstream_transport", proxyErr.reason)
+			assert.Equal(t, "router", proxyErr.origin)
+
+			if tt.expiredDeadline {
+				assert.ErrorIs(t, c.Request.Context().Err(), context.DeadlineExceeded)
+			} else {
+				assert.NoError(t, c.Request.Context().Err())
+			}
+
+			var cancellationErr *requestContextCancellationError
+			assert.False(t, errors.As(err, &cancellationErr))
+		})
+	}
+}
+
 func TestExternalProviderObservabilityStreamReadFailure(t *testing.T) {
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -896,4 +1434,52 @@ func gatheredExternalCounter(t *testing.T, metricName string, wantLabels map[str
 	}
 	t.Fatalf("metric %s with labels %v was not gathered", metricName, wantLabels)
 	return 0
+}
+
+type writeNotifyingRecorder struct {
+	*closeNotifyRecorder
+	firstWrite chan struct{}
+}
+
+func (r *writeNotifyingRecorder) Write(p []byte) (int, error) {
+	n, err := r.closeNotifyRecorder.Write(p)
+	if n > 0 {
+		select {
+		case r.firstWrite <- struct{}{}:
+		default:
+		}
+	}
+	return n, err
+}
+
+type cancelOnWriteRecorder struct {
+	*httptest.ResponseRecorder
+	cancel context.CancelFunc
+}
+
+func (r *cancelOnWriteRecorder) Write(p []byte) (int, error) {
+	r.cancel()
+	return 0, io.ErrClosedPipe
+}
+
+type sessionCompletionTrackingStore struct {
+	datastore.Store
+	enqueueCalls      int
+	enqueuedSessionID string
+	completedSessions []string
+}
+
+func (s *sessionCompletionTrackingStore) GetSessionIDHeader() string {
+	return "X-Session-ID"
+}
+
+func (s *sessionCompletionTrackingStore) Enqueue(req *datastore.Request) error {
+	s.enqueueCalls++
+	s.enqueuedSessionID = req.SessionID
+	close(req.NotifyChan)
+	return nil
+}
+
+func (s *sessionCompletionTrackingStore) MarkSessionRequestCompleted(modelName, sessionID string) {
+	s.completedSessions = append(s.completedSessions, sessionID)
 }
