@@ -53,6 +53,15 @@ type prefixCacheMatchSnapshot struct {
 // existing three-replica inference simulator accepts multimodal content and
 // records Router request outcomes, so no multimodal-specific mock image is
 // needed for this scenario.
+//
+// This test intentionally does not cover kvcache-aware media block matches.
+// The simulator used by LLM-Mock-plugins-kvcache.yaml incorporates multimodal
+// features into its internal block hashes, but its BlockStored KV events do not
+// expose the media identifiers in extra_keys. The runtime sidecar therefore
+// cannot reconstruct the media-aware hashes that the Router indexes. Covering
+// that path requires a simulator that emits the same multimodal extra_keys as
+// vLLM, or a real vLLM fixture; until then, this test exercises prefix-cache,
+// whose media identity comes directly from the client request.
 func TestModelRouteMultimodalPrefixCacheShared(
 	t *testing.T,
 	testCtx *routercontext.RouterTestContext,

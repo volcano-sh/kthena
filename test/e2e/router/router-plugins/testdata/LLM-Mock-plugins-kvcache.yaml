@@ -2,6 +2,12 @@ apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: router-plugin-kvcache-mock
+# This simulator currently includes multimodal features when computing its
+# internal KV block hashes, but omits those media identifiers from the
+# extra_keys of BlockStored events. The runtime sidecar needs that metadata to
+# build the media-aware hashes used by the Router. Extend this fixture with an
+# image whose KV events carry vLLM-compatible multimodal extra_keys before
+# adding a kvcache-aware multimodal match E2E test.
 spec:
   podManagementPolicy: Parallel
   serviceName: router-plugin-kvcache-mock
