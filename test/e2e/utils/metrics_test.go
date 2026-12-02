@@ -89,6 +89,63 @@ func TestGetMetricValueAggregatesMatchingDestinationSeries(t *testing.T) {
 	}
 }
 
+func TestGetHistogramSumAndBucketCountAggregateMatchingSeries(t *testing.T) {
+	countA := uint64(10)
+	sumA := 4.5
+	bucketsA := []*dto.Bucket{
+		{UpperBound: ptr(0.0), CumulativeCount: ptr(uint64(2))},
+		{UpperBound: ptr(1.0), CumulativeCount: ptr(uint64(10))},
+	}
+	countB := uint64(4)
+	sumB := 2.0
+	bucketsB := []*dto.Bucket{
+		{UpperBound: ptr(0.0), CumulativeCount: ptr(uint64(1))},
+		{UpperBound: ptr(1.0), CumulativeCount: ptr(uint64(4))},
+	}
+	otherCount := uint64(50)
+	otherSum := 50.0
+	otherBuckets := []*dto.Bucket{
+		{UpperBound: ptr(0.0), CumulativeCount: ptr(uint64(0))},
+		{UpperBound: ptr(1.0), CumulativeCount: ptr(uint64(50))},
+	}
+	metrics := map[string]*dto.MetricFamily{
+		"ratio": {
+			Metric: []*dto.Metric{
+				{
+					Label: metricLabels("model", "shared"),
+					Histogram: &dto.Histogram{
+						SampleCount: &countA,
+						SampleSum:   &sumA,
+						Bucket:      bucketsA,
+					},
+				},
+				{
+					Label: metricLabels("model", "shared"),
+					Histogram: &dto.Histogram{
+						SampleCount: &countB,
+						SampleSum:   &sumB,
+						Bucket:      bucketsB,
+					},
+				},
+				{
+					Label: metricLabels("model", "other"),
+					Histogram: &dto.Histogram{
+						SampleCount: &otherCount,
+						SampleSum:   &otherSum,
+						Bucket:      otherBuckets,
+					},
+				},
+			},
+		},
+	}
+	labels := map[string]string{"model": "shared"}
+
+	assert.Equal(t, 6.5, GetHistogramSum(metrics, "ratio", labels))
+	assert.Equal(t, uint64(3), GetHistogramBucketCount(metrics, "ratio", labels, 0))
+	assert.Equal(t, uint64(14), GetHistogramBucketCount(metrics, "ratio", labels, 1))
+	assert.Equal(t, uint64(0), GetHistogramBucketCount(metrics, "ratio", labels, 0.5))
+}
+
 func metricWithCounter(value float64, labels ...string) *dto.Metric {
 	return &dto.Metric{
 		Label:   metricLabels(labels...),
@@ -117,4 +174,8 @@ func metricLabels(labels ...string) []*dto.LabelPair {
 		pairs = append(pairs, &dto.LabelPair{Name: &name, Value: &value})
 	}
 	return pairs
+}
+
+func ptr[T any](value T) *T {
+	return &value
 }

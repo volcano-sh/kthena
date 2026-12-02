@@ -125,6 +125,12 @@ func TestModelRouteResponses(t *testing.T) {
 	TestModelRouteResponsesShared(t, testCtx, testNamespace, false, "")
 }
 
+// TestModelRouteMultimodalPrefixCache verifies media-aware prefix-cache affinity
+// for a multimodal Chat Completions request.
+func TestModelRouteMultimodalPrefixCache(t *testing.T) {
+	TestModelRouteMultimodalPrefixCacheShared(t, testCtx, testNamespace, false, "")
+}
+
 // TestModelRoutePrefillDecodeDisaggregation tests PD disaggregation with ModelServing, ModelServer, and ModelRoute.
 // This test runs the shared test function without Gateway API (no ParentRefs).
 func TestModelRoutePrefillDecodeDisaggregation(t *testing.T) {
