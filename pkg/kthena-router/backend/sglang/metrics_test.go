@@ -317,8 +317,7 @@ func TestGetHistogramPodMetrics_OneRankResets(t *testing.T) {
 	got, _ := engine.GetHistogramPodMetrics(map[string]*dto.MetricFamily{
 		TPOT: multiSeries(histogramMetricFamily(10.0, 10), histogramMetricFamily(300.0, 150)),
 	}, stored)
-	// rank 0 restarted and counts whole: 10 over 10 samples. rank 1 gained 200
-	// over 50. Reading rank 1 alone would answer 4.
+	// Reading rank 1 alone would answer 4.
 	assert.InDelta(t, 3.5, got[utils.TPOT], 1e-9)
 }
 

@@ -78,12 +78,11 @@ func (engine *sglangEngine) GetPodMetrics(pod *corev1.Pod, port uint32) (map[str
 }
 
 const (
-	// priorityLabel is empty on a scheduler's total and carries the priority on
-	// the breakdown SGLang reports beside it under priority scheduling, which
-	// repeats requests the total already counts.
+	// priorityLabel is empty on a scheduler's total and set on the breakdown
+	// SGLang reports beside it, which repeats requests the total already counts.
 	priorityLabel = "priority"
-	// dpRankLabel marks the only rank that holds requests of its own. Schedulers
-	// differing by pipeline or tensor rank all report the same batch.
+	// dpRankLabel marks the only rank holding requests of its own. Pipeline and
+	// tensor ranks all report the same batch.
 	dpRankLabel = "dp_rank"
 )
 
@@ -107,10 +106,8 @@ func schedulerTotals(series []*dto.Metric) []*dto.Metric {
 	return totals
 }
 
-// dataParallelTotals keeps one series per data parallel rank, so counts that
-// every pipeline and tensor rank repeats are added up once. Which series stands
-// for a rank does not matter as they report the same batch, only that the same
-// one is picked every scrape. A pod without the label is a single rank.
+// dataParallelTotals keeps one series per data parallel rank, picking the same
+// one each scrape. A pod without the label is a single rank.
 func dataParallelTotals(series []*dto.Metric) []*dto.Metric {
 	byRank := make(map[string]*dto.Metric, len(series))
 	for _, metric := range series {
