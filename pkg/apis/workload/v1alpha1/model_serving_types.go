@@ -17,6 +17,7 @@ limitations under the License.
 package v1alpha1
 
 import (
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -52,6 +53,10 @@ type ModelServingSpec struct {
 	// +optional
 	Plugins []PluginSpec `json:"plugins,omitempty"`
 
+	// Runtime enables the kvcache-aware runtime sidecar on serving pods.
+	// +optional
+	Runtime *RuntimeSpec `json:"runtime,omitempty"`
+
 	// BootstrapAccelerateStrategy creates role replicas in source-aware batches
 	// for peer-to-peer model weight loading. If unset, creation is unchanged.
 	// +optional
@@ -77,6 +82,51 @@ type ModelServingSpec struct {
 	// +kubebuilder:default=10
 	// +kubebuilder:validation:Minimum=0
 	RevisionHistoryLimit *int32 `json:"revisionHistoryLimit,omitempty"`
+}
+
+// RuntimeSyncMode selects how the runtime sidecar syncs KV events.
+type RuntimeSyncMode string
+
+const (
+	RuntimeSyncModeRedis  RuntimeSyncMode = "redis"
+	RuntimeSyncModeMemory RuntimeSyncMode = "memory"
+)
+
+// RuntimeSpec configures the runtime sidecar.
+type RuntimeSpec struct {
+	// Enabled turns on sidecar injection.
+	Enabled bool `json:"enabled"`
+
+	// Port is the sidecar HTTP port; must equal the router plugin's runtimePort.
+	// +kubebuilder:default=9000
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	Port int32 `json:"port,omitempty"`
+
+	// SyncMode selects memory or redis KV event sync.
+	// +kubebuilder:default=memory
+	// +kubebuilder:validation:Enum=memory;redis
+	SyncMode RuntimeSyncMode `json:"syncMode,omitempty"`
+
+	// Image overrides the sidecar image.
+	// +optional
+	Image string `json:"image,omitempty"`
+
+	// MetricsPath is the engine metrics path.
+	// +kubebuilder:default=/metrics
+	MetricsPath string `json:"metricsPath,omitempty"`
+
+	// Model overrides the derived model name.
+	// +optional
+	Model string `json:"model,omitempty"`
+
+	// Engine overrides the derived engine type (vllm|sglang).
+	// +optional
+	Engine string `json:"engine,omitempty"`
+
+	// Resources configures the sidecar resources.
+	// +optional
+	Resources *corev1.ResourceRequirements `json:"resources,omitempty"`
 }
 
 type RecoveryPolicy string

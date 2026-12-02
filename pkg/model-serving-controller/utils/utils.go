@@ -107,6 +107,7 @@ func GenerateEntryPod(role workloadv1alpha1.Role, ms *workloadv1alpha1.ModelServ
 	envVars := createCommonEnvVars(role, 0)
 	AddPodEnvVars(entryPod, envVars...)
 	ApplyDrain(entryPod, role, ms)
+	ApplyRuntimeSidecar(entryPod, &role.EntryTemplate.Spec, ms)
 	return entryPod
 }
 
@@ -124,6 +125,7 @@ func GenerateWorkerPod(role workloadv1alpha1.Role, ms *workloadv1alpha1.ModelSer
 	envVars := createCommonEnvVars(role, podIndex)
 	AddPodEnvVars(workerPod, envVars...)
 	ApplyDrain(workerPod, role, ms)
+	ApplyRuntimeSidecar(workerPod, &role.WorkerTemplate.Spec, ms)
 	return workerPod
 }
 
