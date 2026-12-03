@@ -61,9 +61,7 @@ type Request struct {
 	JobID     string
 	RequestID string
 	Endpoint  string
-	Tenant    string
 	Subject   string
-	Origin    Origin
 	Body      []byte
 }
 
@@ -258,7 +256,7 @@ func (e *executor) line(ctx context.Context, job *Job, raw []byte, tooLong bool)
 		result.Error = &lineError{Code: "invalid_request", Message: problem}
 		return encodeResult(result, true)
 	}
-	response := e.dispatcher.Dispatch(ctx, &Request{JobID: job.ID, RequestID: result.ID, Endpoint: job.Endpoint, Tenant: job.Tenant, Subject: job.Subject, Origin: job.Origin, Body: body})
+	response := e.dispatcher.Dispatch(ctx, &Request{JobID: job.ID, RequestID: result.ID, Endpoint: job.Endpoint, Subject: job.Subject, Body: body})
 	switch {
 	case response == nil:
 		result.Error = &lineError{Code: "request_failed", Message: "the request got no answer"}

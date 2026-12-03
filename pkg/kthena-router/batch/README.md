@@ -24,12 +24,11 @@ later closes it again until a check passes.
 ## How a batch runs
 
 1. `POST /v1/batches` checks the input file and holds it, writes the batch and queues it, all in one
-   Redis step. The batch remembers who created it and how the request came in: the host and, in
-   Gateway API mode, the listener.
+   Redis step. The batch remembers who created it.
 2. Every replica runs a worker with two runners. While the storage is ready, a runner takes the oldest
    queued batch and stamps it with a new random fence; every later write of that run checks the fence.
 3. The run counts the lines, then sends them in order, eight at a time, through an in-process copy of
-   the router's request handling. The batch's owner and listener travel in the Go context, never in a
+   the router's request handling. The batch's owner travels in the Go context, never in a
    header, so a line is routed, rate limited and logged like a request from its owner. A line carries no session key,
    so session stickiness does not apply to it, and it counts in the router's request metrics like any request.
    It carries none of the client's headers either, so a ModelRoute rule that matches on headers does not match it.
@@ -42,7 +41,9 @@ later closes it again until a check passes.
    and the counts of the batch start again from zero.
 
 Not there yet: a batch whose pod dies stays `in_progress` until the takeover comes, a bad line becomes an
-error line instead of failing the whole batch, and the 24 hour window is recorded but not enforced.
+error line instead of failing the whole batch, and the 24 hour window is recorded but not enforced. In
+Gateway API mode creating a batch is refused: a line does not carry the Gateway listener its batch came
+in on, so it would skip the namespace check that requests through a Gateway get.
 
 ## Files
 

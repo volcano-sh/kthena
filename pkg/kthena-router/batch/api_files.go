@@ -61,8 +61,8 @@ type Config struct {
 	MaxFileBytes int64
 	// FileExpiration is how long an upload lives when the client sets no expiry; 0 is forever.
 	FileExpiration time.Duration
-	// Gateway reads the Gateway API listener a request came in on, so this package never imports the router.
-	Gateway func(c *gin.Context) (gateway, listener string, port int)
+	// GatewayAPI refuses new batches, because a batch line does not carry the Gateway listener its batch came in on.
+	GatewayAPI bool
 	// Dispatcher sends batch lines through the router; without one this replica runs no batches.
 	Dispatcher Dispatcher
 	// Holder names this replica on the batches it runs; empty picks a random name.

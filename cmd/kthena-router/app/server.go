@@ -149,7 +149,7 @@ func (s *Server) Run(ctx context.Context) {
 	defer stopStore()
 	store.Run(storeCtx)
 	// start the batch API before the listeners, so the first request already finds it
-	batchDone := startBatch(ctx, r)
+	batchDone := s.startBatch(ctx, r)
 	// start router
 	s.startRouter(ctx, r, store)
 

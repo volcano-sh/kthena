@@ -72,18 +72,18 @@ func batchOptionsFromEnv() batchOptions {
 }
 
 // startBatch makes the router serve the batch API and run batches when BATCH_ENABLED is set; the channel closes once both stop.
-func startBatch(ctx context.Context, r *router.Router) <-chan struct{} {
+func (s *Server) startBatch(ctx context.Context, r *router.Router) <-chan struct{} {
 	options := batchOptionsFromEnv()
 	if !options.enabled {
 		return nil
 	}
-	// The batch pipeline is a gin engine built before startRouter sets release mode, so it sets it first, as the router runs.
+	// startRouter sets release mode only after this, and gin logs a warning and every route of an engine built in debug mode.
 	gin.SetMode(gin.ReleaseMode)
 	store := batch.NewRedisStore(utils.NewRedisClient(), "")
 	service := batch.NewService(store, batch.NewFSStore(options.storagePath), batch.Config{
 		MaxFileBytes:   options.maxFileBytes,
 		FileExpiration: batchFileExpiration,
-		Gateway:        gatewayOf,
+		GatewayAPI:     s.EnableGatewayAPI,
 		Dispatcher:     batch.NewHandlerDispatcher(newBatchPipeline(r)),
 		Holder:         os.Getenv("POD_NAME"),
 	})
@@ -93,11 +93,6 @@ func startBatch(ctx context.Context, r *router.Router) <-chan struct{} {
 	done := service.Start(ctx)
 	klog.Infof("Batch API enabled, files under %s", options.storagePath)
 	return done
-}
-
-// gatewayOf reads the Gateway API listener that the listener chain matched for this request; empty outside Gateway API mode.
-func gatewayOf(c *gin.Context) (string, string, int) {
-	return c.GetString(router.GatewayKey), c.GetString(router.GatewayListenerNameKey), c.GetInt(router.GatewayListenerPortKey)
 }
 
 // newBatchPipeline is the chain a batch line takes, as a listener's but with the batch identity in place of authentication; no port serves it.
@@ -110,7 +105,7 @@ func newBatchPipeline(r *router.Router) http.Handler {
 	return engine.Handler()
 }
 
-// batchIdentity sets what authentication and the Gateway listener would set, from the identity only the worker can put in the Go context.
+// batchIdentity sets the user ID that authentication would set, from the identity only the worker can put in the Go context.
 func batchIdentity() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		identity, ok := batch.IdentityFromContext(c.Request.Context())
@@ -120,11 +115,6 @@ func batchIdentity() gin.HandlerFunc {
 		}
 		if identity.Subject != "" {
 			c.Set(common.UserIdKey, identity.Subject)
-		}
-		if origin := identity.Origin; origin.Gateway != "" {
-			c.Set(router.GatewayKey, origin.Gateway)
-			c.Set(router.GatewayListenerNameKey, origin.Listener)
-			c.Set(router.GatewayListenerPortKey, origin.Port)
 		}
 		c.Next()
 	}

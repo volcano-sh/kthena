@@ -34,9 +34,7 @@ func lineRequest() *Request {
 		JobID:     "batch_1",
 		RequestID: "batch_req_1",
 		Endpoint:  chatCompletions,
-		Tenant:    "tenant-1",
 		Subject:   "alice",
-		Origin:    Origin{Host: "api.example.com", Gateway: "default/gw", Listener: "http", Port: 80},
 		Body:      []byte(`{"model":"m"}`),
 	}
 }
@@ -58,13 +56,12 @@ func TestDispatchSendsTheLineLikeAUserRequest(t *testing.T) {
 	assert.Equal(t, `{"ok":true}`, string(response.Body))
 	assert.Equal(t, http.MethodPost, got.Method)
 	assert.Equal(t, chatCompletions, got.URL.Path)
-	assert.Equal(t, "api.example.com", got.Host, "an HTTPRoute that lists hostnames sees the host the batch came in on")
 	assert.Equal(t, "batch_req_1", got.Header.Get("X-Request-ID"), "the line can be found in the access log")
 	assert.Equal(t, "application/json", got.Header.Get("Content-Type"))
 	assert.Equal(t, `{"model":"m"}`, body)
 	identity, ok := IdentityFromContext(got.Context())
 	require.True(t, ok, "the identity travels in the Go context")
-	assert.Equal(t, Identity{Tenant: "tenant-1", Subject: "alice", Origin: lineRequest().Origin}, identity)
+	assert.Equal(t, Identity{Subject: "alice"}, identity)
 }
 
 func TestANetworkRequestCarriesNoBatchIdentity(t *testing.T) {
@@ -125,7 +122,7 @@ func TestTheBatchAPIRefusesABatchLine(t *testing.T) {
 		httptest.NewRequest(http.MethodGet, filesPath, nil),
 		createRequest(createBody("file-1")),
 	} {
-		req = req.WithContext(WithIdentity(req.Context(), Identity{Tenant: tenantID("", "alice"), Subject: "alice"}))
+		req = req.WithContext(WithIdentity(req.Context(), Identity{Subject: "alice"}))
 		rec := api.call(t, "alice", req)
 		assert.Equal(t, http.StatusNotFound, rec.Code, "%s %s", req.Method, req.URL.Path)
 	}

@@ -87,7 +87,6 @@ func (f *runFixture) claimBatch(t *testing.T, input string) (*Job, *Lease) {
 	require.NoError(t, err)
 	require.NoError(t, f.store.CreateFile(ctx, &File{ID: "file-input", Tenant: tenant, Purpose: PurposeBatch, Status: FileProcessed, Bytes: written, CreatedAt: 1000}))
 	job := newJob("batch_1", tenant, "file-input")
-	job.Origin = Origin{Host: "api.example.com", Gateway: "default/gw", Listener: "http", Port: 80}
 	require.NoError(t, f.store.CreateJob(ctx, job))
 	lease, err := f.store.Claim(ctx, "pod-a", newFence())
 	require.NoError(t, err)
@@ -185,9 +184,7 @@ func TestRunSendsEachLineAsTheBatchOwner(t *testing.T) {
 	request := sent[0]
 	assert.Equal(t, "batch_1", request.JobID)
 	assert.Equal(t, chatCompletions, request.Endpoint)
-	assert.Equal(t, job.Tenant, request.Tenant)
 	assert.Equal(t, "user-"+job.Tenant, request.Subject)
-	assert.Equal(t, job.Origin, request.Origin)
 	assert.JSONEq(t, `{"model":"m","messages":[{"role":"user","content":"a"}]}`, string(request.Body), "the body is sent as the line wrote it")
 	assert.True(t, strings.HasPrefix(request.RequestID, "batch_req_"))
 	assert.Equal(t, request.RequestID, f.resultLines(t, f.job(t).OutputFileID)[0]["id"], "the result line names the request that was sent")

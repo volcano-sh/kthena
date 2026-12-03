@@ -54,7 +54,6 @@ func TestJobRecordRoundTrip(t *testing.T) {
 	input := addInput(t, store, "alice")
 	job := newJob("batch_1", "alice", input)
 	job.Metadata = map[string]string{"team": "search", "名前": "値"}
-	job.Origin = Origin{Host: "api.example.com", Gateway: "default/gw", Listener: "http", Port: 8080}
 	require.NoError(t, store.CreateJob(ctx, job))
 
 	got, err := store.GetJob(ctx, "batch_1")

@@ -172,10 +172,6 @@ func (j *Job) toHash() ([]any, error) {
 		}
 		metadata = string(encoded)
 	}
-	origin, err := json.Marshal(j.Origin)
-	if err != nil {
-		return nil, err
-	}
 	return []any{
 		"v", recordVersion,
 		"id", j.ID,
@@ -186,7 +182,6 @@ func (j *Job) toHash() ([]any, error) {
 		"input_file_id", j.InputFileID,
 		"completion_window", j.CompletionWindow,
 		"metadata", metadata,
-		"origin", string(origin),
 		"output_file_id", j.OutputFileID,
 		"error_file_id", j.ErrorFileID,
 		"total", j.Total,
@@ -227,11 +222,6 @@ func jobFromHash(raw map[string]string) (*Job, error) {
 	if value := raw["metadata"]; value != "" {
 		if err := json.Unmarshal([]byte(value), &job.Metadata); err != nil {
 			return nil, fmt.Errorf("batch: the metadata of %s cannot be read: %w", job.ID, err)
-		}
-	}
-	if value := raw["origin"]; value != "" {
-		if err := json.Unmarshal([]byte(value), &job.Origin); err != nil {
-			return nil, fmt.Errorf("batch: the origin of %s cannot be read: %w", job.ID, err)
 		}
 	}
 	return job, nil

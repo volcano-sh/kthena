@@ -66,6 +66,11 @@ func (s *Service) serveBatches(c *gin.Context) {
 }
 
 func (s *Service) createBatch(c *gin.Context) {
+	// Without its Gateway listener a line would skip the namespace check that requests through a Gateway get.
+	if s.config.GatewayAPI {
+		fail(c, http.StatusBadRequest, errInvalidRequest, "", "batches are not supported in Gateway API mode yet")
+		return
+	}
 	request, param, message, status := s.readCreateRequest(c)
 	if message == "" {
 		param, message = checkCreateRequest(request)
@@ -85,7 +90,6 @@ func (s *Service) createBatch(c *gin.Context) {
 		InputFileID:      request.InputFileID,
 		CompletionWindow: request.CompletionWindow,
 		Metadata:         request.Metadata,
-		Origin:           s.originOf(c),
 		CreatedAt:        now.Unix(),
 		ExpiresAt:        now.Add(batchWindow).Unix(),
 	}
@@ -170,15 +174,6 @@ func checkCreateRequest(request *createBatchRequest) (string, string) {
 		}
 	}
 	return "", ""
-}
-
-// originOf records how the request reached the router, because a batch line has no listener or host of its own.
-func (s *Service) originOf(c *gin.Context) Origin {
-	origin := Origin{Host: c.Request.Host}
-	if s.config.Gateway != nil {
-		origin.Gateway, origin.Listener, origin.Port = s.config.Gateway(c)
-	}
-	return origin
 }
 
 func (s *Service) getBatch(c *gin.Context, id string) {

@@ -105,14 +105,6 @@ type Lease struct {
 	Fence  string
 }
 
-// Origin is how the create request reached the router; every line of the batch is sent the same way.
-type Origin struct {
-	Host     string `json:"host,omitempty"`
-	Gateway  string `json:"gateway,omitempty"`
-	Listener string `json:"listener,omitempty"`
-	Port     int    `json:"port,omitempty"`
-}
-
 // Job is the stored record of one batch.
 type Job struct {
 	ID     string
@@ -124,7 +116,6 @@ type Job struct {
 	InputFileID      string
 	CompletionWindow string
 	Metadata         map[string]string
-	Origin           Origin
 	OutputFileID     string
 	ErrorFileID      string
 	Total            int64

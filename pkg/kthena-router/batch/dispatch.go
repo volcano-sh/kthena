@@ -33,11 +33,9 @@ const (
 	defaultMaxResponse = 2 << 20
 )
 
-// Identity is who a batch line runs as and how its batch reached the router.
+// Identity is who a batch line runs as.
 type Identity struct {
-	Tenant  string
 	Subject string
-	Origin  Origin
 }
 
 type identityKey struct{}
@@ -77,15 +75,13 @@ func (d *HandlerDispatcher) Dispatch(ctx context.Context, request *Request) (res
 			response = &Response{Err: fmt.Errorf("batch: the request panicked: %v", recovered)}
 		}
 	}()
-	identity := Identity{Tenant: request.Tenant, Subject: request.Subject, Origin: request.Origin}
+	identity := Identity{Subject: request.Subject}
 	req, err := http.NewRequestWithContext(WithIdentity(lineCtx, identity), http.MethodPost, request.Endpoint, bytes.NewReader(request.Body))
 	if err != nil {
 		return &Response{Err: err}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Request-ID", request.RequestID)
-	// An HTTPRoute that lists hostnames matches a line only with the host its batch came in on.
-	req.Host = request.Origin.Host
 	writer := &lineWriter{header: http.Header{}, limit: d.maxResponse, done: lineCtx.Done()}
 	d.handler.ServeHTTP(writer, req)
 	// gin writes a 200 header on its own, so an answer cut off by the line's end can look like a success.

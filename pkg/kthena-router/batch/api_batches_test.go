@@ -27,7 +27,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -227,20 +226,18 @@ func TestBatchesAnswer503WhenTheStoreIsDown(t *testing.T) {
 	}
 }
 
-func TestCreateBatchRecordsHowTheRequestArrived(t *testing.T) {
+// A line carries no Gateway listener, so in Gateway API mode a batch is refused before anything is queued.
+func TestCreateBatchIsRefusedInGatewayAPIMode(t *testing.T) {
 	api := newTestAPI(t)
-	api.service.config.Gateway = func(c *gin.Context) (string, string, int) {
-		return "default/gw", "http", 8080
-	}
+	api.service.config.GatewayAPI = true
 	input := mustUpload(t, api, "alice", chatLine)
-	req := createRequest(createBody(input))
-	req.Host = "api.example.com"
-	rec := api.call(t, "alice", req)
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
-	job, err := api.store.GetJob(context.Background(), decode(t, rec)["id"].(string))
-	require.NoError(t, err)
-	assert.Equal(t, Origin{Host: "api.example.com", Gateway: "default/gw", Listener: "http", Port: 8080}, job.Origin)
+	rec := api.call(t, "alice", createRequest(createBody(input)))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	body := errorOf(t, rec)
+	assert.Equal(t, errInvalidRequest, body["type"])
+	assert.Contains(t, body["message"], "Gateway API mode")
+	assert.False(t, api.mini.Exists(api.store.queueKey()), "nothing is queued")
 }
 
 func TestUnknownBatchRoutesAre404(t *testing.T) {
