@@ -107,7 +107,7 @@ func schedulerTotals(series []*dto.Metric) []*dto.Metric {
 }
 
 // dataParallelTotals keeps one series per data parallel rank, picking the same
-// one each scrape. A pod without the label is a single rank.
+// one each scrape. Attention DP shards carry no dp_rank yet (sglang#47409).
 func dataParallelTotals(series []*dto.Metric) []*dto.Metric {
 	byRank := make(map[string]*dto.Metric, len(series))
 	for _, metric := range series {
