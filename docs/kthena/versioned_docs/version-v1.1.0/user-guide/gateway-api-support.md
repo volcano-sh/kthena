@@ -53,6 +53,7 @@ For more information about Gateway API Inference Extension, please refer to [Gat
 
 - Kubernetes cluster with Kthena installed (see [Installation Guide](../getting-started/installation.md))
 - Kthena Router deployed with Gateway API support enabled
+- Gateway API CRDs installed, otherwise the router fails to start: `kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.4.0/standard-install.yaml`
 - Basic understanding of Kubernetes Gateway API concepts
 - `kubectl` configured to access your cluster
 
@@ -223,7 +224,7 @@ Add the new port in `spec.ports`:
 spec:
   ports:
   - name: http
-    port: 8080
+    port: 80
     targetPort: 8080
     protocol: TCP
   - name: http-8081  # Add new port
@@ -300,7 +301,8 @@ Test the default Gateway (port 8080):
 ROUTER_IP=$(kubectl get service kthena-router -n kthena-system -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
 
 # If LoadBalancer is not available, use NodePort or port-forward
-# kubectl port-forward -n kthena-system service/kthena-router 8080:8080 8081:8081
+# kubectl port-forward -n kthena-system service/kthena-router 8080:80 8081:8081
+# and then set ROUTER_IP=localhost
 
 # Test the default port
 curl http://${ROUTER_IP}:8080/v1/completions \

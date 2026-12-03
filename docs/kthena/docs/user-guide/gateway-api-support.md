@@ -53,6 +53,7 @@ For more information about Gateway API Inference Extension, please refer to [Gat
 
 - Kubernetes cluster with Kthena installed (see [Installation Guide](../getting-started/installation.md))
 - Kthena Router deployed with Gateway API support enabled
+- Gateway API CRDs installed, otherwise the router fails to start: `kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.4.0/standard-install.yaml`
 - Basic understanding of Kubernetes Gateway API concepts
 - `kubectl` configured to access your cluster
 
@@ -222,7 +223,7 @@ Add the new port in `spec.ports`:
 spec:
   ports:
   - name: http
-    port: 8080
+    port: 80
     targetPort: 8080
     protocol: TCP
   - name: http-8081  # Add new port
@@ -299,7 +300,8 @@ Test the default Gateway (port 8080):
 ROUTER_IP=$(kubectl get service kthena-router -n kthena-system -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
 
 # If LoadBalancer is not available, use NodePort or port-forward
-# kubectl port-forward -n kthena-system service/kthena-router 8080:8080 8081:8081
+# kubectl port-forward -n kthena-system service/kthena-router 8080:80 8081:8081
+# and then set ROUTER_IP=localhost
 
 # Test the default port
 curl http://${ROUTER_IP}:8080/v1/completions \
@@ -312,7 +314,7 @@ curl http://${ROUTER_IP}:8080/v1/completions \
   }'
 
 # Expected output from deepseek-r1-1-5b:
-# {"choices":[{"finish_reason":"length","index":0,"logprobs":null,"text":"This is simulated message from deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B!"}],...}
+# {"id":"cmpl-e0e1ef37-41f6-52fb-993a-65cd995e7c79-0","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B","object":"text_completion","created":1796289278,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"What is Kubernetes?"}]}
 ```
 
 Test the new Gateway (port 8081):
@@ -329,7 +331,7 @@ curl http://${ROUTER_IP}:8081/v1/completions \
   }'
 
 # Expected output from deepseek-r1-7b:
-# {"choices":[{"finish_reason":"length","index":0,"logprobs":null,"text":"This is simulated message from deepseek-ai/DeepSeek-R1-Distill-Qwen-7B!"}],...}
+# {"id":"cmpl-d9088bf6-8d14-5f0f-bd1e-4c56e53273ef-0","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-7B","object":"text_completion","created":1796289278,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"What is Kubernetes?"}]}
 ```
 
 Although both requests use the same `modelName` (`deepseek-r1`), they are routed to different backend model services because they access through different ports (corresponding to different Gateways). This demonstrates how Gateway API resolves the global modelName conflict problem.
