@@ -1,6 +1,6 @@
 ---
 name: kthena-development
-description: Implement and review Kthena features, bug fixes, Kubernetes APIs, controllers, and router changes. Use when developing Kthena code, adding unit or E2E tests, updating related documentation, or organizing implementation, E2E, and documentation into separate commits.
+description: Implement and review Kthena features, bug fixes, Kubernetes APIs, controllers, and router changes. Use when developing Kthena code, adding unit or E2E tests, updating related documentation, or organizing implementation, unit tests, CRDs, generated code, charts, E2E tests, and documentation into separate commits.
 license: Apache-2.0
 ---
 
@@ -56,6 +56,7 @@ Read [test/e2e/README.md](../../../test/e2e/README.md). Extend the existing suit
 - Use bounded condition-based waits instead of arbitrary sleeps. Make failures diagnosable with relevant logs, events, and object status.
 - Do not weaken assertions, skip failing scenarios, or inflate timeouts to hide regressions. Use deterministic fixtures and avoid live external credentials.
 - Clean up resources owned by the tests, including after failures. On a shared host, use an isolated cluster name and matching cleanup configuration; never remove someone else's cluster. Delete a test cluster when it is no longer needed.
+- A distinct `CLUSTER_NAME` does not fully isolate concurrent E2E runs: `test/e2e/setup.sh` writes `/tmp/kubeconfig-e2e`, the Makefile E2E targets read it, and `test/e2e/cleanup.sh` removes it. Runs sharing this path can overwrite or delete each other's kubeconfig and target the wrong cluster. Serialize the entire setup/test/cleanup lifecycle across such runs, or use separate environments with isolated temporary filesystems; changing `CLUSTER_NAME` or exporting `KUBECONFIG` alone is insufficient.
 
 ## Documentation
 
@@ -63,17 +64,21 @@ Update the relevant source under `docs/kthena/docs/` when behavior or public con
 
 Reuse existing architecture and development documentation instead of copying large sections into this skill. Generate reference documentation through the repository tooling rather than editing generated content by hand.
 
-## Separate implementation, E2E, and documentation commits
+## Separate changes by review purpose
 
 When commits are requested, keep these categories in separate commits:
 
-1. **Implementation and unit tests**: production code, focused unit tests, required dependencies, and runtime/generated artifacts such as CRDs, deepcopy code, generated clients, and required chart changes.
-2. **E2E tests**: E2E scenarios, fixtures, and supporting test harness or CI changes needed for those scenarios.
-3. **Documentation**: human-facing documentation, generated reference docs, and documentation examples. A README explaining an E2E suite belongs here too.
+1. **Core implementation**: hand-written production code, including API type definitions, with required dependencies, inline comments, and API generation markers.
+2. **Unit tests**: focused unit tests and their test-only helpers or fixtures, separate from the production implementation.
+3. **CRD manifests**: generated CRD schemas and their distributed copies, separate from hand-written API definitions.
+4. **Generated Go code**: deepcopy code, generated clients, informers, and listers, separate from the hand-written implementation and CRD manifests.
+5. **Helm charts**: chart templates, values, and other deployment configuration changes, separate from core code and generated artifacts. Generated CRD copies remain in the CRD commit even when stored under a chart directory.
+6. **E2E tests**: E2E scenarios, fixtures, and supporting test harness or CI changes needed for those scenarios.
+7. **Documentation**: human-facing documentation, generated reference docs, and documentation examples. A README explaining an E2E suite belongs here too.
 
-Keep unit tests with their implementation so the implementation commit is independently testable. Do not mix E2E tests or standalone documentation changes into it. Inline Go comments and API generation markers stay with the code they describe; they are not a separate documentation commit.
+Keep related implementation, generated-artifact, and unit-test commits adjacent and order them by dependency. Preserve buildable intermediate commits where possible, and verify the completed series includes all required tests and synchronized artifacts. Bug-fix regression tests must demonstrate the failure without the fix. Inline Go comments and API generation markers stay with the code they describe; they are not a separate documentation commit.
 
-Run generators normally, then group their output by purpose: runtime artifacts with implementation, generated reference documentation with documentation. Keep generation reproducible across the completed series. Use multiple focused commits within a category when useful, but do not create empty commits for unaffected categories.
+Run generators normally, then separate CRD manifests, generated Go code, and generated reference documentation into their respective commits. Keep generation reproducible across the completed series. Generated changes still require inspection, and hand-written API definitions and chart behavior require substantive review. Use multiple focused commits within a category when useful, but do not create empty commits for unaffected categories.
 
 Inspect the staged diff and use explicit paths or hunks rather than staging the whole worktree blindly. Do not include unrelated or pre-existing user changes. Do not squash these categories together unless explicitly requested. Do not create commits or rewrite history without authorization. Follow the repository's human-authorship requirements for commit messages and AI disclosure.
 
@@ -91,7 +96,7 @@ Start with focused tests for the changed packages and behavior. Add `-race` for 
 | Gateway inference extension E2E | `make test-e2e-gateway-inference-extension` |
 | Published documentation | `make test-docs` |
 
-`make test` also runs generation. Inspect resulting changes before grouping commits. `make gen-check` uses `git diff --exit-code`, so unrelated uncommitted changes can cause failure; do not discard them to make the check pass.
+`make test`, `make build`, and `make gen-check` all run generation; `make build` also runs formatting and vetting. These commands can modify the working tree, so inspect resulting changes before grouping commits. `make gen-check` uses `git diff --exit-code`, so unrelated uncommitted changes can cause failure; do not discard them to make the check pass.
 
 Run only the relevant E2E categories, preserve their exit status, and use `make test-e2e-cleanup` with the same `CLUSTER_NAME` used for setup. Respect host resource limits when building or creating clusters.
 

@@ -47,10 +47,11 @@ git checkout -b feat/<short-description>
 * Use clear, descriptive commit messages: `component: summary`
 * Reference issues with `Fixes #<issue-number>` or `Refs #<issue-number>` when applicable
 * Sign off your commits if required by your employer/company policies
-* Keep implementation (including unit tests), E2E tests, and documentation in separate commits; do not combine these categories unless explicitly requested by maintainers
-* Include required runtime artifacts such as CRDs, generated clients, and chart changes with the implementation; keep inline code comments and API generation markers with the code they describe
+* Keep core implementation, unit tests, CRD manifests, generated Go code, Helm chart changes, E2E tests, and documentation in separate commits; do not combine these categories unless explicitly requested by maintainers
+* Keep hand-written API definitions, inline code comments, and API generation markers with the core implementation. Put generated CRD schemas and their distributed copies in a separate CRD commit, even when stored under chart directories; put generated clients, informers, listers, and deepcopy code in generated-code commits, and chart templates, values, and other deployment configuration changes in chart commits
 * Put E2E scenarios, fixtures, and their supporting harness or CI changes in E2E commits; put human-facing documentation, generated reference docs, and documentation examples in documentation commits
-* Run generators normally, then group their output by purpose. Keep the completed commit series reproducible and implementation commits independently testable; do not create empty commits for unaffected categories
+* Run generators normally, then group their output by purpose. Keep related implementation, generated-artifact, and unit-test commits adjacent and ordered by dependency. Preserve buildable intermediate commits where possible, and verify the completed series contains all required tests and reproducible generated artifacts; do not create empty commits for unaffected categories
+* Inspect generated changes and review hand-written API definitions and chart behavior substantively; separating commits does not remove their review requirements
 
 ### 6. Keep Your Branch Up to Date
 
@@ -134,7 +135,8 @@ When responding to review comments, you must do so without relying on AI tools. 
 * Integration tests should target scenarios under `test/` or `examples/`
 * For E2E changes, follow [test/e2e/README.md](./test/e2e/README.md), reuse the existing framework and Helm-based setup, and run the matching `make test-e2e-*` category
 * Use bounded condition-based waits in E2E tests and collect useful failure diagnostics. Clean up owned test resources even on failure; use the same `CLUSTER_NAME` for setup and `make test-e2e-cleanup`, and never delete another user's cluster
-* For API or generated-artifact changes, run `make generate` and verify the completed, clean commit series with `make gen-check`. Both `make test` and `make gen-check` run generation; inspect resulting changes and do not discard unrelated work to make checks pass
+* A distinct `CLUSTER_NAME` does not fully isolate concurrent E2E runs: setup writes `/tmp/kubeconfig-e2e`, the Makefile E2E targets read it, and cleanup removes it. Runs sharing this path can overwrite or delete each other's kubeconfig and target the wrong cluster. Serialize the entire setup/test/cleanup lifecycle across such runs, or use separate environments with isolated temporary filesystems; changing `CLUSTER_NAME` or exporting `KUBECONFIG` alone is insufficient
+* For API or generated-artifact changes, run `make generate` and verify the completed, clean commit series with `make gen-check`. `make test`, `make build`, and `make gen-check` all run generation; `make build` also runs formatting and vetting. Inspect resulting working-tree changes and do not discard unrelated work to make checks pass
 
 ##  Documentation Expectations
 
