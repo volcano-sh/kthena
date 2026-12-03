@@ -114,8 +114,12 @@ func (f *forwarder) Start() error {
 	// explicit channel-based happens-before guarantee (Go memory model §channel).
 	initFwCh := make(chan forwardSession, 1)
 	readyCh := make(chan struct{}, 1)
+	// firstExitCh is closed by run() when the initial session's ForwardPorts
+	// returns, so Phase 2 can fail fast instead of waiting for a ready signal
+	// that a later (reconnect) session will never send.
+	firstExitCh := make(chan struct{})
 
-	go f.run(startErrCh, initFwCh, readyCh)
+	go f.run(startErrCh, initFwCh, readyCh, firstExitCh)
 
 	// Phase 1: wait for initial build result.
 	var fw forwardSession
@@ -126,6 +130,13 @@ func (f *forwarder) Start() error {
 	case fw = <-initFwCh:
 		// Build succeeded; fall through to wait for tunnel establishment.
 	case <-f.doneCh:
+		// run() queues an initial build failure on startErrCh and then exits.
+		// When both are ready select may pick doneCh; keep the real error.
+		select {
+		case err := <-startErrCh:
+			return fmt.Errorf("failure running port forward process: %v", err)
+		default:
+		}
 		return fmt.Errorf("port-forward goroutine exited before initial build completed")
 	}
 
@@ -134,6 +145,15 @@ func (f *forwarder) Start() error {
 	select {
 	case <-readyCh:
 		// Tunnel established.
+	case <-firstExitCh:
+		select {
+		case <-readyCh:
+			// Ready was signaled before the session dropped; run() reconnects.
+		default:
+			f.closeOnce.Do(func() { close(f.stopCh) })
+			<-f.doneCh
+			return fmt.Errorf("port-forward session on %s ended before the tunnel was established", f.address())
+		}
 	case <-f.doneCh:
 		return fmt.Errorf("port-forward goroutine exited before tunnel was established")
 	case <-time.After(timeout):
@@ -193,7 +213,7 @@ func (f *forwarder) Start() error {
 // run is the reconnect loop. It runs in a dedicated goroutine and closes
 // f.doneCh when it exits. After Start() returns, run() never sends to any
 // startup channel — it only uses f.stopCh for shutdown.
-func (f *forwarder) run(startErrCh chan<- error, initFwCh chan<- forwardSession, firstReadyCh chan struct{}) {
+func (f *forwarder) run(startErrCh chan<- error, initFwCh chan<- forwardSession, firstReadyCh chan struct{}, firstExitCh chan struct{}) {
 	defer close(f.doneCh)
 
 	wait := f.reconnectWait
@@ -271,6 +291,7 @@ func (f *forwarder) run(startErrCh chan<- error, initFwCh chan<- forwardSession,
 		// Deliver fw to Start() via initFwCh BEFORE calling ForwardPorts().
 		// The channel send establishes the happens-before that makes Start()'s
 		// subsequent fw.GetPorts() call race-free.
+		firstSession := isFirst
 		if isFirst {
 			initFwCh <- fw
 		}
@@ -282,6 +303,9 @@ func (f *forwarder) run(startErrCh chan<- error, initFwCh chan<- forwardSession,
 		if err := fw.ForwardPorts(); err != nil {
 			fmt.Fprintf(os.Stderr, "port-forward %s/%s: %v (will reconnect)\n",
 				f.namespace, f.podName, err)
+		}
+		if firstSession {
+			close(firstExitCh)
 		}
 
 		// Connection dropped; back off before the next reconnect attempt.
