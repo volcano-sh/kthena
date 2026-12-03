@@ -126,6 +126,8 @@ test-e2e-gateway-api: ## Run gateway-api e2e tests.
 test-e2e-tokenizer: ## Run tokenizer service e2e tests.
 	@command -v kind >/dev/null 2>&1 || { echo "Kind is not installed."; exit 1; }
 	@KUBECONFIG_E2E=$(KUBECONFIG_E2E) IMG_TOKENIZER=${IMG_TOKENIZER} IMG_TOKENIZER_ENGINE_MOCK=${IMG_TOKENIZER_ENGINE_MOCK} TEST_CATEGORY=tokenizer ./test/e2e/setup.sh
+	@# Cluster-free unit tests for the shared e2e helpers (port-forward reconnects, Helm args); make test excludes /e2e.
+	@go test -race -count=1 ./test/e2e/utils/ ./test/e2e/framework/
 	@IMG_TOKENIZER=${IMG_TOKENIZER} IMG_TOKENIZER_ENGINE_MOCK=${IMG_TOKENIZER_ENGINE_MOCK} KUBECONFIG=$(KUBECONFIG_E2E) go test -p 1 -v -timeout=20m ./test/e2e/router/tokenizer/...
 
 .PHONY: test-e2e-gateway-inference-extension

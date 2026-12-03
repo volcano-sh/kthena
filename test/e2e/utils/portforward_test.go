@@ -652,3 +652,60 @@ func TestForwarder_ForwardPortsErrorTriggersReconnect(t *testing.T) {
 	f.Close()
 	awaitDone(t, f)
 }
+
+// exitBeforeReadySession is an initial session whose ForwardPorts returns
+// before the tunnel ever signals ready (e.g. the pod connection is refused).
+type exitBeforeReadySession struct{}
+
+func (exitBeforeReadySession) ForwardPorts() error {
+	return fmt.Errorf("connection refused")
+}
+
+func (exitBeforeReadySession) GetPorts() ([]portforward.ForwardedPort, error) {
+	return []portforward.ForwardedPort{{Local: 12345, Remote: 8100}}, nil
+}
+
+// Startup must fail promptly when the first session exits before readiness,
+// instead of waiting the full startup timeout on a ready signal that the
+// reconnect sessions (built with a nil ready channel) can never send.
+func TestForwarder_InitialSessionExitsBeforeReadyFailsFast(t *testing.T) {
+	f := newForwarder("test-ns", "pod-0", 12345, 8100,
+		func() (string, int, error) { return "pod-0", 8100, nil })
+	f.reconnectWait = 1 * time.Millisecond
+	f.startupTimeout = 10 * time.Second
+	f.skipDialCheck = true
+	f.buildFn = func(_ chan struct{}) (forwardSession, error) {
+		return exitBeforeReadySession{}, nil
+	}
+
+	start := time.Now()
+	err := f.Start()
+	if err == nil {
+		t.Fatal("Start() should fail when the initial session ends before readiness")
+	}
+	if !strings.Contains(err.Error(), "ended before the tunnel was established") {
+		t.Errorf("unexpected error: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("Start() took %v; it must not wait for the %v startup timeout", elapsed, f.startupTimeout)
+	}
+	awaitDone(t, f)
+}
+
+// The initial build error is queued on startErrCh just before run() closes
+// doneCh. Repeat startup so a select that picks doneCh would be caught.
+func TestForwarder_InitialBuildFailureAlwaysReportsCause(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		f := newForwarder("test-ns", "pod-0", 12345, 8100,
+			func() (string, int, error) { return "pod-0", 8100, nil })
+		f.skipDialCheck = true
+		f.buildFn = func(_ chan struct{}) (forwardSession, error) {
+			return nil, fmt.Errorf("simulated auth error")
+		}
+		err := f.Start()
+		if err == nil || !strings.Contains(err.Error(), "simulated auth error") {
+			t.Fatalf("iteration %d: expected the build error, got %v", i, err)
+		}
+		awaitDone(t, f)
+	}
+}

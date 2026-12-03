@@ -63,3 +63,18 @@ func TestKthenaDeployments(t *testing.T) {
 		})
 	}
 }
+
+func TestSplitImageRef(t *testing.T) {
+	for _, tc := range []struct{ ref, repo, tag string }{
+		{"", "", ""},
+		{"local/tokenizer:e2e", "local/tokenizer", "e2e"},
+		{"ghcr.io/volcano-sh/kthena-tokenizer", "ghcr.io/volcano-sh/kthena-tokenizer", ""},
+		{"localhost:5000/kthena-tokenizer:dev", "localhost:5000/kthena-tokenizer", "dev"},
+		{"localhost:5000/kthena-tokenizer", "localhost:5000/kthena-tokenizer", ""},
+	} {
+		repo, tag := splitImageRef(tc.ref)
+		if repo != tc.repo || tag != tc.tag {
+			t.Errorf("splitImageRef(%q) = (%q, %q), want (%q, %q)", tc.ref, repo, tag, tc.repo, tc.tag)
+		}
+	}
+}
