@@ -309,6 +309,20 @@ spec:
 
 **NOTE**: Deploy [ModelServing](https://github.com/volcano-sh/kthena/blob/main/examples/kthena-router/ModelServing-ds1.5b-pd-disaggregation.yaml) with PD roles first, then apply [ModelServer](https://github.com/volcano-sh/kthena/blob/main/examples/kthena-router/ModelServer-ds1.5b-pd-disaggregation.yaml) and [ModelRoute](https://github.com/volcano-sh/kthena/blob/main/examples/kthena-router/ModelRoute-ds1.5b-pd-disaggregation.yaml).
 
+**Try it out**:
+```bash
+export MODEL="deepseek-r1-1-5b-pd-disaggregation"
+
+curl http://$ROUTER_IP/v1/completions \
+    -H "Content-Type: application/json" \
+    -d "{
+        \"model\": \"$MODEL\",
+        \"prompt\": \"San Francisco is a\",
+        \"temperature\": 0
+    }"
+{"id":"cmpl-67817a89-00ea-5aec-8d1a-6fd45f1407ce-0","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B","object":"text_completion","created":1796324422,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
+```
+
 ## OpenAI Responses API
 
 Kthena Router routes `POST /v1/responses` the same way it routes `/v1/chat/completions` and `/v1/completions`: through the same `ModelRoute` matching, scheduling, authentication, rate limiting, and access logging described throughout this guide. The Router forwards Responses requests as received — it does not translate a Responses request into Chat Completions or vice versa — so the selected upstream model server must natively implement `POST /v1/responses`. A backend that only implements `/v1/chat/completions` will not work here, even if the request carries a `model` field; that field is still required for `ModelRoute` matching, as with any other protocol.
