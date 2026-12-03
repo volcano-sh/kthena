@@ -39,8 +39,10 @@ def get_sglang_mapping_key_prefix() -> str:
     return "sglang:kv:block"
 
 
-# 24h, kept equal by hand to kvCacheFieldFreshDuration in
-# pkg/kthena-router/scheduler/plugins/kvcache_aware.go; change both together.
+# TTL of the engine-hash to standardized-hash mapping key. It is independent
+# of the router's kvCacheFieldFreshDuration: the router keeps the blocks of
+# live pods, while this only bounds how long a mapping key can resolve a
+# removal after the sidecar restarted.
 MAPPING_KEY_TTL_SECONDS = 86400
 
 
