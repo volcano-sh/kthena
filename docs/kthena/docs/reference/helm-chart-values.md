@@ -29,7 +29,7 @@ A Helm chart for deploying Kthena
 | networking.kthenaRouter.batch.storage.fsGroup | int | `65532` | fsGroup that lets the router user write to the volume; `0` leaves it unset. |
 | networking.kthenaRouter.batch.storage.mountPath | string | `"/var/lib/kthena/batch"` | Path where the claim is mounted in the router container. |
 | networking.kthenaRouter.debugPort | int | `15000` | Debug server port for Kthena Router (localhost only). |
-| networking.kthenaRouter.drainTimeout | string | `"5m"` | This should be less than terminationGracePeriodSeconds. |
+| networking.kthenaRouter.drainTimeout | string | `"5m"` | shutdownDelay plus drainTimeout must be less than terminationGracePeriodSeconds, or the Pod is killed before the drain ends. |
 | networking.kthenaRouter.enabled | bool | `true` | Enable Kthena Router. |
 | networking.kthenaRouter.fairness.enabled | bool | `false` | Enable user-fairness scheduling. Mutually exclusive with sessionBoost. |
 | networking.kthenaRouter.fairness.inputTokenWeight | float | `1` | User-fairness strategy: weight multiplier for input tokens. |
@@ -52,6 +52,7 @@ A Helm chart for deploying Kthena
 | networking.kthenaRouter.sessionBoost.inflightPerPod | int | `16` | Maximum inflight requests admitted per backend pod.<br/> Total inflight limit is this value times the number of backend pods.<br/> `0` or unset uses the router default (16). |
 | networking.kthenaRouter.sessionBoost.maxSessions | int | `4096` | Maximum number of recently-completed sessions kept warm for boosting.<br/> Bounds an LRU cache; the least-recently-used session is evicted automatically.<br/> Size it by the number of concurrent conversations to keep boosted. |
 | networking.kthenaRouter.sessionBoost.timeout | string | `"30s"` | Maximum time a request may wait in the session-boost queue before it is<br/> rejected with HTTP 504. Defaults to `30s`; set a non-positive duration<br/> (e.g. `0s`) to disable it (bounded only by client disconnect). |
+| networking.kthenaRouter.shutdownDelay | string | `"5s"` | How long the router keeps accepting requests after it is told to stop, before the drain starts. It gives kube-proxy and load balancers time to stop sending it new connections. A duration such as `5s`; `0s` starts the drain at once. A tokenizer sidecar keeps serving for the same time. |
 | networking.kthenaRouter.strategy | object | `{}` | Deployment update strategy for the router pods; empty keeps the Kubernetes default (RollingUpdate). |
 | networking.kthenaRouter.terminationGracePeriodSeconds | int | `330` | The router will drain all in-flight requests before forcefully closing connections. |
 | networking.kthenaRouter.tls.dnsName | string | `"your-domain.com"` | DNS name to use for the certificate. |

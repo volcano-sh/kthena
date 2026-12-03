@@ -19,6 +19,7 @@ package app
 import (
 	"context"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"k8s.io/client-go/tools/cache"
@@ -70,6 +71,18 @@ type Server struct {
 	RouterConfigFile string
 	// drainTimeout is HTTP server shutdown grace; not datastore state.
 	drainTimeout time.Duration
+	// shutdownDelay is how long the router keeps accepting requests after the
+	// shutdown signal, before the drain starts. Kubernetes removes a
+	// terminating Pod from its Services while it signals it, and kube-proxy and
+	// load balancers keep sending new connections to the Pod until the removal
+	// reaches them.
+	shutdownDelay time.Duration
+	// serving is set once the inference listeners have started.
+	serving atomic.Bool
+	// draining is set when the shutdown signal arrives. While it is set,
+	// /readyz fails and every response closes its connection, so that clients
+	// open their next connection to another router.
+	draining atomic.Bool
 	// listeners tracks the inference listeners so Run can wait for them to drain.
 	listeners drainGroup
 	// requests tracks the requests the inference listeners serve, so Run can
@@ -93,6 +106,7 @@ func NewServer(port string, enableTLS bool, cert, key string, enableGatewayAPI b
 		KubeAPIBurst:                       kubeAPIBurst,
 		ConfigSource:                       ConfigSourceKubernetes,
 		drainTimeout:                       parseDrainTimeout(),
+		shutdownDelay:                      parseShutdownDelay(),
 	}
 }
 
@@ -104,6 +118,18 @@ func parseDrainTimeout() time.Duration {
 		klog.Warningf("Invalid DRAIN_TIMEOUT %q, using default %v", v, defaultDrainTimeout)
 	}
 	return defaultDrainTimeout
+}
+
+// parseShutdownDelay reads SHUTDOWN_DELAY, a duration such as "5s". It defaults
+// to zero, which starts the drain as soon as the shutdown signal arrives.
+func parseShutdownDelay() time.Duration {
+	if v := os.Getenv("SHUTDOWN_DELAY"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d >= 0 {
+			return d
+		}
+		klog.Warningf("Invalid SHUTDOWN_DELAY %q, using 0", v)
+	}
+	return 0
 }
 
 func (s *Server) Run(ctx context.Context) {
@@ -128,17 +154,21 @@ func (s *Server) Run(ctx context.Context) {
 	// (hot-path lookups) and the ModelServer controller (lifecycle writes).
 	transportRegistry := common.NewTransportRegistry()
 
+	// Everything keeps running until the shutdown delay has passed, so that
+	// requests that still arrive are served with up-to-date routing state.
+	serveCtx := s.serveDuringShutdownDelay(ctx)
+
 	// must be run before the controller, because it will register callbacks
 	r := NewRouter(store, s.RouterConfigFile, transportRegistry)
 	// start the configured resource source
 	if s.ConfigSource == ConfigSourceFile {
-		s.controllers = s.startFileSource(store, transportRegistry, ctx.Done())
+		s.controllers = s.startFileSource(store, transportRegistry, serveCtx.Done())
 	} else {
-		s.controllers = startControllers(store, ctx.Done(), s.EnableGatewayAPI, s.Port, s.EnableGatewayAPIInferenceExtension, s.KubeAPIQPS, s.KubeAPIBurst, transportRegistry)
+		s.controllers = startControllers(store, serveCtx.Done(), s.EnableGatewayAPI, s.Port, s.EnableGatewayAPIInferenceExtension, s.KubeAPIQPS, s.KubeAPIBurst, transportRegistry)
 	}
 
 	// Start store's periodic update loop after controllers have synced
-	if !cache.WaitForCacheSync(ctx.Done(), s.controllers.HasSynced) {
+	if !cache.WaitForCacheSync(serveCtx.Done(), s.controllers.HasSynced) {
 		klog.Fatalf("Failed to sync controllers")
 	}
 	klog.Infof("Controllers have synced, starting store periodic update loop")
@@ -149,15 +179,35 @@ func (s *Server) Run(ctx context.Context) {
 	defer stopStore()
 	store.Run(storeCtx)
 	// start the batch API before the listeners, so the first request already finds it
-	startBatch(ctx, r)
+	startBatch(serveCtx, r)
 	// start router
-	s.startRouter(ctx, r, store)
+	s.startRouter(serveCtx, r, store)
+	s.serving.Store(true)
 
 	// Block until context is cancelled to keep the process running
 	klog.Info("Router server started, waiting for shutdown signal...")
-	<-ctx.Done()
+	<-serveCtx.Done()
 	klog.Info("Router server shutting down...")
 	s.shutdown()
+}
+
+// serveDuringShutdownDelay returns a context that is cancelled shutdownDelay
+// after ctx. When ctx is cancelled, the router starts draining: /readyz fails
+// and responses close their connections. The delay is skipped if the router
+// has not started serving yet, because then no traffic is routed to it.
+func (s *Server) serveDuringShutdownDelay(ctx context.Context) context.Context {
+	serveCtx, stopServing := context.WithCancel(context.Background())
+	go func() {
+		defer stopServing()
+		<-ctx.Done()
+		s.draining.Store(true)
+		if s.shutdownDelay <= 0 || !s.serving.Load() {
+			return
+		}
+		klog.Infof("Shutdown signal received, still accepting requests for %v before draining", s.shutdownDelay)
+		time.Sleep(s.shutdownDelay)
+	}()
+	return serveCtx
 }
 
 // shutdown returns once the inference listeners have drained, or have been
@@ -176,6 +226,12 @@ func (s *Server) shutdown() {
 
 func (s *Server) HasSynced() bool {
 	return s.controllers.HasSynced() && s.store.HasSynced()
+}
+
+// ready reports whether the router should receive traffic: it has synced and
+// is not shutting down.
+func (s *Server) ready() bool {
+	return !s.draining.Load() && s.HasSynced()
 }
 
 // startFileSource loads resources from ConfigDir and keeps the store in sync

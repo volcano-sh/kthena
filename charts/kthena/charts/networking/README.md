@@ -175,18 +175,26 @@ kthenaRouter:
       memory: 128Mi
 ```
 
-### Drain Timeout
+### Shutdown Delay and Drain Timeout
+
+When a router Pod stops (rollout, scale-down, node drain), it keeps serving new
+requests for `shutdownDelay`, so traffic that still reaches it is not dropped.
+Then it finishes in-flight requests for up to `drainTimeout`. A tokenizer
+sidecar (`tokenizerService.mode: sidecar`) keeps serving for the same
+`shutdownDelay`.
 
 ```yaml
 kthenaRouter:
-  terminationGracePeriodSeconds: 330
+  terminationGracePeriodSeconds: 330  # must be larger than shutdownDelay + drainTimeout
+  shutdownDelay: 5s                   # raise it if a cloud load balancer is in front
   drainTimeout: 5m
 ```
 
-| Parameter                                    | Type   | Default | Description                                                             |
-| -------------------------------------------- | ------ | ------- | ----------------------------------------------------------------------- |
-| `kthenaRouter.terminationGracePeriodSeconds` | int    | `330`   | Pod termination grace period for the router                             |
-| `kthenaRouter.drainTimeout`                  | string | `"5m"`  | Time allowed for the router to drain in-flight requests before shutdown |
+| Parameter                                    | Type   | Default | Description                                                                             |
+| -------------------------------------------- | ------ | ------- | --------------------------------------------------------------------------------------- |
+| `kthenaRouter.terminationGracePeriodSeconds` | int    | `330`   | Pod termination grace period for the router                                             |
+| `kthenaRouter.shutdownDelay`                 | string | `"5s"`  | Time the router keeps accepting new requests after it is told to stop; `0s` disables it |
+| `kthenaRouter.drainTimeout`                  | string | `"5m"`  | Time allowed for the router to drain in-flight requests before shutdown                 |
 
 ## Installation
 
