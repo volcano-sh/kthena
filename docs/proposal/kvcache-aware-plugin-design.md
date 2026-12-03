@@ -17,7 +17,7 @@ Since its initial Redis-only prototype, the plugin has evolved substantially acr
 
 - **Ground Routing in Real Engine Cache State**: Track actual `BlockStored`, `BlockRemoved`, and `AllBlocksCleared` events from vLLM and SGLang pods instead of relying solely on router-side heuristics.
 - **Offer Flexible Coordination Topologies**: Support both centralized Redis coordination and direct sidecar-to-router in-memory streaming so operators can choose between shared state and zero external infrastructure.
-- **Ensure Exact Prompt-to-Cache Alignment**: Match engine tokenization semantics—including chat templates, special tokens, and multimodal placeholder expansion—across text, chat, and multimodal workloads.
+- **Ensure Exact Prompt-to-Cache Alignment**: Match engine tokenization semantics—including chat templates and special tokens on the text path, and full request rendering (tools, template kwargs, and multimodal placeholder expansion) on the vLLM multimodal render path.
 - **Prevent False Cache Hits**: Chain block hashes to their preceding prefix and include multimodal identifiers/offsets so identical token chunks under different prefixes never collide.
 - **Stay Safe on the Hot Path**: Bound memory, filter out stale ownership after engine restarts, and degrade gracefully to other scheduler plugins on any tokenization or backend failure.
 
@@ -80,7 +80,7 @@ flowchart TB
 | **Runtime Sidecar** | ZMQ Subscribers | `python/kthena/runtime/zmq_subscriber.py`<br/>`python/kthena/runtime/sglang_zmq_subscriber.py` | Receive `BlockStored`, `BlockRemoved`, and `AllBlocksCleared` events from vLLM or SGLang over ZMQ. |
 | **Runtime Sidecar** | Event Publisher | `python/kthena/runtime/events.py` | Asynchronous queue decoupling ZMQ ingestion from KV-cache state handlers. |
 | **Runtime Sidecar** | Redis KV Manager | `python/kthena/runtime/kv_cache_manager.py` | Computes standardized chained hashes and writes `matrix:kv:block:*` and engine-hash mapping keys to Redis. |
-| **Runtime Sidecar** | Memory KV Manager | `python/kthena/runtime/memory_kv_manager.py`<br/>`python/kthena/runtime/app.py` | Maintains authoritative per-pod `_blocks` state (with LoRA ref-counting) and streams snapshots + deltas over `POST /kvcache/routers/register`. |
+| **Runtime Sidecar** | Memory KV Manager | `python/kthena/runtime/memory_kv_manager.py`<br/>`python/kthena/runtime/app.py` | Maintains authoritative per-pod `_blocks` state (with standardized-hash ref-counting) and streams snapshots + deltas over `POST /kvcache/routers/register`. |
 | **Router Plugin** | `KVCacheAware` | `pkg/kthena-router/scheduler/plugins/kvcache_aware.go` | Implements `framework.ScorePlugin`; coordinates tokenization/rendering, block hashing, backend lookup, freshness filtering, scoring, and Redis GC. |
 | **Router Plugin** | `TokenBlockProcessor` | `pkg/kthena-router/scheduler/plugins/kvcache_aware.go` | Chunks token sequences and computes standardized prefix-chained SHA-256 block hashes (including multimodal block keys). |
 | **Router Plugin** | `TokenizerManager` | `pkg/kthena-router/scheduler/plugins/tokenization/` | Resolves token IDs via dedicated tokenizer service, engine `/tokenize` (vLLM/SGLang), or vLLM `/render` for multimodal prompts. |
@@ -91,7 +91,7 @@ flowchart TB
 
 ## 2. Tokenization & Multimodal Prompt Rendering
 
-For KV-cache matching to work, the router must reproduce the **exact token IDs** that the inference engine creates after applying chat templates, special tokens, tool definitions, and multimodal placeholder expansion. A mismatch of even a single leading token invalidates the entire prefix hash chain.
+For KV-cache matching to work, the router must reproduce the **exact token IDs** that the inference engine creates after applying chat templates, special tokens, and—on the multimodal `/render` path—additional request fields such as tool definitions and multimodal placeholder expansion. A mismatch of even a single leading token invalidates the entire prefix hash chain.
 
 `TokenizerManager` (`pkg/kthena-router/scheduler/plugins/tokenization/`) handles this through two distinct paths depending on whether the prompt contains multimodal inputs (`ctx.Prompt.HasMultiModal()`).
 
@@ -107,11 +107,12 @@ flowchart TD
     SvcTok["Call Dedicated Tokenizer Service<br/>(vLLM-compatible /tokenize)"]
     SvcTokOK{"Success?"}
     FallbackText{"fallbackToEngine?"}
-    EngTok["Pick random candidate pod<br/>(wrap-around on failure)<br/>vLLM :8000 / SGLang :30000 /tokenize"]
+    EngTok["Select first constructible pod from random start<br/>(vLLM :8000 / SGLang :30000)<br/>POST /tokenize (no HTTP failover)"]
 
     %% Multimodal path
     SvcEnabledMM{"tokenizerService.enabled?"}
     RemoteMedia{"referencesRemoteMedia(prompt)?<br/>(non-data: URL in media part)"}
+    FallbackRemote{"fallbackToEngine?"}
     SvcRender["Call Tokenizer Service<br/>/v1/{api}/render (mm_payload=none)"]
     SvcRenderOK{"Success?"}
     FallbackMM{"fallbackToEngine &&<br/>ctx not canceled?"}
@@ -133,12 +134,14 @@ flowchart TD
     FallbackText -- "No" --> Fail
     SvcEnabledText -- "No" --> EngTok
     EngTok -- "Success" --> Hash
-    EngTok -- "All pods failed" --> Fail
+    EngTok -- "No usable pod or HTTP failed" --> Fail
 
     MM -- "Yes (Multimodal)" --> SvcEnabledMM
     SvcEnabledMM -- "Yes" --> RemoteMedia
     RemoteMedia -- "No (inline data: URLs only)" --> SvcRender
-    RemoteMedia -- "Yes (keep remote fetches off service)" --> VLLMRender
+    RemoteMedia -- "Yes (keep remote fetches off service)" --> FallbackRemote
+    FallbackRemote -- "Yes" --> VLLMRender
+    FallbackRemote -- "No" --> Fail
     SvcRender --> SvcRenderOK
     SvcRenderOK -- "Yes" --> Hash
     SvcRenderOK -- "No" --> FallbackMM
@@ -158,9 +161,9 @@ flowchart TD
    - If the tokenizer service is unreachable or does not have a tokenizer loaded for the requested model, `fallbackToEngine` (default `true`) automatically falls back to engine-side tokenization.
 
 2. **Engine-Side Remote Tokenization (Default / Fallback)**:
-   - Randomly selects a starting index across candidate pods and wraps around on failure to spread tokenization load.
+   - Picks a random starting index across candidate pods and wraps around only during tokenizer construction (`newEngineTokenizer`), skipping pods with nil state, unsupported engines, or invalid ports. Once a pod is selected, `TokenizePrompt` sends the HTTP `/tokenize` request to that single pod without failing over to other pods on an HTTP error—if the call fails, KV-cache scoring is skipped even if other pods are healthy.
    - Detects each pod's inference engine (`vllm` or `sglang`) from `PodInfo` and routes to the corresponding port (`vllmTokenizerPort`, default `8000`; `sglangTokenizerPort`, default `30000`) via engine-specific adapters (`vllm.go`, `sglang.go`).
-   - Supports both raw completions (`prompt`) and chat completions (`messages` with `add_special_tokens`, `add_generation_prompt`, and chat template fields).
+   - Sends only minimal fields on the text `/tokenize` path: raw completions send `model`, `prompt`, and `add_special_tokens`; chat completions send `model`, `messages`, `add_special_tokens`, and (for vLLM) `add_generation_prompt`. **Known limitation**: extra prompt-shaping fields such as `tools`, `chat_template_kwargs`, or `instructions` are not forwarded on the text path (only the multimodal `/render` path forwards the full original request), so text-only requests that set them produce tokens that diverge from the engine's and miss the prefix chain.
    - If every candidate pod uses an unsupported engine, emits an unsupported-engine Prometheus metric and degrades gracefully.
 
 ### 2.2 Multimodal Prompt Rendering (`RenderPrompt`)
@@ -176,7 +179,7 @@ For multimodal prompts (images, audio, or video), calling `/tokenize` is insuffi
   | Anthropic Messages API | `/v1/messages/render` |
 
 - **Lightweight Response**: Setting `mm_payload: "none"` instructs vLLM to omit processed media tensors and return only `token_ids` along with `features.mm_hashes` and `features.mm_placeholders` (`{offset, length}`), which are parsed into offset-sorted `MultiModalPlaceholder` records.
-- **Remote Media Isolation (`referencesRemoteMedia`)**: Even when `tokenizerService.enabled` is `true`, the router recursively inspects prompt fields (`messages`, `input`, `system`) for non-`data:` remote URLs (`image_url`, `audio_url`, `video_url`, `input_image`, and Anthropic `image` parts with `source.type == "url"`). Prompts referencing remote media bypass the dedicated tokenizer service and are rendered directly on a vLLM pod, preventing external URL fetches from executing inside the shared tokenizer service.
+- **Remote Media Isolation (`referencesRemoteMedia`)**: Even when `tokenizerService.enabled` is `true`, the router recursively inspects prompt fields (`messages`, `input`, `system`) for non-`data:` remote URLs (`image_url`, `audio_url`, `video_url`, `input_image`, and Anthropic `image` parts with `source.type == "url"`). Prompts referencing remote media never call the dedicated tokenizer service (preventing external URL fetches from executing inside the shared service): when `fallbackToEngine` is `true`, they are rendered directly on a vLLM pod; when `fallbackToEngine` is `false`, `RenderPrompt` rejects them without calling either endpoint and KV-cache scoring is skipped.
 - **Cancellation & Timeout**: Render calls inherit `ctx.RequestContext` (aborting immediately if the client disconnects) and are bounded by `renderTimeout = 10s`.
 
 ---
@@ -266,7 +269,7 @@ In Redis mode, Redis acts as the shared, authoritative block ownership matrix ac
 - **Read Path (Router)**:
   - `queryRedisForBlocks` executes a single Redis pipeline of `HGETALL` commands for all prompt block hashes with a `5s` timeout.
 - **Stale Field GC (Router)**:
-  - A background goroutine runs every `1h` (`kvCacheGCInterval`), incrementally scanning `matrix:kv:block:*` (`SCAN` count `100`) and pipelining `HDEL` for any pod field whose timestamp is older than `24h` (`kvCacheFieldFreshDuration`).
+  - A background goroutine runs every `1h` (`kvCacheGCInterval`) and executes a single `SCAN` with `COUNT 100` per tick (advancing a persistent cursor across `matrix:kv:block:*`), pipelining `HDEL` for any pod field whose timestamp is older than `24h` (`kvCacheFieldFreshDuration`). **Known limitation**: matrix keys themselves carry no Redis TTL, and because GC scans only ~100 keys per hour, stale fields from deleted pods can persist far longer than `24h` once the keyspace grows large.
 
 ---
 
@@ -319,7 +322,10 @@ sequenceDiagram
    - **Reverse index**: `ownerBlocks[{owner, model}][std_hash] = unix_ts` for fast `cleared`, pod removal, and eviction.
    - **Timestamp Clamping**: `clampStoreTime` caps incoming timestamps at router receive time (`now`) so a pod with clock skew or malicious timestamps cannot pin entries past GC or bypass restart checks.
    - **Per-Pod Cap & Oldest-First Eviction**: `ownerTotals[owner]` is bounded by `maxBlocksPerPod` (default `1,048,576` = $2^{20}$ blocks, ~16.7M tokens at block size 16). At capacity, `evictOldestLocked` evicts the oldest 10% (`max(1, cap/10)`) across all models for that pod in a single pass.
-   - **LoRA Reference Counting (Sidecar)**: Identical token prefixes under different LoRA adapters can produce distinct engine hashes that map to the same standardized hash. `MemoryKVCacheManager._std_refs` reference-counts engine hashes per `(model, std_hash)` and emits `removed` only when the last reference disappears.
+   - **LoRA Known Limitation (Both Modes)**: Although `MemoryKVCacheManager._std_refs` reference-counts engine hashes per `(model, std_hash)` so overlapping prefixes are not removed prematurely on eviction, LoRA-aware KV routing is currently a **known limitation** in both Redis and memory modes:
+     - The runtime sidecar indexes every block under `state.model_name` (the base model) and ignores `lora_id`.
+     - For LoRA requests, the router queries the index with `UpstreamModel` set to the LoRA adapter name, so LoRA requests never match and always score `0`.
+     - Conversely, blocks cached by LoRA requests are indexed under the base model with an adapter-agnostic hash even though vLLM keys them by LoRA adapter name, so base-model requests can match LoRA-cached blocks as false hits.
    - **Hourly GC**: `runGC` sweeps entries older than `24h` every `1h`, pruning emptied inner maps.
 
 ### 4.3 Redis Mode vs. Memory Mode Comparison
@@ -330,7 +336,7 @@ sequenceDiagram
 | **Scheduling Lookup Latency** | 1 pipelined Redis network RTT (5s timeout) | Sub-millisecond local Go map read (`RLock`) |
 | **Multi-Router Scaling** | Shared central index; sidecar writes once | Each router holds its own index; sidecar fans out up to 128 streams |
 | **Router Memory Footprint** | Minimal (index lives in Redis) | Bounded by `pods × maxBlocksPerPod` (default cap 1Mi blocks/pod) |
-| **Pod / Sidecar Disconnect** | Entries persist until `BlockRemoved`, restart filter, or 24h GC | Blocks dropped immediately on stream close; resynced via full snapshot on reconnect |
+| **Pod / Sidecar Disconnect** | Entries persist until `BlockRemoved`, restart freshness filter, or incremental hourly `SCAN` GC (~100 matrix keys/hour; matrix keys have no TTL) | Blocks dropped immediately on stream close; resynced via full snapshot on reconnect |
 | **Sidecar State** | Stateless cache + Redis mapping keys (24h TTL) | Authoritative `_blocks` + `_std_refs` in sidecar memory |
 | **Best Fit** | Large router fleets, memory-constrained routers, or existing shared Redis | Low-latency routing, simpler operations without Redis |
 
@@ -370,7 +376,7 @@ flowchart LR
 
 ### 5.3 Request-Scoped Block Hash Memoization
 
-`KVCacheAware.Score` caches computed block hashes on `framework.Context` (`ctx.KVCacheBlockHashes` and `ctx.KVCacheBlockHashesComputed`). If the scheduler invokes `Score` more than once for the same request (for example across retries or multi-stage evaluation), tokenization/rendering and SHA-256 hashing are skipped on subsequent calls.
+`KVCacheAware.Score` caches computed block hashes on `framework.Context` (`ctx.KVCacheBlockHashes` and `ctx.KVCacheBlockHashesComputed`). If the scheduler invokes `Score` more than once for the same request (for example, PD scheduling scores decode and prefill pods separately), tokenization/rendering and SHA-256 hashing are skipped on subsequent calls.
 
 ---
 
@@ -474,5 +480,7 @@ In all fallback cases, the router scheduler seamlessly routes using the remainin
 ## 8. Future Enhancements
 
 - **SGLang Multimodal Rendering**: Extend `RenderPrompt` beyond vLLM once SGLang exposes an equivalent prompt-rendering API with multimodal placeholder metadata.
-- **LoRA-Scoped Block Hashing**: Currently, LoRA adapters sharing an identical token prefix share the same standardized hash (protected from premature eviction by `_std_refs` in memory mode). Including adapter identity in the standardized hash could further isolate adapter-specific KV blocks if needed.
+- **LoRA-Aware Block Indexing and Hashing**: Currently a known limitation in both Redis and memory modes—the sidecar indexes all blocks under the base model name while ignoring `lora_id`, so LoRA requests (queried under the adapter name) always score `0` and base-model requests can falsely hit LoRA-cached blocks. Keying indexed blocks by adapter identity (or incorporating adapter identity into the standardized hash and aligning the lookup model name) is needed to support LoRA workloads accurately.
+- **Text-Path Prompt-Shaping Fields**: Forward `tools`, `chat_template_kwargs`, and related prompt-shaping fields on the text `/tokenize` path (or route such text requests through `/render`) so text-only requests using them align with engine tokenization.
+- **Faster Redis Matrix GC**: Add key-level TTL renewal or scan more aggressively per GC tick so stale Redis matrix fields from deleted pods are reclaimed predictably at scale.
 - **Incremental Memory-Index GC**: The hourly memory-index GC currently holds the write lock for a full in-memory map sweep (milliseconds at typical scale). If router memory indexes ever grow to tens of millions of entries, this can be evolved to an incremental or sharded sweep.
