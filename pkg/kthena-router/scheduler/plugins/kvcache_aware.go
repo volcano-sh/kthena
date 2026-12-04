@@ -131,11 +131,14 @@ type KVCacheAware struct {
 	BuildContext     BuildContext
 	processor        *TokenBlockProcessor
 	tokenizerManager *tokenization.TokenizerManager
-	gcCursor         uint64
-	// modeStop tears down the active mode's background workers (memory: KV
-	// event subscriber + index GC; redis: gcStaleFields ticker) and the
-	// pod-event callback when the plugin is closed.
+	// modeStop tears down the memory mode's background workers (KV event
+	// subscriber + index GC) and the pod-event callback when the plugin is
+	// closed. Redis mode uses the process-wide RedisGC instead.
 	modeStop func()
+	// breaker is this chain's own redis circuit breaker: whether a query
+	// succeeds depends on this chain's query size, so availability is tracked
+	// per chain, not on the shared RedisGC.
+	breaker redisBreaker
 }
 
 var _ framework.ScorePlugin = &KVCacheAware{}
@@ -222,7 +225,8 @@ func NewKVCacheAware(buildCtx BuildContext) (*KVCacheAware, error) {
 	}
 
 	plugin.redisClient = utils.NewRedisClient()
-	plugin.startGC()
+	// The block-index GC is process-wide: started once, shared by all chains.
+	RunSharedRedisGC()
 	return plugin, nil
 }
 
@@ -319,7 +323,6 @@ func (t *KVCacheAware) Close() error {
 		klog.V(2).Infof("KVCacheAware: stopped %s mode workers", t.indexMode)
 	}
 	if t.redisClient != nil {
-		// Tolerate ErrClosed so Close stays idempotent.
 		if err := t.redisClient.Close(); err != nil && !errors.Is(err, redis.ErrClosed) {
 			return err
 		}
@@ -477,7 +480,15 @@ func (t *KVCacheAware) queryBlocks(blockHashes []uint64, modelName string, owner
 	if t.indexMode == kvCacheIndexModeMemory {
 		return t.queryMemoryForBlocks(blockHashes, modelName, ownerStartedAt)
 	}
-	return t.queryRedisForBlocks(blockHashes, modelName, ownerStartedAt)
+	// Fail fast while this chain's breaker is open, so other score plugins still
+	// rank the pods instead of every request waiting on the query timeout.
+	ok, probe := t.breaker.allowQuery()
+	if !ok {
+		return nil, errRedisCircuitOpen
+	}
+	result, err := t.queryRedisForBlocks(blockHashes, modelName, ownerStartedAt)
+	t.breaker.report(probe, err)
+	return result, err
 }
 
 // queryMemoryForBlocks resolves block ownership from the in-memory index fed
@@ -565,76 +576,6 @@ func podCacheOwnerIdentifier(pod *datastore.PodInfo) string {
 
 func cacheOwnerIdentifier(podName types.NamespacedName) string {
 	return fmt.Sprintf("%s.%s", podName.Name, podName.Namespace)
-}
-
-func (t *KVCacheAware) startGC() {
-	if t.redisClient == nil {
-		return
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	t.modeStop = cancel
-	go t.runGC(ctx)
-}
-
-func (t *KVCacheAware) runGC(ctx context.Context) {
-	ticker := time.NewTicker(kvCacheGCInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			t.gcStaleFields()
-		}
-	}
-}
-
-func (t *KVCacheAware) gcStaleFields() {
-	if t.redisClient == nil {
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	keys, nextCursor, err := t.redisClient.Scan(ctx, t.gcCursor, t.keyPrefix+"*", kvCacheGCScanSize).Result()
-	if err != nil {
-		klog.V(4).Infof("KVCacheAware.gcStaleFields: scan failed: %v", err)
-		return
-	}
-	t.gcCursor = nextCursor
-
-	now := time.Now()
-	staleFields := make(map[string][]string)
-	for _, key := range keys {
-		podTimes, err := t.redisClient.HGetAll(ctx, key).Result()
-		if err != nil {
-			klog.V(4).Infof("KVCacheAware.gcStaleFields: failed to read %s: %v", key, err)
-			continue
-		}
-		for pod, ts := range podTimes {
-			updatedAt, err := strconv.ParseInt(ts, 10, 64)
-			if err == nil && now.Sub(time.Unix(updatedAt, 0)) > kvCacheFieldFreshDuration {
-				staleFields[key] = append(staleFields[key], pod)
-			}
-		}
-	}
-	if len(staleFields) > 0 {
-		t.deleteStaleFields(staleFields)
-	}
-}
-
-func (t *KVCacheAware) deleteStaleFields(staleFields map[string][]string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	pipe := t.redisClient.Pipeline()
-	for key, pods := range staleFields {
-		pipe.HDel(ctx, key, pods...)
-	}
-	if _, err := pipe.Exec(ctx); err != nil {
-		klog.V(4).Infof("KVCacheAware.gcStaleFields: failed to delete stale fields: %v", err)
-	}
 }
 
 // podLastContainerStartUnix reports when the pod's containers last started, or 0 if none are
