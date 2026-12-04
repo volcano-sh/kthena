@@ -77,6 +77,52 @@ func (engine *sglangEngine) GetPodMetrics(pod *corev1.Pod, port uint32) (map[str
 	return allMetrics, nil
 }
 
+const (
+	// priorityLabel is empty on a scheduler's total and set on the breakdown
+	// SGLang reports beside it, which repeats requests the total already counts.
+	priorityLabel = "priority"
+	// dpRankLabel marks the only rank holding requests of its own. Pipeline and
+	// tensor ranks all report the same batch.
+	dpRankLabel = "dp_rank"
+)
+
+func labelValue(metric *dto.Metric, name string) string {
+	for _, label := range metric.GetLabel() {
+		if label.GetName() == name {
+			return label.GetValue()
+		}
+	}
+	return ""
+}
+
+// schedulerTotals drops the per-priority breakdown, leaving each scheduler's total.
+func schedulerTotals(series []*dto.Metric) []*dto.Metric {
+	totals := make([]*dto.Metric, 0, len(series))
+	for _, metric := range series {
+		if labelValue(metric, priorityLabel) == "" {
+			totals = append(totals, metric)
+		}
+	}
+	return totals
+}
+
+// dataParallelTotals keeps one series per data parallel rank, picking the same
+// one each scrape. Attention DP shards carry no dp_rank yet (sglang#47409).
+func dataParallelTotals(series []*dto.Metric) []*dto.Metric {
+	byRank := make(map[string]*dto.Metric, len(series))
+	for _, metric := range series {
+		rank := labelValue(metric, dpRankLabel)
+		if seen, ok := byRank[rank]; !ok || metrics.SeriesKey("", metric) < metrics.SeriesKey("", seen) {
+			byRank[rank] = metric
+		}
+	}
+	totals := make([]*dto.Metric, 0, len(byRank))
+	for _, metric := range byRank {
+		totals = append(totals, metric)
+	}
+	return totals
+}
+
 func (engine *sglangEngine) GetCountMetricsInfo(allMetrics map[string]*dto.MetricFamily) map[string]float64 {
 	wantMetrics := make(map[string]float64)
 	for _, metricName := range CounterAndGaugeMetrics {
@@ -84,10 +130,24 @@ func (engine *sglangEngine) GetCountMetricsInfo(allMetrics map[string]*dto.Metri
 		if !exist {
 			continue
 		}
-		for _, metric := range metricInfo.Metric {
-			metricValue := metric.GetGauge().GetValue()
-			wantMetrics[mapOfMetricsName[metricName]] = metricValue
+		series := schedulerTotals(metricInfo.Metric)
+		if len(series) == 0 {
+			continue
 		}
+		if metricName == KVCacheUsage {
+			// A ratio of each scheduler's own pool, so every one of them counts.
+			var sum float64
+			for _, metric := range series {
+				sum += metric.GetGauge().GetValue()
+			}
+			wantMetrics[mapOfMetricsName[metricName]] = sum / float64(len(series))
+			continue
+		}
+		var total float64
+		for _, metric := range dataParallelTotals(series) {
+			total += metric.GetGauge().GetValue()
+		}
+		wantMetrics[mapOfMetricsName[metricName]] = total
 	}
 
 	return wantMetrics
@@ -98,19 +158,19 @@ func (engine *sglangEngine) GetHistogramPodMetrics(allMetrics map[string]*dto.Me
 	histogramMetrics := make(map[string]*dto.Histogram)
 	for _, metricName := range HistogramMetrics {
 		metricInfo, exist := allMetrics[metricName]
-		if !exist {
+		if !exist || len(metricInfo.Metric) == 0 {
 			continue
 		}
+		name := mapOfMetricsName[metricName]
+		histogramMetrics[name] = metrics.MergeHistograms(metricInfo.Metric)
 		for _, metric := range metricInfo.Metric {
-			metricValue := metric.GetHistogram()
-			histogramMetrics[mapOfMetricsName[metricName]] = metricValue
-			previousMetric := previousHistogram[mapOfMetricsName[metricName]]
-			if previousMetric == nil {
-				// Ignore the effects of history and give each pod a fair chance at the initial.
-				wantMetrics[mapOfMetricsName[metricName]] = float64(0.0)
-			} else {
-				wantMetrics[mapOfMetricsName[metricName]] = metrics.LastPeriodAvg(previousMetric, metricValue)
-			}
+			histogramMetrics[metrics.SeriesKey(name, metric)] = metric.GetHistogram()
+		}
+		if previousHistogram[name] == nil {
+			// Ignore the effects of history and give each pod a fair chance at the initial.
+			wantMetrics[name] = float64(0.0)
+		} else {
+			wantMetrics[name] = metrics.SeriesPeriodAvg(name, metricInfo.Metric, previousHistogram)
 		}
 	}
 
