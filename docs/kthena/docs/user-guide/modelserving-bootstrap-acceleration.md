@@ -41,6 +41,7 @@ spec:
                 args: ["--model", "/models/deepseek-v4", "--load-format", "modelexpress"]
                 readinessProbe:
                   httpGet: {path: /health, port: 8000}
+        workerReplicas: 0
 ```
 
 | Field | Description |

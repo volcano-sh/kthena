@@ -46,3 +46,4 @@ spec:
                 resources:
                   limits:
                     nvidia.com/gpu: "8"
+        workerReplicas: 0

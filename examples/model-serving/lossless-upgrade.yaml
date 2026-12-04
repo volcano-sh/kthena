@@ -29,3 +29,4 @@ spec:
                 image: ghcr.io/volcano-sh/kthena-engine:vllm-ascend_v0.10.1rc1_mooncake_v0.3.5
                 ports:
                   - containerPort: 8000    # serving + metrics port, read by the preStop hook
+        workerReplicas: 0
