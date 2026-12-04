@@ -555,7 +555,8 @@ func TestKVCacheAware_GCStaleFields(t *testing.T) {
 		podLister: newTestPodLister(t,
 			startedPod("pod-live", "default", &liveSince),
 			startedPod("pod-restarted", "default", ptrTime(now.Add(-24*time.Hour))),
-			startedPod("pod-pending", "default"),
+			startedPod("pod-recent-restart", "default", ptrTime(now.Add(-time.Hour))),
+			startedPod("pod-static", "default"), // static endpoint: no container status
 		),
 	}
 
@@ -563,11 +564,14 @@ func TestKVCacheAware_GCStaleFields(t *testing.T) {
 	hash := uint64(444)
 	key := KVCacheAwareBlock{ModelName: "qwen", ChunkHash: hash}.String(kvCacheKeyPrefix)
 	stale := fmt.Sprintf("%d", now.Add(-48*time.Hour).Unix())
+	recent := fmt.Sprintf("%d", now.Add(-2*time.Hour).Unix())
 	if err := client.HSet(ctx, key,
 		"pod-live.default", stale, // live pod, hot block: must stay
+		"pod-static.default", stale, // static endpoint: must stay
 		"pod-restarted.default", stale, // restarted after the write: must go
+		"pod-recent-restart.default", recent, // restarted after a recent write: must go
 		"pod-deleted.default", stale, // pod is gone: must go
-		"pod-pending.default", stale, // no running container: must go
+		"pod-recent-deleted.default", recent, // gone but inside the grace window: must stay
 		"pod-unparsable.default", "not-a-number",
 	).Err(); err != nil {
 		t.Fatalf("failed to seed redis: %v", err)
@@ -575,7 +579,7 @@ func TestKVCacheAware_GCStaleFields(t *testing.T) {
 
 	plugin.gcStaleFields()
 
-	for _, pod := range []string{"pod-live.default", "pod-unparsable.default"} {
+	for _, pod := range []string{"pod-live.default", "pod-static.default", "pod-recent-deleted.default", "pod-unparsable.default"} {
 		exists, err := client.HExists(ctx, key, pod).Result()
 		if err != nil {
 			t.Fatalf("failed to check %s: %v", pod, err)
@@ -584,7 +588,7 @@ func TestKVCacheAware_GCStaleFields(t *testing.T) {
 			t.Errorf("expected %s to remain", pod)
 		}
 	}
-	for _, pod := range []string{"pod-restarted.default", "pod-deleted.default", "pod-pending.default"} {
+	for _, pod := range []string{"pod-restarted.default", "pod-recent-restart.default", "pod-deleted.default"} {
 		exists, err := client.HExists(ctx, key, pod).Result()
 		if err != nil {
 			t.Fatalf("failed to check %s: %v", pod, err)
