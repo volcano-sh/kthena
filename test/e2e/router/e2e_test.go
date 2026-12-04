@@ -208,3 +208,9 @@ func TestRouterConfigUpdate(t *testing.T) {
 func TestSessionSticky(t *testing.T) {
 	TestSessionStickyShared(t, testCtx, testNamespace, false, kthenaNamespace)
 }
+
+// TestSessionBoost verifies the basic session boost scheduling behavior.
+// This test runs the shared test function without Gateway API (no ParentRefs).
+func TestSessionBoost(t *testing.T) {
+	TestSessionBoostShared(t, testCtx, testNamespace, false, kthenaNamespace)
+}
