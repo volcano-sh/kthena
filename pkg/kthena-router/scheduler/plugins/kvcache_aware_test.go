@@ -549,16 +549,13 @@ func TestKVCacheAware_GCStaleFields(t *testing.T) {
 
 	now := time.Now()
 	liveSince := now.Add(-72 * time.Hour)
-	plugin := &KVCacheAware{
-		keyPrefix:   kvCacheKeyPrefix,
-		redisClient: client,
-		podLister: newTestPodLister(t,
-			startedPod("pod-live", "default", &liveSince),
-			startedPod("pod-restarted", "default", ptrTime(now.Add(-24*time.Hour))),
-			startedPod("pod-recent-restart", "default", ptrTime(now.Add(-time.Hour))),
-			startedPod("pod-static", "default"), // static endpoint: no container status
-		),
-	}
+	store := newTestPodLister(t,
+		startedPod("pod-live", "default", &liveSince),
+		startedPod("pod-restarted", "default", ptrTime(now.Add(-24*time.Hour))),
+		startedPod("pod-recent-restart", "default", ptrTime(now.Add(-time.Hour))),
+		startedPod("pod-static", "default"), // static endpoint: no container status
+	)
+	gc := &redisGC{client: client, store: store}
 
 	ctx := context.Background()
 	hash := uint64(444)
@@ -577,7 +574,7 @@ func TestKVCacheAware_GCStaleFields(t *testing.T) {
 		t.Fatalf("failed to seed redis: %v", err)
 	}
 
-	plugin.gcStaleFields()
+	gc.gcStaleFields(context.Background())
 
 	for _, pod := range []string{"pod-live.default", "pod-static.default", "pod-recent-deleted.default", "pod-unparsable.default"} {
 		exists, err := client.HExists(ctx, key, pod).Result()
@@ -603,9 +600,9 @@ func ptrTime(t time.Time) *time.Time {
 	return &t
 }
 
-func newTestPodLister(t *testing.T, pods ...*datastore.PodInfo) podLister {
+func newTestPodLister(t *testing.T, pods ...*datastore.PodInfo) *fakeSubscriberStore {
 	t.Helper()
-	lister := newFakePodLister()
+	lister := newFakeSubscriberStore()
 	lister.mu.Lock()
 	defer lister.mu.Unlock()
 	for _, pod := range pods {
@@ -3007,25 +3004,24 @@ func TestKVCacheAware_Close(t *testing.T) {
 		}
 	})
 
-	t.Run("redis mode stops the GC loop", func(t *testing.T) {
+	t.Run("redis mode closes its client", func(t *testing.T) {
 		mr, err := miniredis.Run()
 		if err != nil {
 			t.Fatalf("failed to start miniredis: %v", err)
 		}
 		defer mr.Close()
 
-		kv := &KVCacheAware{keyPrefix: kvCacheKeyPrefix, redisClient: redis.NewClient(&redis.Options{Addr: mr.Addr()})}
-		kv.startGC()
-		if kv.modeStop == nil {
-			t.Fatal("redis mode must have started its GC loop")
-		}
+		client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		kv := &KVCacheAware{keyPrefix: kvCacheKeyPrefix, redisClient: client}
 
 		if err := kv.Close(); err != nil {
 			t.Fatalf("Close() error = %v", err)
 		}
-		if kv.modeStop != nil {
-			t.Error("Close must clear the stop hook")
+		// Each chain owns its client; Close must release it.
+		if err := client.Ping(context.Background()).Err(); err == nil {
+			t.Fatal("Close must close the chain's redis client")
 		}
+		// Idempotent: closing an already-closed client is tolerated.
 		if err := kv.Close(); err != nil {
 			t.Errorf("Close must be idempotent, got error %v", err)
 		}
