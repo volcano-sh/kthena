@@ -37,6 +37,7 @@ spec:
                 env:
                   - name: HF_HUB_OFFLINE
                     value: "1"
+        workerReplicas: 0
       - name: decode
         replicas: 1
         entryTemplate:
@@ -49,3 +50,4 @@ spec:
                 env:
                   - name: HF_HUB_OFFLINE
                     value: "1"
+        workerReplicas: 0
