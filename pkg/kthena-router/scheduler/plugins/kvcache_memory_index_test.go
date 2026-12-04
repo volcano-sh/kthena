@@ -424,6 +424,28 @@ func TestKVBlockMemoryIndex_GCKeepsLiveOwner(t *testing.T) {
 	}
 }
 
+// A static endpoint has no container status, so its start time is unknown.
+// It is still registered and can serve its blocks, so the GC must keep them.
+func TestKVBlockMemoryIndex_GCKeepsStaticEndpoint(t *testing.T) {
+	idx := NewKVBlockMemoryIndex(0)
+	now := time.Now()
+	written := now.Add(-48 * time.Hour).Unix()
+
+	payload := KVEventPayload{
+		ModelName: "qwen",
+		Events:    []KVEvent{{Type: kvEventStored, BlockHashes: []uint64{1}, Timestamp: written}},
+	}
+	if err := idx.Apply("endpoint.default", &payload); err != nil {
+		t.Fatalf("Apply() failed: %v", err)
+	}
+
+	idx.gcStaleEntries(map[string]int64{"endpoint.default": 0})
+
+	if got := idx.GetBlockOwners("qwen", []uint64{1}); len(got) != 1 {
+		t.Errorf("expected the block of a static endpoint to survive GC, got %v", got)
+	}
+}
+
 // A pod that restarted after the write lost the cache the field describes, so
 // the field is stale even though the pod is live.
 func TestKVBlockMemoryIndex_GCDropsOwnerRestartedAfterWrite(t *testing.T) {
@@ -445,6 +467,30 @@ func TestKVBlockMemoryIndex_GCDropsOwnerRestartedAfterWrite(t *testing.T) {
 
 	if got := idx.GetBlockOwners("qwen", []uint64{1}); len(got) != 0 {
 		t.Errorf("expected the block written before the restart to be dropped, got %v", got)
+	}
+}
+
+// A recent write from before a restart is still stale: freshOwners already
+// ignores it, so the GC does not need to wait for the age window.
+func TestKVBlockMemoryIndex_GCDropsRecentWriteFromBeforeRestart(t *testing.T) {
+	idx := NewKVBlockMemoryIndex(0)
+	now := time.Now()
+	written := now.Add(-2 * time.Hour).Unix()
+
+	payload := KVEventPayload{
+		ModelName: "qwen",
+		Events:    []KVEvent{{Type: kvEventStored, BlockHashes: []uint64{1}, Timestamp: written}},
+	}
+	if err := idx.Apply("pod-recent-restart.default", &payload); err != nil {
+		t.Fatalf("Apply() failed: %v", err)
+	}
+
+	idx.gcStaleEntries(map[string]int64{
+		"pod-recent-restart.default": now.Add(-time.Hour).Unix(),
+	})
+
+	if got := idx.GetBlockOwners("qwen", []uint64{1}); len(got) != 0 {
+		t.Errorf("expected the recent block written before the restart to be dropped, got %v", got)
 	}
 }
 

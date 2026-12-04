@@ -32,7 +32,7 @@ Because the router may run with multiple replicas, each router instance **pulls 
 
 The router attributes the events of a stream to the pod it connected to, so the router does not expose any endpoint for KV events. The blocks of a pod are only kept while its stream is open: when the stream ends (the pod is deleted or stops being Ready, its sidecar restarts, the connection breaks), the router drops them, and the next stream sends them again. In particular, a pod that is Ready again after a readiness probe failure gets its warm cache back as soon as the router reconnects.
 
-Stale entries are garbage-collected in the router after 24 hours, and ownership written before the owning pod's containers last restarted is ignored, same as in Redis mode.
+Entries of pods that are no longer registered are garbage-collected in the router after 24 hours, and ownership written before the owning pod's containers last restarted is ignored, same as in Redis mode.
 
 **Trade-offs of memory mode:**
 
@@ -56,7 +56,7 @@ Stale entries are garbage-collected in the router after 24 hours, and ownership 
 - **SGLang v0.5.6 or later** (SGLang only): Earlier versions send no parent hash for the first page of each radix node and hash pages by their content alone, so only the first radix node of a prompt would match.
 - **Multi-pod inference deployment**: The plugin is meaningful only when multiple pods serve the same model.
 
-> **Upgrading from a version before v1.2:** Starting with v1.2, a block's hash includes the blocks before it. Entries written before the upgrade can still give a pod credit for blocks it cannot reuse, until they are garbage-collected after 24 hours or evicted. Upgrade the router and the runtime sidecars together, and delete the old `matrix:kv:block:*`, `vllm:kv:block:*` and `sglang:kv:block:*` keys from Redis if you do not want to wait.
+> **Upgrading from a version before v1.2:** Starting with v1.2, a block's hash includes the blocks before it. Entries written before the upgrade can still give a pod credit for blocks it cannot reuse. A live pod keeps those entries until it restarts, the block is evicted, or the keys are deleted, so upgrade the router and the runtime sidecars together and delete the old `matrix:kv:block:*`, `vllm:kv:block:*` and `sglang:kv:block:*` keys from Redis after the upgrade.
 
 ## Architecture
 
