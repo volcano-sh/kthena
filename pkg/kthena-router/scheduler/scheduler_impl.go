@@ -57,12 +57,9 @@ func (s *SchedulerImpl) Schedule(ctx *framework.Context, pods []*datastore.PodIn
 		return fmt.Errorf("no schedule chain on context for ModelServer %s", ctx.ModelServerName)
 	}
 
-	// Sync on-flight counts from Redis before scoring when THIS chain's plugin
-	// set includes least-request (per-chain derived state), so cross-router
-	// traffic is reflected in pod scores. Rate-limited internally; no-op when
-	// Redis is not enabled.
-	if chain.NeedsOnFlightSync() {
-		s.store.SyncOnFlightCounts()
+	// Run each plugin's pre-schedule hook before scoring.
+	for _, hook := range chain.PreScheduleHooks() {
+		hook.PreSchedule(ctx)
 	}
 
 	if ctx.PDGroup != nil {

@@ -88,13 +88,12 @@ type WeightedScorePlugin struct {
 
 // ScheduleChain is the request-scoped handle to the plugin chain in use.
 type ScheduleChain interface {
-	// NeedsOnFlightSync reports whether on-flight request counts must be
-	// synced from Redis before this chain's scoring round.
-	NeedsOnFlightSync() bool
 	// Filters returns the chain's filter plugins.
 	Filters() []FilterPlugin
 	// Scores returns the chain's score plugins with their weights.
 	Scores() []WeightedScorePlugin
+	// PreScheduleHooks returns the chain's pre-schedule hooks.
+	PreScheduleHooks() []PreScheduleHook
 	// PostScheduleHooks returns the chain's post-schedule hooks.
 	PostScheduleHooks() []PostScheduleHook
 }
@@ -110,6 +109,12 @@ type FilterPlugin interface {
 	Name() string
 	// Filter is a method that is used to filter valid pods that can be sent request to.
 	Filter(ctx *Context, pods []*datastore.PodInfo) []*datastore.PodInfo
+}
+
+// PreScheduleHook is executed before the scoring round, once per schedule.
+type PreScheduleHook interface {
+	Name() string
+	PreSchedule(ctx *Context)
 }
 
 // PostHook is an interface that is executed after the scheduling is complete.
