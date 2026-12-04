@@ -321,14 +321,16 @@ func (r *coordinatedE2E) waitEntryOnly(role string) {
 			if pod.Labels[workload.EntryLabelKey] != controllerutils.Entry && !utils.IsPodReady(pod) {
 				entry := controllerutils.GeneratePodName(pod.Labels[workload.GroupNameLabelKey], pod.Labels[workload.RoleIDKey], 0)
 				for _, candidate := range s.targets[role] {
-					if candidate.Name == entry && utils.IsPodReady(candidate) {
+					// The group-ready gate keeps the released entry unready while its worker is NotReady.
+					if candidate.Name == entry && podConditionStatus(candidate, coordinationReadyGate) == corev1.ConditionTrue &&
+						podConditionStatus(candidate, workload.GroupReadyConditionType) == corev1.ConditionFalse && !utils.IsPodReady(candidate) {
 						return true
 					}
 				}
 			}
 		}
 		return false
-	}, time.Minute, time.Second, "Target entry must be Ready while its worker is NotReady")
+	}, time.Minute, time.Second, "Target entry must stay unready while its worker is NotReady")
 }
 
 func (r *coordinatedE2E) finish() {
@@ -353,4 +355,11 @@ func (r *coordinatedE2E) finish() {
 		return r.matches(s, r.replicas["prefill"], r.replicas["decode"], r.replicas["prefill"], r.replicas["decode"]), nil
 	})
 	require.NoError(r.t, err, "Coordinated rollout must converge with all formal entry and worker Pods Ready")
+}
+
+func podConditionStatus(pod corev1.Pod, conditionType corev1.PodConditionType) corev1.ConditionStatus {
+	if condition := controllerutils.GetPodCondition(&pod.Status, conditionType); condition != nil {
+		return condition.Status
+	}
+	return ""
 }

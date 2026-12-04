@@ -90,6 +90,9 @@ func newCoordinatedInPlaceFixture(t *testing.T) *coordinatedInPlaceFixture {
 				pod.UID = types.UID(pod.Name + "-original")
 				pod.Status.Phase = corev1.PodRunning
 				pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+				if utils.HasReadinessGate(pod, api.GroupReadyConditionType) {
+					pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{Type: api.GroupReadyConditionType, Status: corev1.ConditionTrue})
+				}
 				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
 					Name: pod.Spec.Containers[0].Name, Image: "img:v1", ImageID: "id-v1", ContainerID: "containerd://" + pod.Name + "-old",
 				}}

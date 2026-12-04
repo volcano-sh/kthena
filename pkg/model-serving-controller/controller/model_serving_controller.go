@@ -380,10 +380,12 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 		// If the pod is being deleted, we do not need to handle it.
 		// After deleted, following work will be done in deletePod.
 		// However, an unschedulable Pod stops counting toward UnschedulableReplicas
-		// as soon as it starts terminating, so enqueue a status refresh on that transition.
+		// as soon as it starts terminating, and a terminating worker Pod must
+		// immediately flip its entry Pod's group-ready gate to False.
 		oldPod, _ := oldObj.(*corev1.Pod)
 		if oldPod != nil && !utils.IsPodTerminating(oldPod) {
-			if _, wasUnschedulable := utils.PodUnschedulableSince(oldPod); wasUnschedulable {
+			_, wasUnschedulable := utils.PodUnschedulableSince(oldPod)
+			if wasUnschedulable || (!utils.IsEntryPod(newPod) && utils.IsPodRunningAndReady(oldPod)) {
 				if ms, servingGroupName, err := c.getModelServingByChildResource(newPod); err == nil && !c.shouldSkipHandling(ms, servingGroupName, newPod) {
 					c.enqueueModelServing(ms)
 				}
@@ -420,7 +422,7 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 	oldPod, _ := oldObj.(*corev1.Pod)
 	oldSince, oldUnschedulable := utils.PodUnschedulableSince(oldPod)
 	newSince, newUnschedulable := utils.PodUnschedulableSince(newPod)
-	if oldUnschedulable != newUnschedulable || !oldSince.Equal(newSince) {
+	if oldUnschedulable != newUnschedulable || !oldSince.Equal(newSince) || shouldSyncReadinessGateOnPodUpdate(oldPod, newPod) {
 		c.enqueueModelServing(ms)
 	}
 
@@ -523,6 +525,10 @@ func (c *ModelServingController) deletePod(obj interface{}) {
 
 	if c.handleDeletionInProgress(ms, servingGroupName, roleName, roleID) {
 		return
+	}
+
+	if !utils.IsEntryPod(pod) {
+		c.enqueueModelServing(ms)
 	}
 
 	err := c.handleDeletedPod(ms, servingGroupName, pod)
@@ -779,7 +785,10 @@ func (c *ModelServingController) syncModelServing(ctx context.Context, key strin
 		return fmt.Errorf("failed to handle rollingUpdate: %v", err)
 	}
 
-	// 4. Calculate and update the overall condition and replica status fields of the ModelServing.
+	// 4. Sync entry Pod readiness gates based on worker Pod readiness.
+	readinessGateErr := c.syncEntryReadinessGates(ctx, ms)
+
+	// 5. Calculate and update the overall condition and replica status fields of the ModelServing.
 	if err := c.updateModelServingStatusInRound(ctx, ms, revision, rolloutPolicy); err != nil {
 		return fmt.Errorf("failed to update status of ms %s/%s: %v", namespace, name, err)
 	}
@@ -787,7 +796,7 @@ func (c *ModelServingController) syncModelServing(ctx context.Context, key strin
 	// Unknown history never authorizes a rollout. Returning the cached errors
 	// after safe reconciliation makes the workqueue retry without blocking an
 	// explicit scale-down that already completed above.
-	return errors.Join(roleSyncErr, history.errors())
+	return errors.Join(roleSyncErr, readinessGateErr, history.errors())
 }
 
 func (c *ModelServingController) Run(ctx context.Context, workers int) {

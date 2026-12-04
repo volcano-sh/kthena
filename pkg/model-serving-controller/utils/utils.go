@@ -103,6 +103,11 @@ func GenerateEntryPod(role workloadv1alpha1.Role, ms *workloadv1alpha1.ModelServ
 	addPodLabelAndAnnotation(entryPod, role.EntryTemplate.Metadata)
 	entryPod.Spec = *role.EntryTemplate.Spec.DeepCopy()
 	entryPod.Spec.SchedulerName = ms.Spec.SchedulerName
+	if role.WorkerReplicas > 0 && !HasReadinessGate(entryPod, workloadv1alpha1.GroupReadyConditionType) {
+		entryPod.Spec.ReadinessGates = append(entryPod.Spec.ReadinessGates, corev1.PodReadinessGate{
+			ConditionType: workloadv1alpha1.GroupReadyConditionType,
+		})
+	}
 	// Build environment variables into each container of all pod
 	envVars := createCommonEnvVars(role, 0)
 	AddPodEnvVars(entryPod, envVars...)
@@ -335,20 +340,42 @@ func isPodReadyConditionTrue(status corev1.PodStatus) bool {
 	return condition != nil && condition.Status == corev1.ConditionTrue
 }
 
-// getPodReadyCondition extracts the pod ready condition from the given status and returns that.
-// Returns nil if the condition is not present.
-// copied from k8s.io/kubernetes/pkg/api/v1/pod
-func getPodReadyCondition(status *corev1.PodStatus) *corev1.PodCondition {
+// IsEntryPod reports whether the pod is an entry pod of a Role instance.
+func IsEntryPod(pod *corev1.Pod) bool {
+	return pod != nil && pod.Labels[workloadv1alpha1.EntryLabelKey] == Entry
+}
+
+// HasReadinessGate reports whether pod.Spec.ReadinessGates contains conditionType.
+func HasReadinessGate(pod *corev1.Pod, conditionType corev1.PodConditionType) bool {
+	if pod == nil {
+		return false
+	}
+	for _, gate := range pod.Spec.ReadinessGates {
+		if gate.ConditionType == conditionType {
+			return true
+		}
+	}
+	return false
+}
+
+// GetPodCondition extracts the condition of conditionType from status, or nil if absent.
+func GetPodCondition(status *corev1.PodStatus, conditionType corev1.PodConditionType) *corev1.PodCondition {
 	if status == nil || status.Conditions == nil {
 		return nil
 	}
-
 	for i := range status.Conditions {
-		if status.Conditions[i].Type == corev1.PodReady {
+		if status.Conditions[i].Type == conditionType {
 			return &status.Conditions[i]
 		}
 	}
 	return nil
+}
+
+// getPodReadyCondition extracts the pod ready condition from the given status and returns that.
+// Returns nil if the condition is not present.
+// copied from k8s.io/kubernetes/pkg/api/v1/pod
+func getPodReadyCondition(status *corev1.PodStatus) *corev1.PodCondition {
+	return GetPodCondition(status, corev1.PodReady)
 }
 
 // IsPodTerminating returns true if pod's DeletionTimestamp has been set

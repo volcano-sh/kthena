@@ -67,6 +67,9 @@ func addMergeReadyInstance(t *testing.T, c *ModelServingController, ms *api.Mode
 		pod.UID = types.UID(pod.Name + "-uid")
 		pod.Status.Phase = corev1.PodRunning
 		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		if utils.HasReadinessGate(pod, api.GroupReadyConditionType) {
+			pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{Type: api.GroupReadyConditionType, Status: corev1.ConditionTrue})
+		}
 		created, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Create(context.Background(), pod, metav1.CreateOptions{})
 		require.NoError(t, err)
 		require.NoError(t, c.podsInformer.GetIndexer().Add(created))
