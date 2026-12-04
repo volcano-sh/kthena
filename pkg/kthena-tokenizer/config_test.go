@@ -55,3 +55,27 @@ func TestConfigFromEnvInvalidValues(t *testing.T) {
 	assert.Equal(t, 8100, cfg.Port)
 	assert.Empty(t, cfg.ModelTokenizers)
 }
+
+func TestConfigFromEnvRejectsNonPositiveValues(t *testing.T) {
+	for _, v := range []string{"0", "-1"} {
+		t.Run(v, func(t *testing.T) {
+			t.Setenv("TOKENIZER_PORT", v)
+			t.Setenv("MAX_TOKENIZERS", v)
+			t.Setenv("RENDERER_BASE_PORT", v)
+			t.Setenv("RENDERER_STARTUP_TIMEOUT_SECONDS", v)
+			t.Setenv("PROXY_TIMEOUT_SECONDS", v)
+
+			cfg := ConfigFromEnv()
+			assert.Equal(t, 8100, cfg.Port)
+			assert.Equal(t, 8, cfg.MaxTokenizers)
+			assert.Equal(t, 8200, cfg.RendererBasePort)
+			assert.Equal(t, 600*time.Second, cfg.RendererStartupTimeout)
+			assert.Equal(t, 5*time.Second, cfg.ProxyTimeout)
+		})
+	}
+}
+
+func TestConfigFromEnvAllowsZeroRestarts(t *testing.T) {
+	t.Setenv("RENDERER_MAX_RESTARTS", "0")
+	assert.Equal(t, 0, ConfigFromEnv().RendererMaxRestarts)
+}
