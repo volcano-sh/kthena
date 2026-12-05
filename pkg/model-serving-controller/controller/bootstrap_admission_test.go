@@ -448,8 +448,6 @@ func TestBootstrapRoleWithoutTemplateHashCountsInFlight(t *testing.T) {
 	key := utils.GetNamespaceName(ms)
 	revision := utils.ModelServingRevision(ms)
 
-	// A Pod created before the role template hash label existed leaves the
-	// datastore record without a hash.
 	require.NoError(t, c.ensureTargetRevision(context.Background(), ms, revision))
 	c.store.AddServingGroup(key, 0, "stale-revision")
 	c.store.AddRole(key, ms.Name+"-0", "prefill", "prefill-0", "stale-revision", "")

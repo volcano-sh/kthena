@@ -70,8 +70,6 @@ func (c *ModelServingController) newBootstrapAdmitter(ctx context.Context, ms *w
 					templateHash = role.RoleTemplateHash
 				}
 				if templateHash == "" {
-					// Unidentifiable: the group still holds a seed slot, but
-					// cannot be offered as a weight source.
 					obs.Pools = append(obs.Pools, bootstrap.PoolFor(ms, roleName))
 					continue
 				}
