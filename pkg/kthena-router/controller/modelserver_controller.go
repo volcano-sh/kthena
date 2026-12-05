@@ -219,25 +219,34 @@ func (c *ModelServerController) syncModelServerHandler(key string) error {
 		return err
 	}
 
+	msName := utils.GetNamespaceName(ms)
+	previous := sets.New[types.NamespacedName]()
+	if podInfos, err := c.store.GetPodsByModelServer(msName); err == nil {
+		for _, podInfo := range podInfos {
+			if pod := podInfo.GetPod(); pod != nil {
+				previous.Insert(utils.GetNamespaceName(pod))
+			}
+		}
+	}
+
 	pods := make(sets.Set[types.NamespacedName], len(podList))
 	for _, pod := range podList {
-		if isPodReady(pod) {
+		if isPodReady(pod) || pod.DeletionTimestamp != nil {
 			pods.Insert(utils.GetNamespaceName(pod))
 		}
 	}
 
 	_ = c.store.AddOrUpdateModelServer(ms, pods)
 
-	// Bind every ready pod selected by this ModelServer. Pods that already have
+	// Bind every ready (or draining) pod selected by this ModelServer. Pods that already have
 	// an entry in the store get the binding appended so their runtime metrics and
 	// bindings to other ModelServers are preserved; brand-new pods are created
 	// with the binding. We check each pod against the store directly instead of
 	// re-reading GetPodsByModelServer, which would only echo back the pod set that
 	// AddOrUpdateModelServer just wrote and cannot distinguish existing pods from
 	// new ones.
-	msName := utils.GetNamespaceName(ms)
 	for _, pod := range podList {
-		if !isPodReady(pod) {
+		if !isPodReady(pod) && pod.DeletionTimestamp == nil {
 			continue
 		}
 
@@ -251,6 +260,19 @@ func (c *ModelServerController) syncModelServerHandler(key string) error {
 
 		if err := c.store.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{ms}); err != nil {
 			klog.Warningf("failed to add new pod %s to data store: %v", podName, err)
+		}
+	}
+
+	for podName := range previous.Difference(pods) {
+		podInfo := c.store.GetPodInfo(podName)
+		if podInfo == nil {
+			continue
+		}
+		podInfo.RemoveModelServer(msName)
+		if podInfo.GetModelServerCount() == 0 {
+			if err := c.store.DeletePod(podName); err != nil {
+				klog.Warningf("failed to delete unselected pod %s of model server %s: %v", podName, msName, err)
+			}
 		}
 	}
 
@@ -312,6 +334,13 @@ func (c *ModelServerController) addOrUpdatePod(pod *corev1.Pod) error {
 	if len(servers) > 0 {
 		if err := c.store.AddOrUpdatePod(pod, servers); err != nil {
 			return fmt.Errorf("failed to add or update pod %s/%s in data store: %v", pod.Namespace, pod.Name, err)
+		}
+	} else {
+		podName := utils.GetNamespaceName(pod)
+		if c.store.GetPodInfo(podName) != nil {
+			if err := c.store.DeletePod(podName); err != nil {
+				return fmt.Errorf("failed to delete unselected pod %s/%s from data store: %v", pod.Namespace, pod.Name, err)
+			}
 		}
 	}
 

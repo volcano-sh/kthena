@@ -1270,3 +1270,121 @@ func TestModelServerController_TerminatingPodTracked(t *testing.T) {
 		return store.GetPodInfo(podName) == nil
 	}), "deleted pod must be removed from the store")
 }
+
+func TestModelServerController_SelectorAndLabelRemoval(t *testing.T) {
+	kubeClient := kubefake.NewSimpleClientset()
+	kthenaClient := kthenafake.NewSimpleClientset()
+
+	ms1 := &aiv1alpha1.ModelServer{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "ms-one",
+		},
+		Spec: aiv1alpha1.ModelServerSpec{
+			InferenceEngine: aiv1alpha1.VLLM,
+			WorkloadSelector: &aiv1alpha1.WorkloadSelector{
+				MatchLabels: map[string]string{"app": "v1"},
+			},
+		},
+	}
+	ms2 := &aiv1alpha1.ModelServer{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "ms-two",
+		},
+		Spec: aiv1alpha1.ModelServerSpec{
+			InferenceEngine: aiv1alpha1.VLLM,
+			WorkloadSelector: &aiv1alpha1.WorkloadSelector{
+				MatchLabels: map[string]string{"shared": "true"},
+			},
+		},
+	}
+	_, err := kthenaClient.NetworkingV1alpha1().ModelServers("default").Create(context.Background(), ms1, metav1.CreateOptions{})
+	require.NoError(t, err)
+	_, err = kthenaClient.NetworkingV1alpha1().ModelServers("default").Create(context.Background(), ms2, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	kubeInformerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
+	kthenaInformerFactory := informersv1alpha1.NewSharedInformerFactory(kthenaClient, 0)
+	store := newStoreWithMockBackend()
+	controller, err := NewModelServerController(
+		kthenaInformerFactory, kubeInformerFactory, store, common.NewTransportRegistry())
+	require.NoError(t, err)
+
+	stop := make(chan struct{})
+	defer close(stop)
+	go controller.Run(stop)
+	kthenaInformerFactory.Start(stop)
+	kubeInformerFactory.Start(stop)
+	waitForCacheSync(t, 5*time.Second, controller.modelServerSynced, controller.podSynced)
+
+	readyStatus := corev1.PodStatus{
+		Phase: corev1.PodRunning,
+		Conditions: []corev1.PodCondition{
+			{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+		},
+	}
+
+	// pod-unmatched belongs only to ms-one initially.
+	podUnmatched := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "pod-unmatched",
+			Labels:    map[string]string{"app": "v1"},
+		},
+		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "engine"}}},
+		Status: readyStatus,
+	}
+	// pod-shared belongs to both ms-one and ms-two initially.
+	podShared := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "pod-shared",
+			Labels:    map[string]string{"app": "v1", "shared": "true"},
+		},
+		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "engine"}}},
+		Status: readyStatus,
+	}
+	_, err = kubeClient.CoreV1().Pods("default").Create(context.Background(), podUnmatched, metav1.CreateOptions{})
+	require.NoError(t, err)
+	_, err = kubeClient.CoreV1().Pods("default").Create(context.Background(), podShared, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	ms1Name := types.NamespacedName{Namespace: "default", Name: ms1.Name}
+	ms2Name := types.NamespacedName{Namespace: "default", Name: ms2.Name}
+	podUnmatchedName := types.NamespacedName{Namespace: "default", Name: podUnmatched.Name}
+	podSharedName := types.NamespacedName{Namespace: "default", Name: podShared.Name}
+
+	assert.True(t, waitForObjectInCache(t, 5*time.Second, func() bool {
+		pods, err := store.GetPodsByModelServer(ms1Name)
+		if err != nil || len(pods) != 2 {
+			return false
+		}
+		info := store.GetPodInfo(podSharedName)
+		return info != nil && info.GetModelServerCount() == 2
+	}), "both pods should initially be tracked under ms-one")
+
+	// 1. Update pod-unmatched labels so it no longer matches any ModelServer.
+	podUnmatched.Labels = map[string]string{"app": "other"}
+	_, err = kubeClient.CoreV1().Pods("default").Update(context.Background(), podUnmatched, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	assert.True(t, waitForObjectInCache(t, 5*time.Second, func() bool {
+		return store.GetPodInfo(podUnmatchedName) == nil
+	}), "pod that no longer matches any ModelServer must be removed from store")
+
+	assert.True(t, waitForObjectInCache(t, 5*time.Second, func() bool {
+		pods, err := store.GetPodsByModelServer(ms1Name)
+		return err == nil && len(pods) == 1
+	}), "ms-one should no longer list pod-unmatched")
+
+	// 2. Update ms-one selector so pod-shared no longer matches ms-one, but still matches ms-two.
+	ms1.Spec.WorkloadSelector.MatchLabels = map[string]string{"app": "v2"}
+	_, err = kthenaClient.NetworkingV1alpha1().ModelServers("default").Update(context.Background(), ms1, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	assert.True(t, waitForObjectInCache(t, 5*time.Second, func() bool {
+		info := store.GetPodInfo(podSharedName)
+		return info != nil && !info.HasModelServer(ms1Name) && info.HasModelServer(ms2Name)
+	}), "pod-shared must drop ms-one binding while keeping ms-two")
+}
