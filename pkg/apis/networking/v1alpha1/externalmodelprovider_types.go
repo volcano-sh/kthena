@@ -119,6 +119,9 @@ type ExternalModelProviderStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:storageversion
 // +genclient
+// +kubebuilder:printcolumn:name="Type",type="string",JSONPath=".spec.providerType",description="The protocol adapter used for this provider"
+// +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status",description="Whether the provider can be used by the router"
+// +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 //
 // ExternalModelProvider is the Schema for the externalmodelproviders API.
 type ExternalModelProvider struct {
