@@ -87,7 +87,10 @@ type Scope struct {
 	OwnedPolicyId types.UID
 }
 
+// Generations identifies the policy a scaler was built from. A policy that is
+// recreated restarts at generation 1 with a new UID.
 type Generations struct {
+	AutoscalePolicyUID        types.UID
 	AutoscalePolicyGeneration int64
 }
 

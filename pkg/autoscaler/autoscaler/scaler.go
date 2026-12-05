@@ -45,6 +45,7 @@ func NewAutoscaler(autoscalePolicy *workload.AutoscalingPolicy) *Autoscaler {
 			Config:    autoscalePolicy.Spec.HomogeneousTarget,
 			Namespace: autoscalePolicy.Namespace,
 			Generations: Generations{
+				AutoscalePolicyUID:        autoscalePolicy.UID,
 				AutoscalePolicyGeneration: autoscalePolicy.Generation,
 			},
 		},
@@ -52,7 +53,8 @@ func NewAutoscaler(autoscalePolicy *workload.AutoscalingPolicy) *Autoscaler {
 }
 
 func (autoscaler *Autoscaler) NeedUpdate(autoscalePolicy *workload.AutoscalingPolicy) bool {
-	return autoscaler.Meta.Generations.AutoscalePolicyGeneration != autoscalePolicy.Generation
+	return autoscaler.Meta.AutoscalePolicyUID != autoscalePolicy.UID ||
+		autoscaler.Meta.AutoscalePolicyGeneration != autoscalePolicy.Generation
 }
 
 func (autoscaler *Autoscaler) UpdateAutoscalePolicy(autoscalePolicy *workload.AutoscalingPolicy) {
