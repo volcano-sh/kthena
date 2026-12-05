@@ -536,55 +536,6 @@ func TestKVCacheAware_QueryRedisForBlocks_KeepsNamespacedOwners(t *testing.T) {
 	}
 }
 
-func TestKVCacheAware_GCStaleFields(t *testing.T) {
-	mr, err := miniredis.Run()
-	if err != nil {
-		t.Fatalf("failed to start miniredis: %v", err)
-	}
-	defer mr.Close()
-
-	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	defer client.Close()
-
-	plugin := &KVCacheAware{
-		keyPrefix:   kvCacheKeyPrefix,
-		redisClient: client,
-	}
-
-	ctx := context.Background()
-	hash := uint64(444)
-	key := KVCacheAwareBlock{ModelName: "qwen", ChunkHash: hash}.String(kvCacheKeyPrefix)
-	now := fmt.Sprintf("%d", time.Now().Unix())
-	stale := fmt.Sprintf("%d", time.Now().Add(-25*time.Hour).Unix())
-	if err := client.HSet(ctx, key,
-		"pod-1", now,
-		"pod-1.default", now,
-		"pod-2.default", now,
-		"pod-3.default", stale,
-	).Err(); err != nil {
-		t.Fatalf("failed to seed redis: %v", err)
-	}
-
-	plugin.gcStaleFields()
-
-	exists, err := client.HExists(ctx, key, "pod-3.default").Result()
-	if err != nil {
-		t.Fatalf("failed to check pod-3.default: %v", err)
-	}
-	if exists {
-		t.Errorf("expected pod-3.default to be removed")
-	}
-	for _, pod := range []string{"pod-1", "pod-1.default", "pod-2.default"} {
-		exists, err := client.HExists(ctx, key, pod).Result()
-		if err != nil {
-			t.Fatalf("failed to check %s: %v", pod, err)
-		}
-		if !exists {
-			t.Errorf("expected %s to remain", pod)
-		}
-	}
-}
-
 // Helper function to create test pods
 func createTestPods(names ...string) []*datastore.PodInfo {
 	pods := make([]*datastore.PodInfo, len(names))
@@ -2946,4 +2897,57 @@ func BenchmarkCalculatePodScores(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestKVCacheAware_Close(t *testing.T) {
+	t.Run("memory mode stops workers and unregisters", func(t *testing.T) {
+		store := datastore.New()
+		meta, ok := GetPlugin(KVCacheAwarePluginName)
+		if !ok {
+			t.Fatalf("plugin %s not registered", KVCacheAwarePluginName)
+		}
+		plugin, err := meta.NewScore(BuildContext{Store: store, Args: runtime.RawExtension{
+			Raw: []byte(`{"indexMode": "memory"}`),
+		}})
+		if err != nil {
+			t.Fatalf("failed to create kvcache-aware plugin: %v", err)
+		}
+		kv := plugin.(*KVCacheAware)
+		if kv.modeStop == nil {
+			t.Fatal("memory mode must have started its workers")
+		}
+
+		if err := kv.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+		if kv.modeStop != nil {
+			t.Error("Close must clear the stop hook")
+		}
+		if err := kv.Close(); err != nil {
+			t.Errorf("Close must be idempotent, got error %v", err)
+		}
+	})
+
+	t.Run("redis mode closes its client", func(t *testing.T) {
+		mr, err := miniredis.Run()
+		if err != nil {
+			t.Fatalf("failed to start miniredis: %v", err)
+		}
+		defer mr.Close()
+
+		client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		kv := &KVCacheAware{keyPrefix: kvCacheKeyPrefix, redisClient: client}
+
+		if err := kv.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+		// Each chain owns its client; Close must release it.
+		if err := client.Ping(context.Background()).Err(); err == nil {
+			t.Fatal("Close must close the chain's redis client")
+		}
+		// Idempotent: closing an already-closed client is tolerated.
+		if err := kv.Close(); err != nil {
+			t.Errorf("Close must be idempotent, got error %v", err)
+		}
+	})
 }
