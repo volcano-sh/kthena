@@ -66,7 +66,7 @@ func newBatchRouter(t *testing.T, configFile string) *routerpkg.Router {
 	t.Setenv("ACCESS_LOG_ENABLED", "false")
 	r := NewRouter(datastore.New(), configFile, common.NewTransportRegistry())
 	// The storage checks end with the test, before its temporary volume is removed.
-	if done := startBatch(t.Context(), r); done != nil {
+	if done := (&Server{}).startBatch(t.Context(), r); done != nil {
 		t.Cleanup(func() {
 			select {
 			case <-done:
@@ -218,6 +218,23 @@ func TestBatchAPIIsOffUnlessEnabled(t *testing.T) {
 	}
 }
 
+// Run starts the batch API before startRouter puts gin in release mode, and gin logs its routes until then.
+func TestStartingTheBatchAPILogsNoGinDebugLines(t *testing.T) {
+	enableBatch(t)
+	mode, writer := gin.Mode(), gin.DefaultWriter
+	var logged bytes.Buffer
+	gin.SetMode(gin.DebugMode)
+	gin.DefaultWriter = &logged
+	t.Cleanup(func() {
+		gin.SetMode(mode)
+		gin.DefaultWriter = writer
+	})
+
+	newBatchRouter(t, testRouterConfig)
+
+	assert.NotContains(t, logged.String(), "[GIN-debug]")
+}
+
 func TestBatchFilesAPIThroughTheListener(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -251,6 +268,28 @@ func TestBatchFilesAPIThroughTheListener(t *testing.T) {
 			assert.Equal(t, "invalid_request_error", errorType(t, gone))
 		})
 	}
+}
+
+// A batch line cannot carry the Gateway listener its batch came in on, so in Gateway API mode the router serves files but refuses batches.
+func TestBatchCreateIsRefusedInGatewayAPIMode(t *testing.T) {
+	redisServer, _ := enableBatch(t)
+	t.Setenv("ACCESS_LOG_ENABLED", "false")
+	r := NewRouter(datastore.New(), testRouterConfig, common.NewTransportRegistry())
+	done := (&Server{EnableGatewayAPI: true}).startBatch(t.Context(), r)
+	require.NotNil(t, done)
+	t.Cleanup(func() { waitForBatch(done, 15*time.Second) })
+	handler := gatewayListener(t, r)
+
+	uploaded := serve(handler, uploadRequest(t, "{\"custom_id\":\"1\"}\n", ""))
+	require.Equal(t, http.StatusOK, uploaded.Code, "files are still served: %s", uploaded.Body.String())
+	input, _ := decodeBody(t, uploaded)["id"].(string)
+	create := httptest.NewRequest(http.MethodPost, "/v1/batches", bytes.NewBufferString(`{"input_file_id":"`+input+`","endpoint":"/v1/chat/completions","completion_window":"24h"}`))
+	create.Header.Set("Content-Type", "application/json")
+	created := serve(handler, create)
+
+	assert.Equal(t, http.StatusBadRequest, created.Code, created.Body.String())
+	assert.Contains(t, created.Body.String(), "Gateway API mode")
+	assert.False(t, redisServer.Exists("kthena:batch:{b}:queue"), "nothing is queued")
 }
 
 func TestBatchUploadLimitComesFromTheEnvironment(t *testing.T) {
