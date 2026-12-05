@@ -780,7 +780,20 @@ func (c *ModelServingController) syncModelServing(ctx context.Context, key strin
 	}
 
 	// 4. Calculate and update the overall condition and replica status fields of the ModelServing.
-	if err := c.updateModelServingStatusInRound(ctx, ms, revision, rolloutPolicy); err != nil {
+	// Steps 2 and 3 can finish the rollout (a Role turning Running, an in-place
+	// completion, or the last allowed deletion). Report the state after those
+	// actions, not the policy resolved before them, so the coordination
+	// condition does not stay stale while CurrentRevision advances.
+	statusCtx := withCoordinatedRound(ctx, ms)
+	if roleCoordination(ms) != nil {
+		if err := c.refreshCoordinatedAvailabilityInRound(statusCtx, ms); err != nil {
+			return err
+		}
+		if rolloutPolicy, err = c.resolveRoleRolloutPolicy(statusCtx, ms, revision); err != nil {
+			return fmt.Errorf("failed to resolve Role rollout policy: %v", err)
+		}
+	}
+	if err := c.updateModelServingStatusInRound(statusCtx, ms, revision, rolloutPolicy); err != nil {
 		return fmt.Errorf("failed to update status of ms %s/%s: %v", namespace, name, err)
 	}
 
@@ -2798,7 +2811,7 @@ func (c *ModelServingController) updateModelServingStatusInRound(ctx context.Con
 		roleCountsComplete := true
 		// The last outdated unit can leave the store before its ordinal is
 		// recreated. The surge still to retire keeps the rollout open then.
-		pendingSurge, err := c.hasPendingSurge(latestMS, groups)
+		pendingSurge, err := c.hasPendingSurge(ctx, latestMS, groups)
 		if err != nil {
 			return fmt.Errorf("observe surge of %s: %w", utils.GetNamespaceName(latestMS), err)
 		}
