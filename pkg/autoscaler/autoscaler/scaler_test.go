@@ -104,3 +104,45 @@ func TestScaleOneTargetHoldsStabilizationWindowsWithEmptyHistory(t *testing.T) {
 		})
 	}
 }
+
+func TestNeedUpdateAfterPolicyEditOrRecreate(t *testing.T) {
+	type scaler interface {
+		NeedUpdate(*workload.AutoscalingPolicy) bool
+	}
+	tests := []struct {
+		name      string
+		spec      workload.AutoscalingPolicySpec
+		newScaler func(*workload.AutoscalingPolicy) scaler
+	}{
+		{
+			name:      "homogeneous",
+			spec:      workload.AutoscalingPolicySpec{HomogeneousTarget: &workload.HomogeneousTarget{}},
+			newScaler: func(p *workload.AutoscalingPolicy) scaler { return NewAutoscaler(p) },
+		},
+		{
+			name:      "heterogeneous",
+			spec:      workload.AutoscalingPolicySpec{HeterogeneousTarget: &workload.HeterogeneousTarget{}},
+			newScaler: func(p *workload.AutoscalingPolicy) scaler { return NewOptimizer(p) },
+		},
+		{
+			name:      "disaggregated",
+			spec:      workload.AutoscalingPolicySpec{DisaggregatedTarget: &workload.DisaggregatedTarget{}},
+			newScaler: func(p *workload.AutoscalingPolicy) scaler { return NewDisaggregatedAutoscaler(p) },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := &workload.AutoscalingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "ap", Namespace: "ns", UID: "uid-1", Generation: 1}, Spec: tt.spec}
+			s := tt.newScaler(policy)
+
+			edited := policy.DeepCopy()
+			edited.Generation = 2
+			recreated := policy.DeepCopy()
+			recreated.UID = "uid-2"
+
+			assert.False(t, s.NeedUpdate(policy), "unchanged policy")
+			assert.True(t, s.NeedUpdate(edited), "edited policy")
+			assert.True(t, s.NeedUpdate(recreated), "recreated policy")
+		})
+	}
+}

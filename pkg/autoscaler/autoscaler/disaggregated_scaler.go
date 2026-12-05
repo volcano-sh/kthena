@@ -48,7 +48,7 @@ type DisaggregatedAutoscaler struct {
 }
 
 // DisaggregatedScalingMeta stores immutable policy-derived configuration used by
-// the scaler instance. A new scaler is created when the policy generation changes.
+// the scaler instance. A new scaler is created when the policy is edited or recreated.
 type DisaggregatedScalingMeta struct {
 	Config        *workload.DisaggregatedTarget
 	MetricTargets map[string]algorithm.Metrics
@@ -103,6 +103,7 @@ func NewDisaggregatedAutoscaler(policy *workload.AutoscalingPolicy) *Disaggregat
 		Collectors: collectors,
 		Statuses:   statuses,
 		Generations: Generations{
+			AutoscalePolicyUID:        policy.UID,
 			AutoscalePolicyGeneration: policy.Generation,
 		},
 	}
@@ -110,7 +111,8 @@ func NewDisaggregatedAutoscaler(policy *workload.AutoscalingPolicy) *Disaggregat
 
 // NeedUpdate reports whether the cached scaler should be rebuilt for the latest policy.
 func (autoscaler *DisaggregatedAutoscaler) NeedUpdate(policy *workload.AutoscalingPolicy) bool {
-	return autoscaler.Generations.AutoscalePolicyGeneration != policy.Generation
+	return autoscaler.AutoscalePolicyUID != policy.UID ||
+		autoscaler.AutoscalePolicyGeneration != policy.Generation
 }
 
 // Scale computes final replicas for every role in a DisaggregatedTarget.
