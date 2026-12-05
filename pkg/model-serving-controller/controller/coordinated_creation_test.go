@@ -334,7 +334,11 @@ func TestCoordinatedCreationEstablishesInitialDefaultGangBeforeDependenciesAreRe
 		require.Equal(t, revision, utils.ObjectRevision(&pod))
 		require.Equal(t, "volcano", pod.Spec.SchedulerName)
 		require.False(t, utils.IsPodRunningAndReady(&pod))
-		require.Equal(t, []corev1.PodReadinessGate{{ConditionType: "test.kthena.io/initial-ready"}}, pod.Spec.ReadinessGates)
+		expectedGates := []corev1.PodReadinessGate{{ConditionType: "test.kthena.io/initial-ready"}}
+		if utils.IsEntryPod(&pod) {
+			expectedGates = append(expectedGates, corev1.PodReadinessGate{ConditionType: api.GroupReadyConditionType})
+		}
+		require.Equal(t, expectedGates, pod.Spec.ReadinessGates)
 	}
 	require.Empty(t, ms.Status.CurrentRevision, "no historical rollout baseline or dependency Ready credit was invented")
 	require.Nil(t, ms.Spec.Template.GangPolicy, "creating the initial set does not lower the default Gang")

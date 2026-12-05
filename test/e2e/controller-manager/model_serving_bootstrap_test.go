@@ -54,7 +54,7 @@ const (
 //  2. Managed ModelExpress environment variables (including the per-ModelServing, per-position
 //     MX_MODEL_REVISION, MX_SERVER_ADDRESS, MX_RDMA_NIC_PIN, and the Pod identity) are injected only
 //     into in-scope engine containers.
-//  3. Entry-only readiness on a multi-Pod role replica does not release the remaining ServingGroups.
+//  3. Releasing only the entry of a multi-Pod role replica does not release the remaining ServingGroups.
 //  4. Full seed replica readiness releases all remaining ServingGroups and emits BootstrapBatchCreated events.
 func TestModelServingBootstrapAcceleration(t *testing.T) {
 	ctx, kthenaClient, kubeClient := setupControllerManagerE2ETest(t)
@@ -134,11 +134,13 @@ func TestModelServingBootstrapAcceleration(t *testing.T) {
 	require.NoError(t, releaseBootstrapPodGate(ctx, kubeClient, entryPod))
 	require.Eventually(t, func() bool {
 		pod, getErr := kubeClient.CoreV1().Pods(testNamespace).Get(ctx, seedEntryName, metav1.GetOptions{})
-		return getErr == nil && utils.IsPodReady(*pod)
-	}, time.Minute, time.Second, "Seed entry Pod should become Ready after gate release")
+		// The group-ready gate keeps the released entry unready while its worker is NotReady.
+		return getErr == nil && podConditionStatus(*pod, bootstrapReadyGate) == corev1.ConditionTrue &&
+			podConditionStatus(*pod, workload.GroupReadyConditionType) == corev1.ConditionFalse && !utils.IsPodReady(*pod)
+	}, time.Minute, time.Second, "Seed entry Pod should stay unready while its worker is NotReady")
 
 	assertBootstrapHeldAtPodCount(t, ctx, kthenaClient, kubeClient, ms.Name, labelSelector, 3,
-		"Entry readiness alone must not release remaining ServingGroups while worker is NotReady")
+		"Releasing the entry alone must not release remaining ServingGroups while worker is NotReady")
 
 	// Phase 3: Release the worker Pod readiness gate; full seed readiness releases both remaining ServingGroups.
 	t.Log("Phase 3: Releasing worker Pod readiness gate to complete seed replica")

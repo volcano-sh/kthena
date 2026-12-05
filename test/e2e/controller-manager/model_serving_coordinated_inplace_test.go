@@ -90,7 +90,7 @@ func TestModelServingCoordinatedInPlaceProgress(t *testing.T) {
 	r.holdInPlace("old labels of an in-flight patch must reserve the formal start", false)
 
 	r.setHighestGates(corev1.ConditionTrue, true)
-	r.poll("highest entries become Ready while required workers remain unready", func() (bool, error) {
+	r.poll("highest entries are released but stay unready while required workers remain unready", func() (bool, error) {
 		s, err := r.snapshotInPlace()
 		return err == nil && r.held(s, true), err
 	})
@@ -386,7 +386,7 @@ func (r *coordinatedInPlaceE2E) snapshotInPlace() (*coordinatedInPlaceSnapshot, 
 	return s, nil
 }
 
-func (r *coordinatedInPlaceE2E) held(s *coordinatedInPlaceSnapshot, entryReady bool) bool {
+func (r *coordinatedInPlaceE2E) held(s *coordinatedInPlaceSnapshot, entryReleased bool) bool {
 	for _, role := range []string{"prefill", "decode"} {
 		if s.started[role] != 1 || s.ready[role] != 0 {
 			return false
@@ -400,15 +400,18 @@ func (r *coordinatedInPlaceE2E) held(s *coordinatedInPlaceSnapshot, entryReady b
 			continue
 		}
 		isEntry := pod.Labels[workload.EntryLabelKey] == controllerutils.Entry
+		// The group-ready gate keeps a released entry unready while its worker is NotReady.
 		if pod.Spec.Containers[0].Image != nginxAlpineImage || controllerutils.ObjectRevision(&pod) != r.sourceRevision ||
-			utils.IsPodReady(pod) != (entryReady && isEntry) || !inplace.InProgress(&pod) {
+			utils.IsPodReady(pod) || !inplace.InProgress(&pod) ||
+			(entryReleased && isEntry && (podConditionStatus(pod, coordinationReadyGate) != corev1.ConditionTrue ||
+				podConditionStatus(pod, workload.GroupReadyConditionType) != corev1.ConditionFalse)) {
 			return false
 		}
 	}
 	return true
 }
 
-func (r *coordinatedInPlaceE2E) holdInPlace(message string, entryReady bool) {
+func (r *coordinatedInPlaceE2E) holdInPlace(message string, entryReleased bool) {
 	r.t.Helper()
 	for range 2 {
 		var generation int64
@@ -422,7 +425,7 @@ func (r *coordinatedInPlaceE2E) holdInPlace(message string, entryReady bool) {
 			if err != nil {
 				return false, err
 			}
-			if !r.held(s, entryReady) {
+			if !r.held(s, entryReleased) {
 				return false, fmt.Errorf("%s: starts=%v, complete target Ready=%v", message, s.started, s.ready)
 			}
 			ms, err := r.client.WorkloadV1alpha1().ModelServings(testNamespace).Get(r.ctx, r.ms.Name, metav1.GetOptions{})
@@ -438,7 +441,7 @@ func (r *coordinatedInPlaceE2E) holdInPlace(message string, entryReady bool) {
 		if err != nil {
 			return false, err
 		}
-		if !r.held(s, entryReady) {
+		if !r.held(s, entryReleased) {
 			return false, fmt.Errorf("%s: starts=%v, complete target Ready=%v", message, s.started, s.ready)
 		}
 		return time.Now().After(until), nil
