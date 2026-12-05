@@ -159,6 +159,11 @@ func (s *Server) proxy(path string) http.HandlerFunc {
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := s.client.Do(req)
 		if err != nil {
+			if r.Context().Err() != nil {
+				// The caller gave up; that is expected and not a renderer
+				// failure, and nobody is left to read a response.
+				return
+			}
 			klog.Warningf("Proxy to renderer for model %s failed: %v", payload.Model, err)
 			writeError(w, http.StatusBadGateway,
 				fmt.Sprintf("tokenizer backend for model %q unreachable", payload.Model))

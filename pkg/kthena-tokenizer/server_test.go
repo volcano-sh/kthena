@@ -17,6 +17,7 @@ limitations under the License.
 package tokenizer
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -250,4 +251,25 @@ func TestServerProxyCancelsOnClientDisconnect(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("renderer request was not cancelled after the client gave up")
 	}
+}
+
+// A request whose caller has already gone away must not be reported as a
+// renderer failure: no 502 is written. Renderer timeouts still return 502
+// (see TestServerReportsBackendFailure).
+func TestServerProxyDoesNotReportClientCancellation(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		<-r.Context().Done()
+	}))
+	defer backend.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodPost, "/tokenize",
+		strings.NewReader(`{"model": "served", "prompt": "hello"}`)).WithContext(ctx)
+	rec := httptest.NewRecorder()
+	newTestServer(t, backend).Handler().ServeHTTP(rec, req)
+
+	assert.NotEqual(t, http.StatusBadGateway, rec.Code)
+	assert.Empty(t, rec.Body.String(), "no error response is written for a cancelled caller")
 }
