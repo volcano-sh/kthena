@@ -72,7 +72,10 @@ const (
 	defaultSGLangTokenizerPort = 30000
 	maxTokenizerPort           = 65535
 
-	// kvCacheFieldFreshDuration matches the runtime mapping key expiry
+	// kvCacheFieldFreshDuration is how long a field whose owner is gone from
+	// the pod store is kept before it is dropped: a transient gap in the store
+	// must not delete a live pod's cache. Fields of live pods are never dropped
+	// by age alone, see staleOwnership.
 	kvCacheFieldFreshDuration = 24 * time.Hour
 
 	kvCacheGCInterval = time.Hour
@@ -126,6 +129,7 @@ type KVCacheAware struct {
 	indexMode        string
 	redisClient      *redis.Client
 	memoryIndex      *KVBlockMemoryIndex
+	podLister        podLister
 	processor        *TokenBlockProcessor
 	tokenizerManager *tokenization.TokenizerManager
 	gcCursor         uint64
@@ -198,6 +202,7 @@ func NewKVCacheAware(store datastore.Store, pluginArg runtime.RawExtension) *KVC
 		maxBlocksToMatch: maxBlocksToMatch,
 		keyPrefix:        kvCacheKeyPrefix,
 		indexMode:        indexMode,
+		podLister:        store,
 		processor:        &TokenBlockProcessor{blockSize: blockSizeToHash},
 		tokenizerManager: manager,
 	}
@@ -245,7 +250,7 @@ func (t *KVCacheAware) startMemoryMode(store datastore.Store, args KVCacheAwareA
 		klog.Fatalf("KVCacheAware: invalid runtimePort %d, must be within [1, %d]", runtimePort, maxTokenizerPort)
 	}
 
-	go t.memoryIndex.runGC(context.Background(), kvCacheGCInterval, kvCacheFieldFreshDuration)
+	go t.memoryIndex.runGC(context.Background(), kvCacheGCInterval, t.liveOwners)
 	subscriber := newKVEventSubscriber(store, t.memoryIndex, routerInstanceID(), runtimePort)
 	store.RegisterCallback("Pod", subscriber.onPodEvent)
 	go subscriber.run(context.Background())
@@ -560,6 +565,7 @@ func (t *KVCacheAware) gcStaleFields() {
 	}
 	t.gcCursor = nextCursor
 
+	live := t.liveOwners()
 	now := time.Now()
 	staleFields := make(map[string][]string)
 	for _, key := range keys {
@@ -570,7 +576,13 @@ func (t *KVCacheAware) gcStaleFields() {
 		}
 		for pod, ts := range podTimes {
 			updatedAt, err := strconv.ParseInt(ts, 10, 64)
-			if err == nil && now.Sub(time.Unix(updatedAt, 0)) > kvCacheFieldFreshDuration {
+			if err != nil {
+				// An unparsable timestamp is kept, as freshOwners keeps it:
+				// a future higher-precision format would otherwise drop every
+				// owner at once.
+				continue
+			}
+			if staleOwnership(pod, updatedAt, live, now) {
 				staleFields[key] = append(staleFields[key], pod)
 			}
 		}
@@ -578,6 +590,53 @@ func (t *KVCacheAware) gcStaleFields() {
 	if len(staleFields) > 0 {
 		t.deleteStaleFields(staleFields)
 	}
+}
+
+// liveOwners maps every cache owner that can still serve its blocks to the
+// start time of the newest running container of its pod. Owners are keyed the
+// same way the runtime writes them, so a field whose owner is absent was
+// written by a pod that no longer exists. A zero start time means the pod has
+// no running container status: either a static endpoint, which has no
+// containers, or a pod whose status has not been filled in yet.
+func (t *KVCacheAware) liveOwners() map[string]int64 {
+	owners := make(map[string]int64)
+	if t.podLister == nil {
+		return owners
+	}
+	for name, info := range t.podLister.GetAllPods() {
+		owners[cacheOwnerIdentifier(name)] = podLastContainerStartUnix(info.GetPod())
+	}
+	return owners
+}
+
+// staleOwnership reports whether the ownership of a block, written at
+// writtenAt, can be dropped. A block that is still cached on a live pod must
+// stay in the index however long ago it was first stored, so age alone never
+// makes a field stale.
+//
+// An owner that is still registered keeps only the blocks written after its
+// newest container started: ownership written before that start is already
+// ignored by freshOwners on the read path, so it can be dropped right away.
+// A registered owner without a container start time (a static endpoint, or a
+// pod whose status is not filled in yet) has nothing to compare the write
+// against and keeps its blocks while registered.
+//
+// Only an owner that is gone from the pod store is dropped, and only after
+// the freshness window measured from the write. This keeps recently written
+// ownership through a transient gap in the store; ownership that predates the
+// gap by more than the window is collected on the next sweep, as it was before
+// this change.
+func staleOwnership(owner string, writtenAt int64, live map[string]int64, now time.Time) bool {
+	if startedAt, ok := live[owner]; ok {
+		if startedAt <= 0 {
+			return false
+		}
+		return writtenAt <= startedAt
+	}
+	if now.Sub(time.Unix(writtenAt, 0)) <= kvCacheFieldFreshDuration {
+		return false
+	}
+	return true
 }
 
 func (t *KVCacheAware) deleteStaleFields(staleFields map[string][]string) {
