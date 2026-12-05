@@ -2430,14 +2430,20 @@ func (c *ModelServingController) checkServingGroupReadyWithContext(ctx context.C
 	if err != nil {
 		return false, err
 	}
+	expectedPods := 0
 	for _, role := range roles {
+		replicas := roleReplicas(role)
+		if replicas == 0 {
+			continue // scaled to zero: no pods expected
+		}
+		expectedPods += replicas
 		roleList, err := c.store.GetRoleList(utils.GetNamespaceName(ms), servingGroupName, role.Name)
 		if err != nil {
 			return false, err
 		}
-		if len(roleList) != int(*role.Replicas) {
+		if len(roleList) != replicas {
 			klog.V(4).Infof("checkServingGroupReady: role %s in group %s not ready: replica count mismatch (%d/%d)",
-				role.Name, servingGroupName, len(roleList), int(*role.Replicas))
+				role.Name, servingGroupName, len(roleList), replicas)
 			return false, nil
 		}
 		for _, r := range roleList {
@@ -2451,6 +2457,10 @@ func (c *ModelServingController) checkServingGroupReadyWithContext(ctx context.C
 				return false, err
 			}
 		}
+	}
+	if expectedPods == 0 {
+		klog.V(4).Infof("checkServingGroupReady: servingGroup %s has no serving pods", servingGroupName)
+		return false, nil
 	}
 	klog.V(4).Infof("checkServingGroupReady: servingGroup %s is ready", servingGroupName)
 	return true, nil

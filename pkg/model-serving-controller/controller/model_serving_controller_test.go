@@ -10427,3 +10427,48 @@ func TestModelServingLevelServiceListerAndEventFilter(t *testing.T) {
 	require.NoError(t, h.kubeClient.CoreV1().Services(ms.Namespace).Delete(h.ctx, groupSvcName, metav1.DeleteOptions{}))
 	h.expectQueuedKey(namespacedKey(ms.Namespace, ms.Name))
 }
+
+func zeroReplicaModelServing(name string) *workloadv1alpha1.ModelServing {
+	return &workloadv1alpha1.ModelServing{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name, UID: types.UID(name + "-uid")},
+		Spec: workloadv1alpha1.ModelServingSpec{
+			Replicas: ptr.To[int32](1),
+			Template: workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{{
+				Name:     "inference",
+				Replicas: ptr.To[int32](0),
+				EntryTemplate: workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "server", Image: "nginx"}},
+				}},
+			}}},
+		},
+	}
+}
+
+func TestCheckServingGroupReadyZeroReplicaRole(t *testing.T) {
+	ms := zeroReplicaModelServing("zero-role")
+	c := newRevisionTestController(t, ms)
+	key, group, revision := utils.GetNamespaceName(ms), ms.Name+"-0", utils.ModelServingRevision(ms)
+	c.store.AddServingGroup(key, 0, revision)
+
+	ready, err := c.checkServingGroupReady(ms, group)
+	require.NoError(t, err)
+	require.False(t, ready, "a group with zero serving replicas must not be ready")
+}
+
+func TestSyncModelServingZeroReplicaRoleNotAvailable(t *testing.T) {
+	ms := zeroReplicaModelServing("zero-serving")
+	// Previously Running with no Pods: the state reported in #2193.
+	ms.Status.Replicas, ms.Status.AvailableReplicas = 1, 1
+	c := newRevisionTestController(t, ms)
+	c.initialSync.Store(true)
+	key, group, revision := utils.GetNamespaceName(ms), ms.Name+"-0", utils.ModelServingRevision(ms)
+	c.store.AddServingGroup(key, 0, revision)
+	require.NoError(t, c.store.UpdateServingGroupStatus(key, group, datastore.ServingGroupRunning))
+
+	require.NoError(t, c.syncModelServing(context.Background(), ms.Namespace+"/"+ms.Name))
+
+	actual, err := c.modelServingClient.WorkloadV1alpha1().ModelServings(ms.Namespace).Get(context.Background(), ms.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Zero(t, actual.Status.AvailableReplicas, "no serving pods must not count as available")
+	require.NotEqual(t, datastore.ServingGroupRunning, c.store.GetServingGroupStatus(key, group))
+}
