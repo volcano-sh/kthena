@@ -45,6 +45,16 @@ def get_sglang_mapping_key_prefix() -> str:
 # removal after the sidecar restarted.
 MAPPING_KEY_TTL_SECONDS = 86400
 
+# TTL of the pod-independent engine-hash to standardized-hash index. The
+# standardized hash of a block depends only on its tokens and its parent, not
+# on the pod, so one key per (model, engine hash) is enough to resolve both a
+# continuation and a removal. Unlike the per-pod mapping key above, this one
+# must outlive a sidecar restart, otherwise the first removal and the first
+# continuation after a restart cannot be resolved at all. It is only a
+# translation table, never an ownership record, so a leftover key cannot make
+# the router believe a pod still caches a block.
+STD_HASH_TTL_SECONDS = 7 * 86400
+
 
 def compute_standardized_hash(token_ids: List[int],
                               mm_keys: Optional[List[Tuple[str, int]]] = None,
@@ -147,6 +157,12 @@ class VLLMKVCacheRedisManager:
     def _get_hash_mapping_key(cls, engine_hash: int, pod_identifier: str) -> str:
         return f"{cls.MAPPING_KEY_PREFIX}:{pod_identifier}@{engine_hash}"
 
+    @classmethod
+    def _get_std_hash_key(cls, model_name: str, engine_hash: int) -> str:
+        # Keyed on the model as well: engine hashes of different models share
+        # one Redis and are not guaranteed to be in the same space.
+        return f"{cls.MAPPING_KEY_PREFIX}:std:{model_name}@{engine_hash}"
+
     async def add_blocks(self, model_name: str, block_hashes: List[int],
                          pod_identifier: str, token_ids: Optional[List[int]] = None,
                          extra_keys: Optional[List[Any]] = None,
@@ -161,7 +177,8 @@ class VLLMKVCacheRedisManager:
             client = await self.redis_client.get_connection()
             parent_std_hash = None
             if parent_block_hash is not None:
-                parent_std_hash = await self._get_std_hash(client, parent_block_hash, pod_identifier)
+                parent_std_hash = await self._get_std_hash(
+                    client, parent_block_hash, pod_identifier, model_name=model_name)
                 if parent_std_hash is None:
                     logger.warning("Skipping BlockStored for %s on %s: unknown parent %s",
                                    model_name, pod_identifier, parent_block_hash)
@@ -202,6 +219,11 @@ class VLLMKVCacheRedisManager:
             mapping_key = self._get_hash_mapping_key(engine_hash, pod_identifier)
             pipe.set(mapping_key, str(std_hash))
             pipe.expire(mapping_key, MAPPING_KEY_TTL_SECONDS)
+            # Pod-independent copy, so a removal or a continuation can still be
+            # resolved after this sidecar restarts and the per-pod key expires.
+            std_key = self._get_std_hash_key(model_name, engine_hash)
+            pipe.set(std_key, str(std_hash))
+            pipe.expire(std_key, STD_HASH_TTL_SECONDS)
             pipe.hset(matrix_block_key, pod_identifier, timestamp)
         return True
 
@@ -215,24 +237,48 @@ class VLLMKVCacheRedisManager:
 
         try:
             client = await self.redis_client.get_connection()
-            pipe = client.pipeline()
 
-            removed_count = 0
+            # (key, field): a field deletes one owner from the block hash, None
+            # deletes the whole mapping key.
+            deletions: List[Tuple[str, Optional[str]]] = []
+            unresolved = 0
 
             for engine_hash in block_hashes:
-                std_hash = await self._get_std_hash(client, engine_hash, pod_identifier)
+                std_hash = await self._get_std_hash(
+                    client, engine_hash, pod_identifier, model_name=model_name)
 
-                if std_hash is not None:
-                    matrix_block_key = self._get_matrix_block_key(model_name, std_hash)
-                    mapping_key = self._get_hash_mapping_key(engine_hash, pod_identifier)
+                if std_hash is None:
+                    unresolved += 1
+                    continue
 
-                    pipe.hdel(matrix_block_key, pod_identifier)
-                    pipe.delete(mapping_key)
+                matrix_block_key = self._get_matrix_block_key(model_name, std_hash)
+                mapping_key = self._get_hash_mapping_key(engine_hash, pod_identifier)
 
-                    self.hash_mapping.pop(engine_hash, None)
-                    removed_count += 1
+                deletions.append((matrix_block_key, pod_identifier))
+                deletions.append((mapping_key, None))
 
-            await pipe.execute()
+                self.hash_mapping.pop(engine_hash, None)
+
+            if unresolved:
+                # The owner field stays in the block hash on purpose: without
+                # the standardized hash it cannot be addressed. Warn instead of
+                # leaving it behind silently, because the router keeps crediting
+                # this pod for blocks the engine has already dropped.
+                logger.warning(
+                    "Could not resolve %d/%d removed blocks for model %s, pod %s",
+                    unresolved, len(block_hashes), model_name, pod_identifier)
+
+            if not deletions:
+                return 0
+
+            # HDEL and DEL are idempotent, so replaying the batch is safe. The
+            # pipeline is rebuilt on every attempt: redis-py clears the command
+            # stack after execute(), so retrying the same pipeline object would
+            # send nothing.
+            await self.redis_client._execute_with_retry(
+                self._apply_deletions, deletions)
+
+            removed_count = len(block_hashes) - unresolved
             logger.info(f"Removed {removed_count} blocks for model {model_name}, pod {pod_identifier}")
             return removed_count
 
@@ -240,8 +286,27 @@ class VLLMKVCacheRedisManager:
             logger.error(f"Error removing blocks from Redis: {e}")
             return 0
 
-    async def _get_std_hash(self, client, engine_hash: int, pod_identifier: str = None) -> Optional[int]:
+    async def _apply_deletions(self, deletions: List[Tuple[str, Optional[str]]]) -> None:
+        client = await self.redis_client.get_connection()
+        pipe = client.pipeline()
+        for key, field in deletions:
+            if field is None:
+                pipe.delete(key)
+            else:
+                pipe.hdel(key, field)
+        await pipe.execute()
+
+    async def _get_std_hash(self, client, engine_hash: int, pod_identifier: str = None,
+                            model_name: str = None) -> Optional[int]:
         std_hash = self.hash_mapping.get(engine_hash)
+
+        if std_hash is None and model_name:
+            # Survives a sidecar restart: unlike the per-pod mapping key below,
+            # this one is not tied to a pod and gets a much longer TTL.
+            std_hash_str = await client.get(self._get_std_hash_key(model_name, engine_hash))
+            if std_hash_str:
+                std_hash = int(std_hash_str)
+                self.hash_mapping[engine_hash] = std_hash
 
         if std_hash is None:
             if pod_identifier:

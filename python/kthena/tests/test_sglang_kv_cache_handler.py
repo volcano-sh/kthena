@@ -81,6 +81,12 @@ def _make_redis_client(pipeline: _FakePipeline, keys_result=None, get_results=No
     client = MagicMock()
     client.get_connection = AsyncMock(return_value=conn)
     client.scan_keys = AsyncMock(return_value=keys_result or [])
+
+    async def _run_once(operation, *args, **kwargs):
+        return await operation(*args, **kwargs)
+
+    # Removals go through the retry helper; run the operation once here.
+    client._execute_with_retry = AsyncMock(side_effect=_run_once)
     return client
 
 
@@ -115,11 +121,22 @@ async def test_block_stored_writes_matrix_and_mapping_keys():
 
     # Mapping keys written under the SGLang namespace, not vLLM's.
     set_calls = [c for c in pipeline.calls if c[0] == "set"]
-    assert len(set_calls) == 2
+    per_pod_calls = [c for c in set_calls if ":std:" not in c[1]]
+    std_calls = [c for c in set_calls if ":std:" in c[1]]
+
+    assert len(per_pod_calls) == 2
     for (_, key, value), sglang_hash, std_hash in zip(
-        set_calls, sglang_block_hashes, expected_std_hashes
+        per_pod_calls, sglang_block_hashes, expected_std_hashes
     ):
         assert key == f"sglang:kv:block:pod-1@{sglang_hash}"
+        assert value == str(std_hash)
+
+    # Pod-independent copy, so a removal survives a sidecar restart.
+    assert len(std_calls) == 2
+    for (_, key, value), sglang_hash, std_hash in zip(
+        std_calls, sglang_block_hashes, expected_std_hashes
+    ):
+        assert key == f"sglang:kv:block:std:qwen@{sglang_hash}"
         assert value == str(std_hash)
 
     # Pod registered against each matrix block (engine-agnostic namespace).
@@ -332,3 +349,70 @@ def test_standardized_hash_keeps_token_ids_out_of_info_logs(caplog):
     assert "tokens=3" in message
     assert "token_ids" not in message
     assert "101" not in message
+
+
+@pytest.mark.asyncio
+async def test_block_removed_resolves_after_restart_via_std_index():
+    """A block stored before a restart must still be removable after it."""
+    pipeline = _FakePipeline()
+    handler = SGLangKVCacheEventHandler(
+        SGLangKVCacheRedisManager(redis_client=_make_redis_client(pipeline)))
+
+    await handler.handle(SGLangEventData(
+        event_type=EventType.SGLANG_BLOCK_STORED,
+        timestamp=datetime.now(timezone.utc),
+        model_name="qwen",
+        pod_identifier="pod-1",
+        attn_dp_rank=0,
+        sglang_event=SGLangBlockStoredEvent(
+            block_hashes=[111],
+            parent_block_hash=None,
+            token_ids=list(range(16)),
+            block_size=16,
+            lora_id=None,
+            medium="GPU",
+        ),
+    ))
+
+    # Only the pod-independent keys are left after the restart.
+    std_keys = {c[1]: c[2] for c in pipeline.calls
+                if c[0] == "set" and c[1].startswith("sglang:kv:block:std:")}
+    assert len(std_keys) == 1
+    redis_client = _make_redis_client(pipeline, get_results=std_keys)
+
+    restarted = SGLangKVCacheEventHandler(SGLangKVCacheRedisManager(redis_client=redis_client))
+    assert restarted.kv_manager.hash_mapping == {}
+
+    await restarted.handle(SGLangEventData(
+        event_type=EventType.SGLANG_BLOCK_REMOVED,
+        timestamp=datetime.now(timezone.utc),
+        model_name="qwen",
+        pod_identifier="pod-1",
+        attn_dp_rank=0,
+        sglang_event=SGLangBlockRemovedEvent(block_hashes=[111]),
+    ))
+
+    std_hash = int(next(iter(std_keys.values())))
+    assert ("hdel", f"matrix:kv:block:qwen@{std_hash}", "pod-1") in pipeline.calls
+    assert ("delete", "sglang:kv:block:pod-1@111") in pipeline.calls
+
+
+@pytest.mark.asyncio
+async def test_block_removed_warns_when_hash_cannot_be_resolved(caplog):
+    """Without any mapping the removal cannot address the block: say so."""
+    pipeline = _FakePipeline()
+    handler = SGLangKVCacheEventHandler(
+        SGLangKVCacheRedisManager(redis_client=_make_redis_client(pipeline, get_results={})))
+
+    with caplog.at_level(logging.WARNING, logger="kthena.runtime.kv_cache_manager"):
+        await handler.handle(SGLangEventData(
+            event_type=EventType.SGLANG_BLOCK_REMOVED,
+            timestamp=datetime.now(timezone.utc),
+            model_name="qwen",
+            pod_identifier="pod-1",
+            attn_dp_rank=0,
+            sglang_event=SGLangBlockRemovedEvent(block_hashes=[999]),
+        ))
+
+    assert "Could not resolve 1/1 removed blocks" in caplog.text
+    assert [c for c in pipeline.calls if c[0] in ("hdel", "delete")] == []
