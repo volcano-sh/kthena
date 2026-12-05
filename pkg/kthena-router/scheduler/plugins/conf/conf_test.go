@@ -309,6 +309,55 @@ func TestLoadSchedulerConfigRejectsNegativeMaxWaitingRequests(t *testing.T) {
 	}
 }
 
+func TestLoadSchedulerConfigRejectsInvalidPendingRequestWeight(t *testing.T) {
+	tt := []struct {
+		name    string
+		value   string
+		wantErr string
+	}{
+		{name: "negative", value: "-1", wantErr: "must not be negative"},
+		{name: "large negative", value: "-100", wantErr: "must not be negative"},
+		{name: "fraction", value: "1.5", wantErr: "cannot unmarshal number 1.5"},
+		{name: "string", value: "abc", wantErr: "cannot unmarshal string"},
+		{name: "zero", value: "0"},
+		{name: "one", value: "1"},
+		{name: "default", value: "100"},
+	}
+
+	for _, tc := range tt {
+		t.Run(tc.name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "routerConfiguration.yaml")
+			config := fmt.Sprintf(`scheduler:
+  pluginConfig:
+    - name: least-request
+      args:
+        pendingRequestWeight: %s
+`, tc.value)
+			if err := os.WriteFile(configPath, []byte(config), 0o600); err != nil {
+				t.Fatalf("write router configuration: %v", err)
+			}
+
+			routerConfig, err := ParseRouterConfig(configPath)
+			if err != nil {
+				t.Fatalf("parse router configuration: %v", err)
+			}
+			_, _, _, err = LoadSchedulerConfig(&routerConfig.Scheduler)
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("expected pendingRequestWeight %q to be rejected", tc.value)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("unexpected error %q", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("load scheduler configuration: %v", err)
+			}
+		})
+	}
+}
+
 func TestParseRouterConfigAccessLog(t *testing.T) {
 	tt := []struct {
 		name   string

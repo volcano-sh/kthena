@@ -29,14 +29,18 @@ import (
 	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler/framework"
 )
 
-const LeastRequestPluginName = "least-request"
+const (
+	LeastRequestPluginName      = "least-request"
+	defaultPendingRequestWeight = 100
+)
 
 var _ framework.ScorePlugin = &LeastRequest{}
 var _ framework.FilterPlugin = &LeastRequest{}
 
 type LeastRequest struct {
-	name               string
-	maxWaitingRequests int
+	name                 string
+	maxWaitingRequests   int
+	pendingRequestWeight int
 }
 
 type LeastRequestArgs struct {
@@ -44,6 +48,10 @@ type LeastRequestArgs struct {
 	// depth exceeds this value. It captures backpressure that the router cannot
 	// observe directly (e.g. requests queued inside the engine before execution).
 	MaxWaitingRequests int `yaml:"maxWaitingRequests,omitempty"`
+	// PendingRequestWeight multiplies max(onFlight - running, 0) in the score:
+	// requests the router has sent to a pod that the pod's last metrics sample
+	// does not count as running. 0 scores on onFlight alone. Omitted uses 100.
+	PendingRequestWeight int `yaml:"pendingRequestWeight,omitempty"`
 }
 
 // ValidateLeastRequestArgs validates least-request plugin arguments supplied
@@ -62,24 +70,37 @@ func ValidateLeastRequestArgs(pluginArg runtime.RawExtension) error {
 		return fmt.Errorf("maxWaitingRequests must not be negative, got %d",
 			leastRequestArgs.MaxWaitingRequests)
 	}
+	if leastRequestArgs.PendingRequestWeight < 0 {
+		return fmt.Errorf("pendingRequestWeight must not be negative, got %d",
+			leastRequestArgs.PendingRequestWeight)
+	}
 	return nil
 }
 
 func NewLeastRequest(pluginArg runtime.RawExtension) *LeastRequest {
-	var leastRequestArgs LeastRequestArgs
+	leastRequestArgs := LeastRequestArgs{
+		PendingRequestWeight: defaultPendingRequestWeight,
+	}
 	if pluginArg.Raw == nil || yaml.Unmarshal(pluginArg.Raw, &leastRequestArgs) != nil {
 		klog.Errorf("Unmarshal LeastRequestArgs error, setting default value")
 		leastRequestArgs = LeastRequestArgs{
-			MaxWaitingRequests: 10,
+			MaxWaitingRequests:   10,
+			PendingRequestWeight: defaultPendingRequestWeight,
 		}
 	}
 	if leastRequestArgs.MaxWaitingRequests <= 0 {
 		leastRequestArgs.MaxWaitingRequests = 10
 	}
+	if leastRequestArgs.PendingRequestWeight < 0 {
+		klog.V(4).Infof("Invalid pendingRequestWeight %d, using default value %d",
+			leastRequestArgs.PendingRequestWeight, defaultPendingRequestWeight)
+		leastRequestArgs.PendingRequestWeight = defaultPendingRequestWeight
+	}
 
 	return &LeastRequest{
-		name:               LeastRequestPluginName,
-		maxWaitingRequests: leastRequestArgs.MaxWaitingRequests,
+		name:                 LeastRequestPluginName,
+		maxWaitingRequests:   leastRequestArgs.MaxWaitingRequests,
+		pendingRequestWeight: leastRequestArgs.PendingRequestWeight,
 	}
 }
 
@@ -101,22 +122,26 @@ func (l *LeastRequest) Score(ctx *framework.Context, pods []*datastore.PodInfo) 
 		return scoreResults
 	}
 
-	// Score formula: base = onFlight + 100 * max(onFlight - running, 0)
+	// Score formula: base = onFlight + pendingRequestWeight * max(onFlight - running, 0)
 	//
 	//   - onFlight: router-tracked in-flight count, updated with zero delay.
 	//     Acts as a proxy for current pod load and avoids the ~1 s engine-metrics
 	//     poll lag.
 	//   - max(onFlight - running, 0): estimates the number of requests that the
 	//     router has dispatched but the engine has not yet started executing
-	//     (i.e. likely queued inside the engine). Weighted ×100 to strongly
-	//     penalise pods whose queue is building up.
+	//     (i.e. likely queued inside the engine). Weighted by pendingRequestWeight
+	//     (100 by default) to penalise pods whose queue is building up.
 	baseScores := make([]float64, len(pods))
 	maxScore := 0.0
 	for i, info := range pods {
-		// Estimate queued requests as max(onFlight - running, 0). The engine-reported
-		// running count has a poll lag (~1 s), so this may briefly over-count, but
-		// it provides a leading indicator of queue build-up at the pod.
-		base := float64(info.GetOnFlightRequestNum()) + 100*math.Max(float64(info.GetOnFlightRequestNum())-float64(info.GetRequestRunningNum()), 0)
+		// Estimate queued requests as max(onFlight - running, 0). running comes
+		// from the last metrics scrape, so this over-counts on a pod that has
+		// just received requests. A lower pendingRequestWeight lets that weigh less.
+		onFlight := float64(info.GetOnFlightRequestNum())
+		base := onFlight
+		if l.pendingRequestWeight > 0 {
+			base += float64(l.pendingRequestWeight) * math.Max(onFlight-info.GetRequestRunningNum(), 0)
+		}
 		baseScores[i] = base
 		if base > maxScore {
 			maxScore = base
