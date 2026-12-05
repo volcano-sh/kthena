@@ -1809,9 +1809,10 @@ func (r *Router) proxyToPDDisaggregated(
 		maxRetry = len(ctx.PrefillPods)
 	}
 
-	// Set when an attempt fails with a captured (not yet written) decode upstream
-	// error, so it can still be forwarded to the client below if every retry fails.
-	var lastResponsesErr *connectors.DecodeUpstreamError
+	// Set when an attempt fails with a captured (not yet written) prefill or
+	// decode upstream response, so it can still be forwarded to the client below
+	// if every retry fails.
+	var lastUpstreamErr connectors.UpstreamResponseError
 
 	for i := 0; i < maxRetry; i++ {
 		if err := requestCtx.Err(); err != nil {
@@ -1864,11 +1865,11 @@ func (r *Router) proxyToPDDisaggregated(
 				return err
 			}
 
-			var responsesErr *connectors.DecodeUpstreamError
-			if errors.As(err, &responsesErr) {
+			var upstreamErr connectors.UpstreamResponseError
+			if errors.As(err, &upstreamErr) {
 				// Retry all 4xx like 5xx: a 400 can still succeed on another
 				// pair (e.g. mixed max_model_len during a rollout).
-				lastResponsesErr = responsesErr
+				lastUpstreamErr = upstreamErr
 			}
 
 			continue
@@ -1894,12 +1895,11 @@ func (r *Router) proxyToPDDisaggregated(
 	}
 
 	if !c.Writer.Written() {
-		// Every retry failed. Forward the last 5xx/connection response's actual
-		// status/headers/body instead of a generic 500. 4xx is forwarded earlier,
-		// so lastResponsesErr only holds 5xx here.
-		if lastResponsesErr != nil {
-			lastResponsesErr.WriteTo(c)
-			return lastResponsesErr
+		// Every retry failed. Forward the last upstream response's actual
+		// status/headers/body instead of a generic 500.
+		if lastUpstreamErr != nil {
+			lastUpstreamErr.WriteTo(c)
+			return lastUpstreamErr
 		}
 		c.AbortWithStatusJSON(http.StatusInternalServerError, "all prefill/decode attempts failed")
 	}

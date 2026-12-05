@@ -922,6 +922,7 @@ func TestPrefillerProxy(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// Create test server
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Upstream", "prefill")
 				w.WriteHeader(tt.statusCode)
 				w.Write([]byte(tt.responseBody))
 			}))
@@ -945,6 +946,12 @@ func TestPrefillerProxy(t *testing.T) {
 				if tt.errorContains != "" {
 					assert.Contains(t, err.Error(), tt.errorContains)
 				}
+				// The upstream response is captured so the retry loop can forward it.
+				var prefillErr *PrefillUpstreamError
+				require.ErrorAs(t, err, &prefillErr)
+				assert.Equal(t, tt.statusCode, prefillErr.StatusCode)
+				assert.Equal(t, tt.responseBody, string(prefillErr.Body))
+				assert.Equal(t, "prefill", prefillErr.Header.Get("X-Upstream"))
 			} else {
 				assert.NoError(t, err)
 			}
