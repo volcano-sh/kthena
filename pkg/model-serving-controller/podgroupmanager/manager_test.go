@@ -19,6 +19,7 @@ package podgroupmanager
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"testing"
 
@@ -1936,6 +1937,192 @@ func TestPodGroupComparisonIncludesPolicies(t *testing.T) {
 				updated.Spec.MinResources = &corev1.ResourceList{}
 			}
 			require.True(t, hasPodGroupChanged(current, updated))
+		})
+	}
+}
+
+// newMSWithPriorityClasses builds a ModelServing whose roles use the given
+// entry and worker priority class names. A nil worker entry means the role has
+// no worker template.
+func newMSWithPriorityClasses(roles ...[2]*string) *workloadv1alpha1.ModelServing {
+	ms := newMinimalMS("")
+	ms.Spec.Template.Roles = nil
+	for i, classes := range roles {
+		role := workloadv1alpha1.Role{
+			Name:     fmt.Sprintf("role%d", i),
+			Replicas: ptr.To[int32](1),
+			EntryTemplate: workloadv1alpha1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					PriorityClassName: ptr.Deref(classes[0], ""),
+					Containers:        []corev1.Container{{Name: "c", Image: "img"}},
+				},
+			},
+		}
+		if classes[1] != nil {
+			role.WorkerReplicas = 2
+			role.WorkerTemplate = &workloadv1alpha1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					PriorityClassName: *classes[1],
+					Containers:        []corev1.Container{{Name: "c", Image: "img"}},
+				},
+			}
+		}
+		ms.Spec.Template.Roles = append(ms.Spec.Template.Roles, role)
+	}
+	return ms
+}
+
+// TestCreatePodGroupPriorityClassName verifies that the PodGroup created for a
+// ServingGroup carries the priority class of the pods in that gang. Volcano
+// derives a job's priority from PodGroup.Spec.PriorityClassName, not from the
+// pods, so without it every serving gang is scheduled and preempted as
+// priority 0.
+func TestCreatePodGroupPriorityClassName(t *testing.T) {
+	high, low := ptr.To("high-priority"), ptr.To("low-priority")
+	empty := ptr.To("")
+
+	tests := []struct {
+		name     string
+		ms       *workloadv1alpha1.ModelServing
+		expected string
+	}{
+		{
+			name:     "entry-only role propagates its priority class",
+			ms:       newMSWithPriorityClasses([2]*string{high, nil}),
+			expected: "high-priority",
+		},
+		{
+			name:     "entry and worker with the same priority class",
+			ms:       newMSWithPriorityClasses([2]*string{high, high}),
+			expected: "high-priority",
+		},
+		{
+			name:     "multiple roles with the same priority class",
+			ms:       newMSWithPriorityClasses([2]*string{high, high}, [2]*string{high, nil}),
+			expected: "high-priority",
+		},
+		{
+			name:     "no priority class leaves the field empty",
+			ms:       newMSWithPriorityClasses([2]*string{nil, nil}),
+			expected: "",
+		},
+		{
+			name:     "entry and worker disagree leaves the field empty",
+			ms:       newMSWithPriorityClasses([2]*string{high, low}),
+			expected: "",
+		},
+		{
+			name:     "roles disagree leaves the field empty",
+			ms:       newMSWithPriorityClasses([2]*string{high, nil}, [2]*string{low, nil}),
+			expected: "",
+		},
+		{
+			name:     "worker without priority class disagrees with entry",
+			ms:       newMSWithPriorityClasses([2]*string{high, empty}),
+			expected: "",
+		},
+		{
+			name: "worker template with zero worker replicas is ignored",
+			ms: func() *workloadv1alpha1.ModelServing {
+				ms := newMSWithPriorityClasses([2]*string{high, low})
+				ms.Spec.Template.Roles[0].WorkerReplicas = 0
+				return ms
+			}(),
+			expected: "high-priority",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeVolcano := volcanofake.NewSimpleClientset()
+			mgr := &Manager{volcanoClient: fakeVolcano}
+			mgr.hasPodGroupCRD.Store(true)
+
+			require.NoError(t, mgr.createPodGroup(context.Background(), tt.ms, "test-pg"))
+
+			pg, err := fakeVolcano.SchedulingV1beta1().PodGroups(tt.ms.Namespace).Get(context.Background(), "test-pg", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, pg.Spec.PriorityClassName)
+		})
+	}
+}
+
+// TestUpdatePodGroupPriorityClassName verifies that existing PodGroups pick up
+// the ModelServing's priority class (for example PodGroups created before the
+// field was propagated), while a value set by someone else is kept when the
+// ModelServing does not ask for one.
+func TestUpdatePodGroupPriorityClassName(t *testing.T) {
+	high, low := ptr.To("high-priority"), ptr.To("low-priority")
+
+	tests := []struct {
+		name          string
+		existing      string
+		ms            *workloadv1alpha1.ModelServing
+		expected      string
+		expectUpdates int
+	}{
+		{
+			name:          "existing PodGroup without priority class is backfilled",
+			existing:      "",
+			ms:            newMSWithPriorityClasses([2]*string{high, high}),
+			expected:      "high-priority",
+			expectUpdates: 1,
+		},
+		{
+			name:          "changed priority class is synced",
+			existing:      "low-priority",
+			ms:            newMSWithPriorityClasses([2]*string{high, nil}),
+			expected:      "high-priority",
+			expectUpdates: 1,
+		},
+		{
+			name:          "matching priority class issues no update",
+			existing:      "high-priority",
+			ms:            newMSWithPriorityClasses([2]*string{high, nil}),
+			expected:      "high-priority",
+			expectUpdates: 0,
+		},
+		{
+			name:          "server-assigned priority class is preserved when templates set none",
+			existing:      "admission-default",
+			ms:            newMSWithPriorityClasses([2]*string{nil, nil}),
+			expected:      "admission-default",
+			expectUpdates: 0,
+		},
+		{
+			name:          "server-assigned priority class is preserved when templates disagree",
+			existing:      "admission-default",
+			ms:            newMSWithPriorityClasses([2]*string{high, low}),
+			expected:      "admission-default",
+			expectUpdates: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mgr := &Manager{}
+			minMember, _, minResources := mgr.calculateRequirements(tt.ms)
+			existing := &schedulingv1beta1.PodGroup{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-pg", Namespace: tt.ms.Namespace},
+				Spec: schedulingv1beta1.PodGroupSpec{
+					MinMember:         int32(minMember),
+					MinResources:      &minResources,
+					PriorityClassName: tt.existing,
+				},
+			}
+			client := volcanofake.NewSimpleClientset(existing)
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			require.NoError(t, indexer.Add(existing))
+			mgr.volcanoClient = client
+			mgr.PodGroupLister = volcanoschedulerlister.NewPodGroupLister(indexer)
+			mgr.hasPodGroupCRD.Store(true)
+
+			require.NoError(t, mgr.updatePodGroupIfNeeded(context.Background(), existing, tt.ms))
+			require.Len(t, client.Actions(), tt.expectUpdates)
+
+			pg, err := client.SchedulingV1beta1().PodGroups(tt.ms.Namespace).Get(context.Background(), "test-pg", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, pg.Spec.PriorityClassName)
 		})
 	}
 }

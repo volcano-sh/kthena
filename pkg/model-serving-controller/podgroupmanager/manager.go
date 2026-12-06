@@ -289,6 +289,38 @@ func extractQueueName(ms *workloadv1alpha1.ModelServing) string {
 	return ms.Annotations[schedulingv1beta1.QueueNameAnnotationKey]
 }
 
+// extractPriorityClassName returns the priority class shared by every pod template of the
+// ServingGroup: each role's entry template, and its worker template when it has worker pods.
+// Volcano takes a gang's priority from PodGroup.Spec.PriorityClassName rather than from its pods,
+// so the PodGroup must carry the pods' priority class for priority-based preemption to protect it.
+// Returns an empty string when no template sets one, or when the templates disagree, since a
+// single PodGroup priority cannot represent pods of different priorities.
+func extractPriorityClassName(ms *workloadv1alpha1.ModelServing) string {
+	if ms == nil {
+		return ""
+	}
+
+	var classNames []string
+	for _, role := range ms.Spec.Template.Roles {
+		classNames = append(classNames, role.EntryTemplate.Spec.PriorityClassName)
+		if role.WorkerTemplate != nil && role.WorkerReplicas > 0 {
+			classNames = append(classNames, role.WorkerTemplate.Spec.PriorityClassName)
+		}
+	}
+	if len(classNames) == 0 {
+		return ""
+	}
+
+	priorityClassName := classNames[0]
+	for _, name := range classNames[1:] {
+		if name != priorityClassName {
+			klog.V(2).Infof("ModelServing %s/%s pod templates use different priority classes, leaving PodGroup priorityClassName unset", ms.Namespace, ms.Name)
+			return ""
+		}
+	}
+	return priorityClassName
+}
+
 // createPodGroup creates a PodGroup for group-level gang scheduling
 func (m *Manager) createPodGroup(ctx context.Context, ms *workloadv1alpha1.ModelServing, podGroupName string) error {
 	// Calculate total pods and resources for this ServingGroup
@@ -320,6 +352,9 @@ func (m *Manager) createPodGroup(ctx context.Context, ms *workloadv1alpha1.Model
 	if queue := extractQueueName(ms); queue != "" {
 		podGroup.Spec.Queue = queue
 	}
+
+	// Inherit the pods' priority class so Volcano schedules and preempts the gang at their priority.
+	podGroup.Spec.PriorityClassName = extractPriorityClassName(ms)
 
 	syncPodGroupNetworkTopology(ms, &podGroup.Spec)
 
@@ -472,6 +507,12 @@ func (m *Manager) updatePodGroupIfNeeded(ctx context.Context, existing *scheduli
 		// Preserve the server-assigned queue unless ModelServing explicitly overrides it.
 		if queue := extractQueueName(ms); queue != "" {
 			updated.Spec.Queue = queue
+		}
+
+		// Sync the pods' priority class, which also fixes PodGroups created without one.
+		// Keep any existing value when the templates do not settle on one.
+		if priorityClassName := extractPriorityClassName(ms); priorityClassName != "" {
+			updated.Spec.PriorityClassName = priorityClassName
 		}
 
 		syncPodGroupNetworkTopology(ms, &updated.Spec)
