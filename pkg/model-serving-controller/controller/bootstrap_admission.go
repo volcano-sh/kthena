@@ -70,6 +70,7 @@ func (c *ModelServingController) newBootstrapAdmitter(ctx context.Context, ms *w
 					templateHash = role.RoleTemplateHash
 				}
 				if templateHash == "" {
+					obs.Pools = append(obs.Pools, bootstrap.PoolFor(ms, roleName))
 					continue
 				}
 				key := bootstrap.PoolKey{Role: roleName, TemplateHash: templateHash}
