@@ -221,11 +221,15 @@ func (c *ModelServerController) syncModelServerHandler(key string) error {
 
 	msName := utils.GetNamespaceName(ms)
 	previous := sets.New[types.NamespacedName]()
-	if podInfos, err := c.store.GetPodsByModelServer(msName); err == nil {
-		for _, podInfo := range podInfos {
-			if pod := podInfo.GetPod(); pod != nil {
-				previous.Insert(utils.GetNamespaceName(pod))
-			}
+	podInfos, err := c.store.GetPodsByModelServer(msName)
+	if err != nil {
+		// The lookup only fails when the model server is not in the store yet,
+		// so there are no previous pods to unbind.
+		klog.V(4).Infof("no previous pods for model server %s: %v", msName, err)
+	}
+	for _, podInfo := range podInfos {
+		if pod := podInfo.GetPod(); pod != nil {
+			previous.Insert(utils.GetNamespaceName(pod))
 		}
 	}
 
