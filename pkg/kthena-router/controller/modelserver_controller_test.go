@@ -628,6 +628,7 @@ func TestModelServerController_PodSelectionLogic(t *testing.T) {
 	go controller.Run(stop)
 	kthenaInformerFactory.Start(stop)
 	kubeInformerFactory.Start(stop)
+	require.True(t, waitForCacheSync(t, 5*time.Second, controller.modelServerSynced, controller.podSynced))
 
 	// Test Case: Pod with Non-matching Labels
 	t.Run("PodWithNonMatchingLabels", func(t *testing.T) {
