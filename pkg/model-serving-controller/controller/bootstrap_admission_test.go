@@ -441,6 +441,24 @@ func TestBootstrapPartiallyCreatedGroupCountsOnceInFlight(t *testing.T) {
 	assert.False(t, admitter.AdmitGroup(ms))
 }
 
+func TestBootstrapRoleWithoutTemplateHashCountsInFlight(t *testing.T) {
+	ms := bootstrapModelServing("bootstrap-unhashed", 3, 1)
+	h, _ := newBootstrapTestController(t, ms)
+	c := h.controller
+	key := utils.GetNamespaceName(ms)
+	revision := utils.ModelServingRevision(ms)
+
+	require.NoError(t, c.ensureTargetRevision(context.Background(), ms, revision))
+	c.store.AddServingGroup(key, 0, "stale-revision")
+	c.store.AddRole(key, ms.Name+"-0", "prefill", "prefill-0", "stale-revision", "")
+
+	admitter, err := c.newBootstrapAdmitter(context.Background(), ms)
+	require.NoError(t, err)
+	require.NotNil(t, admitter)
+
+	assert.False(t, admitter.AdmitGroup(ms), "group 0 occupies the only seed slot even without a stored hash")
+}
+
 func TestBootstrapEmptyOutdatedGroupResetIsGated(t *testing.T) {
 	ms := bootstrapModelServing("bootstrap-reset", 3, 1)
 	h, _ := newBootstrapTestController(t, ms)
@@ -487,4 +505,23 @@ func TestBootstrapDisablePolicyAdmitsDeferredGroups(t *testing.T) {
 			assert.False(t, hasServer, "groups created after disabling strategy must not receive MX env")
 		}
 	}
+}
+
+func TestBootstrapRunningRoleWithoutTemplateHashDoesNotBlock(t *testing.T) {
+	ms := bootstrapModelServing("bootstrap-unhashed-running", 3, 1)
+	h, _ := newBootstrapTestController(t, ms)
+	c := h.controller
+	key := utils.GetNamespaceName(ms)
+	revision := utils.ModelServingRevision(ms)
+
+	require.NoError(t, c.ensureTargetRevision(context.Background(), ms, revision))
+	c.store.AddServingGroup(key, 0, "stale-revision")
+	c.store.AddRole(key, ms.Name+"-0", "prefill", "prefill-0", "stale-revision", "")
+	require.NoError(t, c.store.UpdateRoleStatus(key, ms.Name+"-0", "prefill", "prefill-0", datastore.RoleRunning))
+
+	admitter, err := c.newBootstrapAdmitter(context.Background(), ms)
+	require.NoError(t, err)
+	require.NotNil(t, admitter)
+
+	assert.True(t, admitter.AdmitGroup(ms), "a running group with no stored hash must not hold the seed slot")
 }
