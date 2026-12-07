@@ -32,6 +32,11 @@ var (
 	TTFT              = "vllm:time_to_first_token_seconds"
 )
 
+// LegacyKVCacheUsage is the only KV cache usage name in vLLM 0.9.0 and older.
+// vLLM 0.9.2 to 0.11 expose both names with the same value, so it is read only
+// when KVCacheUsage is absent.
+var LegacyKVCacheUsage = "vllm:gpu_cache_usage_perc"
+
 var (
 	CounterAndGaugeMetrics = []string{
 		KVCacheUsage,
@@ -80,6 +85,9 @@ func (engine *vllmEngine) GetCountMetricsInfo(allMetrics map[string]*dto.MetricF
 	wantMetrics := make(map[string]float64)
 	for _, metricName := range CounterAndGaugeMetrics {
 		metricInfo, exist := allMetrics[metricName]
+		if metricName == KVCacheUsage && (!exist || len(metricInfo.Metric) == 0) {
+			metricInfo, exist = allMetrics[LegacyKVCacheUsage]
+		}
 		if !exist || len(metricInfo.Metric) == 0 {
 			continue
 		}
