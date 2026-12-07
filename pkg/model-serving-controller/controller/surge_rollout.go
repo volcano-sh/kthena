@@ -250,10 +250,13 @@ func surgeRolesToRetire(roleName string, instances []datastore.Role, surge sets.
 }
 
 // hasPendingSurge reports surge units that the rollout has not retired yet.
-func (c *ModelServingController) hasPendingSurge(ms *workloadv1alpha1.ModelServing, groups []datastore.ServingGroup) (bool, error) {
+func (c *ModelServingController) hasPendingSurge(ctx context.Context, ms *workloadv1alpha1.ModelServing, groups []datastore.ServingGroup) (bool, error) {
 	surge, err := c.surgeServingGroups(ms, groups)
-	if err != nil || surge.Len() > 0 || !independentRoleRollout(ms) {
+	if err != nil || surge.Len() > 0 || servingGroupRollout(ms) {
 		return surge.Len() > 0, err
+	}
+	if roleCoordination(ms) != nil {
+		return c.hasPendingCoordinatedSurge(ctx, ms, groups)
 	}
 	for _, group := range groups {
 		for _, role := range ms.Spec.Template.Roles {
@@ -266,6 +269,25 @@ func (c *ModelServingController) hasPendingSurge(ms *workloadv1alpha1.ModelServi
 			}
 			if err != nil || surge.Len() > 0 {
 				return surge.Len() > 0, err
+			}
+		}
+	}
+	return false, nil
+}
+
+// hasPendingCoordinatedSurge reports marked temporary Role instances of a
+// coordinated rollout. Once the last outdated instance is deleted, a surge
+// instance can make the Role count equal its replicas while a formal ordinal
+// is still vacant; the rollout is not complete until that surge is retired.
+func (c *ModelServingController) hasPendingCoordinatedSurge(ctx context.Context, ms *workloadv1alpha1.ModelServing, groups []datastore.ServingGroup) (bool, error) {
+	for _, group := range groups {
+		for _, role := range ms.Spec.Template.Roles {
+			pods, err := c.surgePodsInRound(ctx, ms, surgeRole, group.Name, role.Name)
+			if err != nil {
+				return false, err
+			}
+			if markedSurgeNames(pods, surgeRole, roleReplicas(role)).Len() > 0 {
+				return true, nil
 			}
 		}
 	}
