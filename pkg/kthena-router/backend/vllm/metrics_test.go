@@ -226,6 +226,40 @@ func TestGetHistogramPodMetrics(t *testing.T) {
 			wantHistogramKeys: []string{utils.TPOT, utils.TPOT + `{engine="0"}`, utils.TPOT + `{engine="1"}`},
 		},
 		{
+			name: "vllm 0.10.1 and older: tpot read from the legacy name",
+			allMetrics: map[string]*dto.MetricFamily{
+				// engines: sum=10,count=5 and sum=30,count=5; previous 8,4 and 12,2 -> (2+18)/(1+3) = 5.0
+				LegacyTPOT: multiSeries(histogramMetricFamily(10.0, 5), histogramMetricFamily(30.0, 5)),
+				TTFT:       histogramMetricFamily(20.0, 8),
+			},
+			previousHistogram: map[string]*dto.Histogram{
+				utils.TPOT:                  makePreviousHistogram(20.0, 6),
+				utils.TPOT + `{engine="0"}`: makePreviousHistogram(8.0, 4),
+				utils.TPOT + `{engine="1"}`: makePreviousHistogram(12.0, 2),
+			},
+			wantMetrics: map[string]float64{
+				utils.TPOT: 5.0,
+				utils.TTFT: 0.0,
+			},
+			wantHistogramKeys: []string{utils.TPOT, utils.TPOT + `{engine="0"}`, utils.TPOT + `{engine="1"}`, utils.TTFT, utils.TTFT + "{}"},
+		},
+		{
+			name: "both tpot names: the current name wins",
+			allMetrics: map[string]*dto.MetricFamily{
+				// current name: 20,10 vs previous 10,5 -> 2.0; the legacy name would give 90/5 = 18.0
+				ITL:        histogramMetricFamily(20.0, 10),
+				LegacyTPOT: histogramMetricFamily(100.0, 10),
+			},
+			previousHistogram: map[string]*dto.Histogram{
+				utils.TPOT:        makePreviousHistogram(10.0, 5),
+				utils.TPOT + "{}": makePreviousHistogram(10.0, 5),
+			},
+			wantMetrics: map[string]float64{
+				utils.TPOT: 2.0,
+			},
+			wantHistogramKeys: []string{utils.TPOT, utils.TPOT + "{}"},
+		},
+		{
 			name:              "empty input returns empty maps",
 			allMetrics:        map[string]*dto.MetricFamily{},
 			previousHistogram: map[string]*dto.Histogram{},

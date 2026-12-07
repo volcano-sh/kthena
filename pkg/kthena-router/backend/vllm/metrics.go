@@ -32,6 +32,11 @@ var (
 	TTFT              = "vllm:time_to_first_token_seconds"
 )
 
+// LegacyTPOT is the only TPOT histogram name in vLLM 0.10.1 and older.
+// vLLM 0.10.2 to 0.11 expose both names with the same value, so it is read only
+// when ITL is absent.
+var LegacyTPOT = "vllm:time_per_output_token_seconds"
+
 var (
 	CounterAndGaugeMetrics = []string{
 		KVCacheUsage,
@@ -101,6 +106,9 @@ func (engine *vllmEngine) GetHistogramPodMetrics(allMetrics map[string]*dto.Metr
 	histogramMetrics := make(map[string]*dto.Histogram)
 	for _, metricName := range HistogramMetrics {
 		metricInfo, exist := allMetrics[metricName]
+		if metricName == ITL && (!exist || len(metricInfo.Metric) == 0) {
+			metricInfo, exist = allMetrics[LegacyTPOT]
+		}
 		if !exist || len(metricInfo.Metric) == 0 {
 			continue
 		}
