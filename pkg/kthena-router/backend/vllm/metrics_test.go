@@ -133,6 +133,25 @@ func TestGetCountMetricsInfo(t *testing.T) {
 			},
 		},
 		{
+			name: "vllm 0.9.0 and older: kv cache usage read from the legacy name",
+			allMetrics: map[string]*dto.MetricFamily{
+				LegacyKVCacheUsage: multiSeries(gaugeMetricFamily(0.2), gaugeMetricFamily(0.6)),
+			},
+			want: map[string]float64{
+				utils.KVCacheUsage: 0.4,
+			},
+		},
+		{
+			name: "both kv cache names: the current name wins",
+			allMetrics: map[string]*dto.MetricFamily{
+				KVCacheUsage:       gaugeMetricFamily(0.3),
+				LegacyKVCacheUsage: gaugeMetricFamily(0.9),
+			},
+			want: map[string]float64{
+				utils.KVCacheUsage: 0.3,
+			},
+		},
+		{
 			name: "vllm-internal name is mapped to utils constant",
 			allMetrics: map[string]*dto.MetricFamily{
 				RequestRunningNum: gaugeMetricFamily(7.0),
