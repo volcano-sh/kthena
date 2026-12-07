@@ -32,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/retry"
@@ -54,6 +55,11 @@ const (
 
 	podGroupCRDName = "podgroups.scheduling.volcano.sh"
 	groupNameKey    = "GroupName"
+
+	// managedPriorityClassNameAnnotationKey records the priority class Kthena last set on a
+	// PodGroup, so Kthena only clears a priority class it set itself and keeps one set by
+	// someone else.
+	managedPriorityClassNameAnnotationKey = "modelserving.volcano.sh/managed-priority-class-name"
 )
 
 var errPodGroupInformerNotInitialized = errors.New("PodGroup informer is not initialized")
@@ -72,6 +78,9 @@ type Manager struct {
 	PodGroupInformer       cache.SharedIndexInformer
 	PodGroupLister         volcanoschedulerlister.PodGroupLister
 	podGroupInformerCancel context.CancelFunc
+
+	// groupPodsLister lists the pods of a ServingGroup by namespace and group name.
+	groupPodsLister func(namespace, groupName string) ([]*corev1.Pod, error)
 }
 
 // NewManager creates a new gang scheduling manager
@@ -289,36 +298,116 @@ func extractQueueName(ms *workloadv1alpha1.ModelServing) string {
 	return ms.Annotations[schedulingv1beta1.QueueNameAnnotationKey]
 }
 
+// rolePriorityClassNames returns, for each role that has pods, the priority classes its pod
+// templates use: the entry template's, and the worker template's when the role has workers.
+func rolePriorityClassNames(ms *workloadv1alpha1.ModelServing) map[string]sets.Set[string] {
+	classNames := make(map[string]sets.Set[string], len(ms.Spec.Template.Roles))
+	for _, role := range ms.Spec.Template.Roles {
+		// A role scaled to zero has no pods in the gang.
+		if role.Replicas != nil && *role.Replicas == 0 {
+			continue
+		}
+		names := sets.New(role.EntryTemplate.Spec.PriorityClassName)
+		if role.WorkerTemplate != nil && role.WorkerReplicas > 0 {
+			names.Insert(role.WorkerTemplate.Spec.PriorityClassName)
+		}
+		classNames[role.Name] = names
+	}
+	return classNames
+}
+
 // extractPriorityClassName returns the priority class shared by every pod template of the
-// ServingGroup: each role's entry template, and its worker template when it has worker pods.
-// Volcano takes a gang's priority from PodGroup.Spec.PriorityClassName rather than from its pods,
-// so the PodGroup must carry the pods' priority class for priority-based preemption to protect it.
-// Returns an empty string when no template sets one, or when the templates disagree, since a
-// single PodGroup priority cannot represent pods of different priorities.
+// ServingGroup. Volcano takes a gang's priority from PodGroup.Spec.PriorityClassName rather than
+// from its pods, so the PodGroup must carry the pods' priority class for priority-based
+// preemption to protect it. Returns an empty string, which Volcano treats as the cluster's
+// default priority, when no template sets one or when the templates disagree, since a single
+// PodGroup priority cannot represent pods of different priorities.
 func extractPriorityClassName(ms *workloadv1alpha1.ModelServing) string {
 	if ms == nil {
 		return ""
 	}
 
-	var classNames []string
-	for _, role := range ms.Spec.Template.Roles {
-		classNames = append(classNames, role.EntryTemplate.Spec.PriorityClassName)
-		if role.WorkerTemplate != nil && role.WorkerReplicas > 0 {
-			classNames = append(classNames, role.WorkerTemplate.Spec.PriorityClassName)
-		}
+	all := sets.New[string]()
+	for _, names := range rolePriorityClassNames(ms) {
+		all = all.Union(names)
 	}
-	if len(classNames) == 0 {
+	if all.Len() != 1 {
+		if all.Len() > 1 {
+			klog.V(2).Infof("ModelServing %s/%s pod templates use different priority classes, leaving PodGroup priorityClassName unset", ms.Namespace, ms.Name)
+		}
 		return ""
 	}
+	name, _ := all.PopAny()
+	return name
+}
 
-	priorityClassName := classNames[0]
-	for _, name := range classNames[1:] {
-		if name != priorityClassName {
-			klog.V(2).Infof("ModelServing %s/%s pod templates use different priority classes, leaving PodGroup priorityClassName unset", ms.Namespace, ms.Name)
-			return ""
+// podGroupPriorityClassName returns the priority class the ServingGroup's PodGroup should carry.
+// Once every running pod of the group matches the pod templates, that is extractPriorityClassName.
+// While a rollout still runs pods of an older template, it is instead the priority class of the
+// highest-priority running pod, so the PodGroup's priority never drops below a pod that is still
+// serving, and pods that already carry a higher priority are protected as soon as they run.
+func (m *Manager) podGroupPriorityClassName(ms *workloadv1alpha1.ModelServing, podGroupName string) (string, error) {
+	desired := extractPriorityClassName(ms)
+	if m.groupPodsLister == nil {
+		return desired, nil
+	}
+
+	pods, err := m.groupPodsLister(ms.Namespace, podGroupName)
+	if err != nil {
+		return "", fmt.Errorf("failed to list pods of PodGroup %s: %w", podGroupName, err)
+	}
+
+	templateClassNames := rolePriorityClassNames(ms)
+	var highest *corev1.Pod
+	converged := true
+	for _, pod := range pods {
+		if pod.DeletionTimestamp != nil || !utils.IsOwnedByModelServingWithUID(pod, ms.UID) {
+			continue
+		}
+		if names, ok := templateClassNames[pod.Labels[workloadv1alpha1.RoleLabelKey]]; !ok || !names.Has(pod.Spec.PriorityClassName) {
+			converged = false
+		}
+		if highest == nil || ptr.Deref(pod.Spec.Priority, 0) > ptr.Deref(highest.Spec.Priority, 0) {
+			highest = pod
 		}
 	}
-	return priorityClassName
+	if converged {
+		return desired, nil
+	}
+
+	klog.V(2).Infof("PodGroup %s/%s has pods from an older template, using priority class %q of its highest-priority pod %s until they are replaced",
+		ms.Namespace, podGroupName, highest.Spec.PriorityClassName, highest.Name)
+	return highest.Spec.PriorityClassName, nil
+}
+
+// setPodGroupPriorityClassName sets the PodGroup's priority class to priorityClassName and records
+// it as set by Kthena. An empty priorityClassName clears the priority class only when Kthena set
+// the current one; a priority class set by someone else is kept.
+func setPodGroupPriorityClassName(podGroup *schedulingv1beta1.PodGroup, priorityClassName string) {
+	if priorityClassName != "" {
+		podGroup.Spec.PriorityClassName = priorityClassName
+		if podGroup.Annotations == nil {
+			podGroup.Annotations = map[string]string{}
+		}
+		podGroup.Annotations[managedPriorityClassNameAnnotationKey] = priorityClassName
+		return
+	}
+
+	managed, ok := podGroup.Annotations[managedPriorityClassNameAnnotationKey]
+	if !ok {
+		return
+	}
+	if podGroup.Spec.PriorityClassName == managed {
+		podGroup.Spec.PriorityClassName = ""
+	}
+	delete(podGroup.Annotations, managedPriorityClassNameAnnotationKey)
+}
+
+// SetGroupPodsLister sets how the Manager lists the pods of a ServingGroup, given the namespace
+// and the ServingGroup (PodGroup) name. It must be set before the Manager is used. Without it,
+// PodGroups take their priority class from the pod templates alone.
+func (m *Manager) SetGroupPodsLister(lister func(namespace, groupName string) ([]*corev1.Pod, error)) {
+	m.groupPodsLister = lister
 }
 
 // createPodGroup creates a PodGroup for group-level gang scheduling
@@ -354,7 +443,11 @@ func (m *Manager) createPodGroup(ctx context.Context, ms *workloadv1alpha1.Model
 	}
 
 	// Inherit the pods' priority class so Volcano schedules and preempts the gang at their priority.
-	podGroup.Spec.PriorityClassName = extractPriorityClassName(ms)
+	priorityClassName, err := m.podGroupPriorityClassName(ms, podGroupName)
+	if err != nil {
+		return err
+	}
+	setPodGroupPriorityClassName(podGroup, priorityClassName)
 
 	syncPodGroupNetworkTopology(ms, &podGroup.Spec)
 
@@ -362,7 +455,7 @@ func (m *Manager) createPodGroup(ctx context.Context, ms *workloadv1alpha1.Model
 		podGroup = appendSubGroupPolicy(ms, podGroup, minRoleMember)
 	}
 
-	_, err := m.volcanoClient.SchedulingV1beta1().PodGroups(ms.Namespace).Create(ctx, podGroup, metav1.CreateOptions{})
+	_, err = m.volcanoClient.SchedulingV1beta1().PodGroups(ms.Namespace).Create(ctx, podGroup, metav1.CreateOptions{})
 	if err != nil && !apierrors.IsAlreadyExists(err) {
 		return err
 	}
@@ -509,11 +602,13 @@ func (m *Manager) updatePodGroupIfNeeded(ctx context.Context, existing *scheduli
 			updated.Spec.Queue = queue
 		}
 
-		// Sync the pods' priority class, which also fixes PodGroups created without one.
-		// Keep any existing value when the templates do not settle on one.
-		if priorityClassName := extractPriorityClassName(ms); priorityClassName != "" {
-			updated.Spec.PriorityClassName = priorityClassName
+		// Sync the pods' priority class. This also fixes PodGroups created without one, and
+		// clears one Kthena set when the templates no longer set one.
+		priorityClassName, err := m.podGroupPriorityClassName(ms, currentPodGroup.Name)
+		if err != nil {
+			return err
 		}
+		setPodGroupPriorityClassName(updated, priorityClassName)
 
 		syncPodGroupNetworkTopology(ms, &updated.Spec)
 
@@ -522,7 +617,8 @@ func (m *Manager) updatePodGroupIfNeeded(ctx context.Context, existing *scheduli
 			updated = appendSubGroupPolicy(ms, updated, minRoleMember)
 		}
 
-		if hasPodGroupChanged(currentPodGroup, updated) {
+		if hasPodGroupChanged(currentPodGroup, updated) ||
+			currentPodGroup.Annotations[managedPriorityClassNameAnnotationKey] != updated.Annotations[managedPriorityClassNameAnnotationKey] {
 			_, err := m.volcanoClient.SchedulingV1beta1().PodGroups(ms.Namespace).Update(ctx, updated, metav1.UpdateOptions{})
 			if err != nil {
 				return err
