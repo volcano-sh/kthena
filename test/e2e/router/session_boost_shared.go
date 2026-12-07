@@ -17,7 +17,9 @@ limitations under the License.
 package router
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 	networkingv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
 	backendmetrics "github.com/volcano-sh/kthena/pkg/kthena-router/backend/metrics"
+	"github.com/volcano-sh/kthena/test/e2e/framework"
 	routercontext "github.com/volcano-sh/kthena/test/e2e/router/context"
 	"github.com/volcano-sh/kthena/test/e2e/utils"
 	appsv1 "k8s.io/api/apps/v1"
@@ -92,7 +95,7 @@ func TestSessionBoostShared(t *testing.T, testCtx *routercontext.RouterTestConte
 		baselineDuration := utils.GetHistogramCount(baseline, "kthena_router_session_boost_queue_duration_seconds", labels)
 
 		for range numRequests {
-			utils.CheckChatCompletionsWithURLAndHeaders(t, chatURL, modelName, messages, nil)
+			sendSessionBoostChat(t, chatURL, modelName, messages, nil)
 		}
 
 		require.Eventually(t, func() bool {
@@ -116,14 +119,14 @@ func TestSessionBoostShared(t *testing.T, testCtx *routercontext.RouterTestConte
 		promoted := sessionBoostPromotedLog(sessionID)
 		since := metav1.Now()
 
-		utils.CheckChatCompletionsWithURLAndHeaders(t, chatURL, modelName, messages, headers)
+		sendSessionBoostChat(t, chatURL, modelName, messages, headers)
 		require.Zero(t, countRouterPodLogs(t, testCtx, kthenaNamespace, routerPod, since, promoted),
 			"the first turn of a session must not be boosted")
 
 		followUp := append(append([]utils.ChatMessage{}, messages...),
 			utils.NewChatMessage("assistant", "Hi!"),
 			utils.NewChatMessage("user", "Tell me about Kubernetes"))
-		utils.CheckChatCompletionsWithURLAndHeaders(t, chatURL, modelName, followUp, headers)
+		sendSessionBoostChat(t, chatURL, modelName, followUp, headers)
 		waitForRouterPodLogs(t, testCtx, kthenaNamespace, routerPod, since, promoted, 1)
 	})
 
@@ -132,10 +135,10 @@ func TestSessionBoostShared(t *testing.T, testCtx *routercontext.RouterTestConte
 		newSession := "sb-new-" + utils.RandomString(6)
 		since := metav1.Now()
 
-		utils.CheckChatCompletionsWithURLAndHeaders(t, chatURL, modelName, messages, map[string]string{sessionBoostHeader: completedSession})
-		utils.CheckChatCompletionsWithURLAndHeaders(t, chatURL, modelName, messages, map[string]string{sessionBoostHeader: newSession})
+		sendSessionBoostChat(t, chatURL, modelName, messages, map[string]string{sessionBoostHeader: completedSession})
+		sendSessionBoostChat(t, chatURL, modelName, messages, map[string]string{sessionBoostHeader: newSession})
 		// A follow-up of the completed session acts as a marker that the router logs above have been flushed.
-		utils.CheckChatCompletionsWithURLAndHeaders(t, chatURL, modelName, messages, map[string]string{sessionBoostHeader: completedSession})
+		sendSessionBoostChat(t, chatURL, modelName, messages, map[string]string{sessionBoostHeader: completedSession})
 		waitForRouterPodLogs(t, testCtx, kthenaNamespace, routerPod, since, sessionBoostPromotedLog(completedSession), 1)
 
 		require.Zero(t, countRouterPodLogs(t, testCtx, kthenaNamespace, routerPod, since, sessionBoostPromotedLog(newSession)),
@@ -148,7 +151,7 @@ func TestSessionBoostShared(t *testing.T, testCtx *routercontext.RouterTestConte
 		boostLog := "[SessionBoost] session boost:"
 		baseline := countRouterPodLogs(t, testCtx, kthenaNamespace, routerPod, since, boostLog)
 		for range 2 {
-			utils.CheckChatCompletionsWithURLAndHeaders(t, chatURL, modelName, messages, nil)
+			sendSessionBoostChat(t, chatURL, modelName, messages, nil)
 		}
 		require.Equal(t, baseline, countRouterPodLogs(t, testCtx, kthenaNamespace, routerPod, since, boostLog),
 			"requests without the session header must not be boosted")
@@ -188,6 +191,10 @@ func enableRouterSessionBoost(t *testing.T, testCtx *routercontext.RouterTestCon
 			t.Logf("Warning: Failed to restore kthena-router deployment: %v", err)
 			return
 		}
+		// The rollouts replaced the router pod that the suite-wide port-forwards were bound to.
+		if err := framework.RestartRouterPortForwards(kthenaNamespace); err != nil {
+			t.Logf("Warning: Failed to re-establish suite-wide router port-forwards: %v", err)
+		}
 		if err := utils.WaitForKthenaRouterModelRouteValidatingWebhook(cleanupCtx, testCtx.KthenaClient, testNamespace, routercontext.ModelServer1_5bName, "sb-webhook-probe-", 3*time.Second, 4*time.Minute, t.Logf); err != nil {
 			t.Logf("Warning: kthena-router webhook not ready after restore: %v", err)
 		}
@@ -218,6 +225,32 @@ func enableRouterSessionBoost(t *testing.T, testCtx *routercontext.RouterTestCon
 
 	require.NoError(t, utils.WaitForKthenaRouterModelRouteValidatingWebhook(ctx, testCtx.KthenaClient, testNamespace, routercontext.ModelServer1_5bName, "sb-webhook-probe-", 3*time.Second, 4*time.Minute, t.Logf),
 		"kthena-router ModelRoute validating webhook did not become ready after enabling session boost")
+}
+
+// sendSessionBoostChat sends a single chat request without retries, so that every measured request
+// is counted exactly once by the session-boost queue metrics and logs.
+func sendSessionBoostChat(t *testing.T, url, modelName string, messages []utils.ChatMessage, headers map[string]string) {
+	t.Helper()
+	body, err := json.Marshal(utils.ChatCompletionsRequest{
+		Model:     modelName,
+		Messages:  messages,
+		MaxTokens: utils.DefaultChatMaxTokens,
+	})
+	require.NoError(t, err, "Failed to marshal request body")
+
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	require.NoError(t, err, "Failed to create HTTP request")
+	req.Header.Set("Content-Type", "application/json")
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+
+	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	require.NoError(t, err, "Failed to send chat request")
+	respBody, err := io.ReadAll(resp.Body)
+	require.NoError(t, resp.Body.Close())
+	require.NoError(t, err, "Failed to read chat response")
+	require.Equal(t, http.StatusOK, resp.StatusCode, "unexpected chat response: %s", string(respBody))
 }
 
 func findContainer(deploy *appsv1.Deployment, name string) *corev1.Container {

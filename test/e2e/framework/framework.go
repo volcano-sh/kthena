@@ -141,6 +141,48 @@ func InstallKthena(cfg *KthenaConfig) error {
 	return nil
 }
 
+// RestartRouterPortForwards re-establishes the suite-wide router port-forwards on their default
+// local ports. Port-forwards are bound to a single pod, so tests that roll out the router must call
+// this afterwards to keep later tests using the default router and metrics URLs working.
+func RestartRouterPortForwards(namespace string) error {
+	if pfForwarder == nil && metricsPFForwarder == nil {
+		return nil
+	}
+	if pfForwarder != nil {
+		pfForwarder.Close()
+		pfForwarder = nil
+	}
+	if metricsPFForwarder != nil {
+		metricsPFForwarder.Close()
+		metricsPFForwarder = nil
+	}
+
+	var err error
+	pfForwarder, err = setupPortForwardWithRetry(namespace, "kthena-router", "8080", "80")
+	if err != nil {
+		return fmt.Errorf("failed to re-establish router port-forward: %w", err)
+	}
+	metricsPFForwarder, err = setupPortForwardWithRetry(namespace, utils.RouterMetricsService, utils.RouterMetricsPort, utils.RouterMetricsPort)
+	if err != nil {
+		return fmt.Errorf("failed to re-establish router metrics port-forward: %w", err)
+	}
+	return nil
+}
+
+// setupPortForwardWithRetry retries because the closed forwarder may still be releasing the local port.
+func setupPortForwardWithRetry(namespace, service, localPort, remotePort string) (utils.PortForwarder, error) {
+	var lastErr error
+	for range 15 {
+		pf, err := utils.SetupPortForward(namespace, service, localPort, remotePort)
+		if err == nil {
+			return pf, nil
+		}
+		lastErr = err
+		time.Sleep(2 * time.Second)
+	}
+	return nil, lastErr
+}
+
 func waitForKthenaDeployments(cfg *KthenaConfig) error {
 	for _, deployment := range kthenaDeployments(cfg) {
 		fmt.Printf("Waiting for deployment %s to be ready...\n", deployment)
