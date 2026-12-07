@@ -40,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	listerv1 "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 
 	"github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
@@ -51,11 +52,17 @@ import (
 	inferControllerUtils "github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
 
+// maxConcurrentPodScrapes caps the pods of one metric group scraped at the same time.
+const maxConcurrentPodScrapes = 100
+
 type MetricCollector struct {
 	PastHistograms *datastructure.SnapshotSlidingWindow[map[string]HistogramInfo]
 	Target         *v1alpha1.Target
 	Scope          Scope
 	MetricTargets  map[string]float64
+	// CollectTimeout bounds one UpdateMetrics call. Zero means
+	// util.AutoscaleCtxTimeoutSeconds.
+	CollectTimeout time.Duration
 	promClients    map[string]promapi.Client
 	promClientsMu  sync.Mutex
 }
@@ -104,6 +111,9 @@ func GetMetricTargets(autoscalePolicy *v1alpha1.AutoscalingPolicy) algorithm.Met
 	return metricTargets
 }
 
+// UpdateMetrics collects the current value of every metric of the target. Each
+// call has its own deadline, and all sources are read concurrently, so a pod or
+// Prometheus server that does not answer only loses its own values.
 func (collector *MetricCollector) UpdateMetrics(
 	ctx context.Context,
 	podLister listerv1.PodLister,
@@ -125,10 +135,11 @@ func (collector *MetricCollector) UpdateMetrics(
 	// scrape each ready pod endpoint once per reconcile and extract every
 	// required metric from the same payload. Prometheus-sourced metrics stay
 	// per-metric.
-	podGroups, externalMetrics := collector.planMetricSources(ctx, targetMetricSources)
+	podGroups, prometheusSources := collector.planMetricSources(targetMetricSources)
+	externalMetrics = collector.fetchMetricSources(ctx, podLister, podGroups, prometheusSources)
 
 	for _, g := range podGroups {
-		values, groupUnreadyPods, failed, collectErr := collector.collectPodMetricsGroup(ctx, podLister, g.podSource, g.specs, pastHistograms, currentHistograms)
+		values, groupUnreadyPods, failed, collectErr := collectPodMetricsGroup(g, pastHistograms, currentHistograms)
 		if collectErr != nil {
 			klog.Warningf("collect pod metrics for target %s failed: %v", collector.Target.TargetRef.Name, collectErr)
 			continue
@@ -152,14 +163,12 @@ func (collector *MetricCollector) UpdateMetrics(
 }
 
 // planMetricSources groups pod-sourced metrics by identical scrape configuration
-// (so each pod endpoint is scraped once) and resolves prometheus-sourced metrics
-// immediately.
+// (so each pod endpoint is scraped once) and lists the prometheus-sourced metrics.
 func (collector *MetricCollector) planMetricSources(
-	ctx context.Context,
 	targetMetricSources map[string]v1alpha1.MetricSource,
-) (podGroups map[string]*podMetricGroup, externalMetrics algorithm.Metrics) {
+) (podGroups map[string]*podMetricGroup, prometheusSources map[string]*v1alpha1.PrometheusMetricSource) {
 	podGroups = make(map[string]*podMetricGroup)
-	externalMetrics = make(algorithm.Metrics)
+	prometheusSources = make(map[string]*v1alpha1.PrometheusMetricSource)
 
 	for metricName := range collector.MetricTargets {
 		source, exists := targetMetricSources[metricName]
@@ -171,12 +180,50 @@ func (collector *MetricCollector) planMetricSources(
 		case source.Pod != nil:
 			addPodMetricToGroups(podGroups, metricName, source.Pod)
 		case source.Prometheus != nil:
-			collector.resolvePrometheusMetric(ctx, metricName, source.Prometheus, externalMetrics)
+			prometheusSources[metricName] = source.Prometheus
 		default:
 			klog.Warningf("metric source backend config missing for metric %s", metricName)
 		}
 	}
 	return
+}
+
+// fetchMetricSources scrapes every pod group and queries every prometheus source
+// concurrently under one deadline. Pod results are stored in the groups.
+func (collector *MetricCollector) fetchMetricSources(
+	ctx context.Context,
+	podLister listerv1.PodLister,
+	podGroups map[string]*podMetricGroup,
+	prometheusSources map[string]*v1alpha1.PrometheusMetricSource,
+) algorithm.Metrics {
+	timeout := collector.CollectTimeout
+	if timeout <= 0 {
+		timeout = util.AutoscaleCtxTimeoutSeconds * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	for _, g := range podGroups {
+		wg.Go(func() { collector.scrapePodGroup(ctx, podLister, g) })
+	}
+
+	externalMetrics := make(algorithm.Metrics, len(prometheusSources))
+	var externalMetricsMu sync.Mutex
+	for metricName, src := range prometheusSources {
+		wg.Go(func() {
+			value, err := collector.fetchPrometheusMetric(ctx, src)
+			if err != nil {
+				klog.Warningf("collect prometheus metric %s failed: %v", metricName, err)
+				return
+			}
+			externalMetricsMu.Lock()
+			defer externalMetricsMu.Unlock()
+			externalMetrics[metricName] = value
+		})
+	}
+	wg.Wait()
+	return externalMetrics
 }
 
 // addPodMetricToGroups registers a pod-sourced metric under the scrape group that
@@ -198,26 +245,6 @@ func addPodMetricToGroups(podGroups map[string]*podMetricGroup, metricName strin
 	g.specs = append(g.specs, podMetricSpec{policyKey: metricName, scrapeName: scrapeName})
 }
 
-// resolvePrometheusMetric queries a prometheus-sourced metric and records its
-// value in externalMetrics.
-func (collector *MetricCollector) resolvePrometheusMetric(
-	ctx context.Context,
-	metricName string,
-	src *v1alpha1.PrometheusMetricSource,
-	externalMetrics algorithm.Metrics,
-) {
-	if src == nil {
-		klog.Warningf("prometheus source is nil for metric %s", metricName)
-		return
-	}
-	metricValue, promErr := collector.fetchPrometheusMetric(ctx, src)
-	if promErr != nil {
-		klog.Warningf("collect prometheus metric %s failed: %v", metricName, promErr)
-		return
-	}
-	externalMetrics[metricName] = metricValue
-}
-
 // podMetricSpec ties a policy metric key to the metric name exposed by the pod.
 type podMetricSpec struct {
 	policyKey  string
@@ -228,6 +255,19 @@ type podMetricSpec struct {
 type podMetricGroup struct {
 	podSource *v1alpha1.PodMetricSource
 	specs     []podMetricSpec
+
+	// Set by scrapePodGroup. scrapes has one entry per ready pod.
+	scrapes     []podScrape
+	unreadyPods sets.Set[string]
+	failed      bool
+	err         error
+}
+
+// podScrape is the result of scraping one pod.
+type podScrape struct {
+	pod      *corev1.Pod
+	families map[string]*io_prometheus_client.MetricFamily
+	err      error
 }
 
 // podMetricGroupKey returns a stable key identifying a pod scrape configuration.
@@ -235,47 +275,69 @@ func podMetricGroupKey(s *v1alpha1.PodMetricSource) string {
 	return fmt.Sprintf("%s|%d|%s", s.Uri, s.Port, metav1.FormatLabelSelector(s.LabelSelector))
 }
 
-// collectPodMetricsGroup scrapes each ready pod in the target group exactly
-// once and extracts every metric required by specs from the same payload.
-func (collector *MetricCollector) collectPodMetricsGroup(
-	ctx context.Context,
-	podLister listerv1.PodLister,
-	podSource *v1alpha1.PodMetricSource,
-	specs []podMetricSpec,
-	pastHistograms map[string]HistogramInfo,
-	currentHistograms map[string]HistogramInfo,
-) (values map[string]algorithm.Metrics, unreadyPods sets.Set[string], failed bool, err error) {
-	pods, err := util.GetMetricPods(podLister, collector.Scope.Namespace, collector.Target, podSource)
+// scrapePodGroup scrapes each ready pod of the group exactly once, concurrently,
+// and stores the results in g.
+func (collector *MetricCollector) scrapePodGroup(ctx context.Context, podLister listerv1.PodLister, g *podMetricGroup) {
+	pods, err := util.GetMetricPods(podLister, collector.Scope.Namespace, collector.Target, g.podSource)
 	if err != nil {
-		return nil, nil, false, err
+		g.err = err
+		return
 	}
 	if len(pods) == 0 {
-		return nil, nil, false, fmt.Errorf("pod list is empty")
-	}
-
-	unreadyPods, failed = evaluatePodsReadiness(pods)
-	if failed {
+		g.err = fmt.Errorf("pod list is empty")
 		return
 	}
 
-	// Multiple policy keys may target the same scrape metric name.
-	wanted := groupPolicyKeysByScrapeName(specs)
+	g.unreadyPods, g.failed = evaluatePodsReadiness(pods)
+	if g.failed {
+		return
+	}
 
-	values = make(map[string]algorithm.Metrics, len(pods))
 	for _, pod := range pods {
-		if !inferControllerUtils.IsPodRunningAndReady(pod) {
-			continue
+		if inferControllerUtils.IsPodRunningAndReady(pod) {
+			g.scrapes = append(g.scrapes, podScrape{pod: pod})
 		}
-		podValues := make(algorithm.Metrics, len(specs))
-		if scrapeErr := collector.collectPodMetrics(ctx, pod, podSource, wanted, podValues, pastHistograms, currentHistograms); scrapeErr != nil {
+	}
+	wanted := groupPolicyKeysByScrapeName(g.specs)
+	// ParallelizeUntil skips the remaining pods once its context is done, which
+	// would leave them without an error. The scrapes check ctx themselves.
+	workqueue.ParallelizeUntil(context.Background(), maxConcurrentPodScrapes, len(g.scrapes), func(i int) {
+		scrape := &g.scrapes[i]
+		body, err := collector.scrapePod(ctx, scrape.pod, g.podSource)
+		if err != nil {
+			scrape.err = err
+			return
+		}
+		scrape.families, scrape.err = parsePrometheusFamilies(body, wanted)
+	})
+}
+
+// collectPodMetricsGroup extracts every metric required by the group from the
+// payloads that scrapePodGroup stored in it.
+func collectPodMetricsGroup(
+	g *podMetricGroup,
+	pastHistograms map[string]HistogramInfo,
+	currentHistograms map[string]HistogramInfo,
+) (values map[string]algorithm.Metrics, unreadyPods sets.Set[string], failed bool, err error) {
+	if g.err != nil || g.failed {
+		return nil, g.unreadyPods, g.failed, g.err
+	}
+
+	// Multiple policy keys may target the same scrape metric name.
+	wanted := groupPolicyKeysByScrapeName(g.specs)
+
+	values = make(map[string]algorithm.Metrics, len(g.scrapes))
+	for _, scrape := range g.scrapes {
+		podValues := make(algorithm.Metrics, len(g.specs))
+		if scrapeErr := collectPodMetrics(scrape, wanted, podValues, pastHistograms, currentHistograms); scrapeErr != nil {
 			// Keep the ready pod as an entry with no values so the algorithm counts
 			// its metrics as missing, instead of dropping it or treating it as zero load.
-			klog.Warningf("collect metrics from pod %s failed: %v", metricPodKey(pod), scrapeErr)
+			klog.Warningf("collect metrics from pod %s failed: %v", metricPodKey(scrape.pod), scrapeErr)
 			podValues = make(algorithm.Metrics)
 		}
-		values[metricPodKey(pod)] = podValues
+		values[metricPodKey(scrape.pod)] = podValues
 	}
-	return
+	return values, g.unreadyPods, false, nil
 }
 
 // evaluatePodsReadiness counts pods that are not ready and reports whether any
@@ -309,17 +371,19 @@ func groupPolicyKeysByScrapeName(specs []podMetricSpec) map[string][]string {
 	return wanted
 }
 
-// collectPodMetrics scrapes a single pod and accumulates its metric values into
+// collectPodMetrics accumulates the metric values of a single scraped pod into
 // values, refreshing the pod's histogram snapshots in currentHistograms.
-func (collector *MetricCollector) collectPodMetrics(
-	ctx context.Context,
-	pod *corev1.Pod,
-	podSource *v1alpha1.PodMetricSource,
+func collectPodMetrics(
+	scrape podScrape,
 	wanted map[string][]string,
 	values map[string]float64,
 	pastHistograms map[string]HistogramInfo,
 	currentHistograms map[string]HistogramInfo,
 ) error {
+	if scrape.err != nil {
+		return scrape.err
+	}
+	pod := scrape.pod
 	pastHistogramMap := pastHistogramMapForPod(pod, pastHistograms)
 
 	currentHistogramMap := currentHistograms[pod.Name].HistogramMap
@@ -327,18 +391,8 @@ func (collector *MetricCollector) collectPodMetrics(
 		currentHistogramMap = make(map[string]*histogram.Snapshot)
 	}
 
-	body, err := collector.scrapePod(ctx, pod, podSource)
-	if err != nil {
-		return err
-	}
-
-	families, err := parsePrometheusFamilies(body, wanted)
-	if err != nil {
-		return err
-	}
-
 	for scrapeName, policyKeys := range wanted {
-		mf, found := families[scrapeName]
+		mf, found := scrape.families[scrapeName]
 		if !found {
 			continue
 		}

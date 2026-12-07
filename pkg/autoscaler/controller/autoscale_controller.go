@@ -62,9 +62,6 @@ type AutoscaleController struct {
 	optimizerMap                map[string]*autoscaler.Optimizer
 	disaggregatedScalerMap      map[string]*autoscaler.DisaggregatedAutoscaler
 	syncPeriodSeconds           int
-	// collectTimeout bounds metric collection for a single AutoscalingPolicy in
-	// one reconcile pass. Zero means util.AutoscaleCtxTimeoutSeconds.
-	collectTimeout time.Duration
 }
 
 func NewAutoscaleController(kubeClient kubernetes.Interface, client clientset.Interface, syncPeriodSeconds int) *AutoscaleController {
@@ -178,21 +175,9 @@ func (ac *AutoscaleController) Reconcile(ctx context.Context) {
 	}
 }
 
-// collectContext returns the context for collecting one policy's metrics in
-// this pass. Each policy gets its own deadline, so a policy with slow or
-// unreachable pods cannot use up the time of the policies processed after it.
-// Writes made with the result must not use this context: see writeContext.
-func (ac *AutoscaleController) collectContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	timeout := ac.collectTimeout
-	if timeout <= 0 {
-		timeout = util.AutoscaleCtxTimeoutSeconds * time.Second
-	}
-	return context.WithTimeout(ctx, timeout)
-}
-
-// writeContext returns the context for one API write. It is derived from the
-// reconcile context rather than the collect context, so a scrape that used up
-// its whole budget does not leave the write with an expired deadline.
+// writeContext returns the context for one API write. Metric collection has its
+// own deadline in the collector, so a pod that never answers its scrape cannot
+// leave the write with an expired context.
 func writeContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, util.AutoscaleCtxTimeoutSeconds*time.Second)
 }
@@ -290,9 +275,7 @@ func (ac *AutoscaleController) doOptimize(ctx context.Context, autoscalePolicy *
 	}
 
 	// Get recommended replicas
-	collectCtx, cancel := ac.collectContext(ctx)
-	recommendedInstances, err := optimizer.Optimize(collectCtx, ac.podsLister, autoscalePolicy, replicasMap)
-	cancel()
+	recommendedInstances, err := optimizer.Optimize(ctx, ac.podsLister, autoscalePolicy, replicasMap)
 	if err != nil {
 		klog.Errorf("failed to do optimize, err: %v", err)
 		return err
@@ -331,9 +314,7 @@ func (ac *AutoscaleController) doScale(ctx context.Context, autoscalePolicy *wor
 	}
 	// Get recommended replicas
 	klog.InfoS("do homogeneous scaling for target", "targetRef", target.TargetRef, "currentInstancesCount", currentInstancesCount)
-	collectCtx, cancel := ac.collectContext(ctx)
-	recommendedInstances, err := scaler.Scale(collectCtx, ac.podsLister, autoscalePolicy, currentInstancesCount)
-	cancel()
+	recommendedInstances, err := scaler.Scale(ctx, ac.podsLister, autoscalePolicy, currentInstancesCount)
 	if err != nil {
 		klog.Errorf("failed to do homogeneous scaling for target %s, err: %v", target.TargetRef.Name, err)
 		return err
@@ -381,9 +362,7 @@ func (ac *AutoscaleController) doDisaggregatedScale(ctx context.Context, autosca
 		return err
 	}
 
-	collectCtx, cancel := ac.collectContext(ctx)
-	result, err := disaggregatedScaler.Scale(collectCtx, ac.podsLister, autoscalePolicy, currentReplicas)
-	cancel()
+	result, err := disaggregatedScaler.Scale(ctx, ac.podsLister, autoscalePolicy, currentReplicas)
 	if err != nil {
 		if err := ac.updateDisaggregatedPolicyStatus(ctx, autoscalePolicy, nil, err, true); err != nil {
 			klog.Warningf("failed to update disaggregated autoscaling policy status %s/%s: %v", autoscalePolicy.Namespace, autoscalePolicy.Name, err)

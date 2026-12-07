@@ -1087,6 +1087,14 @@ func (l orderedPolicyLister) AutoscalingPolicies(string) workloadLister.Autoscal
 	panic("not implemented")
 }
 
+// addScaler registers the scaler of a homogeneous policy with a short collect
+// timeout, so a test with a hung pod does not wait for the default one.
+func addScaler(ac *AutoscaleController, policy *workload.AutoscalingPolicy, collectTimeout time.Duration) {
+	scaler := autoscaler.NewAutoscaler(policy)
+	scaler.Collector.CollectTimeout = collectTimeout
+	ac.scalerMap[formatAutoscalerMapKey(policy.Namespace, policy.Name, &policy.Spec.HomogeneousTarget.Target.TargetRef)] = scaler
+}
+
 // TestReconcile_SlowPolicyDoesNotStarveLaterPolicies checks that one policy
 // whose pod never answers its metrics scrape does not use up the time budget
 // of the policies reconciled after it.
@@ -1140,8 +1148,8 @@ func TestReconcile_SlowPolicyDoesNotStarveLaterPolicies(t *testing.T) {
 		scalerMap:                 map[string]*autoscalerAutoscaler{},
 		optimizerMap:              map[string]*autoscalerOptimizer{},
 		disaggregatedScalerMap:    map[string]*autoscaler.DisaggregatedAutoscaler{},
-		collectTimeout:            200 * time.Millisecond,
 	}
+	addScaler(ac, slowPolicy, 200*time.Millisecond)
 
 	ac.Reconcile(context.Background())
 
@@ -1189,8 +1197,8 @@ func (m deadlineAwareModelServings) Patch(ctx context.Context, name string, pt t
 }
 
 // TestReconcile_HungPodDoesNotBlockScaleWrite checks that when one pod of a
-// policy never answers its metrics scrape, the replica write computed from the
-// other pods still gets a live context instead of the one the scrapes used up.
+// policy never answers its metrics scrape, the other pod is still scraped and the
+// replica write computed from it gets a live context.
 func TestReconcile_HungPodDoesNotBlockScaleWrite(t *testing.T) {
 	ns := "ns-mixed"
 	ms := &workload.ModelServing{ObjectMeta: metav1.ObjectMeta{Name: "ms-mixed", Namespace: ns}, Spec: workload.ModelServingSpec{Replicas: ptrInt32(2)}}
@@ -1198,15 +1206,15 @@ func TestReconcile_HungPodDoesNotBlockScaleWrite(t *testing.T) {
 	msLister := workloadLister.NewModelServingLister(newModelServingIndexer(ms))
 
 	// Both pods share one metrics port, so one server stands in for both: the
-	// first scrape (healthy pod) answers, every later one (hung pod) blocks until
-	// the client gives up.
+	// first scrape (hung pod) blocks until the client gives up, the later one
+	// (healthy pod) answers.
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if hits.Add(1) == 1 {
-			_, _ = w.Write([]byte("# TYPE load gauge\nload 10\n"))
+			<-r.Context().Done()
 			return
 		}
-		<-r.Context().Done()
+		_, _ = w.Write([]byte("# TYPE load gauge\nload 10\n"))
 	}))
 	defer srv.Close()
 
@@ -1239,8 +1247,8 @@ func TestReconcile_HungPodDoesNotBlockScaleWrite(t *testing.T) {
 		scalerMap:                 map[string]*autoscalerAutoscaler{},
 		optimizerMap:              map[string]*autoscalerOptimizer{},
 		disaggregatedScalerMap:    map[string]*autoscaler.DisaggregatedAutoscaler{},
-		collectTimeout:            200 * time.Millisecond,
 	}
+	addScaler(ac, policy, 500*time.Millisecond)
 
 	ac.Reconcile(context.Background())
 

@@ -600,3 +600,66 @@ func TestUpdateMetricsWithDisjointSelectorsScalesToMinAtZeroLoad(t *testing.T) {
 	require.False(t, skip)
 	require.Equal(t, int32(1), recommended)
 }
+
+// TestUpdateMetricsHungSourcesOnlyLoseTheirOwnValues checks that a pod, a pod
+// group, or a Prometheus server that never answers does not use up the time of
+// the sources that do.
+func TestUpdateMetricsHungSourcesOnlyLoseTheirOwnValues(t *testing.T) {
+	// All pods share one address, so the server cannot tell them apart. On
+	// /metrics the first scrape hangs and the others answer.
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/hung" || requests.Add(1) == 1 {
+			<-r.Context().Done()
+			return
+		}
+		_, _ = io.WriteString(w, "# TYPE queue_depth gauge\nqueue_depth 40\n")
+	}))
+	t.Cleanup(server.Close)
+	hungPrometheus := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The server only notices the client going away once the body is read.
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-r.Context().Done()
+	}))
+	t.Cleanup(hungPrometheus.Close)
+	prometheus := promStub(t, `{"status":"success","data":{"resultType":"scalar","result":[1700000000,"7"]}}`, 0, http.StatusOK)
+
+	serverURL, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	port, err := strconv.Atoi(serverURL.Port())
+	require.NoError(t, err)
+
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	for _, name := range []string{"pod-a", "pod-b", "pod-c"} {
+		require.NoError(t, indexer.Add(&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", Labels: map[string]string{
+				workload.ModelServingNameLabelKey: "model",
+				workload.EntryLabelKey:            "true",
+			}},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				PodIP:      "127.0.0.1",
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			},
+		}))
+	}
+
+	collector := NewMetricCollector(
+		&workload.Target{TargetRef: corev1.ObjectReference{Namespace: "default", Name: "model"}},
+		&workload.AutoscalingPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: "default"}},
+		algorithm.Metrics{"queue_depth": 10, "hung": 10, "prom": 10, "hung_prom": 10},
+	)
+	collector.CollectTimeout = 500 * time.Millisecond
+
+	_, readyMetrics, externalMetrics, err := collector.UpdateMetrics(context.Background(), corelister.NewPodLister(indexer), map[string]workload.MetricSource{
+		"queue_depth": {Pod: &workload.PodMetricSource{Port: int32(port)}},
+		"hung":        {Pod: &workload.PodMetricSource{Uri: "/hung", Port: int32(port)}},
+		"prom":        {Prometheus: &workload.PrometheusMetricSource{ServerURL: prometheus.URL, Query: "up"}},
+		"hung_prom":   {Prometheus: &workload.PrometheusMetricSource{ServerURL: hungPrometheus.URL, Query: "up"}},
+	})
+
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []algorithm.Metrics{{"queue_depth": 40}, {"queue_depth": 40}, {}}, readyMetrics["queue_depth"])
+	assert.Equal(t, []algorithm.Metrics{{}, {}, {}}, readyMetrics["hung"])
+	assert.Equal(t, algorithm.Metrics{"prom": 7}, externalMetrics)
+}
