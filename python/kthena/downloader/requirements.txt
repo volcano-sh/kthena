@@ -1,2 +1,2 @@
-huggingface-hub>=2.5.0
+huggingface-hub>=2.6.0
 modelscope>=1.40.3
