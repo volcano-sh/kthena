@@ -1,0 +1,56 @@
+version: 2
+updates:
+  - package-ecosystem: "gomod"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      k8s-libs:
+        patterns:
+          - "k8s.io/api"
+          - "k8s.io/apiextensions-apiserver"
+          - "k8s.io/apimachinery"
+          - "k8s.io/apiserver"
+          - "k8s.io/client-go"
+          - "k8s.io/code-generator"
+          - "k8s.io/component-base"
+          - "k8s.io/component-helpers"
+          - "k8s.io/controller-manager"
+          - "k8s.io/kubelet"
+          - "k8s.io/kubernetes"
+
+  - package-ecosystem: "npm"
+    directory: "/docs/kthena"
+    schedule:
+      interval: "weekly"
+    groups:
+      docusaurus:
+        patterns:
+          - "@docusaurus/*"
+      react:
+        patterns:
+          - "react"
+          - "react-dom"
+
+  - package-ecosystem: "pip"
+    directory: "/python/kthena/runtime"
+    schedule:
+      interval: "weekly"
+    groups:
+      fastapi:
+        patterns:
+          - "fastapi"
+          - "starlette"
+
+  - package-ecosystem: "pip"
+    directory: "/python/kthena/downloader"
+    schedule:
+      interval: "weekly"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    ignore:
+      # Newer versions require a gh-pages branch when uploading preview releases.
+      - dependency-name: "helm/chart-releaser-action"
