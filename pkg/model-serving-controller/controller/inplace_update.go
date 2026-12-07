@@ -590,7 +590,9 @@ func (c *ModelServingController) inPlaceMembersPresent(ctx context.Context, ms *
 					return false, nil
 				}
 				observed := utils.ObjectRevision(pod)
-				if observed != source && observed != revision {
+				state := inplace.StateOf(pod)
+				inProgressTarget := state != nil && !state.Done && state.Revision != "" && state.Revision == revision
+				if observed != source && observed != revision && !inProgressTarget {
 					continue
 				}
 				// A previous Complete may have patched some labels before its
