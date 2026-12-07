@@ -1388,3 +1388,87 @@ func TestModelServerController_SelectorAndLabelRemoval(t *testing.T) {
 		return info != nil && !info.HasModelServer(ms1Name) && info.HasModelServer(ms2Name)
 	}), "pod-shared must drop ms-one binding while keeping ms-two")
 }
+
+// A ModelServer can be synced after a pod's new labels reach the cache but before
+// the pod's own work item is processed.
+func TestModelServerController_UnselectedPodLeavesPDGroup(t *testing.T) {
+	ms1 := &aiv1alpha1.ModelServer{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "ms-one"},
+		Spec: aiv1alpha1.ModelServerSpec{
+			InferenceEngine: aiv1alpha1.VLLM,
+			WorkloadSelector: &aiv1alpha1.WorkloadSelector{
+				MatchLabels: map[string]string{"app": "v1"},
+				PDGroup: &aiv1alpha1.PDGroup{
+					GroupKey:      "group",
+					DecodeLabels:  map[string]string{"role": "decode"},
+					PrefillLabels: map[string]string{"role": "prefill"},
+				},
+			},
+		},
+	}
+	ms2 := &aiv1alpha1.ModelServer{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "ms-two"},
+		Spec: aiv1alpha1.ModelServerSpec{
+			InferenceEngine:  aiv1alpha1.VLLM,
+			WorkloadSelector: &aiv1alpha1.WorkloadSelector{MatchLabels: map[string]string{"shared": "true"}},
+		},
+	}
+	newPod := func(role, app string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "default",
+				Name:      role,
+				Labels:    map[string]string{"app": app, "shared": "true", "group": "g1", "role": role},
+			},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			},
+		}
+	}
+
+	kubeInformerFactory := informers.NewSharedInformerFactory(kubefake.NewSimpleClientset(), 0)
+	kthenaInformerFactory := informersv1alpha1.NewSharedInformerFactory(kthenafake.NewSimpleClientset(), 0)
+	store := newStoreWithMockBackend()
+	controller, err := NewModelServerController(
+		kthenaInformerFactory, kubeInformerFactory, store, common.NewTransportRegistry())
+	require.NoError(t, err)
+
+	// The controller is not running, so the test decides the order of the syncs.
+	msIndexer := kthenaInformerFactory.Networking().V1alpha1().ModelServers().Informer().GetIndexer()
+	podIndexer := kubeInformerFactory.Core().V1().Pods().Informer().GetIndexer()
+	require.NoError(t, msIndexer.Add(ms1))
+	require.NoError(t, msIndexer.Add(ms2))
+	for _, role := range []string{"decode", "prefill"} {
+		require.NoError(t, podIndexer.Add(newPod(role, "v1")))
+	}
+	require.NoError(t, controller.syncModelServerHandler("default/ms-one"))
+	require.NoError(t, controller.syncModelServerHandler("default/ms-two"))
+
+	ms1Name := types.NamespacedName{Namespace: "default", Name: "ms-one"}
+	ms2Name := types.NamespacedName{Namespace: "default", Name: "ms-two"}
+	decodePods, err := store.GetDecodePods(ms1Name)
+	require.NoError(t, err)
+	require.Len(t, decodePods, 1)
+	prefillPods, err := store.GetPrefillPods(ms1Name)
+	require.NoError(t, err)
+	require.Len(t, prefillPods, 1)
+
+	for _, role := range []string{"decode", "prefill"} {
+		require.NoError(t, podIndexer.Update(newPod(role, "v2")))
+	}
+	require.NoError(t, controller.syncModelServerHandler("default/ms-one"))
+	for _, role := range []string{"decode", "prefill"} {
+		require.NoError(t, controller.syncPodHandler("default/"+role))
+	}
+
+	decodePods, err = store.GetDecodePods(ms1Name)
+	require.NoError(t, err)
+	assert.Empty(t, decodePods)
+	prefillPods, err = store.GetPrefillPods(ms1Name)
+	require.NoError(t, err)
+	assert.Empty(t, prefillPods)
+	ms2Pods, err := store.GetPodsByModelServer(ms2Name)
+	require.NoError(t, err)
+	assert.Len(t, ms2Pods, 2)
+}

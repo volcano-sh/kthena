@@ -267,16 +267,11 @@ func (c *ModelServerController) syncModelServerHandler(key string) error {
 		}
 	}
 
+	// Sync the pods that left this ModelServer, so that their binding and their
+	// PDGroup categorization are removed together.
 	for podName := range previous.Difference(pods) {
-		podInfo := c.store.GetPodInfo(podName)
-		if podInfo == nil {
-			continue
-		}
-		podInfo.RemoveModelServer(msName)
-		if podInfo.GetModelServerCount() == 0 {
-			if err := c.store.DeletePod(podName); err != nil {
-				klog.Warningf("failed to delete unselected pod %s of model server %s: %v", podName, msName, err)
-			}
+		if err := c.syncPodHandler(podName.String()); err != nil {
+			klog.Warningf("failed to sync pod %s that left model server %s: %v", podName, msName, err)
 		}
 	}
 
