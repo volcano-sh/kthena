@@ -27,7 +27,7 @@
     "react-dom": "^19.0.0",
     "rehype-katex": "^7.0.1",
     "remark-math": "^6.0.0",
-    "yet-another-react-lightbox": "^3.25.0"
+    "yet-another-react-lightbox": "^3.33.1"
   },
   "devDependencies": {
     "@docusaurus/module-type-aliases": "^3.9.2",
