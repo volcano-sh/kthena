@@ -37,6 +37,11 @@
     "raw-loader": "^4.0.2",
     "typescript": "~5.6.2"
   },
+  "overrides": {
+    "@docusaurus/bundler": {
+      "webpackbar": "^7.0.0"
+    }
+  },
   "browserslist": {
     "production": [
       ">0.5%",
