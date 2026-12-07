@@ -13,12 +13,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           path: "kthena"
 
       - name: Checkout helm-charts
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           repository: "${{ github.repository_owner }}/helm-charts"
           # use token for helm-charts repo
