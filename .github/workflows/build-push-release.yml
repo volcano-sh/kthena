@@ -163,7 +163,7 @@ jobs:
 
       - name: Upload digest
         if: ${{ github.event_name != 'pull_request' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: digests-${{ matrix.service }}-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}
           path: ${{ runner.temp }}/digests/*
@@ -286,7 +286,7 @@ jobs:
 
       - name: Upload CLI Binary
         if: ${{ needs.setup.outputs.is_tag == 'true' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cli-binaries-${{ matrix.os }}-${{ matrix.arch }}
           path: ${{ env.archive_path }}
@@ -345,7 +345,7 @@ jobs:
 
       - name: Upload Helm Release Artifacts
         if: needs.setup.outputs.is_tag == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: helm-release-artifacts
           path: |
