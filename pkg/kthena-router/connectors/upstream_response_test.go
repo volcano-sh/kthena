@@ -17,6 +17,7 @@ limitations under the License.
 package connectors
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -152,4 +153,49 @@ func TestPrefillUpstreamErrorWriteTo(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
 	assert.Equal(t, `{"error":"bad"}`, w.Body.String())
+}
+
+// TestPDConnectorsTimeOutStalledPrefillErrorBody checks that the timeout still
+// applies while a prefill error body is being read: a pod that sends error headers
+// and then stalls must not block the retry loop until the client gives up.
+func TestPDConnectorsTimeOutStalledPrefillErrorBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	for name, newFn := range map[string]func() KVConnector{
+		"http":   NewHTTPConnector,
+		"nixl":   NewNIXLConnector,
+		"sglang": NewSGLangConnector,
+	} {
+		t.Run(name, func(t *testing.T) {
+			release := make(chan struct{})
+			prefillServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				w.(http.Flusher).Flush()
+				<-release
+			}))
+			defer prefillServer.Close()
+			// SGLang runs decode at the same time. Its response has started, so only
+			// the prefill failure can end it.
+			decodeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				w.(http.Flusher).Flush()
+				<-release
+			}))
+			defer decodeServer.Close()
+			defer close(release)
+
+			// Stands in for the client giving up, so the test fails instead of hanging.
+			clientCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request, _ = http.NewRequestWithContext(clientCtx, http.MethodPost, "/v1/chat/completions", nil)
+
+			_, err := newFn().Proxy(c, map[string]interface{}{"model": "test-model"},
+				prefillServer.Listener.Addr().String(), decodeServer.Listener.Addr().String(), 200*time.Millisecond, nil)
+
+			require.Error(t, err)
+			assert.NoError(t, clientCtx.Err(), "the connector only returned once the client gave up")
+			assert.False(t, c.Writer.Written(), "the connector must leave the response to the retry loop")
+		})
+	}
 }

@@ -80,7 +80,14 @@ func roundTrip(req *http.Request, timeout time.Duration, rt http.RoundTripper) (
 }
 
 func prefillerProxy(req *http.Request, timeout time.Duration, rt http.RoundTripper) error {
-	resp, err := roundTrip(req, timeout, rt)
+	// Unlike decode, prefill never streams to the client, so the timeout also covers
+	// reading an error body.
+	if timeout > 0 {
+		ctx, cancel := context.WithTimeout(req.Context(), timeout)
+		defer cancel()
+		req = req.WithContext(ctx)
+	}
+	resp, err := rt.RoundTrip(req)
 	if err != nil {
 		return fmt.Errorf("prefill request failed: %w", err)
 	}
