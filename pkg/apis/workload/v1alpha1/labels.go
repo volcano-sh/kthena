@@ -41,7 +41,8 @@ const (
 	// its in-flight requests to finish. Missing, "0" or invalid values keep the default
 	// immediate-delete behavior.
 	DrainTimeoutAnnotationKey = "modelserving.volcano.sh/drain-timeout"
-	// DrainKVBufferAnnotationKey is the role entryTemplate annotation that reserves extra
-	// time after in-flight drains for paired decodes to pull the last KV (PD prefill Pods).
+	// DrainKVBufferAnnotationKey is the role entryTemplate annotation that holds the Pod
+	// for up to the configured time after in-flight drains (inside the shared preStop
+	// budget) so paired decodes can pull the last KV (PD prefill Pods).
 	DrainKVBufferAnnotationKey = "modelserving.volcano.sh/drain-kv-buffer"
 )

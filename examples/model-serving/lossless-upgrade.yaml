@@ -2,9 +2,10 @@
 #
 # The annotation below enables the lossless drain: on deletion the router stops
 # dispatching new requests to the Pod and its preStop hook polls the engine
-# metrics until in-flight reaches zero (bounded by min(drain-timeout, 70% of
-# the grace period)) before SIGTERM is sent. Remove the annotation to restore
-# the default immediate-delete behavior.
+# metrics until in-flight reaches zero. Both the polling and the optional KV
+# buffer hold share the preStop budget min(drain-timeout, 70% of the Pod's
+# terminationGracePeriodSeconds) before SIGTERM is sent. Remove the annotation
+# to restore the default immediate-delete behavior.
 # A single-role aggregated deployment needs no drain-kv-buffer annotation: the
 # engine serves both prefill and decode, and its own counters are reliable.
 apiVersion: workload.serving.volcano.sh/v1alpha1
@@ -24,6 +25,10 @@ spec:
         replicas: 1
         entryTemplate:
           spec:
+            # The preStop budget, min(drain-timeout, 70% of this grace period),
+            # covers both polling and the KV buffer. 300s => at most 210s of
+            # drain; raise it toward (drain-timeout + buffer) / 0.7 for more.
+            terminationGracePeriodSeconds: 300
             containers:
               - name: vllm
                 image: ghcr.io/volcano-sh/kthena-engine:vllm-ascend_v0.10.1rc1_mooncake_v0.3.5
