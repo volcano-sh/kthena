@@ -32,6 +32,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -3639,6 +3640,68 @@ func TestRouter_Proxy_RetriesAfterUpstreamTimeout(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Contains(t, w.Body.String(), "retry-ok")
 	assert.NoError(t, requestCtx.Err())
+}
+
+func TestRouter_Proxy_RetryDropsFailedAttemptHeaders(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	store := datastore.New()
+	router := NewRouter(
+		store,
+		"../scheduler/testdata/configmap.yaml",
+		common.NewTransportRegistry(),
+	)
+
+	info1, info2 := newCancellationTestPods()
+	ctx := &framework.Context{
+		BestPods: []*datastore.PodInfo{info1, info2},
+	}
+
+	c, w, req := newCancellationTestRequest(
+		t,
+		context.Background(),
+		"http://router/v1/chat/completions",
+	)
+	c.Writer.Header().Set("X-Middleware", "kept")
+
+	var attempts atomic.Int32
+	rt := cancellationRetryRoundTripper(
+		func(req *http.Request) (*http.Response, error) {
+			if attempts.Add(1) == 1 {
+				// Headers arrive, then the connection dies before any body.
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header: http.Header{
+						"Content-Length": []string{"4096"},
+						"Set-Cookie":     []string{"failed-backend=1"},
+						"X-Backend":      []string{"failed"},
+					},
+					Body:    io.NopCloser(iotest.ErrReader(io.ErrUnexpectedEOF)),
+					Request: req,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header: http.Header{
+					"Content-Length": []string{"16"},
+					"X-Backend":      []string{"healthy"},
+				},
+				Body:    io.NopCloser(bytes.NewBufferString(`{"id":"healthy"}`)),
+				Request: req,
+			}, nil
+		},
+	)
+
+	err := router.proxy(c, req, ctx, false, 8000, time.Second, rt, nil)
+
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), attempts.Load())
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, `{"id":"healthy"}`, w.Body.String())
+	assert.Equal(t, []string{"16"}, w.Header().Values("Content-Length"))
+	assert.Equal(t, []string{"healthy"}, w.Header().Values("X-Backend"))
+	assert.Empty(t, w.Header().Values("Set-Cookie"))
+	assert.Equal(t, []string{"kept"}, w.Header().Values("X-Middleware"))
 }
 
 func TestRouter_Proxy_DoesNotAttemptWhenClientAlreadyCancelled(t *testing.T) {

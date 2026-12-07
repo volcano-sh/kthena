@@ -1200,6 +1200,9 @@ func (r *Router) proxy(
 			return markRequestContextCancellation(err)
 		}
 		req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		// Remember the headers set so far (e.g. by middleware) so a failed
+		// attempt that never reached the client cannot leak its own.
+		headersBeforeAttempt := c.Writer.Header().Clone()
 		accesslog.SetUpstreamInfo(c, 0, i+1)
 		pod := ctx.BestPods[i]
 		podObj := pod.GetPod()
@@ -1230,6 +1233,7 @@ func (r *Router) proxy(
 			if c.Writer.Written() {
 				return err
 			}
+			restoreResponseHeaders(c, headersBeforeAttempt)
 			var upstreamErr *connectors.DecodeUpstreamError
 			if errors.As(err, &upstreamErr) {
 				// Retry all 4xx like 5xx: a 400 can still succeed on another
@@ -1639,6 +1643,19 @@ func isTimeoutError(err error) bool {
 	}
 	var netErr net.Error
 	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// restoreResponseHeaders resets the response headers and status to what they
+// were before a failed attempt that has not written anything to the client.
+func restoreResponseHeaders(c *gin.Context, saved http.Header) {
+	h := c.Writer.Header()
+	for k := range h {
+		delete(h, k)
+	}
+	for k, v := range saved {
+		h[k] = v
+	}
+	c.Status(http.StatusOK)
 }
 
 func copyResponseHeaders(c *gin.Context, headers http.Header, stream bool) {
