@@ -3,7 +3,7 @@ module github.com/volcano-sh/kthena
 go 1.26.0
 
 require (
-	github.com/alicebob/miniredis/v2 v2.35.0
+	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/cespare/xxhash v1.1.0
 	github.com/gammazero/deque v1.0.0
 	github.com/gin-gonic/gin v1.10.0
