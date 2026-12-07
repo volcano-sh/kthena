@@ -1,9 +1,10 @@
 # Lossless upgrade example: PD disaggregated ModelServing.
 #
 # The drain-timeout annotation on the ModelServing enables the lossless drain.
-# The drain-kv-buffer annotation on the prefill role's entryTemplate reserves
-# up to 30s after the prefill drains its own in-flight requests, so its paired
-# decodes can finish pulling the last KV (SGLang push / NIXL-Mooncake pull).
+# The drain-kv-buffer annotation on the prefill role's entryTemplate holds the
+# prefill Pod for up to 30s after its own in-flight requests drain (inside the
+# shared preStop budget), so its paired decodes can finish pulling the last KV
+# (SGLang push / NIXL-Mooncake pull).
 # The decode role carries no buffer annotation: its metrics are reliable and it
 # exits as soon as its own in-flight requests finish.
 apiVersion: workload.serving.volcano.sh/v1alpha1
@@ -29,6 +30,10 @@ spec:
               # pulling before the prefill is terminated.
               modelserving.volcano.sh/drain-kv-buffer: "30s"
           spec:
+            # The preStop budget, min(drain-timeout, 70% of this grace period),
+            # covers both polling and the 30s KV buffer. 300s => at most 210s
+            # of drain; raise it toward 480s to keep the full buffer.
+            terminationGracePeriodSeconds: 300
             containers:
               - name: vllm
                 image: ghcr.io/volcano-sh/kthena-engine:vllm-ascend_v0.10.1rc1_mooncake_v0.3.5
@@ -42,6 +47,8 @@ spec:
         replicas: 1
         entryTemplate:
           spec:
+            # Same budget rule as the prefill, with no KV buffer hold.
+            terminationGracePeriodSeconds: 300
             containers:
               - name: vllm
                 image: ghcr.io/volcano-sh/kthena-engine:vllm-ascend_v0.10.1rc1_mooncake_v0.3.5

@@ -22,9 +22,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -184,10 +186,11 @@ func TestApplyDrainInjectsHookAndEnv(t *testing.T) {
 		env[e.Name] = e.Value
 	}
 	for name, want := range map[string]string{
-		"DRAIN_TIMEOUT":        "300",
-		"GRACE_SECONDS":        "30",
-		"DRAIN_BUFFER_SECONDS": "0",
-		"DRAIN_METRICS_PORT":   "8000",
+		"DRAIN_TIMEOUT":         "300",
+		"GRACE_SECONDS":         "30",
+		"DRAIN_BUFFER_SECONDS":  "0",
+		"DRAIN_METRICS_PORT":    "8000",
+		"DRAIN_TERMINATION_LOG": "/dev/termination-log",
 	} {
 		if env[name] != want {
 			t.Fatalf("env %s = %q, want %q", name, env[name], want)
@@ -282,6 +285,24 @@ func TestDrainHookMetricPattern(t *testing.T) {
 	}
 }
 
+// TestDrainHookBudgetClamps keeps the in-script constants and clamp
+// expressions in sync with the controller constants.
+func TestDrainHookBudgetClamps(t *testing.T) {
+	for _, fragment := range []string{
+		"max_buffer_s = 30",
+		"grace_seconds * 7 // 10",
+		"min(float(configured), remaining)",
+		"configured - hold > 0.1",
+		"KV buffer truncated",
+		"min(float(scrape_timeout), deadline - time.time())",
+		"min(float(poll_interval), deadline - time.time())",
+	} {
+		if !strings.Contains(DrainHookScript, fragment) {
+			t.Fatalf("DrainHookScript must contain %q", fragment)
+		}
+	}
+}
+
 // TestDrainHookScriptBehavior runs the hook against a mocked metrics endpoint.
 // It is skipped when python3 is unavailable.
 func TestDrainHookScriptBehavior(t *testing.T) {
@@ -302,36 +323,106 @@ func TestDrainHookScriptBehavior(t *testing.T) {
 		require.NoError(t, err)
 		return port
 	}
-	run := func(t *testing.T, port, drainTimeout string) string {
+	closedPort := func(t *testing.T) string {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		_, port, err := net.SplitHostPort(l.Addr().String())
+		require.NoError(t, err)
+		require.NoError(t, l.Close())
+		return port
+	}
+	type hookEnv struct {
+		timeout, grace, buffer, terminationLog string
+	}
+	run := func(t *testing.T, port string, env hookEnv) (string, error, time.Duration) {
+		t.Helper()
+		if env.grace == "" {
+			env.grace = "60"
+		}
+		if env.buffer == "" {
+			env.buffer = "0"
+		}
 		cmd := exec.Command(python, "-c", DrainHookScript)
 		cmd.Env = append(os.Environ(),
-			"DRAIN_TIMEOUT="+drainTimeout,
-			"GRACE_SECONDS=60",
-			"DRAIN_BUFFER_SECONDS=0",
+			"DRAIN_TIMEOUT="+env.timeout,
+			"GRACE_SECONDS="+env.grace,
+			"DRAIN_BUFFER_SECONDS="+env.buffer,
 			"DRAIN_METRICS_PORT="+port,
+			"DRAIN_TERMINATION_LOG="+env.terminationLog,
 		)
+		start := time.Now()
 		out, err := cmd.CombinedOutput()
-		require.NoError(t, err)
-		return string(out)
+		return string(out), err, time.Since(start)
 	}
 
 	t.Run("zero metrics exits early", func(t *testing.T) {
 		port := serve("vllm:num_requests_running{engine=\"0\"} 0.0\nvllm:num_requests_waiting{engine=\"0\"} 0.0")
-		out := run(t, port, "60")
+		out, err, elapsed := run(t, port, hookEnv{timeout: "60"})
+		require.NoError(t, err)
 		require.Contains(t, out, "in-flight drained")
+		require.Less(t, elapsed, 2*time.Second)
 	})
 
-	t.Run("in-flight metrics keep polling until timeout", func(t *testing.T) {
+	t.Run("in-flight metrics poll until timeout within the deadline", func(t *testing.T) {
 		port := serve("vllm:num_requests_running{engine=\"0\"} 5.0\nvllm:num_requests_waiting{engine=\"0\"} 0.0")
-		out := run(t, port, "2")
+		out, err, elapsed := run(t, port, hookEnv{timeout: "2"})
+		require.NoError(t, err)
 		require.Contains(t, out, "timeout before in-flight reached zero")
 		require.NotContains(t, out, "in-flight drained")
+		if elapsed >= 3500*time.Millisecond {
+			t.Fatalf("polling overran the deadline: took %s", elapsed)
+		}
 	})
 
 	t.Run("unmatched metrics do not end the drain", func(t *testing.T) {
 		port := serve("python_gc_objects_collected_total{generation=\"0\"} 3.0")
-		out := run(t, port, "2")
+		out, err, elapsed := run(t, port, hookEnv{timeout: "2"})
+		require.NoError(t, err)
 		require.Contains(t, out, "no drain metrics matched")
 		require.NotContains(t, out, "in-flight drained")
+		require.Less(t, elapsed, 3500*time.Millisecond)
+	})
+
+	t.Run("scrape failures are logged once", func(t *testing.T) {
+		port := closedPort(t)
+		out, err, elapsed := run(t, port, hookEnv{timeout: "2"})
+		require.NoError(t, err)
+		require.Equal(t, 1, strings.Count(out, "metrics scrape failed"))
+		require.Contains(t, out, "timeout before in-flight reached zero")
+		require.LessOrEqual(t, strings.Count(out, "drain:"), 2)
+		require.Less(t, elapsed, 3500*time.Millisecond)
+	})
+
+	t.Run("KV buffer is honored within the budget", func(t *testing.T) {
+		port := serve("vllm:num_requests_running{engine=\"0\"} 0.0\nvllm:num_requests_waiting{engine=\"0\"} 0.0")
+		out, err, elapsed := run(t, port, hookEnv{timeout: "4", grace: "10", buffer: "2"})
+		require.NoError(t, err)
+		require.Contains(t, out, "holding 2.0s KV buffer")
+		if elapsed < 2*time.Second || elapsed >= 4500*time.Millisecond {
+			t.Fatalf("unexpected KV buffer hold duration: %s", elapsed)
+		}
+	})
+
+	t.Run("KV buffer is truncated to the remaining budget", func(t *testing.T) {
+		port := serve("vllm:num_requests_running{engine=\"0\"} 0.0\nvllm:num_requests_waiting{engine=\"0\"} 0.0")
+		termLog := filepath.Join(t.TempDir(), "termination-log")
+		out, err, elapsed := run(t, port, hookEnv{timeout: "2", grace: "3", buffer: "30", terminationLog: termLog})
+		// Non-zero exit makes kubelet record a FailedPreStopHook Warning event.
+		require.Error(t, err)
+		require.Contains(t, out, "KV buffer truncated from 30s")
+		require.LessOrEqual(t, strings.Count(out, "drain:"), 2)
+		if elapsed >= 3500*time.Millisecond {
+			t.Fatalf("serialized buffer overran the deadline: took %s", elapsed)
+		}
+		msg, readErr := os.ReadFile(termLog)
+		require.NoError(t, readErr)
+		require.Contains(t, string(msg), "KV buffer truncated from 30s")
+	})
+
+	t.Run("zero budget exits silently", func(t *testing.T) {
+		out, err, elapsed := run(t, "", hookEnv{timeout: "0", buffer: "30"})
+		require.NoError(t, err)
+		require.Empty(t, strings.TrimSpace(out))
+		require.Less(t, elapsed, time.Second)
 	})
 }

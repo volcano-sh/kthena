@@ -37,21 +37,31 @@ const (
 // metric for active KV pulls) when engines expose one.
 
 // DrainHookScript is the in-Pod drain logic: poll engine metrics and exit as
-// soon as a poll reads zero running/waiting (a failed scrape keeps polling),
-// optionally holding the KV buffer. Its budget is
-// min(DRAIN_TIMEOUT, 70% * GRACE_SECONDS), within the grace period.
+// soon as a poll reads zero running/waiting (a failed scrape keeps polling).
+// The budget, min(DRAIN_TIMEOUT, 70% * GRACE_SECONDS), covers both the
+// in-flight polling and the optional KV buffer hold, so the hook returns
+// within the grace period and SIGTERM is still delivered. A buffer that does
+// not fit in the remaining budget is truncated and reported instead of
+// silently overrunning the grace period.
 const DrainHookScript = `
 import os, re, sys, time, urllib.request
 
 poll_interval = 5
+scrape_timeout = 2
+max_buffer_s = 30  # keep in sync with DrainMaxKVBuffer
 try:
     drain_timeout = int(os.environ.get("DRAIN_TIMEOUT", "0"))
     grace_seconds = int(os.environ.get("GRACE_SECONDS", "0"))
     buffer_s = int(os.environ.get("DRAIN_BUFFER_SECONDS", "0"))
 except ValueError:
     sys.exit(0)
+if buffer_s < 0:
+    buffer_s = 0
 port = os.environ.get("DRAIN_METRICS_PORT", "")
-budget = min(drain_timeout, int(grace_seconds * 0.7))
+# The KV buffer is part of the preStop budget instead of being added on top:
+# the budget bounds both the in-flight polling and the buffer hold. Integer
+# math keeps this identical to the controller-side budget formula.
+budget = min(drain_timeout, grace_seconds * 7 // 10)
 if budget <= 0:
     sys.exit(0)
 # Engine metrics carry labels, e.g. vllm:num_requests_running{engine="0"} 0.0;
@@ -61,27 +71,51 @@ pattern = re.compile(
     r"num_requests_waiting|num_queue_reqs)(?:\{[^}]*\})?\s+(\S+)", re.M)
 deadline = time.time() + budget
 no_metrics_reported = False
+scrape_failed = False
 while time.time() < deadline:
     counts = None
     try:
         body = urllib.request.urlopen(
-            "http://localhost:%s/metrics" % port, timeout=2).read().decode()
+            "http://localhost:%s/metrics" % port,
+            timeout=max(0.1, min(float(scrape_timeout), deadline - time.time())),
+        ).read().decode()
         counts = [float(v) for v in pattern.findall(body)]
     except Exception as err:
-        print("drain: metrics scrape failed: %s" % err, flush=True)
+        # Log a failing scrape once, not on every poll.
+        if not scrape_failed:
+            scrape_failed = True
+            print("drain: metrics scrape failed: %s" % err, flush=True)
     if counts is not None and not counts and not no_metrics_reported:
         # Unrecognized metric names must not end the drain: keep polling and
         # leave the residual to SIGTERM + grace.
         no_metrics_reported = True
         print("drain: no drain metrics matched; check the engine metric names", flush=True)
     if counts and all(c == 0 for c in counts):
-        if buffer_s > 0:
-            print("drain: in-flight drained, holding %ss KV buffer" % buffer_s, flush=True)
-            time.sleep(buffer_s)
+        configured = min(buffer_s, max_buffer_s)
+        remaining = max(0.0, deadline - time.time())
+        hold = min(float(configured), remaining)
+        # 0.1s tolerance avoids flagging the float boundary as truncated.
+        if configured > 0 and configured - hold > 0.1:
+            msg = ("drain: KV buffer truncated from %ss to %.1fs "
+                   "(no time left in the %ss preStop budget)" % (configured, hold, budget))
+            print(msg, file=sys.stderr, flush=True)
+            print("drain: raise terminationGracePeriodSeconds or lower drain-timeout "
+                  "to keep the full buffer", file=sys.stderr, flush=True)
+            try:
+                with open(os.environ.get("DRAIN_TERMINATION_LOG", "/dev/termination-log"), "w") as f:
+                    f.write(msg + "\n")
+            except Exception:
+                pass
+            if hold > 0:
+                time.sleep(hold)
+            sys.exit(1)  # kubelet records a FailedPreStopHook Warning event
+        if hold > 0:
+            print("drain: in-flight drained, holding %.1fs KV buffer" % hold, flush=True)
+            time.sleep(hold)
         else:
             print("drain: in-flight drained", flush=True)
         sys.exit(0)
-    time.sleep(poll_interval)
+    time.sleep(max(0.0, min(float(poll_interval), deadline - time.time())))
 print("drain: timeout before in-flight reached zero", flush=True)
 `
 
@@ -173,7 +207,15 @@ func injectDrainHook(pod *corev1.Pod, timeoutSeconds, bufferSeconds int) {
 	// Only serving containers drain; initContainers do not serve traffic.
 	for i := range pod.Spec.Containers {
 		c := &pod.Spec.Containers[i]
-		addEnvVars(c, envVars...)
+		// Each container reads its own termination message file so the
+		// truncation warning is visible via kubectl describe pod.
+		termLog := c.TerminationMessagePath
+		if termLog == "" {
+			termLog = "/dev/termination-log"
+		}
+		env := append([]corev1.EnvVar{}, envVars...)
+		env = append(env, corev1.EnvVar{Name: "DRAIN_TERMINATION_LOG", Value: termLog})
+		addEnvVars(c, env...)
 		if c.Lifecycle == nil {
 			c.Lifecycle = &corev1.Lifecycle{}
 		}
