@@ -196,9 +196,9 @@ func routerChainInstanceID(profile types.NamespacedName) string {
 		chainRegistrationSequence.Add(1))
 }
 
-// onPodEvent is the datastore Pod callback: a pod that is added, updated or
-// removed is picked up right away instead of on the next resync.
-func (s *kvEventSubscriber) onPodEvent(datastore.EventData) {
+// onStoreEvent wakes the subscriber when its scope may have changed, instead
+// of waiting for the next resync.
+func (s *kvEventSubscriber) onStoreEvent(datastore.EventData) {
 	select {
 	case s.trigger <- struct{}{}:
 	default:

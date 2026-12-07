@@ -160,9 +160,10 @@ const (
 
 // EventData contains information about the event that triggered the callback
 type EventData struct {
-	EventType EventType
-	Pod       types.NamespacedName
-	Gateway   types.NamespacedName
+	EventType   EventType
+	Pod         types.NamespacedName
+	ModelServer types.NamespacedName
+	Gateway     types.NamespacedName
 
 	ModelName  string
 	ModelRoute *aiv1alpha1.ModelRoute
@@ -1067,6 +1068,15 @@ func (s *store) AddOrUpdateModelServer(ms *aiv1alpha1.ModelServer, pods sets.Set
 			optionalProfileRef(newProfileRef, hasNewProfileRef))
 	}
 	s.modelServer.Store(name, modelServerObj)
+
+	eventType := EventUpdate
+	if created {
+		eventType = EventAdd
+	}
+	s.triggerCallbacks("ModelServer", EventData{
+		EventType:   eventType,
+		ModelServer: name,
+	})
 	return nil
 }
 
@@ -1106,6 +1116,11 @@ func (s *store) DeleteModelServer(ms types.NamespacedName) error {
 	if podRemoved {
 		s.recheckSessionBoostQueues()
 	}
+
+	s.triggerCallbacks("ModelServer", EventData{
+		EventType:   EventDelete,
+		ModelServer: ms,
+	})
 
 	return nil
 }
@@ -1543,6 +1558,10 @@ func (s *store) AppendModelServerToPod(pod *corev1.Pod, modelServers []*aiv1alph
 				// Categorize the pod for PDGroup scheduling
 				klog.V(4).Infof("Categorizing pod %s for PDGroup scheduling, model server %s", podName, modelServerName)
 				msObj.categorizePodForPDGroup(podName, pod.Labels)
+				s.triggerCallbacks("ModelServer", EventData{
+					EventType:   EventUpdate,
+					ModelServer: modelServerName,
+				})
 			}
 		}
 	}

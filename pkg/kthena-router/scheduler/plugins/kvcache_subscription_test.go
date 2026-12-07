@@ -333,7 +333,7 @@ func TestKVEventSubscriber_SkipsPodsSharingAnIP(t *testing.T) {
 	sidecar.expectNoStream(t, 200*time.Millisecond)
 
 	pods.remove("host-2")
-	subscriber.onPodEvent(datastore.EventData{})
+	subscriber.onStoreEvent(datastore.EventData{})
 	if stream := sidecar.nextStream(t); stream.host != "127.0.0.1" {
 		t.Fatalf("stream opened to %s, want 127.0.0.1", stream.host)
 	}
@@ -354,7 +354,7 @@ func TestKVEventSubscriber_ResyncsPodBackFromNotReady(t *testing.T) {
 	waitForOwners(t, idx, "qwen", 1, "pod-a.default")
 
 	pods.remove("pod-a")
-	subscriber.onPodEvent(datastore.EventData{})
+	subscriber.onStoreEvent(datastore.EventData{})
 	select {
 	case <-stream.closed:
 	case <-time.After(5 * time.Second):
@@ -363,7 +363,7 @@ func TestKVEventSubscriber_ResyncsPodBackFromNotReady(t *testing.T) {
 	waitForOwners(t, idx, "qwen", 1)
 
 	pods.add("pod-a", "uid-a", "127.0.0.1", corev1.PodRunning)
-	subscriber.onPodEvent(datastore.EventData{})
+	subscriber.onStoreEvent(datastore.EventData{})
 	stream = sidecar.nextStream(t)
 	stream.send(t, storedEvent("qwen", 1))
 	waitForOwners(t, idx, "qwen", 1, "pod-a.default")
@@ -382,7 +382,7 @@ func TestKVEventSubscriber_ReopensStreamOfReplacedPod(t *testing.T) {
 
 	// Same name, new incarnation on another IP.
 	pods.add("pod-a", "uid-2", "127.0.0.2", corev1.PodRunning)
-	subscriber.onPodEvent(datastore.EventData{})
+	subscriber.onStoreEvent(datastore.EventData{})
 	stream := sidecar.nextStream(t)
 	if stream.host != "127.0.0.2" {
 		t.Fatalf("stream opened to %s, want 127.0.0.2", stream.host)
@@ -580,7 +580,7 @@ func TestKVEventSubscriber_ScopesTargetsToProfileModelServers(t *testing.T) {
 	// A pod joining a referenced ModelServer opens its stream.
 	pods.add("pod-c", "uid-c", "127.0.0.3", corev1.PodRunning)
 	pods.addModelServer("ms-a", "cache-heavy", "pod-a", "pod-c")
-	subscriber.onPodEvent(datastore.EventData{})
+	subscriber.onStoreEvent(datastore.EventData{})
 	streamC := sidecar.nextStream(t)
 	if streamC.host != "127.0.0.3" {
 		t.Fatalf("stream opened to %s, want 127.0.0.3", streamC.host)
@@ -589,7 +589,7 @@ func TestKVEventSubscriber_ScopesTargetsToProfileModelServers(t *testing.T) {
 	// The ModelServer switching to another profile closes the streams of
 	// its pods: they are no longer in this chain's scope.
 	pods.addModelServer("ms-a", "other-profile", "pod-a", "pod-c")
-	subscriber.onPodEvent(datastore.EventData{})
+	subscriber.onStoreEvent(datastore.EventData{})
 	for _, stream := range []*fakeStream{streamA, streamC} {
 		select {
 		case <-stream.closed:
@@ -643,7 +643,7 @@ func TestKVEventSubscriber_GlobalChainSkipsProfileCoveredPods(t *testing.T) {
 	// Dropping the profile reference from ms-covered-1 uncovers the pod: the
 	// global chain picks it up on the next resync.
 	pods.addModelServer("ms-covered-1", "", "covered")
-	subscriber.onPodEvent(datastore.EventData{})
+	subscriber.onStoreEvent(datastore.EventData{})
 	if stream := sidecar.nextStream(t); stream.host != "127.0.0.1" {
 		t.Fatalf("stream opened to %s, want uncovered pod 127.0.0.1", stream.host)
 	}

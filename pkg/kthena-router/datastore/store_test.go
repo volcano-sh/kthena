@@ -576,6 +576,45 @@ func TestStoreAddOrUpdatePodFiresPodEvents(t *testing.T) {
 	}
 }
 
+func TestStoreModelServerFiresModelServerEvents(t *testing.T) {
+	s := &store{
+		modelServer: sync.Map{},
+		pods:        sync.Map{},
+		callbacks:   make(map[string][]callbackEntry),
+	}
+	events := make(chan EventData, 4)
+	s.RegisterCallback("ModelServer", func(data EventData) { events <- data })
+
+	ms := &aiv1alpha1.ModelServer{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "model1"}}
+	msKey := utils.GetNamespaceName(ms)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "pod1"}}
+	podKey := utils.GetNamespaceName(pod)
+
+	expect := func(want EventType) {
+		t.Helper()
+		select {
+		case got := <-events:
+			assert.Equal(t, EventData{EventType: want, ModelServer: msKey}, got)
+		case <-time.After(time.Second):
+			t.Fatalf("no ModelServer %s event fired", want)
+		}
+	}
+
+	// Add, then every update, then delete.
+	assert.NoError(t, s.AddOrUpdateModelServer(ms, sets.New(podKey)))
+	expect(EventAdd)
+	assert.NoError(t, s.AddOrUpdateModelServer(ms, nil))
+	expect(EventUpdate)
+
+	// Binding an already stored pod changes membership without a Pod event.
+	assert.NoError(t, s.AddOrUpdatePod(pod, nil))
+	assert.NoError(t, s.AppendModelServerToPod(pod, []*aiv1alpha1.ModelServer{ms}))
+	expect(EventUpdate)
+
+	assert.NoError(t, s.DeleteModelServer(msKey))
+	expect(EventDelete)
+}
+
 func TestStoreDeletePod(t *testing.T) {
 	podName := types.NamespacedName{Namespace: "default", Name: "pod1"}
 	modelServerName := types.NamespacedName{Namespace: "default", Name: "model1"}
