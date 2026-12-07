@@ -1051,3 +1051,120 @@ func TestGraceTimeKeepsOnlyPodsThatFinishedTheUpdate(t *testing.T) {
 		})
 	}
 }
+
+func TestRestartWhileInPlaceUpdateFinishes(t *testing.T) {
+	kubeClient := kubefake.NewSimpleClientset()
+	controller, err := NewModelServingController(kubeClient, kthenafake.NewSimpleClientset(), nil, apiextfake.NewSimpleClientset())
+	require.NoError(t, err)
+	controller.store = datastore.New()
+
+	withWorker := func(image string) *workloadv1alpha1.ModelServing {
+		ms := newInPlaceModelServing(image, func(m *workloadv1alpha1.ModelServing) {
+			m.Spec.Template.Roles[0].WorkerReplicas = 1
+			m.Spec.Template.Roles[0].WorkerTemplate = m.Spec.Template.Roles[0].EntryTemplate.DeepCopy()
+		})
+		return ms
+	}
+	oldMS := withWorker("img:v1")
+	newMS := withWorker("img:v2")
+	oldRev := utils.ModelServingRevision(oldMS)
+	newRev := utils.ModelServingRevision(newMS)
+
+	ctx := context.Background()
+	_, err = utils.CreateControllerRevision(ctx, kubeClient, oldMS, oldRev, oldMS.Spec.Template.Roles)
+	require.NoError(t, err)
+	_, err = utils.CreateControllerRevision(ctx, kubeClient, newMS, newRev, newMS.Spec.Template.Roles)
+	require.NoError(t, err)
+
+	doneAnn, err := json.Marshal(&inplace.State{Revision: newRev, Done: true})
+	require.NoError(t, err)
+	inProgressAnn, err := json.Marshal(&inplace.State{
+		Revision:  newRev,
+		StartedAt: metav1.NewTime(time.Now()),
+		Patched: map[string]inplace.PatchedContainer{
+			"prefill-container": {Image: "img:v2", PrevContainerID: "containerd://old", PrevImageID: "id-v1"},
+		},
+	})
+	require.NoError(t, err)
+
+	ownerRef := []metav1.OwnerReference{{
+		APIVersion: workloadv1alpha1.SchemeGroupVersion.String(),
+		Kind:       workloadv1alpha1.ModelServingKind.Kind,
+		Name:       "ms",
+		UID:        newMS.UID,
+	}}
+	entryPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "ms-0-prefill-0-0",
+			UID:       "entry-uid",
+			Labels: map[string]string{
+				workloadv1alpha1.ModelServingNameLabelKey: "ms",
+				workloadv1alpha1.GroupNameLabelKey:        inPlaceTestGroup,
+				workloadv1alpha1.RoleLabelKey:             "prefill",
+				workloadv1alpha1.RoleIDKey:                "prefill-0",
+				workloadv1alpha1.EntryLabelKey:            utils.Entry,
+				workloadv1alpha1.RevisionLabelKey:         newRev,
+			},
+			Annotations:     map[string]string{workloadv1alpha1.InPlaceUpdateStateAnnotationKey: string(doneAnn)},
+			OwnerReferences: ownerRef,
+		},
+		Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyAlways,
+			Containers:    []corev1.Container{{Name: "prefill-container", Image: "img:v2"}},
+		},
+		Status: corev1.PodStatus{
+			Phase:             corev1.PodRunning,
+			Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			ContainerStatuses: []corev1.ContainerStatus{{Name: "prefill-container", Image: "img:v2", ImageID: "id-v2", ContainerID: "containerd://new-entry", Ready: true}},
+		},
+	}
+	workerPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "ms-0-prefill-0-1",
+			UID:       "worker-uid",
+			Labels: map[string]string{
+				workloadv1alpha1.ModelServingNameLabelKey: "ms",
+				workloadv1alpha1.GroupNameLabelKey:        inPlaceTestGroup,
+				workloadv1alpha1.RoleLabelKey:             "prefill",
+				workloadv1alpha1.RoleIDKey:                "prefill-0",
+				workloadv1alpha1.RevisionLabelKey:         oldRev,
+			},
+			Annotations:     map[string]string{workloadv1alpha1.InPlaceUpdateStateAnnotationKey: string(inProgressAnn)},
+			OwnerReferences: ownerRef,
+		},
+		Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyAlways,
+			Containers:    []corev1.Container{{Name: "prefill-container", Image: "img:v2"}},
+		},
+		Status: corev1.PodStatus{
+			Phase:             corev1.PodRunning,
+			Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			ContainerStatuses: []corev1.ContainerStatus{{Name: "prefill-container", Image: "img:v2", ImageID: "id-v2", ContainerID: "containerd://new-worker", Ready: true}},
+		},
+	}
+
+	for _, p := range []*corev1.Pod{entryPod, workerPod} {
+		_, err = kubeClient.CoreV1().Pods("default").Create(ctx, p, metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.NoError(t, controller.podsInformer.GetIndexer().Add(p))
+	}
+
+	// Simulate controller restart observing the completed entry Pod first, which
+	// initializes the rebuilt ServingGroup and Role with newRev while the worker
+	// Pod still carries oldRev and an unfinished in-place update targeting newRev.
+	msKey := utils.GetNamespaceName(newMS)
+	controller.store.AddRunningPodToServingGroup(msKey, inPlaceTestGroup, entryPod.Name, newRev, "", "prefill", "prefill-0")
+	controller.store.AddRunningPodToServingGroup(msKey, inPlaceTestGroup, workerPod.Name, oldRev, "", "prefill", "prefill-0")
+
+	require.NoError(t, controller.syncRoleReplicas(ctx, newMS, newRev, nil))
+	require.NoError(t, controller.completeInPlaceUpdates(ctx, newMS, newRev))
+
+	updatedWorker, err := kubeClient.CoreV1().Pods("default").Get(ctx, workerPod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, newRev, utils.ObjectRevision(updatedWorker))
+	state := inplace.StateOf(updatedWorker)
+	require.NotNil(t, state)
+	assert.True(t, state.Done)
+}
