@@ -181,15 +181,15 @@ do
             \"temperature\": 0
         }";
 done
-{"id":"cmpl-2e08f8bc-f1e0-5d10-bf9d-5b9970fd8600","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v1","object":"text_completion","created":1796376020,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
-{"id":"cmpl-ddde9826-01fb-52a0-90d4-4485f6af4d5e","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v2","object":"text_completion","created":1796376020,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
-{"id":"cmpl-c52e4016-b2c5-5524-beb6-14bb4b8b6989","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v1","object":"text_completion","created":1796376020,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
-{"id":"cmpl-99c152cd-6460-50cd-b0e3-5c59687c5b9b","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v2","object":"text_completion","created":1796376020,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
-{"id":"cmpl-a9d08edf-3c8a-5172-b8d6-cba401954937","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v1","object":"text_completion","created":1796376020,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
-{"id":"cmpl-97317a3d-e756-5e8d-abb7-ecbcf16958a0","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v2","object":"text_completion","created":1796376020,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
+{"id":"cmpl-3bb7b27c-59c4-58c8-bdd4-3ed173145e1d-0","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v1","object":"text_completion","created":1796652936,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
+{"id":"cmpl-6d5f7c51-2f7e-5247-b6ad-e9fd4c70314c-0","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v2","object":"text_completion","created":1796652936,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
+{"id":"cmpl-06a81c03-1604-530e-a996-307d11b3d635-0","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v2","object":"text_completion","created":1796652936,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
+{"id":"cmpl-9596ea1b-2bfc-5927-a00b-d71c523fafa3-0","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v1","object":"text_completion","created":1796652936,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
+{"id":"cmpl-6a2e4dcd-c5a5-55f9-92f3-9d76f2cdc254-0","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v1","object":"text_completion","created":1796652936,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
+{"id":"cmpl-f3962653-bc98-5777-b4dd-fab97e03fde2-0","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v1","object":"text_completion","created":1796652936,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
 ```
 
-Each response shows which version answered. In our test, 70 of the 100 requests went to `deepseek-r1-1-5b-v1` and 30 to `deepseek-r1-1-5b-v2`.
+Each response shows which version answered. In our test, 68 of the 100 requests went to `deepseek-r1-1-5b-v1` and 32 to `deepseek-r1-1-5b-v2`, close to the 70 / 30 weights.
 
 ### 4. Header-Based Multi-Model Routing
 
