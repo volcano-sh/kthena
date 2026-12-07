@@ -140,9 +140,13 @@ In Redis mode (`KV_EVENT_SYNC_MODE=redis` on the sidecar), Redis acts as the sha
        "vllm-pod-1.default": "1733192415"
      }
      ```
-2. **Engine-to-Standardized Hash Mapping (Redis String, TTL = 24h / `86400s`)** — used by sidecars to survive restarts and translate `parent_block_hash` / `BlockRemoved`:
+2. **Engine-to-Standardized Hash Mapping (Redis String, TTL = 24h / `86400s`)** — private to the runtime sidecar (routers never read these keys; they only query `matrix:kv:block:*`):
    - **vLLM Key**: `vllm:kv:block:{pod_identifier}@{engine_hash}` -> `"{std_hash}"`
    - **SGLang Key**: `sglang:kv:block:{pod_identifier}@{engine_hash}` -> `"{std_hash}"`
+   - **Why this mapping is needed**: Engines only report their internal `engine_hash` in subsequent events, not the full token history:
+     - On **`BlockRemoved`**, the engine sends only `block_hashes` (no `token_ids`), so the sidecar cannot recompute `std_hash` and must look it up to `HDEL` the pod from `matrix:kv:block:{model}@{std_hash}`.
+     - On **`BlockStored`** continuations, the engine sends `parent_block_hash` as an `engine_hash`, which the sidecar must translate to `parent_std_hash` to continue the prefix hash chain.
+   - **Why it is also stored in Redis (not just sidecar memory)**: During normal operation the sidecar reads from its in-memory `hash_mapping`. Persisting a copy in Redis (24h TTL) lets the sidecar recover if the **sidecar container restarts while the inference engine container keeps running** with its warm KV cache—the sidecar's `_get_std_hash` falls back to Redis and can still resolve `BlockRemoved` and `parent_block_hash` for pre-existing cached blocks.
 
 #### Operations & Garbage Collection
 
