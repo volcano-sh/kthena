@@ -178,7 +178,7 @@ class VLLMKVCacheRedisManager:
             parent_std_hash = None
             if parent_block_hash is not None:
                 parent_std_hash = await self._get_std_hash(
-                    client, parent_block_hash, pod_identifier, model_name=model_name)
+                    parent_block_hash, pod_identifier, model_name=model_name)
                 if parent_std_hash is None:
                     logger.warning("Skipping BlockStored for %s on %s: unknown parent %s",
                                    model_name, pod_identifier, parent_block_hash)
@@ -236,8 +236,6 @@ class VLLMKVCacheRedisManager:
             return 0
 
         try:
-            client = await self.redis_client.get_connection()
-
             # (key, field): a field deletes one owner from the block hash, None
             # deletes the whole mapping key.
             deletions: List[Tuple[str, Optional[str]]] = []
@@ -245,7 +243,7 @@ class VLLMKVCacheRedisManager:
 
             for engine_hash in block_hashes:
                 std_hash = await self._get_std_hash(
-                    client, engine_hash, pod_identifier, model_name=model_name)
+                    engine_hash, pod_identifier, model_name=model_name)
 
                 if std_hash is None:
                     unresolved += 1
@@ -296,22 +294,36 @@ class VLLMKVCacheRedisManager:
                 pipe.hdel(key, field)
         await pipe.execute()
 
-    async def _get_std_hash(self, client, engine_hash: int, pod_identifier: str = None,
+    async def _get_mapping_value(self, key: str) -> Optional[str]:
+        """Read one mapping key, retrying a failed read like a failed write.
+
+        Resolution runs before the deletion batch, so a read that gives up
+        after one attempt drops the whole batch, and the engine does not resend
+        a BlockRemoved event.
+        """
+        async def get_once():
+            client = await self.redis_client.get_connection()
+            return await client.get(key)
+
+        return await self.redis_client._execute_with_retry(get_once)
+
+    async def _get_std_hash(self, engine_hash: int, pod_identifier: str = None,
                             model_name: str = None) -> Optional[int]:
         std_hash = self.hash_mapping.get(engine_hash)
 
         if std_hash is None and model_name:
             # Survives a sidecar restart: unlike the per-pod mapping key below,
             # this one is not tied to a pod and gets a much longer TTL.
-            std_hash_str = await client.get(self._get_std_hash_key(model_name, engine_hash))
+            std_hash_str = await self._get_mapping_value(
+                self._get_std_hash_key(model_name, engine_hash))
             if std_hash_str:
                 std_hash = int(std_hash_str)
                 self.hash_mapping[engine_hash] = std_hash
 
         if std_hash is None:
             if pod_identifier:
-                mapping_key = self._get_hash_mapping_key(engine_hash, pod_identifier)
-                std_hash_str = await client.get(mapping_key)
+                std_hash_str = await self._get_mapping_value(
+                    self._get_hash_mapping_key(engine_hash, pod_identifier))
                 if std_hash_str:
                     std_hash = int(std_hash_str)
                     self.hash_mapping[engine_hash] = std_hash
@@ -319,7 +331,7 @@ class VLLMKVCacheRedisManager:
                 pattern = f"{self.MAPPING_KEY_PREFIX}:*@{engine_hash}"
                 keys = await self.redis_client.scan_keys(pattern)
                 if keys:
-                    std_hash_str = await client.get(keys[0])
+                    std_hash_str = await self._get_mapping_value(keys[0])
                     if std_hash_str:
                         std_hash = int(std_hash_str)
                         self.hash_mapping[engine_hash] = std_hash

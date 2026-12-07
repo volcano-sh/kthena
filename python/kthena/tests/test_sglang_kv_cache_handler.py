@@ -416,3 +416,49 @@ async def test_block_removed_warns_when_hash_cannot_be_resolved(caplog):
 
     assert "Could not resolve 1/1 removed blocks" in caplog.text
     assert [c for c in pipeline.calls if c[0] in ("hdel", "delete")] == []
+
+
+@pytest.mark.asyncio
+async def test_block_removed_retries_a_failed_resolution_read():
+    """A failed GET must be retried, not drop the whole removal batch."""
+    pipeline = _FakePipeline()
+    std_hash = 6473494984593326032
+    reads = {"n": 0}
+
+    class _FlakyConn:
+        def pipeline(self):
+            return pipeline
+
+        async def get(self, key):
+            reads["n"] += 1
+            if reads["n"] == 1:
+                raise ConnectionError("connection reset by peer")
+            return str(std_hash)
+
+    client = MagicMock()
+    client.get_connection = AsyncMock(return_value=_FlakyConn())
+    client.scan_keys = AsyncMock(return_value=[])
+
+    async def _retry(operation, *args, **kwargs):
+        last = None
+        for _ in range(3):
+            try:
+                return await operation(*args, **kwargs)
+            except ConnectionError as e:
+                last = e
+        raise last
+
+    client._execute_with_retry = AsyncMock(side_effect=_retry)
+
+    handler = SGLangKVCacheEventHandler(SGLangKVCacheRedisManager(redis_client=client))
+    await handler.handle(SGLangEventData(
+        event_type=EventType.SGLANG_BLOCK_REMOVED,
+        timestamp=datetime.now(timezone.utc),
+        model_name="qwen",
+        pod_identifier="pod-1",
+        attn_dp_rank=0,
+        sglang_event=SGLangBlockRemovedEvent(block_hashes=[111]),
+    ))
+
+    assert reads["n"] == 2
+    assert ("hdel", f"matrix:kv:block:qwen@{std_hash}", "pod-1") in pipeline.calls
