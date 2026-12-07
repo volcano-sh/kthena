@@ -39,18 +39,22 @@ def get_sglang_mapping_key_prefix() -> str:
     return "sglang:kv:block"
 
 
-# TTL of the engine-hash to standardized-hash mapping key. It is independent
-# of the router's kvCacheFieldFreshDuration: the router keeps the blocks of
-# live pods, while this only bounds how long a mapping key can resolve a
-# removal after the sidecar restarted.
+# TTL of the per-pod engine-hash to standardized-hash mapping key. It is
+# independent of the router's kvCacheFieldFreshDuration: the router keeps the
+# blocks a live pod stored since its containers last started, however old they
+# are, while this key is only a
+# fallback: a continuation or a removal resolves through the pod-independent
+# index below first.
 MAPPING_KEY_TTL_SECONDS = 86400
 
 # TTL of the pod-independent engine-hash to standardized-hash index. The
 # standardized hash of a block depends only on its tokens and its parent, not
-# on the pod, so one key per (model, engine hash) is enough to resolve both a
-# continuation and a removal. Unlike the per-pod mapping key above, this one
-# must outlive a sidecar restart, otherwise the first removal and the first
-# continuation after a restart cannot be resolved at all. It is only a
+# on the pod, so one key per (model, engine hash) is enough to resolve a
+# removal however long the block has been indexed. Without it, a removal that
+# arrives after the per-pod key has expired cannot be resolved at all and the
+# owner stays in the router's index for as long as the pod lives. The TTL only
+# keeps the index from growing without bound: a block that outlives it loses
+# its entry too, and such a removal is logged as unresolved. This is a
 # translation table, never an ownership record, so a leftover key cannot make
 # the router believe a pod still caches a block.
 STD_HASH_TTL_SECONDS = 7 * 86400
@@ -219,8 +223,8 @@ class VLLMKVCacheRedisManager:
             mapping_key = self._get_hash_mapping_key(engine_hash, pod_identifier)
             pipe.set(mapping_key, str(std_hash))
             pipe.expire(mapping_key, MAPPING_KEY_TTL_SECONDS)
-            # Pod-independent copy, so a removal or a continuation can still be
-            # resolved after this sidecar restarts and the per-pod key expires.
+            # Pod-independent copy, so a removal that arrives after the per-pod
+            # key has expired can still be resolved.
             std_key = self._get_std_hash_key(model_name, engine_hash)
             pipe.set(std_key, str(std_hash))
             pipe.expire(std_key, STD_HASH_TTL_SECONDS)
@@ -312,8 +316,7 @@ class VLLMKVCacheRedisManager:
         std_hash = self.hash_mapping.get(engine_hash)
 
         if std_hash is None and model_name:
-            # Survives a sidecar restart: unlike the per-pod mapping key below,
-            # this one is not tied to a pod and gets a much longer TTL.
+            # Not tied to a pod and kept longer than the per-pod key below.
             std_hash_str = await self._get_mapping_value(
                 self._get_std_hash_key(model_name, engine_hash))
             if std_hash_str:

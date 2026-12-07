@@ -13,10 +13,13 @@
 # limitations under the License.
 
 import logging
+from functools import partial
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import msgspec
+from redis.exceptions import ConnectionError as RedisConnectionError
 import pytest
 
 from kthena.runtime.events import (
@@ -30,8 +33,11 @@ from kthena.runtime.events import (
 from kthena.runtime.kv_cache_manager import (
     SGLangKVCacheEventHandler,
     SGLangKVCacheRedisManager,
+    MAPPING_KEY_TTL_SECONDS,
+    STD_HASH_TTL_SECONDS,
     compute_standardized_hash,
 )
+from kthena.runtime.redis_client import RedisClient
 from kthena.runtime.sglang_zmq_subscriber import SGLangZMQSubscriber
 
 
@@ -131,7 +137,7 @@ async def test_block_stored_writes_matrix_and_mapping_keys():
         assert key == f"sglang:kv:block:pod-1@{sglang_hash}"
         assert value == str(std_hash)
 
-    # Pod-independent copy, so a removal survives a sidecar restart.
+    # Pod-independent copy, so a removal still resolves after the per-pod key expires.
     assert len(std_calls) == 2
     for (_, key, value), sglang_hash, std_hash in zip(
         std_calls, sglang_block_hashes, expected_std_hashes
@@ -139,6 +145,15 @@ async def test_block_stored_writes_matrix_and_mapping_keys():
         assert key == f"sglang:kv:block:std:qwen@{sglang_hash}"
         assert value == str(std_hash)
 
+    # Each kind of key carries its own TTL: a day for the per-pod copy, a week
+    # for the pod-independent one.
+    ttl_by_key = {c[1]: c[2] for c in pipeline.calls if c[0] == "expire"}
+    assert ttl_by_key == {
+        "sglang:kv:block:std:qwen@111": STD_HASH_TTL_SECONDS,
+        "sglang:kv:block:std:qwen@222": STD_HASH_TTL_SECONDS,
+        "sglang:kv:block:pod-1@111": MAPPING_KEY_TTL_SECONDS,
+        "sglang:kv:block:pod-1@222": MAPPING_KEY_TTL_SECONDS,
+    }
     # Pod registered against each matrix block (engine-agnostic namespace).
     hset_calls = [c for c in pipeline.calls if c[0] == "hset"]
     assert len(hset_calls) == 2
@@ -351,6 +366,20 @@ def test_standardized_hash_keeps_token_ids_out_of_info_logs(caplog):
     assert "101" not in message
 
 
+def _make_retrying_client(conn):
+    """A stand-in client that runs operations through the real retry helper.
+
+    Only what the helper touches is provided, so the tests cover the
+    exceptions it really retries.
+    """
+    client = SimpleNamespace(
+        config=SimpleNamespace(max_retries=3, retry_delay=0),
+        _connected=True,
+        get_connection=AsyncMock(return_value=conn),
+    )
+    client._ensure_connected = AsyncMock()
+    client._execute_with_retry = partial(RedisClient._execute_with_retry, client)
+    return client
 @pytest.mark.asyncio
 async def test_block_removed_resolves_after_restart_via_std_index():
     """A block stored before a restart must still be removable after it."""
@@ -374,10 +403,11 @@ async def test_block_removed_resolves_after_restart_via_std_index():
         ),
     ))
 
-    # Only the pod-independent keys are left after the restart.
+    # Only the pod-independent key is left: the per-pod key has expired
     std_keys = {c[1]: c[2] for c in pipeline.calls
                 if c[0] == "set" and c[1].startswith("sglang:kv:block:std:")}
     assert len(std_keys) == 1
+    # and the in-memory cache of a fresh manager is empty.
     redis_client = _make_redis_client(pipeline, get_results=std_keys)
 
     restarted = SGLangKVCacheEventHandler(SGLangKVCacheRedisManager(redis_client=redis_client))
@@ -420,7 +450,11 @@ async def test_block_removed_warns_when_hash_cannot_be_resolved(caplog):
 
 @pytest.mark.asyncio
 async def test_block_removed_retries_a_failed_resolution_read():
-    """A failed GET must be retried, not drop the whole removal batch."""
+    """A Redis connection error during resolution is retried by the real helper.
+
+    The engine does not resend a BlockRemoved event, so a read that gave up
+    would drop the whole removal.
+    """
     pipeline = _FakePipeline()
     std_hash = 6473494984593326032
     reads = {"n": 0}
@@ -432,24 +466,10 @@ async def test_block_removed_retries_a_failed_resolution_read():
         async def get(self, key):
             reads["n"] += 1
             if reads["n"] == 1:
-                raise ConnectionError("connection reset by peer")
+                raise RedisConnectionError("connection reset by peer")
             return str(std_hash)
 
-    client = MagicMock()
-    client.get_connection = AsyncMock(return_value=_FlakyConn())
-    client.scan_keys = AsyncMock(return_value=[])
-
-    async def _retry(operation, *args, **kwargs):
-        last = None
-        for _ in range(3):
-            try:
-                return await operation(*args, **kwargs)
-            except ConnectionError as e:
-                last = e
-        raise last
-
-    client._execute_with_retry = AsyncMock(side_effect=_retry)
-
+    client = _make_retrying_client(_FlakyConn())
     handler = SGLangKVCacheEventHandler(SGLangKVCacheRedisManager(redis_client=client))
     await handler.handle(SGLangEventData(
         event_type=EventType.SGLANG_BLOCK_REMOVED,
@@ -462,3 +482,48 @@ async def test_block_removed_retries_a_failed_resolution_read():
 
     assert reads["n"] == 2
     assert ("hdel", f"matrix:kv:block:qwen@{std_hash}", "pod-1") in pipeline.calls
+    assert ("delete", "sglang:kv:block:pod-1@111") in pipeline.calls
+@pytest.mark.asyncio
+async def test_block_removed_retries_a_failed_deletion_write():
+    """A Redis connection error while writing the deletions is retried.
+
+    The engine does not resend a BlockRemoved event, so a write that gave up
+    would leave the pod listed as an owner of the block.
+    """
+    std_hash = 6473494984593326032
+    pipelines = []
+
+    def new_pipeline():
+        # redis-py hands out a new pipeline on every call, so each attempt
+        # gets its own record of what was sent.
+        pipeline = _FakePipeline()
+        pipelines.append(pipeline)
+
+        async def execute():
+            if len(pipelines) == 1:
+                raise RedisConnectionError("connection reset by peer")
+            return [1] * len(pipeline.calls)
+
+        pipeline.execute = execute
+        return pipeline
+
+    manager = SGLangKVCacheRedisManager(
+        redis_client=_make_retrying_client(SimpleNamespace(pipeline=new_pipeline)))
+    manager.hash_mapping[111] = std_hash
+
+    handler = SGLangKVCacheEventHandler(kv_manager=manager)
+    await handler.handle(SGLangEventData(
+        event_type=EventType.SGLANG_BLOCK_REMOVED,
+        timestamp=datetime.now(timezone.utc),
+        model_name="qwen",
+        pod_identifier="pod-1",
+        attn_dp_rank=0,
+        sglang_event=SGLangBlockRemovedEvent(block_hashes=[111]),
+    ))
+
+    expected = [
+        ("hdel", f"matrix:kv:block:qwen@{std_hash}", "pod-1"),
+        ("delete", "sglang:kv:block:pod-1@111"),
+    ]
+    # The first attempt failed, the second one carried the same deletions.
+    assert [pipeline.calls for pipeline in pipelines] == [expected, expected]

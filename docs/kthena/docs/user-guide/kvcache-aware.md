@@ -501,6 +501,8 @@ redis-cli HGETALL "matrix:kv:block:<model-name>@<hash>"
 
 The output shows pod identifiers (e.g., `pod-name.namespace`) as field names and timestamps as values.
 
+In Redis mode the router keeps, however old they are, the blocks that registered pods stored since their containers last started. Ownership stored before that start is dropped, and the fields of pods that are no longer registered are garbage-collected 24 hours after they were written. A `BlockRemoved` event that the runtime sidecar never receives is not resent, so the pod stays listed as an owner of that block until the pod or its containers restart.
+
 ### 4. Check Router Metrics
 
 The router exposes scheduler plugin metrics at the `/metrics` endpoint. You can check for score plugin activity:

@@ -381,7 +381,8 @@ func (idx *KVBlockMemoryIndex) RemoveOwner(owner string) {
 // events cannot leave dead entries behind forever. live carries the container
 // start time of every registered owner (0 when unknown, e.g. a static
 // endpoint); entries of registered owners are kept however old they are,
-// because a block that keeps getting hits is never re-stored.
+// except those written before the owner's containers last started (see
+// staleOwnership), because a block that keeps getting hits is never re-stored.
 //
 // The full map is traversed while holding the write lock, blocking concurrent
 // lookups for the duration of the sweep. This is a deliberate simplicity
