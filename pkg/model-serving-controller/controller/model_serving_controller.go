@@ -3183,7 +3183,11 @@ func (c *ModelServingController) buildPluginChain(ms *workloadv1alpha1.ModelServ
 			return nil, err
 		}
 	}
-	// The managed ModelExpress plugin runs last so it observes user plugin output.
+	// Managed plugins run after the configured ones so they observe user plugin output.
+	if drainPlugin := plugins.NewDrainPlugin(ms); drainPlugin != nil {
+		chain = chain.WithManagedPlugin(drainPlugin, nil)
+	}
+	// The managed ModelExpress plugin runs last.
 	if mxPlugin := plugins.NewModelExpressPlugin(ms, c.modelExpressServerAddress); mxPlugin != nil {
 		chain = chain.WithManagedPlugin(mxPlugin, plugins.ModelExpressPluginScope(ms))
 	}
