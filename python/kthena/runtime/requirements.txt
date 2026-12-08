@@ -1,7 +1,7 @@
 fastapi==0.165.1
 uvicorn[standard]==0.24.0
 starlette==1.10.0
-httpx==0.25.2
+httpx==0.29.0
 prometheus-client==0.19.0
 typing-extensions==4.16.0
 redis==6.4.0
