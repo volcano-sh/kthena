@@ -184,7 +184,7 @@ jobs:
           - service: runtime
     steps:
       - name: Download digests
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/digests
           pattern: digests-${{ matrix.service }}-*
@@ -360,12 +360,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download Helm Release Artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: helm-release-artifacts
 
       - name: Download CLI Binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: ./cli-binaries
           pattern: cli-binaries-*
