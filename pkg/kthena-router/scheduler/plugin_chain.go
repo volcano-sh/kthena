@@ -49,13 +49,29 @@ type PluginChain struct {
 	closeOnce sync.Once
 }
 
-func (c *PluginChain) Filters() []framework.FilterPlugin               { return c.filters }
-func (c *PluginChain) Scores() []framework.WeightedScorePlugin         { return c.scores }
-func (c *PluginChain) PreScheduleHooks() []framework.PreScheduleHook   { return c.preScheduleHooks }
+// Filters returns the chain's filter plugins.
+func (c *PluginChain) Filters() []framework.FilterPlugin { return c.filters }
+
+// Scores returns the chain's score plugins with their weights.
+func (c *PluginChain) Scores() []framework.WeightedScorePlugin { return c.scores }
+
+// PreScheduleHooks returns the chain's pre-schedule hooks.
+func (c *PluginChain) PreScheduleHooks() []framework.PreScheduleHook { return c.preScheduleHooks }
+
+// PostScheduleHooks returns the chain's post-schedule hooks.
 func (c *PluginChain) PostScheduleHooks() []framework.PostScheduleHook { return c.postScheduleHooks }
 
 // Acquire marks a request as using the chain; pair it with Release.
 func (c *PluginChain) Acquire() { c.inflight.Add(1) }
+
+// Release marks a request done; the last release on a retired chain
+// triggers the close.
+func (c *PluginChain) Release() {
+	if c.inflight.Add(-1) < 0 {
+		c.inflight.Store(0)
+	}
+	c.tryClose()
+}
 
 // ownerName identifies the chain in logs; "global" when built from no profile.
 func (c *PluginChain) ownerName() string {
@@ -64,20 +80,6 @@ func (c *PluginChain) ownerName() string {
 		key = types.NamespacedName{Namespace: c.builtFrom.Namespace, Name: c.builtFrom.Name}
 	}
 	return plugins.OwnerName(key)
-}
-
-// Release marks a request done; the last release on a retired chain
-// triggers the close.
-func (c *PluginChain) Release() {
-	// The global chain is not released here; its release timing is not
-	// settled yet.
-	if c.builtFrom == nil {
-		return
-	}
-	if c.inflight.Add(-1) < 0 {
-		c.inflight.Store(0)
-	}
-	c.tryClose()
 }
 
 // retire marks the chain as replaced or deleted; it closes when the
@@ -90,12 +92,24 @@ func (c *PluginChain) retire() {
 	c.tryClose()
 }
 
+// tryClose closes the chain once it is retired and its in-flight count has
+// drained to zero.
 func (c *PluginChain) tryClose() {
 	if c.retired.Load() && c.inflight.Load() == 0 {
 		c.closeOnce.Do(c.close)
 	}
 }
 
+// close runs only after the chain is retired and drained. Plugins without
+// framework.PluginCloser hold nothing and are skipped.
+func (c *PluginChain) close() {
+	closeBuiltPlugins(c.ownerName(), c.filters, c.scores)
+	klog.V(4).Infof("SchedulerPluginChain %s: closed (filters: %s, scores: %s)",
+		c.ownerName(), pluginNames(c.filters), scorePluginNames(c.scores))
+}
+
+// getPreScheduleHooks returns the score plugins that also implement
+// PreScheduleHook.
 func getPreScheduleHooks(scorePlugins []framework.WeightedScorePlugin) []framework.PreScheduleHook {
 	var hooks []framework.PreScheduleHook
 	for _, scorePlugin := range scorePlugins {
@@ -114,14 +128,6 @@ func getPostScheduleHooks(scorePlugins []framework.WeightedScorePlugin) []framew
 		}
 	}
 	return hooks
-}
-
-// close runs only after the chain is retired and drained. Plugins without
-// framework.PluginCloser hold nothing and are skipped.
-func (c *PluginChain) close() {
-	closeBuiltPlugins(c.ownerName(), c.filters, c.scores)
-	klog.V(4).Infof("SchedulerPluginChain %s: closed (filters: %s, scores: %s)",
-		c.ownerName(), pluginNames(c.filters), scorePluginNames(c.scores))
 }
 
 // closeBuiltPlugins releases the resources of constructed plugin instances

@@ -510,7 +510,7 @@ func newDefaultTestChain(t *testing.T, store datastore.Store) *PluginChain {
 	t.Helper()
 	m, err := NewPluginChainManager(store, nil)
 	require.NoError(t, err)
-	return m.globalChain
+	return m.Configs.chain
 }
 
 // schedulerWithoutFilters returns a scheduler with no filter plugins. The
@@ -782,7 +782,7 @@ func BenchmarkRunScorePlugins(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				_ = scheduler.RunScorePlugins(m.globalChain.scores, pods, ctx)
+				_ = scheduler.RunScorePlugins(m.Configs.chain.scores, pods, ctx)
 			}
 		})
 	}

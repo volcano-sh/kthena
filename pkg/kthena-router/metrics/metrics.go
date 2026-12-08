@@ -44,6 +44,8 @@ const (
 	LabelUserID        = "user_id"
 	LabelStage         = "stage"
 	LabelField         = "field"
+	LabelScope         = "scope"
+	LabelResult        = "result"
 
 	UnknownModel            = "unknown"
 	UnknownPath             = "other"
@@ -51,7 +53,13 @@ const (
 
 	// kvcache-aware error stage values
 	StageTokenize = "tokenize"
-	StageRedis    = "redis"
+
+	// Scheduler chain build scopes and results.
+	ChainScopeProfile = "profile"
+	ChainScopeGlobal  = "global"
+	ChainBuildSuccess = "success"
+	ChainBuildFailure = "failure"
+	StageRedis        = "redis"
 
 	// Token type values
 	TokenTypeInput  = "input"
@@ -123,6 +131,9 @@ type Metrics struct {
 
 	// Tokenizer unsupported engine metrics
 	TokenizerUnsupportedEngineTotal prometheus.CounterVec
+
+	// Scheduler chain build metrics
+	SchedulerChainBuildsTotal prometheus.CounterVec
 
 	// Access log metrics
 	AccessLogClaimMissingTotal prometheus.CounterVec
@@ -291,6 +302,14 @@ func NewMetrics() *Metrics {
 				Help: "Number of tokenizer lookups where no pod had a supported inference engine",
 			},
 			[]string{LabelModel, LabelEngine},
+		),
+
+		SchedulerChainBuildsTotal: *promauto.NewCounterVec(
+			prometheus.CounterOpts{
+				Name: "kthena_router_scheduler_chain_builds_total",
+				Help: "Total number of scheduler plugin chain builds attempted, per scope (profile or global) and outcome",
+			},
+			[]string{LabelScope, LabelResult},
 		),
 
 		AccessLogClaimMissingTotal: *promauto.NewCounterVec(
@@ -558,6 +577,12 @@ func (m *Metrics) RecordTokensForDestination(
 // RecordRateLimitExceeded records when a request is rejected due to rate limiting
 func (m *Metrics) RecordRateLimitExceeded(model, limitType, path string) {
 	m.RateLimitExceeded.WithLabelValues(model, limitType, path).Inc()
+}
+
+// RecordSchedulerChainBuild records the outcome of a scheduler plugin chain
+// build attempt (success or failure) in the given scope (profile or global).
+func (m *Metrics) RecordSchedulerChainBuild(scope, result string) {
+	m.SchedulerChainBuildsTotal.WithLabelValues(scope, result).Inc()
 }
 
 // RecordSchedulerPluginDuration records the processing time for a specific scheduler plugin

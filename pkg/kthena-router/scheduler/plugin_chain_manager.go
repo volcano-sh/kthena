@@ -17,6 +17,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"context"
 	"fmt"
 	"hash/fnv"
 	"maps"
@@ -24,6 +25,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -32,21 +34,82 @@ import (
 
 	aiv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/datastore"
+	"github.com/volcano-sh/kthena/pkg/kthena-router/metrics"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler/framework"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler/plugins"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler/plugins/conf"
 )
 
 // reconcileStripes is the number of striped locks serializing per-profile
-// reconcile decisions. The same key always hashes to the same stripe, so one
-// profile's read-decide-commit sequence stays atomic; different profiles run
-// in parallel unless their hashes collide on a stripe (harmless — they only
-// occasionally serialize).
+// reconcile decisions; the same key always hashes to the same stripe.
 const reconcileStripes = 16
 
-// PluginChainManager builds one plugin chain per SchedulerProfile and
-// resolves ModelServer references to them.
+// configReloadPeriod is how often the router config file's mtime is polled.
+const configReloadPeriod = 5 * time.Second
+
+// PluginChainManager resolves ModelServers to their plugin chains: one chain
+// per referenced SchedulerProfile, and one global chain for the rest.
 type PluginChainManager struct {
+	// Profiles caches one chain per SchedulerProfile.
+	Profiles *profileChainManager
+	// Configs holds the chain built from the router scheduler config.
+	Configs *configChainManager
+}
+
+// NewPluginChainManager builds the global chain from routerConfig and returns
+// a manager ready to serve it and per-profile chains.
+func NewPluginChainManager(store datastore.Store, routerConfig *conf.RouterConfiguration) (*PluginChainManager, error) {
+	configChain, err := initGlobalPluginChain(store, routerConfig)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build global plugin chain: %w", err)
+	}
+	p := &profileChainManager{
+		store:           store,
+		chains:          make(map[types.NamespacedName]*PluginChain),
+		buildErrs:       make(map[types.NamespacedName]error),
+		pendingNotifies: make(map[types.NamespacedName]struct{}),
+		statusNotify:    make(chan struct{}, 1),
+	}
+	p.notificationsEnabled.Store(true)
+	store.RegisterCallback("SchedulerProfile", p.onProfileEvent)
+	store.RegisterCallback("SchedulerProfileReference", p.onProfileReferenceEvent)
+	return &PluginChainManager{
+		Profiles: p,
+		Configs:  &configChainManager{store: store, chain: configChain, builtFrom: routerConfig},
+	}, nil
+}
+
+// AcquireProfile returns the chain for this ModelServer — its referenced
+// profile chain, or the global chain when none is referenced — and marks it
+// in use atomically so an already-retired chain is never handed out.
+func (m *PluginChainManager) AcquireProfile(ms *aiv1alpha1.ModelServer) (*PluginChain, error) {
+	if ms == nil || ms.Spec.TrafficPolicy == nil ||
+		ms.Spec.TrafficPolicy.LoadBalancer == nil ||
+		ms.Spec.TrafficPolicy.LoadBalancer.SchedulerProfile == nil ||
+		*ms.Spec.TrafficPolicy.LoadBalancer.SchedulerProfile == "" {
+		if ms != nil {
+			klog.V(4).Infof("modelserver %s/%s: uses the global plugin chain", ms.Namespace, ms.Name)
+		}
+		return m.Configs.acquire(), nil
+	}
+	name := *ms.Spec.TrafficPolicy.LoadBalancer.SchedulerProfile
+	key := types.NamespacedName{Namespace: ms.Namespace, Name: name}
+	klog.V(4).Infof("modelserver %s/%s: uses SchedulerProfile chain %s", ms.Namespace, ms.Name, name)
+	if chain, err := m.Profiles.acquireCached(key); chain != nil || err != nil {
+		return chain, err
+	}
+
+	// Store callbacks are asynchronous. Build synchronously on a referenced
+	// cache miss so the first request need not wait for callback scheduling.
+	m.Profiles.reconcileProfile(key, false)
+	if chain, err := m.Profiles.acquireCached(key); chain != nil || err != nil {
+		return chain, err
+	}
+	return nil, fmt.Errorf("SchedulerProfile %q not found in namespace %q", name, ms.Namespace)
+}
+
+// profileChainManager caches one plugin chain per SchedulerProfile.
+type profileChainManager struct {
 	store datastore.Store
 
 	// reconcileLocks serializes build/retire decisions per profile stripe.
@@ -58,10 +121,9 @@ type PluginChainManager struct {
 	// mu guards chains and buildErrs as one unit: a build's commit (record
 	// error, or swap chain and drop the previous error) is atomic for
 	// readers.
-	mu          sync.RWMutex
-	chains      map[types.NamespacedName]*PluginChain
-	buildErrs   map[types.NamespacedName]error
-	globalChain *PluginChain
+	mu        sync.RWMutex
+	chains    map[types.NamespacedName]*PluginChain
+	buildErrs map[types.NamespacedName]error
 
 	// notifyMu guards pendingNotifies: the profiles whose build status
 	// changed and still need their ModelServer condition re-reported.
@@ -73,192 +135,168 @@ type PluginChainManager struct {
 }
 
 // reconcileStripe returns the stripe serializing decisions for key.
-func (m *PluginChainManager) reconcileStripe(key types.NamespacedName) *sync.Mutex {
+func (p *profileChainManager) reconcileStripe(key types.NamespacedName) *sync.Mutex {
 	h := fnv.New32a()
 	h.Write([]byte(key.Namespace))
 	h.Write([]byte{0})
 	h.Write([]byte(key.Name))
-	return &m.reconcileLocks[h.Sum32()%reconcileStripes]
+	return &p.reconcileLocks[h.Sum32()%reconcileStripes]
 }
 
-// NewPluginChainManager builds the global chain from routerConfig and returns
-// a manager ready to serve it and per-profile chains.
-func NewPluginChainManager(store datastore.Store, routerConfig *conf.RouterConfiguration) (*PluginChainManager, error) {
-	globalChain, err := buildGlobalPluginChain(store, routerConfig)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build global plugin chain: %w", err)
+// BuildStatus returns the profile's build outcome: built, or the last build
+// error. A failed rebuild is reported even while the previous chain serves.
+func (p *profileChainManager) BuildStatus(key types.NamespacedName) (built bool, buildErr error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if err, ok := p.buildErrs[key]; ok {
+		return false, err
 	}
-
-	m := &PluginChainManager{
-		store:           store,
-		chains:          make(map[types.NamespacedName]*PluginChain),
-		buildErrs:       make(map[types.NamespacedName]error),
-		pendingNotifies: make(map[types.NamespacedName]struct{}),
-		statusNotify:    make(chan struct{}, 1),
-		globalChain:     globalChain,
-	}
-	m.notificationsEnabled.Store(true)
-	store.RegisterCallback("SchedulerProfile", m.onProfileEvent)
-	store.RegisterCallback("SchedulerProfileReference", m.onProfileReferenceEvent)
-	return m, nil
+	_, ok := p.chains[key]
+	return ok, nil
 }
 
-// DisableNotifications stops signaling build-status changes; the file source
-// only builds chains and nothing would consume them. Must not be called
-// concurrently with itself.
-func (m *PluginChainManager) DisableNotifications() {
-	m.notificationsEnabled.Store(false)
+// DisableNotifications stops signaling build-status changes.
+func (p *profileChainManager) DisableNotifications() {
+	p.notificationsEnabled.Store(false)
 }
 
 // StatusNotify signals that at least one profile's build status changed;
 // nothing is sent while notifications are disabled.
-func (m *PluginChainManager) StatusNotify() <-chan struct{} {
-	return m.statusNotify
+func (p *profileChainManager) StatusNotify() <-chan struct{} {
+	return p.statusNotify
 }
 
 // TakePendingNotifies returns and clears the profiles whose build status
 // changed.
-func (m *PluginChainManager) TakePendingNotifies() []types.NamespacedName {
-	m.notifyMu.Lock()
-	defer m.notifyMu.Unlock()
-	if len(m.pendingNotifies) == 0 {
+func (p *profileChainManager) TakePendingNotifies() []types.NamespacedName {
+	p.notifyMu.Lock()
+	defer p.notifyMu.Unlock()
+	if len(p.pendingNotifies) == 0 {
 		return nil
 	}
-	keys := make([]types.NamespacedName, 0, len(m.pendingNotifies))
-	for key := range m.pendingNotifies {
+	keys := make([]types.NamespacedName, 0, len(p.pendingNotifies))
+	for key := range p.pendingNotifies {
 		keys = append(keys, key)
 	}
-	clear(m.pendingNotifies)
+	clear(p.pendingNotifies)
 	return keys
 }
 
 // notifyStatusNotify marks the profile and wakes the reporter; a full channel
 // only coalesces the wake, the key is never dropped.
-func (m *PluginChainManager) notifyStatusNotify(key types.NamespacedName) {
-	if !m.notificationsEnabled.Load() {
+func (p *profileChainManager) notifyStatusNotify(key types.NamespacedName) {
+	if !p.notificationsEnabled.Load() {
 		return
 	}
-	m.notifyMu.Lock()
-	m.pendingNotifies[key] = struct{}{}
-	m.notifyMu.Unlock()
+	p.notifyMu.Lock()
+	p.pendingNotifies[key] = struct{}{}
+	p.notifyMu.Unlock()
 	select {
-	case m.statusNotify <- struct{}{}:
+	case p.statusNotify <- struct{}{}:
 	default:
 	}
 }
 
-// BuildStatus returns the profile's build outcome: built, or the last build
-// error. A failed rebuild is reported even while the previous chain serves.
-func (m *PluginChainManager) BuildStatus(key types.NamespacedName) (built bool, buildErr error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if err, ok := m.buildErrs[key]; ok {
-		return false, err
-	}
-	_, ok := m.chains[key]
-	return ok, nil
-}
-
 // onProfileEvent reconciles only this profile. A profile is built only while
 // at least one ModelServer references it.
-func (m *PluginChainManager) onProfileEvent(data datastore.EventData) {
+func (p *profileChainManager) onProfileEvent(data datastore.EventData) {
 	key := data.SchedulerProfileKey
 	if key.Namespace == "" && key.Name == "" {
 		return
 	}
 	klog.V(4).Infof("SchedulerPluginChain %s: received %s event", key.String(), data.EventType)
-	m.reconcileProfile(key, data.EventType != datastore.EventDelete)
+	p.reconcileProfile(key, data.EventType != datastore.EventDelete)
 }
 
 // onProfileReferenceEvent reconciles the one profile whose reference set
 // changed, using its current reference count from Store.
-func (m *PluginChainManager) onProfileReferenceEvent(data datastore.EventData) {
+func (p *profileChainManager) onProfileReferenceEvent(data datastore.EventData) {
 	key := data.SchedulerProfileKey
 	if key.Namespace == "" && key.Name == "" {
 		return
 	}
-	m.reconcileProfile(key, false)
+	p.reconcileProfile(key, false)
 }
 
 // reconcileProfile makes the cached chain match the current Store state.
 // profileChanged is true for Profile add/update events, which must build from
 // the new Profile even when a chain or previous build error is already cached.
 // Reference events and AcquireProfile pass false to build only on a cache miss.
-func (m *PluginChainManager) reconcileProfile(key types.NamespacedName, profileChanged bool) {
-	stripe := m.reconcileStripe(key)
+func (p *profileChainManager) reconcileProfile(key types.NamespacedName, profileChanged bool) {
+	stripe := p.reconcileStripe(key)
 	stripe.Lock()
 	defer stripe.Unlock()
 
-	profile := m.store.GetSchedulerProfile(key)
-	refCount := m.store.GetModelServerCountForSchedulerProfile(key)
+	profile := p.store.GetSchedulerProfile(key)
+	refCount := p.store.GetModelServerCountForSchedulerProfile(key)
 	// The profile is gone or unreferenced: drop its cached chain.
 	if profile == nil || refCount == 0 {
-		m.removeCachedChain(key)
+		p.removeCachedChain(key)
 		return
 	}
 
 	// A reference event or AcquireProfile (profileChanged == false) only builds
 	// on a cache miss; skip when there is already a cached result.
-	if !profileChanged && m.hasCachedResult(key) {
+	if !profileChanged && p.hasCachedResult(key) {
 		return
 	}
 
 	// Skip when the serving chain already matches the current spec, clearing
 	// any stale build error.
-	if m.keepServingChainIfSpecMatches(key, profile) {
+	if p.keepServingChainIfSpecMatches(key, profile) {
 		return
 	}
-	m.buildAndCommit(key, profile)
+	p.buildAndCommit(key, profile)
 }
 
 // removeCachedChain drops key's cached chain and build error, retiring the old
 // chain once it is no longer reachable. A no-op when nothing is cached.
-func (m *PluginChainManager) removeCachedChain(key types.NamespacedName) {
-	if !m.hasCachedResult(key) {
+func (p *profileChainManager) removeCachedChain(key types.NamespacedName) {
+	if !p.hasCachedResult(key) {
 		return
 	}
-	m.mu.Lock()
-	old, hadChain := m.chains[key]
-	_, hadErr := m.buildErrs[key]
-	delete(m.chains, key)
-	delete(m.buildErrs, key)
-	m.mu.Unlock()
+	p.mu.Lock()
+	old, hadChain := p.chains[key]
+	_, hadErr := p.buildErrs[key]
+	delete(p.chains, key)
+	delete(p.buildErrs, key)
+	p.mu.Unlock()
 	// Unreachable once deleted — must retire unconditionally.
 	if old != nil {
 		old.retire()
 	}
 	if hadChain || hadErr {
-		m.notifyStatusNotify(key)
+		p.notifyStatusNotify(key)
 	}
 }
 
 // hasCachedResult reports whether key already has a cached outcome: a built
 // chain or a recorded build error.
-func (m *PluginChainManager) hasCachedResult(key types.NamespacedName) bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	_, hasChain := m.chains[key]
-	_, hasErr := m.buildErrs[key]
+func (p *profileChainManager) hasCachedResult(key types.NamespacedName) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	_, hasChain := p.chains[key]
+	_, hasErr := p.buildErrs[key]
 	return hasChain || hasErr
 }
 
 // keepServingChainIfSpecMatches reports whether profile's spec equals the spec the
 // serving chain was built from, clearing any stale build error when it does.
-func (m *PluginChainManager) keepServingChainIfSpecMatches(key types.NamespacedName, profile *aiv1alpha1.SchedulerProfile) bool {
-	m.mu.RLock()
-	chain, hasChain := m.chains[key]
-	_, hasErr := m.buildErrs[key]
-	m.mu.RUnlock()
+func (p *profileChainManager) keepServingChainIfSpecMatches(key types.NamespacedName, profile *aiv1alpha1.SchedulerProfile) bool {
+	p.mu.RLock()
+	chain, hasChain := p.chains[key]
+	_, hasErr := p.buildErrs[key]
+	p.mu.RUnlock()
 
 	if !hasChain || !reflect.DeepEqual(chain.builtFrom.Spec, profile.Spec) {
 		return false
 	}
 	// The spec matches the serving chain: clear any stale build error.
 	if hasErr {
-		m.mu.Lock()
-		delete(m.buildErrs, key)
-		m.mu.Unlock()
-		m.notifyStatusNotify(key)
+		p.mu.Lock()
+		delete(p.buildErrs, key)
+		p.mu.Unlock()
+		p.notifyStatusNotify(key)
 	}
 	return true
 }
@@ -267,15 +305,15 @@ func (m *PluginChainManager) keepServingChainIfSpecMatches(key types.NamespacedN
 // build error) if the current Store state still calls for this version, retiring
 // the previous chain once it is no longer reachable. The caller holds the stripe
 // lock.
-func (m *PluginChainManager) buildAndCommit(key types.NamespacedName, profile *aiv1alpha1.SchedulerProfile) {
-	chain, err := m.buildChain(profile)
+func (p *profileChainManager) buildAndCommit(key types.NamespacedName, profile *aiv1alpha1.SchedulerProfile) {
+	chain, err := p.buildChain(profile)
 	// Only commit if the current Store state still calls for this version.
-	cur := m.store.GetSchedulerProfile(key)
-	stillReferenced := m.store.GetModelServerCountForSchedulerProfile(key) > 0
+	cur := p.store.GetSchedulerProfile(key)
+	stillReferenced := p.store.GetModelServerCountForSchedulerProfile(key) > 0
 	stale := cur == nil || !reflect.DeepEqual(cur.Spec, profile.Spec) || !stillReferenced
-	m.mu.Lock()
+	p.mu.Lock()
 	if stale {
-		m.mu.Unlock()
+		p.mu.Unlock()
 		if err == nil {
 			chain.retire()
 		}
@@ -286,13 +324,13 @@ func (m *PluginChainManager) buildAndCommit(key types.NamespacedName, profile *a
 	}
 	var retired *PluginChain
 	if err != nil {
-		m.buildErrs[key] = err
+		p.buildErrs[key] = err
 	} else {
-		delete(m.buildErrs, key)
-		retired = m.chains[key]
-		m.chains[key] = chain
+		delete(p.buildErrs, key)
+		retired = p.chains[key]
+		p.chains[key] = chain
 	}
-	m.mu.Unlock()
+	p.mu.Unlock()
 	// Same rule: retired unconditionally once removed, no early return
 	// between the swap above and here.
 	if retired != nil {
@@ -300,13 +338,15 @@ func (m *PluginChainManager) buildAndCommit(key types.NamespacedName, profile *a
 	}
 
 	if err != nil {
+		metrics.DefaultMetrics.RecordSchedulerChainBuild(metrics.ChainScopeProfile, metrics.ChainBuildFailure)
 		klog.Warningf("SchedulerPluginChain %s: failed to build plugin chain: %v", key.String(), err)
-		m.notifyStatusNotify(key)
+		p.notifyStatusNotify(key)
 		return
 	}
+	metrics.DefaultMetrics.RecordSchedulerChainBuild(metrics.ChainScopeProfile, metrics.ChainBuildSuccess)
 	klog.Infof("SchedulerPluginChain %s: chain built (filters: [%s], scores: [%s])",
 		key.String(), pluginNames(chain.filters), scorePluginNames(chain.scores))
-	m.notifyStatusNotify(key)
+	p.notifyStatusNotify(key)
 }
 
 // buildChain validates the profile's plugins and instantiates the chain.
@@ -314,12 +354,12 @@ func (m *PluginChainManager) buildAndCommit(key types.NamespacedName, profile *a
 // rules, guarding against webhook/binary version skew or objects written
 // while the webhook was down. On failure, already-constructed plugin
 // instances are closed so a rejected profile leaks nothing.
-func (m *PluginChainManager) buildChain(profile *aiv1alpha1.SchedulerProfile) (chain *PluginChain, buildErr error) {
+func (p *profileChainManager) buildChain(profile *aiv1alpha1.SchedulerProfile) (chain *PluginChain, buildErr error) {
 	var filters []framework.FilterPlugin
 	var scores []framework.WeightedScorePlugin
 	base := plugins.BuildContext{
 		Profile: types.NamespacedName{Namespace: profile.Namespace, Name: profile.Name},
-		Store:   m.store,
+		Store:   p.store,
 	}
 	//If chain construction fails, close the already constructed plugin instance.
 	defer func() {
@@ -409,78 +449,126 @@ func (m *PluginChainManager) buildChain(profile *aiv1alpha1.SchedulerProfile) (c
 	}, nil
 }
 
-// AcquireProfile returns the chain for this ModelServer — its referenced
-// profile chain, or the global chain when none is referenced — and marks it
-// in use atomically so an already-retired chain is never handed out.
-func (m *PluginChainManager) AcquireProfile(ms *aiv1alpha1.ModelServer) (*PluginChain, error) {
-	if ms == nil || ms.Spec.TrafficPolicy == nil ||
-		ms.Spec.TrafficPolicy.LoadBalancer == nil ||
-		ms.Spec.TrafficPolicy.LoadBalancer.SchedulerProfile == nil ||
-		*ms.Spec.TrafficPolicy.LoadBalancer.SchedulerProfile == "" {
-		if ms != nil {
-			klog.V(4).Infof("modelserver %s/%s: uses the global plugin chain", ms.Namespace, ms.Name)
-		}
-		return m.globalChain, nil
-	}
-	name := *ms.Spec.TrafficPolicy.LoadBalancer.SchedulerProfile
-	key := types.NamespacedName{Namespace: ms.Namespace, Name: name}
-	klog.V(4).Infof("modelserver %s/%s: uses SchedulerProfile chain %s", ms.Namespace, ms.Name, name)
-	if chain, err := m.acquireCachedProfile(key); chain != nil || err != nil {
-		return chain, err
-	}
-
-	// Store callbacks are asynchronous. Build synchronously on a referenced
-	// cache miss so the first request need not wait for callback scheduling.
-	m.reconcileProfile(key, false)
-	if chain, err := m.acquireCachedProfile(key); chain != nil || err != nil {
-		return chain, err
-	}
-	return nil, fmt.Errorf("SchedulerProfile %q not found in namespace %q", name, ms.Namespace)
-}
-
-// acquireCachedProfile performs a cache lookup and increments the chain's
-// usage count while holding the same lock used by retirement.
-func (m *PluginChainManager) acquireCachedProfile(key types.NamespacedName) (*PluginChain, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	chain, ok := m.chains[key]
+// acquireCached performs a cache lookup and increments the chain's usage
+// count while holding the same lock used by retirement.
+func (p *profileChainManager) acquireCached(key types.NamespacedName) (*PluginChain, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	chain, ok := p.chains[key]
 	if ok {
 		chain.Acquire()
 		return chain, nil
 	}
-	if buildErr := m.buildErrs[key]; buildErr != nil {
+	if buildErr := p.buildErrs[key]; buildErr != nil {
 		return nil, fmt.Errorf("SchedulerProfile %q failed to build: %w", key.String(), buildErr)
 	}
 	return nil, nil
 }
 
-// buildGlobalPluginChain builds the global chain from the router scheduler
-// config; the default plugin set is used when routerConfig is nil.
-func buildGlobalPluginChain(store datastore.Store, routerConfig *conf.RouterConfiguration) (*PluginChain, error) {
-	scorePluginMap := map[string]int{
-		"least-request": 1,
-		"least-latency": 1,
-		"prefix-cache":  1,
+// configChainManager holds the plugin chain built from the router scheduler
+// config, serving ModelServers without a profile reference.
+type configChainManager struct {
+	store datastore.Store
+
+	mu sync.RWMutex
+	// chain is the serving global chain.
+	chain *PluginChain
+	// builtFrom is the router config chain was built from, used to skip
+	// reloads whose scheduler section is unchanged.
+	builtFrom *conf.RouterConfiguration
+}
+
+// StartConfigReload starts the watcher that rebuilds the global chain when
+// the router config file at path changes; the watcher stops when ctx is done.
+func (c *configChainManager) StartConfigReload(ctx context.Context, path string) {
+	watcher := conf.NewWatcher(path, configReloadPeriod)
+	watcher.Register(c.reconcileGlobalChain)
+	go watcher.Run(ctx)
+}
+
+// acquire returns the serving global chain with its usage count incremented.
+// The swap in ReconcileGlobalChain happens under the same write lock, so a
+// chain handed out here is guaranteed not retired yet.
+func (c *configChainManager) acquire() *PluginChain {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	c.chain.Acquire()
+	return c.chain
+}
+
+// reconcileGlobalChain rebuilds the global chain from cfg's scheduler
+// section, keeping the serving chain when unchanged or on failure. Registered
+// with the router config watcher by the server, which owns the watcher's
+// lifecycle.
+func (c *configChainManager) reconcileGlobalChain(cfg *conf.RouterConfiguration) {
+	if cfg == nil {
+		klog.Error("SchedulerPluginChain global: reloaded config is nil, keeping the serving chain")
+		return
 	}
-	filterPlugins := []string{
-		"least-request",
-	}
-	pluginsArgMap := map[string]runtime.RawExtension{
-		"least-request": {Raw: []byte(`{"maxWaitingRequests": 10}`)},
-		"least-latency": {Raw: []byte(`{"TTFTTPOTWeightFactor": 0.5}`)},
-		"prefix-cache":  {Raw: []byte(`{"blockSizeToHash": 64, "maxBlocksToMatch": 128, "maxHashCacheSize": 50000, "topKMatches": 5}`)},
-	}
-	var err error
-	if routerConfig == nil {
-		// If no scheduler configuration is provided, use the default configuration
-		klog.Warning("No scheduler configuration found, using default configuration")
-	} else {
-		scorePluginMap, filterPlugins, pluginsArgMap, err = conf.LoadSchedulerConfig(&routerConfig.Scheduler)
-		if err != nil {
-			return nil, fmt.Errorf("failed to load scheduler config: %w", err)
-		}
+	c.mu.RLock()
+	builtFrom := c.builtFrom
+	c.mu.RUnlock()
+	if builtFrom != nil && reflect.DeepEqual(builtFrom.Scheduler, cfg.Scheduler) {
+		klog.V(4).Info("SchedulerPluginChain global: scheduler section unchanged, keeping the serving chain")
+		return
 	}
 
+	scorePluginMap, filterPlugins, pluginsArgMap, err := conf.LoadSchedulerConfig(&cfg.Scheduler)
+	if err != nil {
+		metrics.DefaultMetrics.RecordSchedulerChainBuild(metrics.ChainScopeGlobal, metrics.ChainBuildFailure)
+		klog.Errorf("SchedulerPluginChain global: failed to load scheduler config: %v; keeping the serving chain", err)
+		return
+	}
+	chain, err := buildGlobalPluginChain(c.store, scorePluginMap, filterPlugins, pluginsArgMap)
+	if err != nil {
+		metrics.DefaultMetrics.RecordSchedulerChainBuild(metrics.ChainScopeGlobal, metrics.ChainBuildFailure)
+		klog.Errorf("SchedulerPluginChain global: failed to build plugin chain: %v; keeping the serving chain", err)
+		return
+	}
+	metrics.DefaultMetrics.RecordSchedulerChainBuild(metrics.ChainScopeGlobal, metrics.ChainBuildSuccess)
+
+	c.mu.Lock()
+	retired := c.chain
+	c.chain = chain
+	c.builtFrom = cfg
+	c.mu.Unlock()
+	if retired != nil {
+		retired.retire()
+	}
+	klog.Infof("SchedulerPluginChain global: chain replaced (filters: [%s], scores: [%s])",
+		pluginNames(chain.filters), scorePluginNames(chain.scores))
+}
+
+// initGlobalPluginChain builds the initial global chain from the scheduler
+// section of routerConfig, or the default plugin set when no configuration
+// was provided. Initialization-only: ReconcileGlobalChain never falls back
+// to the defaults.
+func initGlobalPluginChain(store datastore.Store, routerConfig *conf.RouterConfiguration) (*PluginChain, error) {
+	if routerConfig == nil {
+		klog.Warning("No scheduler configuration found, using default configuration")
+		scorePluginMap := map[string]int{
+			"least-request": 1,
+			"least-latency": 1,
+			"prefix-cache":  1,
+		}
+		filterPlugins := []string{
+			"least-request",
+		}
+		pluginsArgMap := map[string]runtime.RawExtension{
+			"least-request": {Raw: []byte(`{"maxWaitingRequests": 10}`)},
+			"least-latency": {Raw: []byte(`{"TTFTTPOTWeightFactor": 0.5}`)},
+			"prefix-cache":  {Raw: []byte(`{"blockSizeToHash": 64, "maxBlocksToMatch": 128, "maxHashCacheSize": 50000, "topKMatches": 5}`)},
+		}
+		return buildGlobalPluginChain(store, scorePluginMap, filterPlugins, pluginsArgMap)
+	}
+	scorePluginMap, filterPlugins, pluginsArgMap, err := conf.LoadSchedulerConfig(&routerConfig.Scheduler)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load scheduler config: %w", err)
+	}
+	return buildGlobalPluginChain(store, scorePluginMap, filterPlugins, pluginsArgMap)
+}
+
+func buildGlobalPluginChain(store datastore.Store, scorePluginMap map[string]int, filterPlugins []string, pluginsArgMap map[string]runtime.RawExtension) (*PluginChain, error) {
 	scoreNames := slices.Collect(maps.Keys(scorePluginMap))
 	if err := plugins.ValidateScorePluginCombination(scoreNames); err != nil {
 		klog.Warningf("Random plugin is configured along with other score plugins and will be removed: %v", err)
