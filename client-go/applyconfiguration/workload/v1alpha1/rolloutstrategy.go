@@ -38,14 +38,12 @@ type RolloutStrategyApplyConfiguration struct {
 	// rolloutStrategy.rollingUpdateConfiguration is allowed but ignored.
 	// Kthena performs RoleRollingUpdate across all ServingGroups at the same time.
 	// Therefore, we recommend using it only in scenarios with a single ServingGroup.
-	//
 	Type *workloadv1alpha1.RolloutStrategyType `json:"type,omitempty"`
 	// UpdateMethod selects how outdated ServingGroups or Roles are moved to the desired revision.
 	// Supported values are Recreate (default) and InPlace.
 	//
 	// InPlace patches container images on existing Pods when only regular-container images change.
 	// Otherwise the ServingGroup, or the Role instance under RoleRollingUpdate, is recreated, and an InPlaceUpdateFallback event reports why.
-	//
 	UpdateMethod *workloadv1alpha1.UpdateMethod `json:"updateMethod,omitempty"`
 	// ProgressDeadlineSeconds is the maximum time for a ServingGroup or Role instance updated in place to become ready on the target image.
 	// After it passes, unfinished Pods are handled according to RecoveryPolicy.

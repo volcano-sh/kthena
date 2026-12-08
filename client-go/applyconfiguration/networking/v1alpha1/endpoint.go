@@ -26,20 +26,16 @@ type EndpointApplyConfiguration struct {
 	// Name uniquely identifies the endpoint within the ModelServer. Together with
 	// the ModelServer name it forms the instance identity in the router, for
 	// example in metrics and debug output.
-	//
 	Name *string `json:"name,omitempty"`
 	// Address is the IP address or DNS name of the model serving instance.
-	//
 	Address *string `json:"address,omitempty"`
 	// Port is the port the model serving instance listens on. It defaults to
 	// `spec.workloadPort.port` when unset.
-	//
 	Port *int32 `json:"port,omitempty"`
 	// Labels are attached to the endpoint. They do not select serving instances;
 	// they are only matched against `workloadSelector.pdGroup` to assign the
 	// endpoint a prefill or decode role, `pdGroup` being the sole
 	// `workloadSelector` field that may be combined with `endpoints`.
-	//
 	Labels map[string]string `json:"labels,omitempty"`
 }
 
