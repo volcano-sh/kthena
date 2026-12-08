@@ -53,6 +53,10 @@ const config: Config = {
 
   markdown: {
     format: 'mdx',
+    mdx1Compat: {
+      comments: true,
+      headingIds: true,
+    },
     mermaid: true,
     hooks: {
       onBrokenMarkdownLinks: 'warn',

@@ -17,6 +17,7 @@
   },
   "dependencies": {
     "@docusaurus/core": "^3.10.2",
+    "@docusaurus/faster": "^3.10.2",
     "@docusaurus/preset-classic": "^3.10.2",
     "@docusaurus/theme-mermaid": "^3.10.2",
     "@mdx-js/react": "^3.1.1",
@@ -30,9 +31,9 @@
     "yet-another-react-lightbox": "^3.33.1"
   },
   "devDependencies": {
-    "@docusaurus/module-type-aliases": "^3.9.2",
+    "@docusaurus/module-type-aliases": "^3.10.2",
     "@docusaurus/tsconfig": "^3.10.2",
-    "@docusaurus/types": "^3.9.2",
+    "@docusaurus/types": "^3.10.2",
     "prettier": "^3.10.2",
     "raw-loader": "^4.0.2",
     "typescript": "~5.6.2"
