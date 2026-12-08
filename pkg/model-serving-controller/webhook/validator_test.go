@@ -1899,3 +1899,33 @@ func int32Ptr(i int32) *int32 {
 func int32PtrNil() *int32 {
 	return nil
 }
+
+func TestValidGeneratedNameLengthCountsSurgeOrdinals(t *testing.T) {
+	name := "a234567890123456789012345678901234567890123456789"
+	newMS := func() *workloadv1alpha1.ModelServing {
+		return &workloadv1alpha1.ModelServing{
+			ObjectMeta: v1.ObjectMeta{Name: name},
+			Spec: workloadv1alpha1.ModelServingSpec{
+				Replicas: ptr.To[int32](9),
+				Template: workloadv1alpha1.ServingGroup{
+					Roles: []workloadv1alpha1.Role{{Name: "prefill", Replicas: ptr.To[int32](9)}},
+				},
+			},
+		}
+	}
+
+	assert.Empty(t, validGeneratedNameLength(newMS()), "%s-9-prefill-9-0 fits in 63 characters", name)
+
+	groupSurge := newMS()
+	groupSurge.Spec.Template.Roles[0].Replicas = ptr.To[int32](1)
+	groupSurge.Spec.RolloutStrategy = &workloadv1alpha1.RolloutStrategy{
+		RollingUpdateConfiguration: &workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: ptr.To(intstr.FromInt32(2))},
+	}
+	assert.NotEmpty(t, validGeneratedNameLength(groupSurge), "the surge ServingGroup %s-10 makes a 64 character Pod name", name)
+
+	roleSurge := newMS()
+	roleSurge.Spec.Replicas = ptr.To[int32](1)
+	roleSurge.Spec.RolloutStrategy = &workloadv1alpha1.RolloutStrategy{Type: workloadv1alpha1.RoleRollingUpdate}
+	roleSurge.Spec.Template.Roles[0].MaxSurge = ptr.To(intstr.FromInt32(2))
+	assert.NotEmpty(t, validGeneratedNameLength(roleSurge), "the surge Role prefill-10 makes a 64 character Pod name")
+}
