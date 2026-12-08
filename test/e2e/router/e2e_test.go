@@ -214,3 +214,9 @@ func TestSessionSticky(t *testing.T) {
 func TestSessionBoost(t *testing.T) {
 	TestSessionBoostShared(t, testCtx, testNamespace, false, kthenaNamespace)
 }
+
+// TestSessionBoostAdvanced verifies session boost backpressure: inflight limit, queue ordering,
+// cancellation, queue-wait timeout and LRU eviction.
+func TestSessionBoostAdvanced(t *testing.T) {
+	TestSessionBoostAdvancedShared(t, testCtx, testNamespace, false, kthenaNamespace)
+}

@@ -1,0 +1,17 @@
+apiVersion: networking.serving.volcano.sh/v1alpha1
+kind: ModelServer
+metadata:
+  name: session-boost-mock
+  namespace: default
+spec:
+  workloadSelector:
+    matchLabels:
+      app: session-boost-mock
+  workloadPort:
+    port: 8000
+  # Matches the served model name so that the ModelRoute model name, which keys the
+  # session-boost queue, is the model the backend pods report.
+  model: "kthena-mock-session-boost"
+  inferenceEngine: "vLLM"
+  trafficPolicy:
+    timeout: 60s
