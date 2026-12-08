@@ -22,6 +22,7 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/klog/v2"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/bootstrap"
@@ -78,7 +79,19 @@ func (c *ModelServingController) newBootstrapAdmitter(ctx context.Context, ms *w
 				key := bootstrap.PoolKey{Role: roleName, TemplateHash: templateHash}
 				obs.Pools = append(obs.Pools, key)
 				if role.Status == datastore.RoleRunning {
-					obs.ReadyReplicas = append(obs.ReadyReplicas, key)
+					// Without role coordination, a Pod that only loses readiness does not
+					// resync the ModelServing, so the stored status can still be Running.
+					ready, err := c.checkRoleReadyInRound(ctx, ms, group.Name, roleName, role.Name)
+					if err != nil {
+						// For example the ControllerRevision is missing. Keep using the
+						// stored status, so this does not stop the whole sync.
+						klog.V(4).InfoS("Cannot check bootstrap source readiness, using the stored Role status",
+							"modelServing", klog.KObj(ms), "servingGroup", group.Name, "role", role.Name, "err", err)
+						ready = true
+					}
+					if ready {
+						obs.ReadyReplicas = append(obs.ReadyReplicas, key)
+					}
 				}
 			}
 		}
