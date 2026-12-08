@@ -1621,7 +1621,7 @@ func forwardResponseWithUsageParser(
 	parser providers.ResponseUsageParser,
 	onUsage func(providers.TokenUsage),
 ) error {
-	copyResponseHeaders(c, resp.Header, stream)
+	common.CopyResponseHeaders(c, resp.Header, stream)
 	c.Status(resp.StatusCode)
 
 	if stream {
@@ -1639,58 +1639,6 @@ func isTimeoutError(err error) bool {
 	}
 	var netErr net.Error
 	return errors.As(err, &netErr) && netErr.Timeout()
-}
-
-func copyResponseHeaders(c *gin.Context, headers http.Header, stream bool) {
-	dynamicHopByHopHeaders := connectionHeaderTokens(headers)
-	for key, values := range headers {
-		if shouldSkipResponseHeader(key, stream, dynamicHopByHopHeaders) {
-			continue
-		}
-		for _, value := range values {
-			c.Writer.Header().Add(key, value)
-		}
-	}
-}
-
-func shouldSkipResponseHeader(header string, stream bool, dynamicHopByHopHeaders map[string]struct{}) bool {
-	if stream && strings.EqualFold(header, "Content-Length") {
-		return true
-	}
-	if _, ok := dynamicHopByHopHeaders[http.CanonicalHeaderKey(header)]; ok {
-		return true
-	}
-	for _, reserved := range hopByHopResponseHeaders {
-		if strings.EqualFold(header, reserved) {
-			return true
-		}
-	}
-	return false
-}
-
-func connectionHeaderTokens(headers http.Header) map[string]struct{} {
-	tokens := map[string]struct{}{}
-	for _, value := range headers.Values("Connection") {
-		for _, token := range strings.Split(value, ",") {
-			token = strings.TrimSpace(token)
-			if token == "" {
-				continue
-			}
-			tokens[http.CanonicalHeaderKey(token)] = struct{}{}
-		}
-	}
-	return tokens
-}
-
-var hopByHopResponseHeaders = []string{
-	"Connection",
-	"Keep-Alive",
-	"Proxy-Authenticate",
-	"Proxy-Authorization",
-	"TE",
-	"Trailer",
-	"Transfer-Encoding",
-	"Upgrade",
 }
 
 // cancelOnClose releases the request context once the caller is done with the body.
@@ -1842,6 +1790,9 @@ func (r *Router) proxyToPDDisaggregated(
 			DecrDecode:  func() { r.store.DecrPodOnFlightRequests(decodePodName) },
 		}
 
+		headersBeforeAttempt := c.Writer.Header().Clone()
+		statusBeforeAttempt := c.Writer.Status()
+
 		// Execute the PD disaggregated proxy operation
 		outputTokens, err := kvConnector.Proxy(c, modelRequest, prefillAddr, decodeAddr, timeout, hooks)
 		if c.Writer.Written() {
@@ -1849,6 +1800,11 @@ func (r *Router) proxyToPDDisaggregated(
 		}
 
 		if err != nil {
+			// Roll back uncommitted upstream headers/status before checking
+			// cancellation or retrying so callers never inherit staged headers.
+			if !c.Writer.Written() {
+				restorePDAttemptResponse(c, headersBeforeAttempt, statusBeforeAttempt)
+			}
 			if requestErr := requestCtx.Err(); requestErr != nil {
 				return markRequestContextCancellation(requestErr)
 			}
@@ -1904,6 +1860,20 @@ func (r *Router) proxyToPDDisaggregated(
 		c.AbortWithStatusJSON(http.StatusInternalServerError, "all prefill/decode attempts failed")
 	}
 	return fmt.Errorf("all prefill/decode attempts failed")
+}
+
+// restorePDAttemptResponse restores response headers and status saved before
+// an uncommitted PD attempt so middleware headers survive without leaking or
+// accumulating failed upstream headers across retries.
+func restorePDAttemptResponse(c *gin.Context, savedHeaders http.Header, savedStatus int) {
+	headers := c.Writer.Header()
+	for k := range headers {
+		delete(headers, k)
+	}
+	for k, v := range savedHeaders {
+		headers[k] = append([]string(nil), v...)
+	}
+	c.Status(savedStatus)
 }
 
 // handleFairnessScheduling handles the fairness scheduling flow for requests.

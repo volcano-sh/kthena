@@ -17,13 +17,16 @@ limitations under the License.
 package connectors
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -1409,4 +1412,159 @@ func TestBuildDecodeRequestContextPreservation(t *testing.T) {
 
 	assert.Equal(t, "sentinel", result.Context().Value(contextKey{}),
 		"request context must be preserved by BuildDecodeRequest")
+}
+
+func startRawHTTPTestServer(t *testing.T, rawResponse string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil || line == "\r\n" {
+						break
+					}
+				}
+				_, _ = io.WriteString(c, rawResponse)
+			}(conn)
+		}
+	}()
+	return "http://" + ln.Addr().String()
+}
+
+func TestDecoderProxy_CopiesRepeatedAndFiltersHopByHopHeaders(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	body := `{"id":"chatcmpl-1","choices":[{"message":{"content":"ok"}}]}`
+	rawResp := fmt.Sprintf("HTTP/1.1 200 OK\r\n"+
+		"Content-Type: application/json\r\n"+
+		"Set-Cookie: session=abc; Path=/\r\n"+
+		"Set-Cookie: sticky=pod1; HttpOnly\r\n"+
+		"Connection: Keep-Alive, X-Upstream-Hop\r\n"+
+		"Keep-Alive: timeout=5, max=100\r\n"+
+		"X-Upstream-Hop: internal-hop-value\r\n"+
+		"Proxy-Authenticate: Basic realm=\"upstream\"\r\n"+
+		"TE: trailers\r\n"+
+		"X-Request-Trace: trace-1\r\n"+
+		"Content-Length: %d\r\n\r\n%s", len(body), body)
+	upstreamURL := startRawHTTPTestServer(t, rawResp)
+
+	engine := gin.New()
+	engine.POST("/v1/chat/completions", func(c *gin.Context) {
+		c.Writer.Header().Set("X-Middleware", "preserved")
+		req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamURL+"/v1/chat/completions", bytes.NewReader([]byte(`{}`)))
+		require.NoError(t, err)
+		_, err = decoderProxy(c, req, 5*time.Second, http.DefaultTransport)
+		require.NoError(t, err)
+	})
+	proxySrv := httptest.NewServer(engine)
+	defer proxySrv.Close()
+
+	resp, err := http.Post(proxySrv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{}`))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	gotBody, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, body, string(gotBody))
+	assert.Equal(t, []string{"session=abc; Path=/", "sticky=pod1; HttpOnly"}, resp.Header.Values("Set-Cookie"))
+	assert.Equal(t, "preserved", resp.Header.Get("X-Middleware"))
+	assert.Equal(t, "trace-1", resp.Header.Get("X-Request-Trace"))
+	assert.Empty(t, resp.Header.Values("Connection"))
+	assert.Empty(t, resp.Header.Values("Keep-Alive"))
+	assert.Empty(t, resp.Header.Values("X-Upstream-Hop"))
+	assert.Empty(t, resp.Header.Values("Proxy-Authenticate"))
+	assert.Empty(t, resp.Header.Values("Te"))
+}
+
+func TestDecodeUpstreamErrorWriteTo_CopiesRepeatedAndFiltersHopByHopHeaders(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	body := `{"error":{"message":"bad prompt","type":"BadRequestError"}}`
+	rawResp := fmt.Sprintf("HTTP/1.1 400 Bad Request\r\n"+
+		"Content-Type: application/json\r\n"+
+		"Set-Cookie: err_c1=1; Path=/\r\n"+
+		"Set-Cookie: err_c2=2; Path=/\r\n"+
+		"Connection: X-Err-Hop\r\n"+
+		"X-Err-Hop: internal-err-hop\r\n"+
+		"Keep-Alive: timeout=10\r\n"+
+		"Proxy-Authenticate: Basic realm=\"err\"\r\n"+
+		"Content-Length: %d\r\n\r\n%s", len(body), body)
+	upstreamURL := startRawHTTPTestServer(t, rawResp)
+
+	engine := gin.New()
+	engine.POST("/v1/chat/completions", func(c *gin.Context) {
+		c.Writer.Header().Set("X-Middleware", "preserved")
+		req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstreamURL+"/v1/chat/completions", bytes.NewReader([]byte(`{}`)))
+		require.NoError(t, err)
+		_, err = decoderProxy(c, req, 5*time.Second, http.DefaultTransport)
+		var upstreamErr *DecodeUpstreamError
+		require.ErrorAs(t, err, &upstreamErr)
+		upstreamErr.WriteTo(c)
+	})
+	proxySrv := httptest.NewServer(engine)
+	defer proxySrv.Close()
+
+	resp, err := http.Post(proxySrv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{}`))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	gotBody, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	assert.Equal(t, body, string(gotBody))
+	assert.Equal(t, []string{"err_c1=1; Path=/", "err_c2=2; Path=/"}, resp.Header.Values("Set-Cookie"))
+	assert.Equal(t, "preserved", resp.Header.Get("X-Middleware"))
+	assert.Empty(t, resp.Header.Values("Connection"))
+	assert.Empty(t, resp.Header.Values("X-Err-Hop"))
+	assert.Empty(t, resp.Header.Values("Keep-Alive"))
+	assert.Empty(t, resp.Header.Values("Proxy-Authenticate"))
+}
+
+func TestDecoderProxy_StreamingOmitsContentLength(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	chunk1 := "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"
+	chunk2 := "data: {\"id\":\"1\",\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n"
+	done := "data: [DONE]\n\n"
+	full := chunk1 + chunk2 + done
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(full)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(full))
+	}))
+	defer upstream.Close()
+
+	engine := gin.New()
+	engine.POST("/v1/chat/completions", func(c *gin.Context) {
+		c.Set(common.TokenUsageKey, true)
+		req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstream.URL+"/v1/chat/completions", bytes.NewReader([]byte(`{}`)))
+		require.NoError(t, err)
+		_, err = decoderProxy(c, req, 5*time.Second, http.DefaultTransport)
+		require.NoError(t, err)
+	})
+	proxySrv := httptest.NewServer(engine)
+	defer proxySrv.Close()
+
+	resp, err := http.Post(proxySrv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{}`))
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	gotBody, err := io.ReadAll(resp.Body)
+	require.NoError(t, err, "streaming response with suppressed usage chunk must not fail with unexpected EOF")
+	assert.Empty(t, resp.Header.Values("Content-Length"))
+	assert.Equal(t, chunk1+"\n"+done, string(gotBody))
 }
