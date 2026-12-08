@@ -25,11 +25,11 @@ import (
 // Interface provides access to all the informers in this group version.
 type Interface interface {
 	// AutoscalingPolicies returns a AutoscalingPolicyInformer.
-	AutoscalingPolicies() AutoscalingPolicyInformer
+	AutoscalingPolicies() TypedAutoscalingPolicyInformer
 	// ModelBoosters returns a ModelBoosterInformer.
-	ModelBoosters() ModelBoosterInformer
+	ModelBoosters() TypedModelBoosterInformer
 	// ModelServings returns a ModelServingInformer.
-	ModelServings() ModelServingInformer
+	ModelServings() TypedModelServingInformer
 }
 
 type version struct {
@@ -43,17 +43,17 @@ func New(f internalinterfaces.SharedInformerFactory, namespace string, tweakList
 	return &version{factory: f, namespace: namespace, tweakListOptions: tweakListOptions}
 }
 
-// AutoscalingPolicies returns a AutoscalingPolicyInformer.
-func (v *version) AutoscalingPolicies() AutoscalingPolicyInformer {
+// AutoscalingPolicies returns a TypedAutoscalingPolicyInformer.
+func (v *version) AutoscalingPolicies() TypedAutoscalingPolicyInformer {
 	return &autoscalingPolicyInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
 }
 
-// ModelBoosters returns a ModelBoosterInformer.
-func (v *version) ModelBoosters() ModelBoosterInformer {
+// ModelBoosters returns a TypedModelBoosterInformer.
+func (v *version) ModelBoosters() TypedModelBoosterInformer {
 	return &modelBoosterInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
 }
 
-// ModelServings returns a ModelServingInformer.
-func (v *version) ModelServings() ModelServingInformer {
+// ModelServings returns a TypedModelServingInformer.
+func (v *version) ModelServings() TypedModelServingInformer {
 	return &modelServingInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
 }

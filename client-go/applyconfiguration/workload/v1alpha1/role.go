@@ -45,7 +45,7 @@ type RoleApplyConfiguration struct {
 	// RollingUpdateConfiguration defines the parameters to be used for RoleRollingUpdate.
 	// It is inlined so rolling update fields can be set directly under a Role.
 	// These fields do not take effect when ModelServing uses ServingGroupRollingUpdate.
-	RollingUpdateConfigurationApplyConfiguration `json:",omitempty,inline"`
+	RollingUpdateConfigurationApplyConfiguration `json:",omitempty"`
 }
 
 // RoleApplyConfiguration constructs a declarative configuration of the Role type for use with

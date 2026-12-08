@@ -28,16 +28,45 @@ import (
 	apisnetworkingv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
+	schema "k8s.io/apimachinery/pkg/runtime/schema"
 	watch "k8s.io/apimachinery/pkg/watch"
 	cache "k8s.io/client-go/tools/cache"
 )
 
 // SchedulerProfileInformer provides access to a shared informer and lister for
-// SchedulerProfiles.
+// SchedulerProfiles. Prefer using the type-safe variant (see [TypedSchedulerProfileInformer]).
 type SchedulerProfileInformer interface {
 	Informer() cache.SharedIndexInformer
 	Lister() networkingv1alpha1.SchedulerProfileLister
 }
+
+// TypedSchedulerProfileInformer provides access to a shared informer and lister for
+// SchedulerProfiles, including the type-safe TypedInformer variant.
+// It is a superset of SchedulerProfileInformer.
+type TypedSchedulerProfileInformer interface {
+	Informer() cache.SharedIndexInformer
+	TypedInformer() SchedulerProfileIndexInformer
+	Lister() networkingv1alpha1.SchedulerProfileLister
+}
+
+// SchedulerProfileIndexInformer is a wrapper around the underlying [cache.SharedIndexInformer]
+// with type-safe variants of several methods.
+type SchedulerProfileIndexInformer cache.TypedSharedIndexInformer[*apisnetworkingv1alpha1.SchedulerProfile]
+
+// SchedulerProfileHandlerFuncs is a specialization of [cache.TypedResourceEventHandlerFuncs] for SchedulerProfile.
+type SchedulerProfileHandlerFuncs = cache.TypedResourceEventHandlerFuncs[*apisnetworkingv1alpha1.SchedulerProfile]
+
+// SchedulerProfileDetailedHandlerFuncs is a specialization of [cache.TypedResourceEventHandlerDetailedFuncs] for SchedulerProfile.
+type SchedulerProfileDetailedHandlerFuncs = cache.TypedResourceEventHandlerDetailedFuncs[*apisnetworkingv1alpha1.SchedulerProfile]
+
+// SchedulerProfileFilteringHandler is a specialization of [cache.TypedFilteringResourceEventHandler] for SchedulerProfile.
+type SchedulerProfileFilteringHandler = cache.TypedFilteringResourceEventHandler[*apisnetworkingv1alpha1.SchedulerProfile]
+
+// SchedulerProfileIndexers is a specialization of [cache.TypedIndexers] for SchedulerProfile.
+type SchedulerProfileIndexers = cache.TypedIndexers[*apisnetworkingv1alpha1.SchedulerProfile]
+
+// DeletedSchedulerProfile is a specialization of [cache.DeletedObject] for SchedulerProfile.
+type DeletedSchedulerProfile = cache.DeletedObject[*apisnetworkingv1alpha1.SchedulerProfile]
 
 type schedulerProfileInformer struct {
 	factory          internalinterfaces.SharedInformerFactory
@@ -48,55 +77,132 @@ type schedulerProfileInformer struct {
 // NewSchedulerProfileInformer constructs a new informer for SchedulerProfile type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedSchedulerProfileInformer]).
 func NewSchedulerProfileInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers) cache.SharedIndexInformer {
-	return NewFilteredSchedulerProfileInformer(client, namespace, resyncPeriod, indexers, nil)
+	return NewSchedulerProfileInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers})
+}
+
+// NewTypedSchedulerProfileInformer constructs a new informer for SchedulerProfile type.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedSchedulerProfileInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers SchedulerProfileIndexers) SchedulerProfileIndexInformer {
+	return NewTypedSchedulerProfileInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.TypedIndexersToIndexers(indexers)})
 }
 
 // NewFilteredSchedulerProfileInformer constructs a new informer for SchedulerProfile type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedFilteredSchedulerProfileInformer]).
 func NewFilteredSchedulerProfileInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) cache.SharedIndexInformer {
-	return cache.NewSharedIndexInformer(
+	return NewTypedSchedulerProfileInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers, TweakListOptions: tweakListOptions})
+}
+
+// NewTypedFilteredSchedulerProfileInformer constructs a new informer for SchedulerProfile type.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedFilteredSchedulerProfileInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers SchedulerProfileIndexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) SchedulerProfileIndexInformer {
+	return NewTypedSchedulerProfileInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.TypedIndexersToIndexers(indexers), TweakListOptions: tweakListOptions})
+}
+
+// NewSchedulerProfileInformerWithOptions constructs a new informer for SchedulerProfile type with additional options.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedSchedulerProfileInformerWithOptions]).
+func NewSchedulerProfileInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) cache.SharedIndexInformer {
+	return NewTypedSchedulerProfileInformerWithOptions(client, namespace, options)
+}
+
+// NewTypedSchedulerProfileInformerWithOptions constructs a new informer for SchedulerProfile type with additional options.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedSchedulerProfileInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) SchedulerProfileIndexInformer {
+	gvr := schema.GroupVersionResource{Group: "networking.serving.volcano.sh", Version: "v1alpha1", Resource: "schedulerprofiles"}
+	identifier := options.InformerName.WithResource(gvr)
+	tweakListOptions := options.TweakListOptions
+	return cache.NewTypedSharedIndexInformer[*apisnetworkingv1alpha1.SchedulerProfile](cache.NewSharedIndexInformerWithOptions(
 		cache.ToListWatcherWithWatchListSemantics(&cache.ListWatch{
-			ListFunc: func(options v1.ListOptions) (runtime.Object, error) {
+			ListFunc: func(opts v1.ListOptions) (runtime.Object, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.NetworkingV1alpha1().SchedulerProfiles(namespace).List(context.Background(), options)
+				return client.NetworkingV1alpha1().SchedulerProfiles(namespace).List(context.Background(), opts)
 			},
-			WatchFunc: func(options v1.ListOptions) (watch.Interface, error) {
+			WatchFunc: func(opts v1.ListOptions) (watch.Interface, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.NetworkingV1alpha1().SchedulerProfiles(namespace).Watch(context.Background(), options)
+				return client.NetworkingV1alpha1().SchedulerProfiles(namespace).Watch(context.Background(), opts)
 			},
-			ListWithContextFunc: func(ctx context.Context, options v1.ListOptions) (runtime.Object, error) {
+			ListWithContextFunc: func(ctx context.Context, opts v1.ListOptions) (runtime.Object, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.NetworkingV1alpha1().SchedulerProfiles(namespace).List(ctx, options)
+				return client.NetworkingV1alpha1().SchedulerProfiles(namespace).List(ctx, opts)
 			},
-			WatchFuncWithContext: func(ctx context.Context, options v1.ListOptions) (watch.Interface, error) {
+			WatchFuncWithContext: func(ctx context.Context, opts v1.ListOptions) (watch.Interface, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.NetworkingV1alpha1().SchedulerProfiles(namespace).Watch(ctx, options)
+				return client.NetworkingV1alpha1().SchedulerProfiles(namespace).Watch(ctx, opts)
 			},
 		}, client),
 		&apisnetworkingv1alpha1.SchedulerProfile{},
-		resyncPeriod,
-		indexers,
-	)
+		cache.SharedIndexInformerOptions{
+			ResyncPeriod: options.ResyncPeriod,
+			Indexers:     options.Indexers,
+			Identifier:   identifier,
+		},
+	))
 }
 
 func (f *schedulerProfileInformer) defaultInformer(client versioned.Interface, resyncPeriod time.Duration) cache.SharedIndexInformer {
-	return NewFilteredSchedulerProfileInformer(client, f.namespace, resyncPeriod, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, f.tweakListOptions)
+	return NewTypedSchedulerProfileInformerWithOptions(client, f.namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, InformerName: f.factory.InformerName(), TweakListOptions: f.tweakListOptions})
 }
 
 func (f *schedulerProfileInformer) Informer() cache.SharedIndexInformer {
-	return f.factory.InformerFor(&apisnetworkingv1alpha1.SchedulerProfile{}, f.defaultInformer)
+	return f.TypedInformer()
+}
+
+func (f *schedulerProfileInformer) TypedInformer() SchedulerProfileIndexInformer {
+	return cache.NewTypedSharedIndexInformer[*apisnetworkingv1alpha1.SchedulerProfile](f.factory.InformerFor(&apisnetworkingv1alpha1.SchedulerProfile{}, f.defaultInformer))
 }
 
 func (f *schedulerProfileInformer) Lister() networkingv1alpha1.SchedulerProfileLister {
 	return networkingv1alpha1.NewSchedulerProfileLister(f.Informer().GetIndexer())
+}
+
+// ToTypedSchedulerProfileInformer converts an untyped informer into a TypedSchedulerProfileInformer.
+//
+// WARNING: this conversion is only safe if the informer handles objects of type
+// *SchedulerProfile. If that is not the case, calling type-safe methods of the returned
+// TypedSchedulerProfileInformer leads to runtime panics. A safer alternative is to pass
+// around a TypedSchedulerProfileInformer instances that was obtained from a
+// SharedInformerFactory.
+func ToTypedSchedulerProfileInformer(informer SchedulerProfileInformer) TypedSchedulerProfileInformer {
+	if informer, ok := informer.(TypedSchedulerProfileInformer); ok {
+		return informer
+	}
+	return &schedulerProfileTypedInformerAdapter{informer}
+}
+
+type schedulerProfileTypedInformerAdapter struct {
+	SchedulerProfileInformer
+}
+
+func (a *schedulerProfileTypedInformerAdapter) TypedInformer() SchedulerProfileIndexInformer {
+	return cache.NewTypedSharedIndexInformer[*apisnetworkingv1alpha1.SchedulerProfile](a.Informer())
+}
+
+// ToSchedulerProfileIndexInformer converts an untyped informer into a SchedulerProfileIndexInformer.
+//
+// WARNING: this conversion is only safe if the informer handles objects of type
+// *SchedulerProfile. If that is not the case, calling type-safe methods of the returned
+// SchedulerProfileIndexInformer leads to runtime panics. A safer alternative is to pass
+// around a SchedulerProfileIndexInformer instances that was obtained from a
+// SharedInformerFactory.
+func ToSchedulerProfileIndexInformer(informer cache.SharedIndexInformer) SchedulerProfileIndexInformer {
+	if informer, ok := informer.(SchedulerProfileIndexInformer); ok {
+		return informer
+	}
+	return cache.NewTypedSharedIndexInformer[*apisnetworkingv1alpha1.SchedulerProfile](informer)
 }

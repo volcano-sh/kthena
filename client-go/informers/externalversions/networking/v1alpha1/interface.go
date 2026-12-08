@@ -25,13 +25,13 @@ import (
 // Interface provides access to all the informers in this group version.
 type Interface interface {
 	// ExternalModelProviders returns a ExternalModelProviderInformer.
-	ExternalModelProviders() ExternalModelProviderInformer
+	ExternalModelProviders() TypedExternalModelProviderInformer
 	// ModelRoutes returns a ModelRouteInformer.
-	ModelRoutes() ModelRouteInformer
+	ModelRoutes() TypedModelRouteInformer
 	// ModelServers returns a ModelServerInformer.
-	ModelServers() ModelServerInformer
+	ModelServers() TypedModelServerInformer
 	// SchedulerProfiles returns a SchedulerProfileInformer.
-	SchedulerProfiles() SchedulerProfileInformer
+	SchedulerProfiles() TypedSchedulerProfileInformer
 }
 
 type version struct {
@@ -45,22 +45,22 @@ func New(f internalinterfaces.SharedInformerFactory, namespace string, tweakList
 	return &version{factory: f, namespace: namespace, tweakListOptions: tweakListOptions}
 }
 
-// ExternalModelProviders returns a ExternalModelProviderInformer.
-func (v *version) ExternalModelProviders() ExternalModelProviderInformer {
+// ExternalModelProviders returns a TypedExternalModelProviderInformer.
+func (v *version) ExternalModelProviders() TypedExternalModelProviderInformer {
 	return &externalModelProviderInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
 }
 
-// ModelRoutes returns a ModelRouteInformer.
-func (v *version) ModelRoutes() ModelRouteInformer {
+// ModelRoutes returns a TypedModelRouteInformer.
+func (v *version) ModelRoutes() TypedModelRouteInformer {
 	return &modelRouteInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
 }
 
-// ModelServers returns a ModelServerInformer.
-func (v *version) ModelServers() ModelServerInformer {
+// ModelServers returns a TypedModelServerInformer.
+func (v *version) ModelServers() TypedModelServerInformer {
 	return &modelServerInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
 }
 
-// SchedulerProfiles returns a SchedulerProfileInformer.
-func (v *version) SchedulerProfiles() SchedulerProfileInformer {
+// SchedulerProfiles returns a TypedSchedulerProfileInformer.
+func (v *version) SchedulerProfiles() TypedSchedulerProfileInformer {
 	return &schedulerProfileInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
 }

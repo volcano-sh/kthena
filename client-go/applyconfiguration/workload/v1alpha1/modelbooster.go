@@ -33,7 +33,7 @@ import (
 // Use ModelServing, ModelServer, and ModelRoute instead.
 // ModelBooster will be removed no earlier than Kthena v1.5.
 type ModelBoosterApplyConfiguration struct {
-	v1.TypeMetaApplyConfiguration    `json:",inline"`
+	v1.TypeMetaApplyConfiguration    `json:""`
 	*v1.ObjectMetaApplyConfiguration `json:"metadata,omitempty"`
 	Spec                             *ModelBoosterSpecApplyConfiguration `json:"spec,omitempty"`
 	Status                           *ModelStatusApplyConfiguration      `json:"status,omitempty"`
