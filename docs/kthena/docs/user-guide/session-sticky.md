@@ -101,9 +101,9 @@ Use Redis whenever you run more than one router replica and need cross-replica s
 To try it without a GPU, deploy the [mock model server](https://github.com/volcano-sh/kthena/blob/main/examples/kthena-router/LLM-Mock-ds1.5b.yaml) (3 replicas), then apply the [ModelServer](https://github.com/volcano-sh/kthena/blob/main/examples/kthena-router/ModelServer-sticky.yaml) shown above and a [ModelRoute](https://github.com/volcano-sh/kthena/blob/main/examples/kthena-router/ModelRoute-sticky.yaml) that routes the model name to it. Sticky is configured with header `X-Session-ID`.
 
 ```bash
-kubectl apply -f examples/kthena-router/LLM-Mock-ds1.5b.yaml
-kubectl wait --for=condition=Ready pod -l app=deepseek-r1-1-5b --timeout=240s
-kubectl apply -f examples/kthena-router/ModelServer-sticky.yaml -f examples/kthena-router/ModelRoute-sticky.yaml
+kubectl apply -f https://raw.githubusercontent.com/volcano-sh/kthena/refs/heads/main/examples/kthena-router/LLM-Mock-ds1.5b.yaml
+kubectl rollout status deploy/deepseek-r1-1-5b --timeout=240s
+kubectl apply -f https://raw.githubusercontent.com/volcano-sh/kthena/refs/heads/main/examples/kthena-router/ModelServer-sticky.yaml -f https://raw.githubusercontent.com/volcano-sh/kthena/refs/heads/main/examples/kthena-router/ModelRoute-sticky.yaml
 ```
 
 ```bash
@@ -135,7 +135,10 @@ send $URL; count
    6 selected_pod=deepseek-r1-1-5b-78fb9549f7-mksm6
 ```
 
+The first request with a new key creates the binding, so send it once before the burst. The 30 requests that follow all use that binding:
+
 ```bash
+curl -s -o /dev/null -H "Content-Type: application/json" -H "X-Session-ID: conv-2" -d "$body" $URL
 send $URL -H "X-Session-ID: conv-2"; count
 ```
 ```
