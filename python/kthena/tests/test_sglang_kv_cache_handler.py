@@ -34,7 +34,6 @@ from kthena.runtime.kv_cache_manager import (
     SGLangKVCacheEventHandler,
     SGLangKVCacheRedisManager,
     MAPPING_KEY_TTL_SECONDS,
-    STD_HASH_TTL_SECONDS,
     compute_standardized_hash,
 )
 from kthena.runtime.redis_client import RedisClient
@@ -127,30 +126,16 @@ async def test_block_stored_writes_matrix_and_mapping_keys():
 
     # Mapping keys written under the SGLang namespace, not vLLM's.
     set_calls = [c for c in pipeline.calls if c[0] == "set"]
-    per_pod_calls = [c for c in set_calls if ":std:" not in c[1]]
-    std_calls = [c for c in set_calls if ":std:" in c[1]]
-
-    assert len(per_pod_calls) == 2
+    assert len(set_calls) == 2
     for (_, key, value), sglang_hash, std_hash in zip(
-        per_pod_calls, sglang_block_hashes, expected_std_hashes
+        set_calls, sglang_block_hashes, expected_std_hashes
     ):
         assert key == f"sglang:kv:block:pod-1@{sglang_hash}"
         assert value == str(std_hash)
 
-    # Pod-independent copy, so a removal still resolves after the per-pod key expires.
-    assert len(std_calls) == 2
-    for (_, key, value), sglang_hash, std_hash in zip(
-        std_calls, sglang_block_hashes, expected_std_hashes
-    ):
-        assert key == f"sglang:kv:block:std:qwen@{sglang_hash}"
-        assert value == str(std_hash)
-
-    # Each kind of key carries its own TTL: a day for the per-pod copy, a week
-    # for the pod-independent one.
+    # The per-pod key is the durable fallback after a sidecar restart.
     ttl_by_key = {c[1]: c[2] for c in pipeline.calls if c[0] == "expire"}
     assert ttl_by_key == {
-        "sglang:kv:block:std:qwen@111": STD_HASH_TTL_SECONDS,
-        "sglang:kv:block:std:qwen@222": STD_HASH_TTL_SECONDS,
         "sglang:kv:block:pod-1@111": MAPPING_KEY_TTL_SECONDS,
         "sglang:kv:block:pod-1@222": MAPPING_KEY_TTL_SECONDS,
     }
@@ -380,8 +365,10 @@ def _make_retrying_client(conn):
     client._ensure_connected = AsyncMock()
     client._execute_with_retry = partial(RedisClient._execute_with_retry, client)
     return client
+
+
 @pytest.mark.asyncio
-async def test_block_removed_resolves_after_restart_via_std_index():
+async def test_block_removed_resolves_after_restart_via_per_pod_key():
     """A block stored before a restart must still be removable after it."""
     pipeline = _FakePipeline()
     handler = SGLangKVCacheEventHandler(
@@ -403,12 +390,12 @@ async def test_block_removed_resolves_after_restart_via_std_index():
         ),
     ))
 
-    # Only the pod-independent key is left: the per-pod key has expired
-    std_keys = {c[1]: c[2] for c in pipeline.calls
-                if c[0] == "set" and c[1].startswith("sglang:kv:block:std:")}
-    assert len(std_keys) == 1
-    # and the in-memory cache of a fresh manager is empty.
-    redis_client = _make_redis_client(pipeline, get_results=std_keys)
+    # The per-pod key is in Redis; the restarted manager's in-memory cache is
+    # empty, so the removal resolves through that key.
+    pod_keys = {c[1]: c[2] for c in pipeline.calls
+                if c[0] == "set" and c[1].startswith("sglang:kv:block:pod-1@")}
+    assert len(pod_keys) == 1
+    redis_client = _make_redis_client(pipeline, get_results=pod_keys)
 
     restarted = SGLangKVCacheEventHandler(SGLangKVCacheRedisManager(redis_client=redis_client))
     assert restarted.kv_manager.hash_mapping == {}
@@ -422,7 +409,7 @@ async def test_block_removed_resolves_after_restart_via_std_index():
         sglang_event=SGLangBlockRemovedEvent(block_hashes=[111]),
     ))
 
-    std_hash = int(next(iter(std_keys.values())))
+    std_hash = int(next(iter(pod_keys.values())))
     assert ("hdel", f"matrix:kv:block:qwen@{std_hash}", "pod-1") in pipeline.calls
     assert ("delete", "sglang:kv:block:pod-1@111") in pipeline.calls
 

@@ -42,22 +42,9 @@ def get_sglang_mapping_key_prefix() -> str:
 # TTL of the per-pod engine-hash to standardized-hash mapping key. It is
 # independent of the router's kvCacheFieldFreshDuration: the router keeps the
 # blocks a live pod stored since its containers last started, however old they
-# are, while this key is only a
-# fallback: a continuation or a removal resolves through the pod-independent
-# index below first.
+# are, while this key is the durable fallback used when the sidecar's in-memory
+# mapping no longer has an engine hash (for example after a restart).
 MAPPING_KEY_TTL_SECONDS = 86400
-
-# TTL of the pod-independent engine-hash to standardized-hash index. The
-# standardized hash of a block depends only on its tokens and its parent, not
-# on the pod, so one key per (model, engine hash) is enough to resolve a
-# removal however long the block has been indexed. Without it, a removal that
-# arrives after the per-pod key has expired cannot be resolved at all and the
-# owner stays in the router's index for as long as the pod lives. The TTL only
-# keeps the index from growing without bound: a block that outlives it loses
-# its entry too, and such a removal is logged as unresolved. This is a
-# translation table, never an ownership record, so a leftover key cannot make
-# the router believe a pod still caches a block.
-STD_HASH_TTL_SECONDS = 7 * 86400
 
 
 def compute_standardized_hash(token_ids: List[int],
@@ -161,12 +148,6 @@ class VLLMKVCacheRedisManager:
     def _get_hash_mapping_key(cls, engine_hash: int, pod_identifier: str) -> str:
         return f"{cls.MAPPING_KEY_PREFIX}:{pod_identifier}@{engine_hash}"
 
-    @classmethod
-    def _get_std_hash_key(cls, model_name: str, engine_hash: int) -> str:
-        # Keyed on the model as well: engine hashes of different models share
-        # one Redis and are not guaranteed to be in the same space.
-        return f"{cls.MAPPING_KEY_PREFIX}:std:{model_name}@{engine_hash}"
-
     async def add_blocks(self, model_name: str, block_hashes: List[int],
                          pod_identifier: str, token_ids: Optional[List[int]] = None,
                          extra_keys: Optional[List[Any]] = None,
@@ -182,7 +163,7 @@ class VLLMKVCacheRedisManager:
             parent_std_hash = None
             if parent_block_hash is not None:
                 parent_std_hash = await self._get_std_hash(
-                    parent_block_hash, pod_identifier, model_name=model_name)
+                    parent_block_hash, pod_identifier)
                 if parent_std_hash is None:
                     logger.warning("Skipping BlockStored for %s on %s: unknown parent %s",
                                    model_name, pod_identifier, parent_block_hash)
@@ -223,11 +204,6 @@ class VLLMKVCacheRedisManager:
             mapping_key = self._get_hash_mapping_key(engine_hash, pod_identifier)
             pipe.set(mapping_key, str(std_hash))
             pipe.expire(mapping_key, MAPPING_KEY_TTL_SECONDS)
-            # Pod-independent copy, so a removal that arrives after the per-pod
-            # key has expired can still be resolved.
-            std_key = self._get_std_hash_key(model_name, engine_hash)
-            pipe.set(std_key, str(std_hash))
-            pipe.expire(std_key, STD_HASH_TTL_SECONDS)
             pipe.hset(matrix_block_key, pod_identifier, timestamp)
         return True
 
@@ -246,8 +222,7 @@ class VLLMKVCacheRedisManager:
             unresolved = 0
 
             for engine_hash in block_hashes:
-                std_hash = await self._get_std_hash(
-                    engine_hash, pod_identifier, model_name=model_name)
+                std_hash = await self._get_std_hash(engine_hash, pod_identifier)
 
                 if std_hash is None:
                     unresolved += 1
@@ -311,17 +286,8 @@ class VLLMKVCacheRedisManager:
 
         return await self.redis_client._execute_with_retry(get_once)
 
-    async def _get_std_hash(self, engine_hash: int, pod_identifier: str = None,
-                            model_name: str = None) -> Optional[int]:
+    async def _get_std_hash(self, engine_hash: int, pod_identifier: str = None) -> Optional[int]:
         std_hash = self.hash_mapping.get(engine_hash)
-
-        if std_hash is None and model_name:
-            # Not tied to a pod and kept longer than the per-pod key below.
-            std_hash_str = await self._get_mapping_value(
-                self._get_std_hash_key(model_name, engine_hash))
-            if std_hash_str:
-                std_hash = int(std_hash_str)
-                self.hash_mapping[engine_hash] = std_hash
 
         if std_hash is None:
             if pod_identifier:
