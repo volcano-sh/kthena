@@ -83,7 +83,9 @@ func ForwardStream(c *gin.Context, body io.Reader, parser ResponseUsageParser, o
 		}
 		return true
 	})
-	if clientDisconnected && streamErr == nil && !parser.StreamCompleted() {
+	// Cancellation can race with a clean upstream EOF before CloseNotify fires.
+	requestCancelled := c.Request != nil && errors.Is(c.Request.Context().Err(), context.Canceled)
+	if (clientDisconnected || requestCancelled) && streamErr == nil && !parser.StreamCompleted() {
 		streamErr = context.Canceled
 	}
 

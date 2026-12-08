@@ -17,8 +17,10 @@ limitations under the License.
 package providers
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -50,6 +52,19 @@ func (r *cutOffReader) Read(p []byte) (int, error) {
 	}
 	r.read = true
 	return copy(p, r.data), nil
+}
+
+type cancelOnEOFReader struct {
+	io.Reader
+	cancel context.CancelFunc
+}
+
+func (r *cancelOnEOFReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err == io.EOF {
+		r.cancel()
+	}
+	return n, err
 }
 
 // chatChunk builds a chat completion chunk; a negative completionTokens omits
@@ -165,6 +180,64 @@ func TestForwardStreamReportsUsageOnce(t *testing.T) {
 			for _, s := range tt.wantNotForwarded {
 				assert.NotContains(t, w.Body.String(), s)
 			}
+		})
+	}
+}
+
+func TestForwardStreamCancellationAtEOF(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	tests := []struct {
+		name        string
+		cancelAtEOF bool
+		completed   bool
+		wantErr     error
+	}{
+		{
+			name:        "cancelled before terminal event",
+			cancelAtEOF: true,
+			wantErr:     context.Canceled,
+		},
+		{
+			name:        "cancelled after terminal event",
+			cancelAtEOF: true,
+			completed:   true,
+		},
+		{
+			name: "upstream EOF without client cancellation",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			w := &streamTestRecorder{httptest.NewRecorder()}
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
+
+			data := chatChunk("hello", 2)
+			if tt.completed {
+				data += doneChunk
+			}
+			var body io.Reader = strings.NewReader(data)
+			if tt.cancelAtEOF {
+				body = &cancelOnEOFReader{Reader: body, cancel: cancel}
+			}
+			var got []TokenUsage
+			_, err := ForwardStream(c, body, DefaultAdapter().ResponseParser(c, c.Request.URL.Path), func(usage TokenUsage) {
+				got = append(got, usage)
+			})
+
+			if tt.wantErr != nil {
+				assert.ErrorIs(t, err, tt.wantErr)
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Equal(t, data, w.Body.String())
+			assert.Equal(t, []TokenUsage{{
+				PromptTokens: 10, CompletionTokens: 2, TotalTokens: 12, PromptTokensReported: true,
+			}}, got)
 		})
 	}
 }
