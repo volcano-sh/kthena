@@ -24,6 +24,8 @@ The [`AutoscalingPolicy`](../reference/crd/workload.serving.volcano.sh.md#autosc
 - **targetValue**: Target value for the specified metric, serving as the scaling threshold
   - *Example*: Setting `targetValue: 10.0` for `kthena:num_requests_waiting` means the autoscaler aims to maintain no more than 10 waiting requests per instance
 
+When a direct pod scrape yields `NaN`, `+Inf`, or `-Inf` for a configured metric, the autoscaler treats that pod's value for that metric as missing. It applies the existing missing-data behavior to the recommendation and can still use finite values from the other pods.
+
 #### Tolerance Configuration
 - **tolerancePercent**: Defines the tolerance range around the target value before scaling actions are triggered
 - **Purpose**: Prevents frequent scaling (thrashing) due to minor metric fluctuations
