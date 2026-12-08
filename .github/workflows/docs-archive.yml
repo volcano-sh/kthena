@@ -67,7 +67,7 @@ jobs:
       # --- Node setup -------------------------------------------------------
       - name: Setup Node.js
         if: steps.guard.outputs.skip == 'false' && steps.idempotency.outputs.skip == 'false'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24.5.0'
           cache: 'npm'
