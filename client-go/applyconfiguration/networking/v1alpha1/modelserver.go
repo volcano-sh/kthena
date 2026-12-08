@@ -29,7 +29,7 @@ import (
 //
 // ModelServer is the Schema for the modelservers API.
 type ModelServerApplyConfiguration struct {
-	v1.TypeMetaApplyConfiguration    `json:",inline"`
+	v1.TypeMetaApplyConfiguration    `json:""`
 	*v1.ObjectMetaApplyConfiguration `json:"metadata,omitempty"`
 	Spec                             *ModelServerSpecApplyConfiguration   `json:"spec,omitempty"`
 	Status                           *ModelServerStatusApplyConfiguration `json:"status,omitempty"`

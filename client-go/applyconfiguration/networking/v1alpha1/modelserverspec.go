@@ -40,6 +40,7 @@ type ModelServerSpecApplyConfiguration struct {
 	// `workloadSelector.pdGroup` does not select instances; it only assigns them
 	// prefill and decode roles, and therefore is the sole `workloadSelector` field
 	// that may also be combined with `endpoints`.
+	//
 	WorkloadSelector *WorkloadSelectorApplyConfiguration `json:"workloadSelector,omitempty"`
 	// Endpoints is a static list of model serving instances. It is intended for
 	// deployments where the serving instances are not discoverable as pods of the
@@ -47,6 +48,7 @@ type ModelServerSpecApplyConfiguration struct {
 	// configuration from local files instead of the Kubernetes API server.
 	// `endpoints` and `workloadSelector.matchLabels` are mutually exclusive;
 	// exactly one of them must be specified.
+	//
 	Endpoints []EndpointApplyConfiguration `json:"endpoints,omitempty"`
 	// WorkloadPort defines the port and protocol configuration for the model server.
 	// It may be omitted only when every entry in `endpoints` declares its own

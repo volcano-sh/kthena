@@ -30,7 +30,7 @@ import (
 //
 // ModelRoute is the Schema for the Modelroutes API.
 type ModelRouteApplyConfiguration struct {
-	v1.TypeMetaApplyConfiguration    `json:",inline"`
+	v1.TypeMetaApplyConfiguration    `json:""`
 	*v1.ObjectMetaApplyConfiguration `json:"metadata,omitempty"`
 	Spec                             *ModelRouteSpecApplyConfiguration    `json:"spec,omitempty"`
 	Status                           *networkingv1alpha1.ModelRouteStatus `json:"status,omitempty"`

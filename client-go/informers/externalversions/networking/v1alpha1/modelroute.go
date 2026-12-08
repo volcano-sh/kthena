@@ -28,16 +28,45 @@ import (
 	apisnetworkingv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
+	schema "k8s.io/apimachinery/pkg/runtime/schema"
 	watch "k8s.io/apimachinery/pkg/watch"
 	cache "k8s.io/client-go/tools/cache"
 )
 
 // ModelRouteInformer provides access to a shared informer and lister for
-// ModelRoutes.
+// ModelRoutes. Prefer using the type-safe variant (see [TypedModelRouteInformer]).
 type ModelRouteInformer interface {
 	Informer() cache.SharedIndexInformer
 	Lister() networkingv1alpha1.ModelRouteLister
 }
+
+// TypedModelRouteInformer provides access to a shared informer and lister for
+// ModelRoutes, including the type-safe TypedInformer variant.
+// It is a superset of ModelRouteInformer.
+type TypedModelRouteInformer interface {
+	Informer() cache.SharedIndexInformer
+	TypedInformer() ModelRouteIndexInformer
+	Lister() networkingv1alpha1.ModelRouteLister
+}
+
+// ModelRouteIndexInformer is a wrapper around the underlying [cache.SharedIndexInformer]
+// with type-safe variants of several methods.
+type ModelRouteIndexInformer cache.TypedSharedIndexInformer[*apisnetworkingv1alpha1.ModelRoute]
+
+// ModelRouteHandlerFuncs is a specialization of [cache.TypedResourceEventHandlerFuncs] for ModelRoute.
+type ModelRouteHandlerFuncs = cache.TypedResourceEventHandlerFuncs[*apisnetworkingv1alpha1.ModelRoute]
+
+// ModelRouteDetailedHandlerFuncs is a specialization of [cache.TypedResourceEventHandlerDetailedFuncs] for ModelRoute.
+type ModelRouteDetailedHandlerFuncs = cache.TypedResourceEventHandlerDetailedFuncs[*apisnetworkingv1alpha1.ModelRoute]
+
+// ModelRouteFilteringHandler is a specialization of [cache.TypedFilteringResourceEventHandler] for ModelRoute.
+type ModelRouteFilteringHandler = cache.TypedFilteringResourceEventHandler[*apisnetworkingv1alpha1.ModelRoute]
+
+// ModelRouteIndexers is a specialization of [cache.TypedIndexers] for ModelRoute.
+type ModelRouteIndexers = cache.TypedIndexers[*apisnetworkingv1alpha1.ModelRoute]
+
+// DeletedModelRoute is a specialization of [cache.DeletedObject] for ModelRoute.
+type DeletedModelRoute = cache.DeletedObject[*apisnetworkingv1alpha1.ModelRoute]
 
 type modelRouteInformer struct {
 	factory          internalinterfaces.SharedInformerFactory
@@ -48,55 +77,132 @@ type modelRouteInformer struct {
 // NewModelRouteInformer constructs a new informer for ModelRoute type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedModelRouteInformer]).
 func NewModelRouteInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers) cache.SharedIndexInformer {
-	return NewFilteredModelRouteInformer(client, namespace, resyncPeriod, indexers, nil)
+	return NewModelRouteInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers})
+}
+
+// NewTypedModelRouteInformer constructs a new informer for ModelRoute type.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedModelRouteInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers ModelRouteIndexers) ModelRouteIndexInformer {
+	return NewTypedModelRouteInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.TypedIndexersToIndexers(indexers)})
 }
 
 // NewFilteredModelRouteInformer constructs a new informer for ModelRoute type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedFilteredModelRouteInformer]).
 func NewFilteredModelRouteInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) cache.SharedIndexInformer {
-	return cache.NewSharedIndexInformer(
+	return NewTypedModelRouteInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers, TweakListOptions: tweakListOptions})
+}
+
+// NewTypedFilteredModelRouteInformer constructs a new informer for ModelRoute type.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedFilteredModelRouteInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers ModelRouteIndexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) ModelRouteIndexInformer {
+	return NewTypedModelRouteInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.TypedIndexersToIndexers(indexers), TweakListOptions: tweakListOptions})
+}
+
+// NewModelRouteInformerWithOptions constructs a new informer for ModelRoute type with additional options.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedModelRouteInformerWithOptions]).
+func NewModelRouteInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) cache.SharedIndexInformer {
+	return NewTypedModelRouteInformerWithOptions(client, namespace, options)
+}
+
+// NewTypedModelRouteInformerWithOptions constructs a new informer for ModelRoute type with additional options.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedModelRouteInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) ModelRouteIndexInformer {
+	gvr := schema.GroupVersionResource{Group: "networking.serving.volcano.sh", Version: "v1alpha1", Resource: "modelroutes"}
+	identifier := options.InformerName.WithResource(gvr)
+	tweakListOptions := options.TweakListOptions
+	return cache.NewTypedSharedIndexInformer[*apisnetworkingv1alpha1.ModelRoute](cache.NewSharedIndexInformerWithOptions(
 		cache.ToListWatcherWithWatchListSemantics(&cache.ListWatch{
-			ListFunc: func(options v1.ListOptions) (runtime.Object, error) {
+			ListFunc: func(opts v1.ListOptions) (runtime.Object, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.NetworkingV1alpha1().ModelRoutes(namespace).List(context.Background(), options)
+				return client.NetworkingV1alpha1().ModelRoutes(namespace).List(context.Background(), opts)
 			},
-			WatchFunc: func(options v1.ListOptions) (watch.Interface, error) {
+			WatchFunc: func(opts v1.ListOptions) (watch.Interface, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.NetworkingV1alpha1().ModelRoutes(namespace).Watch(context.Background(), options)
+				return client.NetworkingV1alpha1().ModelRoutes(namespace).Watch(context.Background(), opts)
 			},
-			ListWithContextFunc: func(ctx context.Context, options v1.ListOptions) (runtime.Object, error) {
+			ListWithContextFunc: func(ctx context.Context, opts v1.ListOptions) (runtime.Object, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.NetworkingV1alpha1().ModelRoutes(namespace).List(ctx, options)
+				return client.NetworkingV1alpha1().ModelRoutes(namespace).List(ctx, opts)
 			},
-			WatchFuncWithContext: func(ctx context.Context, options v1.ListOptions) (watch.Interface, error) {
+			WatchFuncWithContext: func(ctx context.Context, opts v1.ListOptions) (watch.Interface, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.NetworkingV1alpha1().ModelRoutes(namespace).Watch(ctx, options)
+				return client.NetworkingV1alpha1().ModelRoutes(namespace).Watch(ctx, opts)
 			},
 		}, client),
 		&apisnetworkingv1alpha1.ModelRoute{},
-		resyncPeriod,
-		indexers,
-	)
+		cache.SharedIndexInformerOptions{
+			ResyncPeriod: options.ResyncPeriod,
+			Indexers:     options.Indexers,
+			Identifier:   identifier,
+		},
+	))
 }
 
 func (f *modelRouteInformer) defaultInformer(client versioned.Interface, resyncPeriod time.Duration) cache.SharedIndexInformer {
-	return NewFilteredModelRouteInformer(client, f.namespace, resyncPeriod, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, f.tweakListOptions)
+	return NewTypedModelRouteInformerWithOptions(client, f.namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, InformerName: f.factory.InformerName(), TweakListOptions: f.tweakListOptions})
 }
 
 func (f *modelRouteInformer) Informer() cache.SharedIndexInformer {
-	return f.factory.InformerFor(&apisnetworkingv1alpha1.ModelRoute{}, f.defaultInformer)
+	return f.TypedInformer()
+}
+
+func (f *modelRouteInformer) TypedInformer() ModelRouteIndexInformer {
+	return cache.NewTypedSharedIndexInformer[*apisnetworkingv1alpha1.ModelRoute](f.factory.InformerFor(&apisnetworkingv1alpha1.ModelRoute{}, f.defaultInformer))
 }
 
 func (f *modelRouteInformer) Lister() networkingv1alpha1.ModelRouteLister {
 	return networkingv1alpha1.NewModelRouteLister(f.Informer().GetIndexer())
+}
+
+// ToTypedModelRouteInformer converts an untyped informer into a TypedModelRouteInformer.
+//
+// WARNING: this conversion is only safe if the informer handles objects of type
+// *ModelRoute. If that is not the case, calling type-safe methods of the returned
+// TypedModelRouteInformer leads to runtime panics. A safer alternative is to pass
+// around a TypedModelRouteInformer instances that was obtained from a
+// SharedInformerFactory.
+func ToTypedModelRouteInformer(informer ModelRouteInformer) TypedModelRouteInformer {
+	if informer, ok := informer.(TypedModelRouteInformer); ok {
+		return informer
+	}
+	return &modelRouteTypedInformerAdapter{informer}
+}
+
+type modelRouteTypedInformerAdapter struct {
+	ModelRouteInformer
+}
+
+func (a *modelRouteTypedInformerAdapter) TypedInformer() ModelRouteIndexInformer {
+	return cache.NewTypedSharedIndexInformer[*apisnetworkingv1alpha1.ModelRoute](a.Informer())
+}
+
+// ToModelRouteIndexInformer converts an untyped informer into a ModelRouteIndexInformer.
+//
+// WARNING: this conversion is only safe if the informer handles objects of type
+// *ModelRoute. If that is not the case, calling type-safe methods of the returned
+// ModelRouteIndexInformer leads to runtime panics. A safer alternative is to pass
+// around a ModelRouteIndexInformer instances that was obtained from a
+// SharedInformerFactory.
+func ToModelRouteIndexInformer(informer cache.SharedIndexInformer) ModelRouteIndexInformer {
+	if informer, ok := informer.(ModelRouteIndexInformer); ok {
+		return informer
+	}
+	return cache.NewTypedSharedIndexInformer[*apisnetworkingv1alpha1.ModelRoute](informer)
 }

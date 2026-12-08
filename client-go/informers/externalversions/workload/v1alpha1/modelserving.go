@@ -28,16 +28,45 @@ import (
 	apisworkloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
+	schema "k8s.io/apimachinery/pkg/runtime/schema"
 	watch "k8s.io/apimachinery/pkg/watch"
 	cache "k8s.io/client-go/tools/cache"
 )
 
 // ModelServingInformer provides access to a shared informer and lister for
-// ModelServings.
+// ModelServings. Prefer using the type-safe variant (see [TypedModelServingInformer]).
 type ModelServingInformer interface {
 	Informer() cache.SharedIndexInformer
 	Lister() workloadv1alpha1.ModelServingLister
 }
+
+// TypedModelServingInformer provides access to a shared informer and lister for
+// ModelServings, including the type-safe TypedInformer variant.
+// It is a superset of ModelServingInformer.
+type TypedModelServingInformer interface {
+	Informer() cache.SharedIndexInformer
+	TypedInformer() ModelServingIndexInformer
+	Lister() workloadv1alpha1.ModelServingLister
+}
+
+// ModelServingIndexInformer is a wrapper around the underlying [cache.SharedIndexInformer]
+// with type-safe variants of several methods.
+type ModelServingIndexInformer cache.TypedSharedIndexInformer[*apisworkloadv1alpha1.ModelServing]
+
+// ModelServingHandlerFuncs is a specialization of [cache.TypedResourceEventHandlerFuncs] for ModelServing.
+type ModelServingHandlerFuncs = cache.TypedResourceEventHandlerFuncs[*apisworkloadv1alpha1.ModelServing]
+
+// ModelServingDetailedHandlerFuncs is a specialization of [cache.TypedResourceEventHandlerDetailedFuncs] for ModelServing.
+type ModelServingDetailedHandlerFuncs = cache.TypedResourceEventHandlerDetailedFuncs[*apisworkloadv1alpha1.ModelServing]
+
+// ModelServingFilteringHandler is a specialization of [cache.TypedFilteringResourceEventHandler] for ModelServing.
+type ModelServingFilteringHandler = cache.TypedFilteringResourceEventHandler[*apisworkloadv1alpha1.ModelServing]
+
+// ModelServingIndexers is a specialization of [cache.TypedIndexers] for ModelServing.
+type ModelServingIndexers = cache.TypedIndexers[*apisworkloadv1alpha1.ModelServing]
+
+// DeletedModelServing is a specialization of [cache.DeletedObject] for ModelServing.
+type DeletedModelServing = cache.DeletedObject[*apisworkloadv1alpha1.ModelServing]
 
 type modelServingInformer struct {
 	factory          internalinterfaces.SharedInformerFactory
@@ -48,55 +77,132 @@ type modelServingInformer struct {
 // NewModelServingInformer constructs a new informer for ModelServing type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedModelServingInformer]).
 func NewModelServingInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers) cache.SharedIndexInformer {
-	return NewFilteredModelServingInformer(client, namespace, resyncPeriod, indexers, nil)
+	return NewModelServingInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers})
+}
+
+// NewTypedModelServingInformer constructs a new informer for ModelServing type.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedModelServingInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers ModelServingIndexers) ModelServingIndexInformer {
+	return NewTypedModelServingInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.TypedIndexersToIndexers(indexers)})
 }
 
 // NewFilteredModelServingInformer constructs a new informer for ModelServing type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedFilteredModelServingInformer]).
 func NewFilteredModelServingInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) cache.SharedIndexInformer {
-	return cache.NewSharedIndexInformer(
+	return NewTypedModelServingInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers, TweakListOptions: tweakListOptions})
+}
+
+// NewTypedFilteredModelServingInformer constructs a new informer for ModelServing type.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedFilteredModelServingInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers ModelServingIndexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) ModelServingIndexInformer {
+	return NewTypedModelServingInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.TypedIndexersToIndexers(indexers), TweakListOptions: tweakListOptions})
+}
+
+// NewModelServingInformerWithOptions constructs a new informer for ModelServing type with additional options.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedModelServingInformerWithOptions]).
+func NewModelServingInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) cache.SharedIndexInformer {
+	return NewTypedModelServingInformerWithOptions(client, namespace, options)
+}
+
+// NewTypedModelServingInformerWithOptions constructs a new informer for ModelServing type with additional options.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedModelServingInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) ModelServingIndexInformer {
+	gvr := schema.GroupVersionResource{Group: "workload.serving.volcano.sh", Version: "v1alpha1", Resource: "modelservings"}
+	identifier := options.InformerName.WithResource(gvr)
+	tweakListOptions := options.TweakListOptions
+	return cache.NewTypedSharedIndexInformer[*apisworkloadv1alpha1.ModelServing](cache.NewSharedIndexInformerWithOptions(
 		cache.ToListWatcherWithWatchListSemantics(&cache.ListWatch{
-			ListFunc: func(options v1.ListOptions) (runtime.Object, error) {
+			ListFunc: func(opts v1.ListOptions) (runtime.Object, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.WorkloadV1alpha1().ModelServings(namespace).List(context.Background(), options)
+				return client.WorkloadV1alpha1().ModelServings(namespace).List(context.Background(), opts)
 			},
-			WatchFunc: func(options v1.ListOptions) (watch.Interface, error) {
+			WatchFunc: func(opts v1.ListOptions) (watch.Interface, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.WorkloadV1alpha1().ModelServings(namespace).Watch(context.Background(), options)
+				return client.WorkloadV1alpha1().ModelServings(namespace).Watch(context.Background(), opts)
 			},
-			ListWithContextFunc: func(ctx context.Context, options v1.ListOptions) (runtime.Object, error) {
+			ListWithContextFunc: func(ctx context.Context, opts v1.ListOptions) (runtime.Object, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.WorkloadV1alpha1().ModelServings(namespace).List(ctx, options)
+				return client.WorkloadV1alpha1().ModelServings(namespace).List(ctx, opts)
 			},
-			WatchFuncWithContext: func(ctx context.Context, options v1.ListOptions) (watch.Interface, error) {
+			WatchFuncWithContext: func(ctx context.Context, opts v1.ListOptions) (watch.Interface, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.WorkloadV1alpha1().ModelServings(namespace).Watch(ctx, options)
+				return client.WorkloadV1alpha1().ModelServings(namespace).Watch(ctx, opts)
 			},
 		}, client),
 		&apisworkloadv1alpha1.ModelServing{},
-		resyncPeriod,
-		indexers,
-	)
+		cache.SharedIndexInformerOptions{
+			ResyncPeriod: options.ResyncPeriod,
+			Indexers:     options.Indexers,
+			Identifier:   identifier,
+		},
+	))
 }
 
 func (f *modelServingInformer) defaultInformer(client versioned.Interface, resyncPeriod time.Duration) cache.SharedIndexInformer {
-	return NewFilteredModelServingInformer(client, f.namespace, resyncPeriod, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, f.tweakListOptions)
+	return NewTypedModelServingInformerWithOptions(client, f.namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, InformerName: f.factory.InformerName(), TweakListOptions: f.tweakListOptions})
 }
 
 func (f *modelServingInformer) Informer() cache.SharedIndexInformer {
-	return f.factory.InformerFor(&apisworkloadv1alpha1.ModelServing{}, f.defaultInformer)
+	return f.TypedInformer()
+}
+
+func (f *modelServingInformer) TypedInformer() ModelServingIndexInformer {
+	return cache.NewTypedSharedIndexInformer[*apisworkloadv1alpha1.ModelServing](f.factory.InformerFor(&apisworkloadv1alpha1.ModelServing{}, f.defaultInformer))
 }
 
 func (f *modelServingInformer) Lister() workloadv1alpha1.ModelServingLister {
 	return workloadv1alpha1.NewModelServingLister(f.Informer().GetIndexer())
+}
+
+// ToTypedModelServingInformer converts an untyped informer into a TypedModelServingInformer.
+//
+// WARNING: this conversion is only safe if the informer handles objects of type
+// *ModelServing. If that is not the case, calling type-safe methods of the returned
+// TypedModelServingInformer leads to runtime panics. A safer alternative is to pass
+// around a TypedModelServingInformer instances that was obtained from a
+// SharedInformerFactory.
+func ToTypedModelServingInformer(informer ModelServingInformer) TypedModelServingInformer {
+	if informer, ok := informer.(TypedModelServingInformer); ok {
+		return informer
+	}
+	return &modelServingTypedInformerAdapter{informer}
+}
+
+type modelServingTypedInformerAdapter struct {
+	ModelServingInformer
+}
+
+func (a *modelServingTypedInformerAdapter) TypedInformer() ModelServingIndexInformer {
+	return cache.NewTypedSharedIndexInformer[*apisworkloadv1alpha1.ModelServing](a.Informer())
+}
+
+// ToModelServingIndexInformer converts an untyped informer into a ModelServingIndexInformer.
+//
+// WARNING: this conversion is only safe if the informer handles objects of type
+// *ModelServing. If that is not the case, calling type-safe methods of the returned
+// ModelServingIndexInformer leads to runtime panics. A safer alternative is to pass
+// around a ModelServingIndexInformer instances that was obtained from a
+// SharedInformerFactory.
+func ToModelServingIndexInformer(informer cache.SharedIndexInformer) ModelServingIndexInformer {
+	if informer, ok := informer.(ModelServingIndexInformer); ok {
+		return informer
+	}
+	return cache.NewTypedSharedIndexInformer[*apisworkloadv1alpha1.ModelServing](informer)
 }

@@ -31,6 +31,7 @@ type EvictionStrategySpecApplyConfiguration struct {
 	// ProtectionLevel defines the protection level: ServingGroup or Role.
 	// - ServingGroup: guarantees that the number of ready ServingGroups is not below the threshold.
 	// - Role: guarantees that the number of ready instances for each role is not below the threshold.
+	//
 	ProtectionLevel *workloadv1alpha1.ProtectionLevelType `json:"protectionLevel,omitempty"`
 	// MinAvailable defines the minimum number of available ServingGroup instances.
 	// It is used only when protectionLevel is ServingGroup.
