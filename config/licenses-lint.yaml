@@ -76,3 +76,6 @@ allowlisted_modules:
 # Its logo/LICENSE allows either Apache-2.0 or CC-BY-4.0, but the linter cannot
 # recognize this short declaration: https://github.com/kubernetes/kubernetes/blob/v1.35.3/logo/LICENSE
 - k8s.io/kubernetes
+# quic-go code is MIT: https://github.com/quic-go/quic-go/blob/v0.59.0/LICENSE
+# Its assets/LICENSE.md only covers the logo/brand assets, which the linter cannot recognize
+- github.com/quic-go/quic-go
