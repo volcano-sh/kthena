@@ -3518,7 +3518,12 @@ func TestStorePodRemovalRechecksHeldRequests(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			s := &store{fairnessQueueConfig: newSessionBoostStoreConfig()}
+			s := &store{
+				fairnessQueueConfig: newSessionBoostStoreConfig(),
+				routes: map[string][]*aiv1alpha1.ModelRoute{
+					"llama": {sessionBoostTestRoute("llama", nil, []string{"ms1", "ms2"})},
+				},
+			}
 			msPods := map[types.NamespacedName]sets.Set[types.NamespacedName]{}
 			for name, servers := range tt.pods {
 				s.pods.Store(podName(name), &PodInfo{
@@ -3584,5 +3589,135 @@ func isClosed(ch chan struct{}) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// sessionBoostTestRoute returns a ModelRoute in the default namespace with one
+// rule per entry of ruleTargets, each routing to the listed ModelServers.
+func sessionBoostTestRoute(model string, loras []string, ruleTargets ...[]string) *aiv1alpha1.ModelRoute {
+	mr := &aiv1alpha1.ModelRoute{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "route-" + model},
+		Spec:       aiv1alpha1.ModelRouteSpec{ModelName: model, LoraAdapters: loras},
+	}
+	for _, servers := range ruleTargets {
+		rule := &aiv1alpha1.Rule{}
+		for _, server := range servers {
+			rule.TargetModels = append(rule.TargetModels, &aiv1alpha1.TargetModel{ModelServerName: server})
+		}
+		mr.Spec.Rules = append(mr.Spec.Rules, rule)
+	}
+	return mr
+}
+
+func TestSessionBoostBackendPods(t *testing.T) {
+	externalRoute := &aiv1alpha1.ModelRoute{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "route-external"},
+		Spec: aiv1alpha1.ModelRouteSpec{
+			ModelName: "external",
+			Rules: []*aiv1alpha1.Rule{{
+				TargetModels: []*aiv1alpha1.TargetModel{{ExternalModelProviderName: "provider"}},
+			}},
+		},
+	}
+
+	tests := []struct {
+		name         string
+		route        *aiv1alpha1.ModelRoute
+		queue        string
+		busyPods     []string // pods with requests waiting in the engine
+		wantPods     []string
+		wantCapacity bool
+	}{
+		{
+			name:         "route model name differs from the model served by the pods",
+			route:        sessionBoostTestRoute("alias", nil, []string{"ms1"}),
+			queue:        "alias",
+			busyPods:     []string{"pod-1"},
+			wantPods:     []string{"pod-1", "pod-2"},
+			wantCapacity: true,
+		},
+		{
+			name:         "all routed pods are busy",
+			route:        sessionBoostTestRoute("alias", nil, []string{"ms1"}),
+			queue:        "alias",
+			busyPods:     []string{"pod-1", "pod-2"},
+			wantPods:     []string{"pod-1", "pod-2"},
+			wantCapacity: false,
+		},
+		{
+			name:         "pods of model servers the route does not target are ignored",
+			route:        sessionBoostTestRoute("served", nil, []string{"ms1"}),
+			queue:        "served",
+			busyPods:     []string{"pod-1", "pod-2"},
+			wantPods:     []string{"pod-1", "pod-2"},
+			wantCapacity: false,
+		},
+		{
+			name:         "LoRA adapter resolves to the route's model servers",
+			route:        sessionBoostTestRoute("base", []string{"lora-a"}, []string{"ms2"}),
+			queue:        "lora-a",
+			wantPods:     []string{"pod-2", "pod-3"},
+			wantCapacity: true,
+		},
+		{
+			name:         "pods shared by targets of several rules are counted once",
+			route:        sessionBoostTestRoute("alias", nil, []string{"ms1"}, []string{"ms2", "ms-missing"}),
+			queue:        "alias",
+			wantPods:     []string{"pod-1", "pod-2", "pod-3"},
+			wantCapacity: true,
+		},
+		{
+			name:         "external model provider targets have no backend pods",
+			route:        externalRoute,
+			queue:        "external",
+			wantCapacity: true,
+		},
+		{
+			name:         "model without a route has no backend pods",
+			route:        sessionBoostTestRoute("alias", nil, []string{"ms1"}),
+			queue:        "unknown",
+			wantCapacity: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newTestRouteStore()
+			assert.NoError(t, s.AddOrUpdateModelRoute(tt.route))
+
+			// ms1 = {pod-1, pod-2}, ms2 = {pod-2, pod-3}; every pod serves model "served".
+			// ms3 = {pod-4} also serves "served" but is not targeted by any route.
+			servers := map[string][]string{
+				"ms1": {"pod-1", "pod-2"},
+				"ms2": {"pod-2", "pod-3"},
+				"ms3": {"pod-4"},
+			}
+			busy := sets.New(tt.busyPods...)
+			for ms, pods := range servers {
+				names := sets.New[types.NamespacedName]()
+				for _, pod := range pods {
+					name := types.NamespacedName{Namespace: "default", Name: pod}
+					names.Insert(name)
+					waiting := 0.0
+					if busy.Has(pod) {
+						waiting = 3
+					}
+					s.pods.Store(name, &PodInfo{
+						Pod:               &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: pod}},
+						models:            sets.New("served"),
+						RequestWaitingNum: waiting,
+					})
+				}
+				s.modelServer.Store(types.NamespacedName{Namespace: "default", Name: ms}, &modelServer{pods: names})
+			}
+
+			var gotPods []string
+			for _, pod := range s.sessionBoostBackendPods(tt.queue) {
+				gotPods = append(gotPods, pod.Pod.Name)
+			}
+			assert.ElementsMatch(t, tt.wantPods, gotPods)
+			assert.Equal(t, len(tt.wantPods), s.makeBackendPodCounter(tt.queue)())
+			assert.Equal(t, tt.wantCapacity, s.makeBackendWaitingChecker(tt.queue)())
+		})
 	}
 }
