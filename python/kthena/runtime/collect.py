@@ -20,7 +20,8 @@ from prometheus_client.parser import text_string_to_metric_families
 from prometheus_client.core import Metric
 from prometheus_client.registry import Collector, CollectorRegistry
 
-from kthena.runtime.standard import MetricStandard
+from kthena.runtime.standard import EngineType, MetricStandard
+from kthena.runtime.tensorrtllm_metrics import iter_stats_to_prometheus
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +73,11 @@ async def process_metrics(origin_metric_text: str, standard: MetricStandard) -> 
 
     if not isinstance(standard, MetricStandard):
         raise TypeError("Standard must be a MetricStandard instance")
+
+    # trtllm-serve publishes a JSON array, not Prometheus text. Decode it
+    # before the text parser. vLLM and SGLang stay on the text path.
+    if standard.engine == EngineType.TENSORRTLLM:
+        origin_metric_text = iter_stats_to_prometheus(origin_metric_text)
 
     registry = CollectorRegistry()
 
