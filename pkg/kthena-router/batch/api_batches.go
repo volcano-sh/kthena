@@ -58,6 +58,8 @@ func (s *Service) serveBatches(c *gin.Context) {
 	switch {
 	case rest == "" && method == http.MethodPost:
 		s.createBatch(c)
+	case rest == "" && method == http.MethodGet:
+		s.listBatches(c)
 	case rest != "" && !strings.Contains(rest, "/") && method == http.MethodGet:
 		s.getBatch(c, rest)
 	default:
@@ -187,6 +189,28 @@ func (s *Service) getBatch(c *gin.Context, id string) {
 		return
 	}
 	c.JSON(http.StatusOK, batchObject(job))
+}
+
+// listBatches answers one page of the caller's batches, newest first; OpenAI's batch list has no order.
+func (s *Service) listBatches(c *gin.Context) {
+	limit, ok := pageLimit(c)
+	if !ok {
+		return
+	}
+	jobs, more, err := s.store.ListJobs(c.Request.Context(), tenantOf(c), c.Query("after"), limit)
+	if errors.Is(err, ErrNotFound) {
+		fail(c, http.StatusBadRequest, errInvalidRequest, "after", "unknown cursor")
+		return
+	}
+	if err != nil {
+		unavailable(c, "cannot list batches right now", err)
+		return
+	}
+	data := make([]gin.H, 0, len(jobs))
+	for _, job := range jobs {
+		data = append(data, batchObject(job))
+	}
+	c.JSON(http.StatusOK, listObject(data, more))
 }
 
 // batchObject is the OpenAI batch object; a field that is not set yet is null rather than missing.

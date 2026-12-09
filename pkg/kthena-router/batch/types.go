@@ -126,6 +126,8 @@ type Job struct {
 	InProgressAt     int64
 	FinalizingAt     int64
 	CompletedAt      int64
+	// IndexedAt is the write time in microseconds that orders the listing.
+	IndexedAt int64
 	// Holder and Fence name the run that owns the batch; every write of that run checks the fence.
 	Holder string
 	Fence  string

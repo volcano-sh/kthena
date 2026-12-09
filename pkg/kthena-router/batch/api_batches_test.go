@@ -199,6 +199,56 @@ func TestGetBatchIsOnlyForItsOwner(t *testing.T) {
 	}
 }
 
+func TestListBatches(t *testing.T) {
+	api := newTestAPI(t)
+	// Redis checks the input's expiry on its own clock, so this clock starts now and steps a second per call.
+	clock := time.Now()
+	api.service.now = func() time.Time { clock = clock.Add(time.Second); return clock }
+	var ids []string
+	for i := 0; i < 3; i++ {
+		ids = append(ids, mustCreate(t, api, "alice", mustUpload(t, api, "alice", chatLine))["id"].(string))
+	}
+	list := func(tenant, query string) *httptest.ResponseRecorder {
+		return api.call(t, tenant, httptest.NewRequest(http.MethodGet, batchesPath+query, nil))
+	}
+	listed := func(rec *httptest.ResponseRecorder) []string {
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var got []string
+		for _, item := range decode(t, rec)["data"].([]any) {
+			got = append(got, item.(map[string]any)["id"].(string))
+		}
+		return got
+	}
+
+	newestFirst := []string{ids[2], ids[1], ids[0]}
+	assert.Equal(t, newestFirst, listed(list("alice", "")))
+	assert.Equal(t, newestFirst, listed(list("alice", "?order=asc")), "a batch list has no order")
+	assert.Equal(t, newestFirst, listed(list("alice", "?limit=10000")), "a limit above the page size is clamped, not refused")
+	assert.Equal(t, newestFirst, listed(list("alice", "?limit=99999999999999999999")), "also one too large for an int")
+
+	body := decode(t, list("alice", "?limit=2"))
+	assert.Equal(t, "list", body["object"])
+	assert.Equal(t, true, body["has_more"])
+	assert.Equal(t, ids[2], body["first_id"])
+	assert.Equal(t, ids[1], body["last_id"])
+	first := body["data"].([]any)[0].(map[string]any)
+	assert.Equal(t, "batch", first["object"], "each item is a whole batch object")
+	assert.Equal(t, "validating", first["status"])
+	assert.Equal(t, []string{ids[0]}, listed(list("alice", "?limit=2&after="+ids[1])))
+
+	for query, param := range map[string]string{"?limit=0": "limit", "?limit=x": "limit", "?after=batch_unknown": "after"} {
+		rec := list("alice", query)
+		assert.Equal(t, http.StatusBadRequest, rec.Code, query)
+		assert.Equal(t, param, errorOf(t, rec)["param"], query)
+	}
+
+	body = decode(t, list("bob", ""))
+	assert.Empty(t, body["data"])
+	assert.Nil(t, body["first_id"])
+	assert.Nil(t, body["last_id"])
+	assert.Equal(t, false, body["has_more"])
+}
+
 // failingJobs answers every batch call with an outage, while files keep working.
 type failingJobs struct{ Store }
 
@@ -210,6 +260,10 @@ func (failingJobs) GetJob(context.Context, string) (*Job, error) {
 	return nil, errors.New("i/o timeout")
 }
 
+func (failingJobs) ListJobs(context.Context, string, string, int) ([]*Job, bool, error) {
+	return nil, false, errors.New("i/o timeout")
+}
+
 func TestBatchesAnswer503WhenTheStoreIsDown(t *testing.T) {
 	api := newTestAPI(t)
 	input := mustUpload(t, api, "alice", chatLine)
@@ -217,6 +271,7 @@ func TestBatchesAnswer503WhenTheStoreIsDown(t *testing.T) {
 	for name, req := range map[string]*http.Request{
 		"create": createRequest(createBody(input)),
 		"get":    httptest.NewRequest(http.MethodGet, batchesPath+"/batch_1", nil),
+		"list":   httptest.NewRequest(http.MethodGet, batchesPath, nil),
 	} {
 		t.Run(name, func(t *testing.T) {
 			rec := api.call(t, "alice", req)

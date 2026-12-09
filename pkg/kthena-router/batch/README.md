@@ -3,8 +3,8 @@
 This package is the OpenAI-compatible batch API of kthena-router. The design is in
 [the proposal](../../../docs/proposal/kthena-router-batch-api.md).
 
-So far a client can upload, list, read and delete files, create a batch, and read it back while every
-router replica runs it. Listing and cancelling batches come next.
+So far a client can upload, list, read and delete files, and create, list and read batches, which every
+router replica runs. Cancelling batches comes next.
 
 ## How a request gets here
 
@@ -50,13 +50,13 @@ in on, so it would skip the namespace check that requests through a Gateway get.
 | File | What it does |
 | --- | --- |
 | `api_files.go` | HTTP handlers for `/v1/files`: upload, list, get, download and delete, and the routing between them. An upload that sends nothing for a minute is cut off with 408. |
-| `api_batches.go` | HTTP handlers for `/v1/batches`: create and get, with the OpenAI limits on the request and the OpenAI batch object. A create that sends nothing for a minute is cut off with 408, as an upload is. |
+| `api_batches.go` | HTTP handlers for `/v1/batches`: create, list and get, with the OpenAI limits on the request and the OpenAI batch object. A create that sends nothing for a minute is cut off with 408, as an upload is. |
 | `tenant.go` | Works out who owns a request from the verified token's issuer and subject. A verified token without a subject is refused, since all such tokens would share one owner. Without authentication every caller is `anonymous`. |
 | `errors.go` | Writes errors in the OpenAI error shape. |
 | `types.go` | The file and batch records, the batch statuses and the constants for purposes. |
 | `store.go` | `Store`, the interface for the records that router replicas share. |
 | `redis_store.go` | `RedisStore`, the Redis implementation of `Store`, for files and the volume. |
-| `redis_batches.go` | The batch part of `RedisStore`: create, read, claim, progress, the next status, and handing a batch back. |
+| `redis_batches.go` | The batch part of `RedisStore`: create, read, list, claim, progress, the next status, and handing a batch back. |
 | `scripts/` | Lua scripts for the Redis steps that must happen at once, one file each. Every one is safe to run twice, because go-redis retries a command whose answer was lost. |
 | `files.go` | `FileStore`, the interface for file bytes, and `FSStore`, which keeps them on a mounted volume. A file appears under its ID only once it is on disk. |
 | `ready.go` | The readiness gate: every request answers 503, and no batch is taken, while the volume does not work or is not the one the Redis records belong to. Also the volume ID, and `Start`. |
@@ -67,7 +67,7 @@ in on, so it would skip the namespace check that requests through a Gateway get.
 ## Where the data lives
 
 - Records are in Redis under the prefix `kthena:batch:{b}:`: files under `file:`, batches under `job:`, the
-  queue of waiting batches under `queue`. Each tenant has an index used for listing files.
+  queue of waiting batches under `queue`. Each tenant has an index for listing its files and one for its batches.
   The records cannot be rebuilt from the volume, so Redis must keep its data, with AOF and
   `maxmemory-policy noeviction` as the proposal says. A Redis that loses them lists no files, while
   the bytes stay on the volume until the cleanup.

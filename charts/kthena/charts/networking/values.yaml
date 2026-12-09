@@ -51,7 +51,7 @@ kthenaRouter:
   # -- Drain timeout for kthena-router graceful shutdown.
   # -- This should be less than terminationGracePeriodSeconds.
   drainTimeout: 5m
-  # batch configures the OpenAI-compatible batch API; files and batches work, but batches not yet in Gateway API mode, and listing and cancelling batches come next
+  # batch configures the OpenAI-compatible batch API; files and batches work, but batches not yet in Gateway API mode, and cancelling batches comes next
   batch:
     # enabled turns the batch API on; it needs the Redis from the redis-config ConfigMap
     enabled: false

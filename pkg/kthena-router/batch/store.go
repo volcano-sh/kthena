@@ -34,6 +34,8 @@ type Store interface {
 	CreateJob(ctx context.Context, job *Job) error
 	// GetJob returns one batch record, or ErrNotFound.
 	GetJob(ctx context.Context, id string) (*Job, error)
+	// ListJobs returns one page of a tenant's batches, newest first, and whether more follow; a cursor that is not the tenant's batch is ErrNotFound.
+	ListJobs(ctx context.Context, tenant, after string, limit int) ([]*Job, bool, error)
 	// Claim takes the oldest queued batch for holder under fence, or returns nil when none is waiting; a call with the same fence returns the same batch.
 	Claim(ctx context.Context, holder, fence string) (*Lease, error)
 	// Progress records the counts of a run, or returns ErrNotOwner, or ErrStatusChanged once the batch is no longer in_progress.

@@ -112,6 +112,7 @@ func TestCreateJobRefusesAnUnusableInput(t *testing.T) {
 			assert.False(t, mini.Exists(store.jobKey("batch_1")), "a refused batch leaves no record")
 			assert.False(t, mini.Exists(store.queueKey()), "a refused batch is not queued")
 			assert.False(t, mini.Exists(store.fileRefsKey(input)), "a refused batch holds nothing")
+			assert.False(t, mini.Exists(store.batchIndexKey("alice")), "a refused batch is not listed")
 		})
 	}
 }
@@ -143,6 +144,22 @@ func TestCreateJobTwiceChangesNothing(t *testing.T) {
 	holders, err := mini.Members(store.fileRefsKey(input))
 	require.NoError(t, err)
 	assert.Len(t, holders, 1)
+	listed, err := mini.ZMembers(store.batchIndexKey("alice"))
+	require.NoError(t, err)
+	assert.Len(t, listed, 1, "a retry is listed once")
+}
+
+func TestCreateJobIndexesTheBatchForItsTenant(t *testing.T) {
+	mini, store := newTestStore(t)
+	store.now = func() time.Time { return time.Unix(2000, 500_000_000) }
+	require.NoError(t, store.CreateJob(context.Background(), newJob("batch_1", "alice", addInput(t, store, "alice"))))
+
+	listed, err := mini.ZMembers(store.batchIndexKey("alice"))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"00000000002000500000:batch_1"}, listed)
+	got, err := store.GetJob(context.Background(), "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, int64(2_000_500_000), got.IndexedAt, "the record keeps its place in the index")
 }
 
 func TestDeleteRacingCreateKeepsTheInputConsistent(t *testing.T) {
@@ -414,4 +431,70 @@ func TestReleaseAfterAFailedRunPutsTheBatchLast(t *testing.T) {
 	score, err := mini.ZScore(store.queueKey(), "batch_1")
 	require.NoError(t, err)
 	assert.Equal(t, float64(5000), score, "behind every batch created before the failure")
+}
+
+func jobIDsOf(jobs []*Job) []string {
+	ids := make([]string, 0, len(jobs))
+	for _, job := range jobs {
+		ids = append(ids, job.ID)
+	}
+	return ids
+}
+
+// queueThreeAndOneOfBob queues alice's batch_1, batch_2 and batch_3 a second apart and bob's batch_b among them.
+func queueThreeAndOneOfBob(t *testing.T, store *RedisStore) {
+	t.Helper()
+	queueJob(t, store, "batch_1", 1000)
+	queueJob(t, store, "batch_2", 2000)
+	queueJob(t, store, "batch_3", 3000)
+	bobs := newJob("batch_b", "bob", addInput(t, store, "bob"))
+	bobs.CreatedAt = 2500
+	require.NoError(t, store.CreateJob(context.Background(), bobs))
+}
+
+func TestListJobsNewestFirst(t *testing.T) {
+	_, store := newTestStore(t)
+	ctx := context.Background()
+	queueThreeAndOneOfBob(t, store)
+
+	jobs, more, err := store.ListJobs(ctx, "alice", "", 20)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"batch_3", "batch_2", "batch_1"}, jobIDsOf(jobs))
+	assert.False(t, more)
+
+	jobs, more, err = store.ListJobs(ctx, "alice", "", 2)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"batch_3", "batch_2"}, jobIDsOf(jobs))
+	assert.True(t, more)
+
+	jobs, more, err = store.ListJobs(ctx, "alice", "batch_2", 2)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"batch_1"}, jobIDsOf(jobs))
+	assert.False(t, more)
+
+	jobs, _, err = store.ListJobs(ctx, "bob", "", 20)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"batch_b"}, jobIDsOf(jobs), "a tenant lists only its own batches")
+}
+
+func TestListJobsCursorMustBeTheTenantsOwnBatch(t *testing.T) {
+	_, store := newTestStore(t)
+	queueThreeAndOneOfBob(t, store)
+	for _, after := range []string{"batch_b", "batch_none"} {
+		_, _, err := store.ListJobs(context.Background(), "alice", after, 20)
+		assert.ErrorIs(t, err, ErrNotFound, after)
+	}
+}
+
+func TestListJobsSkipsIndexEntriesWithoutARecord(t *testing.T) {
+	mini, store := newTestStore(t)
+	queueThreeAndOneOfBob(t, store)
+	// A create cut short after indexing leaves an entry without a record.
+	_, err := mini.ZAdd(store.batchIndexKey("alice"), 0, indexMember(2_500_000_000, "batch_gone"))
+	require.NoError(t, err)
+
+	jobs, more, err := store.ListJobs(context.Background(), "alice", "", 2)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"batch_3", "batch_2"}, jobIDsOf(jobs), "the page is still full")
+	assert.True(t, more)
 }

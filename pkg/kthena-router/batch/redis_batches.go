@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -41,6 +42,8 @@ const claimScan = 100
 func (s *RedisStore) jobKey(id string) string        { return s.prefix + "job:" + id }
 func (s *RedisStore) queueKey() string               { return s.prefix + "queue" }
 func (s *RedisStore) claimedKey(fence string) string { return s.prefix + "claimed:" + fence }
+
+func (s *RedisStore) batchIndexKey(tenant string) string { return s.prefix + "idx:batches:" + tenant }
 
 // newFence makes the random token of one claim, so a fence is never handed out twice.
 func newFence() string {
@@ -125,17 +128,18 @@ func fencedResult(res string, err error, id string) error {
 	return fmt.Errorf("batch: unexpected reply %q for %s", res, id)
 }
 
-// CreateJob holds the input file, queues the batch and writes its record in one step; a retry of the same ID changes nothing.
+// CreateJob holds the input file, queues and indexes the batch and writes its record in one step; a retry of the same ID changes nothing.
 func (s *RedisStore) CreateJob(ctx context.Context, job *Job) error {
 	if job == nil || job.ID == "" {
 		return errors.New("batch: job id is required")
 	}
+	job.IndexedAt = s.indexTime(job.CreatedAt)
 	fields, err := job.toHash()
 	if err != nil {
 		return err
 	}
-	keys := []string{s.fileKey(job.InputFileID), s.fileRefsKey(job.InputFileID), s.jobKey(job.ID), s.queueKey()}
-	args := append([]any{job.Tenant, job.ID, job.CreatedAt}, fields...)
+	keys := []string{s.fileKey(job.InputFileID), s.fileRefsKey(job.InputFileID), s.jobKey(job.ID), s.queueKey(), s.batchIndexKey(job.Tenant)}
+	args := append([]any{job.Tenant, job.ID, job.CreatedAt, indexMember(job.IndexedAt, job.ID)}, fields...)
 	res, err := createJobScript.Run(ctx, s.client, keys, args...).Text()
 	if err != nil {
 		return err
@@ -163,6 +167,51 @@ func (s *RedisStore) GetJob(ctx context.Context, id string) (*Job, error) {
 	return jobFromHash(raw)
 }
 
+// ListJobs returns one page of a tenant's batches, newest first; batches are never filtered, so only index entries without a record are passed over.
+func (s *RedisStore) ListJobs(ctx context.Context, tenant, after string, limit int) ([]*Job, bool, error) {
+	from := ""
+	if after != "" {
+		cursor, err := s.GetJob(ctx, after)
+		if err != nil {
+			return nil, false, err
+		}
+		if cursor.Tenant != tenant {
+			return nil, false, ErrNotFound
+		}
+		from = indexMember(cursor.IndexedAt, cursor.ID)
+	}
+	return readPage(ctx, s, s.batchIndexKey(tenant), from, limit, false, s.getJobs, func(*Job) bool { return true })
+}
+
+// getJobs reads the records of index members in one round trip, skipping any that are gone.
+func (s *RedisStore) getJobs(ctx context.Context, members []string) ([]*Job, error) {
+	if len(members) == 0 {
+		return nil, nil
+	}
+	pipe := s.client.Pipeline()
+	cmds := make([]*redis.MapStringStringCmd, 0, len(members))
+	for _, member := range members {
+		_, id, _ := strings.Cut(member, ":")
+		cmds = append(cmds, pipe.HGetAll(ctx, s.jobKey(id)))
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, err
+	}
+	jobs := make([]*Job, 0, len(cmds))
+	for _, cmd := range cmds {
+		raw := cmd.Val()
+		if len(raw) == 0 {
+			continue
+		}
+		job, err := jobFromHash(raw)
+		if err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, job)
+	}
+	return jobs, nil
+}
+
 func (j *Job) toHash() ([]any, error) {
 	metadata := ""
 	if len(j.Metadata) > 0 {
@@ -188,6 +237,7 @@ func (j *Job) toHash() ([]any, error) {
 		"completed", j.Completed,
 		"failed", j.Failed,
 		"created_at", j.CreatedAt,
+		"indexed_at", j.IndexedAt,
 		"expires_at", j.ExpiresAt,
 		"in_progress_at", j.InProgressAt,
 		"finalizing_at", j.FinalizingAt,
@@ -212,6 +262,7 @@ func jobFromHash(raw map[string]string) (*Job, error) {
 		Completed:        parseInt(raw["completed"]),
 		Failed:           parseInt(raw["failed"]),
 		CreatedAt:        parseInt(raw["created_at"]),
+		IndexedAt:        parseInt(raw["indexed_at"]),
 		ExpiresAt:        parseInt(raw["expires_at"]),
 		InProgressAt:     parseInt(raw["in_progress_at"]),
 		FinalizingAt:     parseInt(raw["finalizing_at"]),
