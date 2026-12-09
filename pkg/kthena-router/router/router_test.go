@@ -5895,78 +5895,292 @@ func TestRouter_ProxyToPDDisaggregated_ReturnsCancellationWhenLastPairFails(t *t
 	assert.Empty(t, w.Body.String())
 }
 
-// TestRouter_FinalizeSessionSticky_CommitsOnlySelectedPod verifies that a
-// successful request binds the session to the candidate that served it, for
-// both aggregated and PD-disaggregated model servers.
-func TestRouter_FinalizeSessionSticky_CommitsOnlySelectedPod(t *testing.T) {
-	store := sessionsticky.NewMemoryStore()
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	router := &Router{sessionStickyStore: store}
-	key := "sticky:model-route:session"
+func newStickyRequestTestRouter(t *testing.T, backendHandler http.Handler, sticky bool) (*Router, datastore.Store, *httptest.Server, *sessionsticky.MemoryStore, *aiv1alpha1.ModelServer) {
+	t.Helper()
+	router, store, backend := setupTestRouter(t, backendHandler)
+	stickyStore := sessionsticky.NewMemoryStore()
+	t.Cleanup(func() { require.NoError(t, stickyStore.Close()) })
+	router.sessionStickyStore = stickyStore
 
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	backendURL, _ := url.Parse(backend.URL)
+	backendIP := backendURL.Hostname()
+	backendPort, _ := strconv.Atoi(backendURL.Port())
 
-	// Aggregated: the pod that served the request is committed.
-	podInfo := testutil.PodInfoWithEngine("pod-b", "default", "10.0.0.2", "")
-	ctx := &framework.Context{BestPods: []*datastore.PodInfo{podInfo}}
-	router.finalizeSessionSticky(
-		c,
-		ctx,
-		&aiv1alpha1.SessionSticky{},
-		"session",
-		key,
-		sessionsticky.Binding{},
-		false,
-		"ms",
-	)
-	got, ok := store.Get(t.Context(), key)
-	require.True(t, ok)
-	require.Equal(t, sessionsticky.Binding{ModelServer: "ms", Pod: "pod-b"}, got)
-
-	// PD: the serving prefill/decode pair is committed.
-	prefill := datastore.NewPodInfo(&corev1.Pod{ObjectMeta: v1.ObjectMeta{Name: "prefill-1"}}, "")
-	decode := datastore.NewPodInfo(&corev1.Pod{ObjectMeta: v1.ObjectMeta{Name: "decode-1"}}, "")
-	pdCtx := &framework.Context{
-		PDGroup:     &aiv1alpha1.PDGroup{},
-		PrefillPods: []*datastore.PodInfo{prefill},
-		DecodePods:  []*datastore.PodInfo{decode},
+	spec := aiv1alpha1.ModelServerSpec{
+		Model:           func(s string) *string { return &s }(backendIP),
+		WorkloadPort:    aiv1alpha1.WorkloadPort{Port: int32(backendPort)},
+		InferenceEngine: "vLLM",
 	}
-	router.finalizeSessionSticky(
-		c,
-		pdCtx,
-		&aiv1alpha1.SessionSticky{},
-		"session",
-		key,
-		got,
-		true,
-		"ms",
-	)
-	got, ok = store.Get(t.Context(), key)
-	require.True(t, ok)
-	require.Equal(t, sessionsticky.Binding{ModelServer: "ms", Pod: "decode-1", PrefillPod: "prefill-1"}, got)
+	if sticky {
+		spec.TrafficPolicy = &aiv1alpha1.TrafficPolicy{
+			SessionSticky: &aiv1alpha1.SessionSticky{
+				Sources: []aiv1alpha1.SessionKeySource{
+					{Type: aiv1alpha1.SessionKeySourceHeader, Name: "X-Session-ID"},
+				},
+			},
+		}
+	}
+	ms := &aiv1alpha1.ModelServer{ObjectMeta: v1.ObjectMeta{Name: "sticky-ms", Namespace: "default"}, Spec: spec}
+	mr := &aiv1alpha1.ModelRoute{
+		ObjectMeta: v1.ObjectMeta{Name: "sticky-mr", Namespace: "default"},
+		Spec: aiv1alpha1.ModelRouteSpec{
+			ModelName: "sticky-model",
+			Rules:     []*aiv1alpha1.Rule{{TargetModels: []*aiv1alpha1.TargetModel{{ModelServerName: "sticky-ms"}}}},
+		},
+	}
+	require.NoError(t, store.AddOrUpdateModelServer(ms, sets.New[types.NamespacedName]()))
+	require.NoError(t, store.AddOrUpdateModelRoute(mr))
+	return router, store, backend, stickyStore, ms
 }
 
-// TestRouter_DropSessionStickyBinding_PinnedFailureUnbindsSession verifies the
-// failure path: when a request pinned to its sticky binding fails, the binding
-// is dropped so the next request is scheduled and retried normally instead of
-// being pinned to the failing candidate forever.
-func TestRouter_DropSessionStickyBinding_PinnedFailureUnbindsSession(t *testing.T) {
-	store := sessionsticky.NewMemoryStore()
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	router := &Router{sessionStickyStore: store}
-	key := "sticky:model-route:session"
-	binding := sessionsticky.Binding{ModelServer: "ms", Pod: "vllm-0"}
-	_, err := store.Commit(t.Context(), key, binding, time.Minute)
-	require.NoError(t, err)
-
-	w := httptest.NewRecorder()
+// doStickyRequest sends one /v1/chat/completions request through the router's
+// full handler with the given session header.
+func doStickyRequest(t *testing.T, router *Router, sessionID string, prompt string) *httptest.ResponseRecorder {
+	t.Helper()
+	body := fmt.Sprintf(`{"model":"sticky-model","prompt":%q}`, prompt)
+	w := connectors.CreateTestResponseRecorder()
 	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Request, _ = http.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	if sessionID != "" {
+		c.Request.Header.Set("X-Session-ID", sessionID)
+	}
+	accessCtx := accesslog.NewAccessLogContext("sticky-req", http.MethodPost, c.Request.URL.Path, c.Request.Proto, "sticky-model")
+	c.Set(accesslog.AccessLogContextKey, accessCtx)
+	router.HandlerFunc()(c)
+	return w.ResponseRecorder
+}
 
-	router.dropSessionStickyBinding(c, key, binding)
+// stickyBindingFor returns the stored binding for a session, via the same key
+// mapping the router uses.
+func stickyBindingFor(t *testing.T, store *sessionsticky.MemoryStore, sessionID string) (sessionsticky.Binding, bool) {
+	t.Helper()
+	return store.Get(t.Context(), sessionsticky.MappingKey(
+		types.NamespacedName{Namespace: "default", Name: "sticky-ms"}, sessionID))
+}
 
-	_, ok := store.Get(t.Context(), key)
-	require.False(t, ok, "binding must be dropped after a pinned request fails")
+// TestRouter_SessionSticky_CommitsCandidateThatServedTheRequest walks the full
+// doLoadbalance request path with two candidates: candidate 0 fails at the
+// backend and the request retries to candidate 1, which succeeds. The stored
+// binding must point at candidate 1, not the failed candidate 0.
+func TestRouter_SessionSticky_CommitsCandidateThatServedTheRequest(t *testing.T) {
+	var aggregatedCalls atomic.Int32
+	router, store, backend, stickyStore, ms := newStickyRequestTestRouter(t,
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := aggregatedCalls.Add(1)
+			if n == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"id":"ok"}`)
+		}), true)
+	defer backend.Close()
+
+	backendURL, _ := url.Parse(backend.URL)
+	backendIP := backendURL.Hostname()
+
+	podA := &corev1.Pod{ObjectMeta: v1.ObjectMeta{Name: "pod-a", Namespace: "default"},
+		Status: corev1.PodStatus{PodIP: backendIP, Phase: corev1.PodRunning}}
+	podB := &corev1.Pod{ObjectMeta: v1.ObjectMeta{Name: "pod-b", Namespace: "default"},
+		Status: corev1.PodStatus{PodIP: backendIP, Phase: corev1.PodRunning}}
+	require.NoError(t, store.AddOrUpdatePod(podA, []*aiv1alpha1.ModelServer{ms}))
+	require.NoError(t, store.AddOrUpdatePod(podB, []*aiv1alpha1.ModelServer{ms}))
+	// Make pod-b visibly busier so pod-a is always BestPods[0] (first, failing
+	// candidate) and pod-b is the retry target that serves the request.
+	podInfoB := store.GetPodInfo(types.NamespacedName{Name: "pod-b", Namespace: "default"})
+	require.NotNil(t, podInfoB)
+	podInfoB.RequestWaitingNum = 1
+
+	w := doStickyRequest(t, router, "sess-agg", "first turn")
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, int32(2), aggregatedCalls.Load(), "candidate 0 must fail then retry to candidate 1")
+
+	got, ok := stickyBindingFor(t, stickyStore, "sess-agg")
+	require.True(t, ok, "successful request must commit a session sticky binding")
+	require.Equal(t, sessionsticky.Binding{ModelServer: "sticky-ms", Pod: "pod-b"}, got,
+		"binding must be committed to the candidate that actually served the request")
+}
+
+// TestRouter_SessionSticky_CommitsServingPDPair walks the doLoadbalance request
+// path for a PD-disaggregated ModelServer: pair 0 fails, pair 1 serves. The
+// stored binding must be the serving prefill/decode pair, not pair 0.
+func TestRouter_SessionSticky_CommitsServingPDPair(t *testing.T) {
+	router, store, backend, stickyStore, _ := newStickyRequestTestRouter(t, nil, true)
+	defer backend.Close()
+
+	// A second backend on a distinct port lets us identify, by address, which
+	// prefill/decode pods actually served the request, without assuming the
+	// scheduler's candidate ordering.
+	backend2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"ok"}`))
+	}))
+	defer backend2.Close()
+	backend2URL, _ := url.Parse(backend2.URL)
+	port2, _ := strconv.Atoi(backend2URL.Port())
+
+	// Replace the connector factory with one that always returns our mock so
+	// the PD-disaggregated path can simulate per-pair failures.
+	factory := connectors.NewFactory()
+	var pairCalls atomic.Int32
+	var servedPrefillAddr, servedDecodeAddr atomic.Value
+	var failedPrefillAddr, failedDecodeAddr atomic.Value
+	factory.RegisterConnectorBuilder(aiv1alpha1.ConnectorTypeHTTP, func() connectors.KVConnector {
+		return &mockKVConnector{
+			proxyHandler: func(c *gin.Context, reqBody map[string]interface{}, prefillAddr, decodeAddr string, hooks *connectors.OnFlightHooks) (int, error) {
+				n := pairCalls.Add(1)
+				if n == 1 {
+					failedPrefillAddr.Store(prefillAddr)
+					failedDecodeAddr.Store(decodeAddr)
+					return 0, fmt.Errorf("prefill connection refused")
+				}
+				servedPrefillAddr.Store(prefillAddr)
+				servedDecodeAddr.Store(decodeAddr)
+				c.Writer.WriteHeader(http.StatusOK)
+				_, _ = c.Writer.Write([]byte(`{"id":"pd-ok"}`))
+				return 10, nil
+			},
+		}
+	})
+	router.connectorFactory = factory
+
+	backendURL, _ := url.Parse(backend.URL)
+	backendIP := backendURL.Hostname()
+	backendPort, _ := strconv.Atoi(backendURL.Port())
+
+	pd := &aiv1alpha1.PDGroup{
+		GroupKey:      "group",
+		DecodeLabels:  map[string]string{"app": "decode"},
+		PrefillLabels: map[string]string{"app": "prefill"},
+	}
+	ms := &aiv1alpha1.ModelServer{
+		ObjectMeta: v1.ObjectMeta{Name: "sticky-ms", Namespace: "default"},
+		Spec: aiv1alpha1.ModelServerSpec{
+			Model:           func(s string) *string { return &s }("backend-model"),
+			WorkloadPort:    aiv1alpha1.WorkloadPort{Port: int32(backendPort)},
+			InferenceEngine: "vLLM",
+			WorkloadSelector: &aiv1alpha1.WorkloadSelector{PDGroup: pd},
+			TrafficPolicy: &aiv1alpha1.TrafficPolicy{
+				SessionSticky: &aiv1alpha1.SessionSticky{
+					Sources: []aiv1alpha1.SessionKeySource{
+						{Type: aiv1alpha1.SessionKeySourceHeader, Name: "X-Session-ID"},
+					},
+				},
+			},
+		},
+	}
+	port1, _ := strconv.Atoi(backendURL.Port())
+	decodePods := []*corev1.Pod{
+		{ObjectMeta: v1.ObjectMeta{Name: "decode-0", Namespace: "default",
+			Labels: map[string]string{"app": "decode", "group": "g"},
+			Annotations: map[string]string{utils.EndpointPortAnnotation: strconv.Itoa(port1)}},
+			Status: corev1.PodStatus{PodIP: backendIP, Phase: corev1.PodRunning}},
+		{ObjectMeta: v1.ObjectMeta{Name: "decode-1", Namespace: "default",
+			Labels: map[string]string{"app": "decode", "group": "g"},
+			Annotations: map[string]string{utils.EndpointPortAnnotation: strconv.Itoa(port2)}},
+			Status: corev1.PodStatus{PodIP: backendIP, Phase: corev1.PodRunning}},
+	}
+	prefillPods := []*corev1.Pod{
+		{ObjectMeta: v1.ObjectMeta{Name: "prefill-0", Namespace: "default",
+			Labels: map[string]string{"app": "prefill", "group": "g"},
+			Annotations: map[string]string{utils.EndpointPortAnnotation: strconv.Itoa(port1)}},
+			Status: corev1.PodStatus{PodIP: backendIP, Phase: corev1.PodRunning}},
+		{ObjectMeta: v1.ObjectMeta{Name: "prefill-1", Namespace: "default",
+			Labels: map[string]string{"app": "prefill", "group": "g"},
+			Annotations: map[string]string{utils.EndpointPortAnnotation: strconv.Itoa(port2)}},
+			Status: corev1.PodStatus{PodIP: backendIP, Phase: corev1.PodRunning}},
+	}
+	// suffixOf maps the address dialed by the connector to the pod index suffix
+	// behind it, letting the test identify which pods actually served.
+	suffixOf := map[string]string{
+		net.JoinHostPort(backendIP, strconv.Itoa(port1)): "-0",
+		net.JoinHostPort(backendIP, strconv.Itoa(port2)): "-1",
+	}
+	require.NoError(t, store.AddOrUpdateModelServer(ms, sets.New(
+		types.NamespacedName{Name: "decode-0", Namespace: "default"},
+		types.NamespacedName{Name: "decode-1", Namespace: "default"},
+		types.NamespacedName{Name: "prefill-0", Namespace: "default"},
+		types.NamespacedName{Name: "prefill-1", Namespace: "default"},
+	)))
+	for _, p := range decodePods {
+		require.NoError(t, store.AddOrUpdatePod(p, []*aiv1alpha1.ModelServer{ms}))
+	}
+	for _, p := range prefillPods {
+		require.NoError(t, store.AddOrUpdatePod(p, []*aiv1alpha1.ModelServer{ms}))
+	}
+	// Make decode-0 and prefill-0 busier so they rank behind decode-1/prefill-1
+	// and the first attempted pair differs from the retry target.
+	podInfoD0 := store.GetPodInfo(types.NamespacedName{Name: "decode-0", Namespace: "default"})
+	require.NotNil(t, podInfoD0)
+	podInfoD0.SetOnFlightRequestNum(2)
+	podInfoP0 := store.GetPodInfo(types.NamespacedName{Name: "prefill-0", Namespace: "default"})
+	require.NotNil(t, podInfoP0)
+	podInfoP0.SetOnFlightRequestNum(2)
+
+	w := doStickyRequest(t, router, "sess-pd", "pd first turn")
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, int32(2), pairCalls.Load(), "pair 0 must fail then retry to pair 1")
+
+	// The pods that actually served the request are identified by the address
+	// the connector dialed on the successful attempt; the committed binding
+	// must be that pair, not the failed first candidate.
+	servedDecodePod := "decode" + suffixOf[servedDecodeAddr.Load().(string)]
+	servedPrefillPod := "prefill" + suffixOf[servedPrefillAddr.Load().(string)]
+	got, ok := stickyBindingFor(t, stickyStore, "sess-pd")
+	require.True(t, ok, "successful PD request must commit a session sticky binding")
+	require.Equal(t, sessionsticky.Binding{ModelServer: "sticky-ms", Pod: servedDecodePod, PrefillPod: servedPrefillPod}, got,
+		"binding must be committed to the prefill/decode pair that actually served the request")
+	failedBinding := sessionsticky.Binding{ModelServer: "sticky-ms",
+		Pod: "decode" + suffixOf[failedDecodeAddr.Load().(string)],
+		PrefillPod: "prefill" + suffixOf[failedPrefillAddr.Load().(string)]}
+	require.NotEqual(t, failedBinding, got,
+		"binding must not point at the failed first candidate")
+}
+
+// TestRouter_SessionSticky_PinnedFailureDropsBindingAndRecovers walks the full
+// request path: first request commits a binding, then a request pinned to that
+// binding fails. The binding must be deleted, and the next request for the
+// same session must be scheduled normally and succeed again.
+func TestRouter_SessionSticky_PinnedFailureDropsBindingAndRecovers(t *testing.T) {
+	var calls atomic.Int32
+	router, store, backend, stickyStore, ms := newStickyRequestTestRouter(t,
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 2 {
+				// The pinned (second) request fails.
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"id":"ok"}`)
+		}), true)
+	defer backend.Close()
+
+	backendURL, _ := url.Parse(backend.URL)
+	backendIP := backendURL.Hostname()
+
+	pod := &corev1.Pod{ObjectMeta: v1.ObjectMeta{Name: "pod-a", Namespace: "default"},
+		Status: corev1.PodStatus{PodIP: backendIP, Phase: corev1.PodRunning}}
+	require.NoError(t, store.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{ms}))
+
+	// 1. First request succeeds and commits the binding.
+	w := doStickyRequest(t, router, "sess-pin", "turn 1")
+	require.Equal(t, http.StatusOK, w.Code)
+	got, ok := stickyBindingFor(t, stickyStore, "sess-pin")
+	require.True(t, ok)
+	require.Equal(t, sessionsticky.Binding{ModelServer: "sticky-ms", Pod: "pod-a"}, got)
+
+	// 2. Pinned request fails: the binding must be dropped.
+	w = doStickyRequest(t, router, "sess-pin", "turn 2 fails")
+	require.Equal(t, http.StatusServiceUnavailable, w.Code)
+	_, ok = stickyBindingFor(t, stickyStore, "sess-pin")
+	require.False(t, ok, "binding must be deleted after a pinned request fails")
+
+	// 3. Next request for the same session is scheduled normally and succeeds;
+	// a new binding is committed.
+	w = doStickyRequest(t, router, "sess-pin", "turn 3")
+	require.Equal(t, http.StatusOK, w.Code)
+	got, ok = stickyBindingFor(t, stickyStore, "sess-pin")
+	require.True(t, ok, "a recovered request must re-commit the session sticky binding")
+	require.Equal(t, sessionsticky.Binding{ModelServer: "sticky-ms", Pod: "pod-a"}, got)
 }

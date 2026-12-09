@@ -57,6 +57,15 @@ type Context struct {
 	// 2. PD aggregated mode, BestPods is selected for inference.
 	BestPods []*datastore.PodInfo
 
+	// ServedBestPodIndex records, after a successful aggregated proxy, the
+	// BestPods index of the pod that actually served the request. Negative
+	// until a proxy attempt succeeds; set by the proxy retry loops so the
+	// session sticky finalizer commits the real serving candidate.
+	ServedBestPodIndex int
+	// ServedPairIndex records, after a successful PD-disaggregated proxy, the
+	// index of the PrefillPods/DecodePods pair that served the request.
+	ServedPairIndex int
+
 	// StickyPodName pins aggregated scheduling or the PD Decode Pod if it survives filters.
 	StickyPodName string
 	// StickyPrefillPodName completes the PD pair identified by StickyPodName.
