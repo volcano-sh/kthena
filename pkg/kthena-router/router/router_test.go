@@ -32,6 +32,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -6057,4 +6058,113 @@ func TestRouter_ProxyToPDDisaggregated_CancellationRestoresUncommittedHeaders(t 
 	assert.Empty(t, c.Writer.Header().Values("X-Staged"))
 	assert.Empty(t, c.Writer.Header().Values("Content-Length"))
 	assert.Equal(t, http.StatusAccepted, c.Writer.Status())
+}
+
+func TestRouter_Proxy_RetryThenUpstreamErrorKeepsOneContentLength(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := NewRouter(datastore.New(), "../scheduler/testdata/configmap.yaml", common.NewTransportRegistry())
+	info1, info2 := newCancellationTestPods()
+	ctx := &framework.Context{BestPods: []*datastore.PodInfo{info1, info2}}
+	c, w, req := newCancellationTestRequest(t, context.Background(), "http://router/v1/chat/completions")
+	c.Writer.Header().Set("X-Middleware", "kept")
+
+	var attempts atomic.Int32
+	rt := cancellationRetryRoundTripper(func(req *http.Request) (*http.Response, error) {
+		if attempts.Add(1) == 1 {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header: http.Header{
+					"Content-Length": []string{"4096"},
+					"Set-Cookie":     []string{"failed-pod=1"},
+					"X-Failed-Only":  []string{"stale"},
+				},
+				Body:    io.NopCloser(iotest.ErrReader(io.ErrUnexpectedEOF)),
+				Request: req,
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Header: http.Header{
+				"Content-Length": []string{"2"},
+				"Set-Cookie":     []string{"err-a=1", "err-b=2"},
+			},
+			Body:    io.NopCloser(bytes.NewBufferString(`{}`)),
+			Request: req,
+		}, nil
+	})
+
+	err := router.proxy(c, req, ctx, false, 8000, time.Second, rt, nil)
+	var upstreamErr *connectors.DecodeUpstreamError
+	require.ErrorAs(t, err, &upstreamErr)
+	assert.Equal(t, int32(2), attempts.Load())
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Equal(t, `{}`, w.Body.String())
+	assert.Equal(t, []string{"2"}, w.Header().Values("Content-Length"))
+	assert.Equal(t, []string{"err-a=1", "err-b=2"}, w.Header().Values("Set-Cookie"))
+	assert.Empty(t, w.Header().Values("X-Failed-Only"))
+	assert.Equal(t, []string{"kept"}, w.Header().Values("X-Middleware"))
+}
+
+func TestRouter_Proxy_CancellationRestoresUncommittedHeaders(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	defer cancelRequest()
+
+	router := NewRouter(datastore.New(), "../scheduler/testdata/configmap.yaml", common.NewTransportRegistry())
+	info1, info2 := newCancellationTestPods()
+	ctx := &framework.Context{BestPods: []*datastore.PodInfo{info1, info2}}
+	c, w, req := newCancellationTestRequest(t, requestCtx, "http://router/v1/chat/completions")
+	c.Writer.Header().Set("X-Middleware", "kept")
+	c.Status(http.StatusAccepted)
+
+	var attempts atomic.Int32
+	rt := cancellationRetryRoundTripper(func(req *http.Request) (*http.Response, error) {
+		attempts.Add(1)
+		cancelRequest()
+		return &http.Response{
+			StatusCode: http.StatusCreated,
+			Header: http.Header{
+				"Content-Length": []string{"4096"},
+				"X-Staged":       []string{"stale"},
+			},
+			Body:    io.NopCloser(iotest.ErrReader(context.Canceled)),
+			Request: req,
+		}, nil
+	})
+
+	err := router.proxy(c, req, ctx, false, 8000, time.Second, rt, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, int32(1), attempts.Load())
+	assert.Equal(t, []string{"kept"}, w.Header().Values("X-Middleware"))
+	assert.Empty(t, w.Header().Values("X-Staged"))
+	assert.Empty(t, w.Header().Values("Content-Length"))
+	assert.Equal(t, http.StatusAccepted, c.Writer.Status())
+}
+
+func TestRouter_Proxy_DoesNotRetryCommittedResponse(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := NewRouter(datastore.New(), "../scheduler/testdata/configmap.yaml", common.NewTransportRegistry())
+	info1, info2 := newCancellationTestPods()
+	ctx := &framework.Context{BestPods: []*datastore.PodInfo{info1, info2}}
+	c, w, req := newCancellationTestRequest(t, context.Background(), "http://router/v1/chat/completions")
+
+	var attempts atomic.Int32
+	rt := cancellationRetryRoundTripper(func(req *http.Request) (*http.Response, error) {
+		attempts.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"X-Partial": []string{"kept"}},
+			Body: io.NopCloser(io.MultiReader(
+				strings.NewReader("partial"),
+				iotest.ErrReader(io.ErrUnexpectedEOF),
+			)),
+			Request: req,
+		}, nil
+	})
+
+	err := router.proxy(c, req, ctx, false, 8000, time.Second, rt, nil)
+	require.Error(t, err)
+	assert.Equal(t, int32(1), attempts.Load())
+	assert.Equal(t, "partial", w.Body.String())
+	assert.Equal(t, []string{"kept"}, w.Header().Values("X-Partial"))
 }

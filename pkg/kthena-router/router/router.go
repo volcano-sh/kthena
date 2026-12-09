@@ -1212,6 +1212,9 @@ func (r *Router) proxy(
 			ctx.MetricsRecorder.IncActiveUpstreamRequests()
 		}
 
+		headersBeforeAttempt := c.Writer.Header().Clone()
+		statusBeforeAttempt := c.Writer.Status()
+
 		// Request dispatched to the pod.
 		err := proxyRequest(c, req, podObj.Status.PodIP, utils.EndpointPort(podObj, port), stream, timeout, rt, onUsage)
 
@@ -1223,6 +1226,11 @@ func (r *Router) proxy(
 		r.store.DecrPodOnFlightRequests(podName)
 
 		if err != nil {
+			// Roll back uncommitted upstream headers/status before checking
+			// cancellation or retrying so callers never inherit staged headers.
+			if !c.Writer.Written() {
+				common.RestoreResponseHeaders(c, headersBeforeAttempt, statusBeforeAttempt)
+			}
 			if requestErr := requestCtx.Err(); requestErr != nil {
 				return markRequestContextCancellation(requestErr)
 			}
@@ -1803,7 +1811,7 @@ func (r *Router) proxyToPDDisaggregated(
 			// Roll back uncommitted upstream headers/status before checking
 			// cancellation or retrying so callers never inherit staged headers.
 			if !c.Writer.Written() {
-				restorePDAttemptResponse(c, headersBeforeAttempt, statusBeforeAttempt)
+				common.RestoreResponseHeaders(c, headersBeforeAttempt, statusBeforeAttempt)
 			}
 			if requestErr := requestCtx.Err(); requestErr != nil {
 				return markRequestContextCancellation(requestErr)
@@ -1860,20 +1868,6 @@ func (r *Router) proxyToPDDisaggregated(
 		c.AbortWithStatusJSON(http.StatusInternalServerError, "all prefill/decode attempts failed")
 	}
 	return fmt.Errorf("all prefill/decode attempts failed")
-}
-
-// restorePDAttemptResponse restores response headers and status saved before
-// an uncommitted PD attempt so middleware headers survive without leaking or
-// accumulating failed upstream headers across retries.
-func restorePDAttemptResponse(c *gin.Context, savedHeaders http.Header, savedStatus int) {
-	headers := c.Writer.Header()
-	for k := range headers {
-		delete(headers, k)
-	}
-	for k, v := range savedHeaders {
-		headers[k] = append([]string(nil), v...)
-	}
-	c.Status(savedStatus)
 }
 
 // handleFairnessScheduling handles the fairness scheduling flow for requests.

@@ -77,3 +77,22 @@ var hopByHopResponseHeaders = []string{
 	"Transfer-Encoding",
 	"Upgrade",
 }
+
+// RestoreResponseHeaders restores response headers and status saved before an
+// uncommitted attempt so middleware headers and status survive without leaking
+// or accumulating failed-attempt headers across retries.
+func RestoreResponseHeaders(c *gin.Context, savedHeaders http.Header, savedStatus int) {
+	if c == nil || c.Writer == nil {
+		return
+	}
+	headers := c.Writer.Header()
+	for k := range headers {
+		delete(headers, k)
+	}
+	for k, v := range savedHeaders {
+		headers[k] = append([]string(nil), v...)
+	}
+	if savedStatus > 0 {
+		c.Status(savedStatus)
+	}
+}

@@ -84,3 +84,26 @@ func TestCopyResponseHeaders(t *testing.T) {
 		})
 	}
 }
+
+func TestRestoreResponseHeaders(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Writer.Header().Add("X-Middleware", "one")
+	c.Writer.Header().Add("X-Middleware", "two")
+	c.Status(http.StatusAccepted)
+
+	savedHeaders := c.Writer.Header().Clone()
+	savedStatus := c.Writer.Status()
+
+	c.Writer.Header().Set("Content-Length", "4096")
+	c.Writer.Header().Set("X-Failed", "stale")
+	c.Status(http.StatusInternalServerError)
+
+	RestoreResponseHeaders(c, savedHeaders, savedStatus)
+
+	assert.Equal(t, []string{"one", "two"}, c.Writer.Header().Values("X-Middleware"))
+	assert.Empty(t, c.Writer.Header().Values("Content-Length"))
+	assert.Empty(t, c.Writer.Header().Values("X-Failed"))
+	assert.Equal(t, http.StatusAccepted, c.Writer.Status())
+}
