@@ -312,7 +312,7 @@ func TestRoleRolloutIgnoresInactiveServingGroupPartition(t *testing.T) {
 		require.NoError(t, c.store.UpdateRoleStatus(key, group, "decode", "decode-0", datastore.RoleRunning))
 		require.NoError(t, c.store.UpdateServingGroupStatus(key, group, datastore.ServingGroupRunning))
 	}
-	require.NoError(t, c.manageRollingUpdate(context.Background(), current, "new"))
+	require.NoError(t, c.manageRollingUpdateWithPolicy(context.Background(), current, "new", &roleRolloutPolicy{}))
 	for ordinal := 0; ordinal < 2; ordinal++ {
 		group := utils.GenerateServingGroupName(current.Name, ordinal)
 		require.Equal(t, datastore.RoleDeleting, c.store.GetRoleStatus(key, group, "decode", "decode-0"), "inactive top-level partition must not block either group's Role rollout")

@@ -24,14 +24,8 @@ spec:
                 image: nginx  # change only the image, for example to nginx:1.27, to trigger an in-place update
                 ports:
                   - containerPort: 8080
-        workerReplicas: 1
-        workerTemplate:
-          spec:
-            containers:
-              - name: worker
-                image: nginx
-                ports:
-                  - containerPort: 8080
+      # Roles without workers update in place under recoveryPolicy RoleRecreate,
+      # which recreates a Role with workers as a whole instead.
       - name: decode
         replicas: 1
         maxUnavailable: 1
@@ -39,14 +33,6 @@ spec:
           spec:
             containers:
               - name: leader
-                image: nginx
-                ports:
-                  - containerPort: 8080
-        workerReplicas: 1
-        workerTemplate:
-          spec:
-            containers:
-              - name: worker
                 image: nginx
                 ports:
                   - containerPort: 8080

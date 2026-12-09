@@ -6829,7 +6829,7 @@ func TestHandlePodAfterGraceTime(t *testing.T) {
 			}
 			controller, kubeClient := newGracePeriodTestController(t, currentPod)
 
-			controller.handlePodAfterGraceTime(ms, failedPod)
+			controller.handlePodAfterGraceTime(ms, failedPod, "")
 
 			_, err := kubeClient.CoreV1().Pods(namespace).Get(context.Background(), podName, metav1.GetOptions{})
 			if tt.wantDeleted {
@@ -6876,7 +6876,7 @@ func TestHandlePodWithoutGraceTimeUsesUIDPrecondition(t *testing.T) {
 	}
 	controller, kubeClient := newGracePeriodTestController(t, failedPod)
 
-	controller.handlePodAfterGraceTime(ms, failedPod)
+	controller.handlePodAfterGraceTime(ms, failedPod, "")
 
 	actions := kubeClient.Actions()
 	require.Len(t, actions, 1)
