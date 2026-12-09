@@ -521,6 +521,8 @@ func (c *ModelServingController) deletePod(obj interface{}) {
 		return
 	}
 
+	c.markServingGroupScalingIfRoleDeleting(ms, servingGroupName, roleName, roleID)
+
 	if c.handleDeletionInProgress(ms, servingGroupName, roleName, roleID) {
 		return
 	}
@@ -529,6 +531,24 @@ func (c *ModelServingController) deletePod(obj interface{}) {
 	if err != nil {
 		klog.Errorf("handle deleted pod %s/%s failed in ServingGroup %s of ModelServing %s/%s: %v", pod.Namespace, pod.Name, servingGroupName, ms.Namespace, ms.Name, err)
 	}
+}
+
+func (c *ModelServingController) markServingGroupScalingIfRoleDeleting(ms *workloadv1alpha1.ModelServing, servingGroupName, roleName, roleID string) {
+	if roleName == "" || roleID == "" {
+		return
+	}
+	key := utils.GetNamespaceName(ms)
+	if c.store.GetRoleStatus(key, servingGroupName, roleName, roleID) != datastore.RoleDeleting {
+		return
+	}
+	if c.store.GetServingGroupStatus(key, servingGroupName) != datastore.ServingGroupRunning {
+		return
+	}
+	if err := c.store.UpdateServingGroupStatus(key, servingGroupName, datastore.ServingGroupScaling); err != nil {
+		klog.Errorf("failed to set ServingGroup %s status to Scaling: %v", servingGroupName, err)
+		return
+	}
+	klog.V(4).Infof("Setting ServingGroup %s/%s status to Scaling after a Pod of Role %s was deleted", ms.GetName(), servingGroupName, roleID)
 }
 
 // recreatedSinceDeletion reports whether every Pod of the unit that the
