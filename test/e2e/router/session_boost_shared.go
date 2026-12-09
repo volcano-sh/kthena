@@ -168,7 +168,8 @@ func TestSessionBoostShared(t *testing.T, testCtx *routercontext.RouterTestConte
 
 // enableRouterSessionBoost enables session boost on the kthena-router Deployment, raises the log
 // verbosity so boost decisions are logged, and restores the original container spec on cleanup.
-func enableRouterSessionBoost(t *testing.T, testCtx *routercontext.RouterTestContext, testNamespace, kthenaNamespace string) {
+// extraEnv sets additional SESSION_BOOST_* options on top of the defaults.
+func enableRouterSessionBoost(t *testing.T, testCtx *routercontext.RouterTestContext, testNamespace, kthenaNamespace string, extraEnv ...corev1.EnvVar) {
 	t.Helper()
 	ctx := context.Background()
 
@@ -206,19 +207,19 @@ func enableRouterSessionBoost(t *testing.T, testCtx *routercontext.RouterTestCon
 		if c == nil {
 			return
 		}
-		env := make([]corev1.EnvVar, 0, len(c.Env)+2)
+		env := make([]corev1.EnvVar, 0, len(c.Env)+2+len(extraEnv))
 		for _, e := range c.Env {
-			switch e.Name {
 			// Fairness scheduling is mutually exclusive with session boost.
-			case "ENABLE_FAIRNESS_SCHEDULING", "ENABLE_SESSION_BOOST", "SESSION_BOOST_HEADER":
+			if e.Name == "ENABLE_FAIRNESS_SCHEDULING" || e.Name == "ENABLE_SESSION_BOOST" || strings.HasPrefix(e.Name, "SESSION_BOOST_") {
 				continue
 			}
 			env = append(env, e)
 		}
-		c.Env = append(env,
+		env = append(env,
 			corev1.EnvVar{Name: "ENABLE_SESSION_BOOST", Value: "true"},
 			corev1.EnvVar{Name: "SESSION_BOOST_HEADER", Value: sessionBoostHeader},
 		)
+		c.Env = append(env, extraEnv...)
 		c.Args = append(append([]string{}, original.Args...), sessionBoostLogVerbosity)
 	}, utils.RouterRolloutTimeout)
 	require.NoError(t, err, "Failed to enable session boost on kthena-router")
@@ -231,26 +232,42 @@ func enableRouterSessionBoost(t *testing.T, testCtx *routercontext.RouterTestCon
 // is counted exactly once by the session-boost queue metrics and logs.
 func sendSessionBoostChat(t *testing.T, url, modelName string, messages []utils.ChatMessage, headers map[string]string) {
 	t.Helper()
+	status, body, err := doSessionBoostChat(url, modelName, messages, utils.DefaultChatMaxTokens, headers, 30*time.Second)
+	require.NoError(t, err, "Failed to send chat request")
+	require.Equal(t, http.StatusOK, status, "unexpected chat response: %s", body)
+}
+
+// doSessionBoostChat sends a single chat request without retries and returns the response status
+// and body. It does not assert, so it can be used from goroutines.
+func doSessionBoostChat(url, modelName string, messages []utils.ChatMessage, maxTokens int, headers map[string]string, timeout time.Duration) (int, string, error) {
 	body, err := json.Marshal(utils.ChatCompletionsRequest{
 		Model:     modelName,
 		Messages:  messages,
-		MaxTokens: utils.DefaultChatMaxTokens,
+		MaxTokens: maxTokens,
 	})
-	require.NoError(t, err, "Failed to marshal request body")
+	if err != nil {
+		return 0, "", err
+	}
 
 	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
-	require.NoError(t, err, "Failed to create HTTP request")
+	if err != nil {
+		return 0, "", err
+	}
 	req.Header.Set("Content-Type", "application/json")
 	for key, value := range headers {
 		req.Header.Set(key, value)
 	}
 
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
-	require.NoError(t, err, "Failed to send chat request")
+	resp, err := (&http.Client{Timeout: timeout}).Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
 	respBody, err := io.ReadAll(resp.Body)
-	require.NoError(t, resp.Body.Close())
-	require.NoError(t, err, "Failed to read chat response")
-	require.Equal(t, http.StatusOK, resp.StatusCode, "unexpected chat response: %s", string(respBody))
+	if err != nil {
+		return resp.StatusCode, "", err
+	}
+	return resp.StatusCode, string(respBody), nil
 }
 
 func findContainer(deploy *appsv1.Deployment, name string) *corev1.Container {
@@ -282,13 +299,28 @@ func waitForRouterPodLogs(t *testing.T, testCtx *routercontext.RouterTestContext
 	}, sessionBoostLogWaitPeriod, time.Second, "expected %d occurrence(s) of %q in kthena-router logs", want, substring)
 }
 
+func routerPodLogs(t *testing.T, testCtx *routercontext.RouterTestContext, kthenaNamespace string, pod corev1.Pod, since metav1.Time) string {
+	t.Helper()
+	logs, err := podLogs(testCtx, kthenaNamespace, pod, since)
+	require.NoError(t, err, "Failed to read kthena-router logs")
+	return logs
+}
+
 func countPodLogs(testCtx *routercontext.RouterTestContext, namespace string, pod corev1.Pod, since metav1.Time, substring string) (int, error) {
+	logs, err := podLogs(testCtx, namespace, pod, since)
+	if err != nil {
+		return 0, err
+	}
+	return strings.Count(logs, substring), nil
+}
+
+func podLogs(testCtx *routercontext.RouterTestContext, namespace string, pod corev1.Pod, since metav1.Time) (string, error) {
 	logs, err := testCtx.KubeClient.CoreV1().Pods(namespace).GetLogs(pod.Name, &corev1.PodLogOptions{
 		Container: routerContainerName,
 		SinceTime: &since,
 	}).Do(context.Background()).Raw()
 	if err != nil {
-		return 0, err
+		return "", err
 	}
-	return strings.Count(string(logs), substring), nil
+	return string(logs), nil
 }
