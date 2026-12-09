@@ -11,11 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import msgspec
 import pytest
 
+from kthena.runtime import sglang_zmq_subscriber
 from kthena.runtime.events import (
     EventType,
     SGLangEventData,
@@ -23,6 +25,7 @@ from kthena.runtime.events import (
     SGLangBlockRemovedEvent,
     SGLangAllBlocksClearedEvent,
 )
+from kthena.runtime.sglang_config import get_sglang_config
 from kthena.runtime.sglang_zmq_subscriber import (
     AllBlocksCleared,
     BlockRemoved,
@@ -204,3 +207,49 @@ async def test_process_message_decodes_and_dispatches():
     assert sub.event_publisher.publish.await_count == 2
     types = [c.args[0].event_type for c in sub.event_publisher.publish.await_args_list]
     assert types == [EventType.SGLANG_BLOCK_STORED, EventType.SGLANG_BLOCK_REMOVED]
+
+
+def test_sglang_config_lists_endpoint_of_every_local_rank(monkeypatch):
+    monkeypatch.setenv("SGLANG_DP_SIZE_LOCAL", "2")
+    monkeypatch.setenv("SGLANG_DP_START_RANK", "0")
+
+    config = get_sglang_config("pod-a", "m")
+
+    assert config.zmq_endpoints == ["tcp://localhost:5557", "tcp://localhost:5558"]
+
+
+@pytest.mark.asyncio
+async def test_sglang_subscriber_connects_to_every_dp_rank(monkeypatch):
+    sub = SGLangZMQSubscriber(pod_identifier="pod-a", model_name="m")
+    sub.config = replace(sub.config, dp_size_local=2, dp_start_rank=2)
+    connected = []
+
+    class _FakeZMQ:
+        def socket(self, socket_type):
+            return self
+
+        def connect(self, endpoint):
+            connected.append(endpoint)
+
+        def setsockopt_string(self, option, value):
+            pass
+
+        def setsockopt(self, option, value):
+            pass
+
+        async def recv_multipart(self, flags):
+            sub.running = False
+            raise sglang_zmq_subscriber.zmq.Again()
+
+        def close(self):
+            pass
+
+        def term(self):
+            pass
+
+    monkeypatch.setattr(sglang_zmq_subscriber.zmq.asyncio, "Context", lambda: _FakeZMQ())
+    sub.running = True
+
+    await sub._run_subscriber()
+
+    assert connected == ["tcp://localhost:5559", "tcp://localhost:5560"]
