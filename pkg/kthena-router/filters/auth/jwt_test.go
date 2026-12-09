@@ -107,11 +107,15 @@ func TestRebuildJwks(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			jwks := rebuildJwks(t.Context(), tt.config, fetchJWKS)
+			rotator := NewJWKSRotator(tt.config)
+			rotator.attemptDelay = 0
+			jwks, err := rotator.rebuildJwks(t.Context())
 
 			if tt.expectNil {
 				assert.Nil(t, jwks)
+				assert.Error(t, err)
 			} else {
+				require.NoError(t, err)
 				require.NotNil(t, jwks)
 				assert.Equal(t, tt.config.Issuer, jwks.Issuer)
 				assert.Equal(t, tt.config.Audiences, jwks.Audiences)
@@ -125,6 +129,7 @@ func TestRebuildJwks(t *testing.T) {
 
 func TestJWKSRotatorStop_IsIdempotent(t *testing.T) {
 	rotator := NewJWKSRotator(conf.AuthenticationConfig{JwksUri: "invalid-url"})
+	rotator.attemptDelay = 0
 	rotator.Start(context.Background())
 	rotator.Stop()
 	require.NotPanics(t, rotator.Stop)
@@ -134,6 +139,7 @@ func TestJWKSRotatorStop_ConcurrentCallsAreSafe(t *testing.T) {
 	// Two callers could both find stopCh open and both close it.
 	for i := 0; i < 64; i++ {
 		rotator := NewJWKSRotator(conf.AuthenticationConfig{JwksUri: "invalid-url"})
+		rotator.attemptDelay = 0
 		rotator.Start(context.Background())
 		var wg sync.WaitGroup
 		for j := 0; j < 8; j++ {
