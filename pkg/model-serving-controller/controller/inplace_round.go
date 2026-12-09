@@ -123,6 +123,10 @@ func (r *inPlaceRound) wrote(pod *corev1.Pod) {
 	r.written[inPlacePodKey(pod)] = true
 }
 
+func (r *inPlaceRound) hasWrites() bool {
+	return len(r.written) > 0
+}
+
 func (r *inPlaceRound) wroteAny(pods []*corev1.Pod) bool {
 	for _, pod := range pods {
 		if r.written[inPlacePodKey(pod)] {

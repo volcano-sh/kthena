@@ -699,14 +699,14 @@ func TestManageRollingUpdateInPlaceEndToEnd(t *testing.T) {
 				f.addRunningRole(t)
 			}
 
-			require.NoError(t, f.controller.manageRollingUpdate(ctx, f.newMS, f.newRev))
+			require.NoError(t, f.controller.manageRollingUpdateWithPolicy(ctx, f.newMS, f.newRev, &roleRolloutPolicy{}))
 			pod := f.syncPodFromAPI(t)
 			assert.Equal(t, "img:v2", pod.Spec.Containers[0].Image)
 			assert.True(t, inplace.InProgress(pod))
 			resourceVersion := pod.ResourceVersion
 
 			// Nothing has restarted yet: reconciling again must neither re-patch nor flip.
-			require.NoError(t, f.controller.manageRollingUpdate(ctx, f.newMS, f.newRev))
+			require.NoError(t, f.controller.manageRollingUpdateWithPolicy(ctx, f.newMS, f.newRev, &roleRolloutPolicy{}))
 			pod = f.syncPodFromAPI(t)
 			assert.Equal(t, resourceVersion, pod.ResourceVersion)
 			assert.Equal(t, f.oldRev, utils.ObjectRevision(pod))
@@ -719,7 +719,7 @@ func TestManageRollingUpdateInPlaceEndToEnd(t *testing.T) {
 			require.NoError(t, err)
 			f.syncPodFromAPI(t)
 
-			require.NoError(t, f.controller.manageRollingUpdate(ctx, f.newMS, f.newRev))
+			require.NoError(t, f.controller.manageRollingUpdateWithPolicy(ctx, f.newMS, f.newRev, &roleRolloutPolicy{}))
 			pod = f.syncPodFromAPI(t)
 			assert.Equal(t, f.newRev, utils.ObjectRevision(pod))
 			assert.False(t, inplace.InProgress(pod))
