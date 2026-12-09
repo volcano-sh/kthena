@@ -351,7 +351,11 @@ func (collector *MetricCollector) collectPodMetrics(
 				return extractErr
 			}
 			if gotValue {
-				values[policyKey] += v
+				if math.IsNaN(v) || math.IsInf(v, 0) {
+					klog.V(4).Infof("Ignoring non-finite value %v for pod metric %s from %s", v, scrapeName, metricPodKey(pod))
+				} else {
+					values[policyKey] += v
+				}
 			}
 			if snapshot != nil {
 				currentHistogramMap[policyKey] = snapshot
