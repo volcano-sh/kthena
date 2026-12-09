@@ -55,12 +55,12 @@ An in-place update restarts the changed containers of each Pod separately, which
 |---|---|---|
 | `RoleRecreate` (default) | Roles without workers | Roles with workers (`workerReplicas` greater than 0) |
 | `ServingGroupRecreate` | `ServingGroups` of a single Pod | `ServingGroups` of more than one Pod |
-| `None`, or `restartGracePeriodSeconds: -1` | All Pods | None |
+| `None` | All Pods | None |
 
 How the other Pods are recreated depends on the update unit:
 
-- When no Pod of the ModelServing may restart on its own, `InPlace` behaves exactly like `Recreate`, including `maxSurge`. Under `RoleRollingUpdate` this is decided per Role, so the Roles without workers are still updated in place.
-- Under `ServingGroupRollingUpdate`, a `ServingGroup` whose update would restart a Role with workers is recreated, and an `InPlaceUpdateFallback` event names the policy. A `ServingGroup` whose update only changes the images of Roles without workers is still updated in place.
+- When every outdated unit is recreated because `recoveryPolicy` restarts its changed Pods together, `InPlace` provisions `maxSurge` just like `Recreate`, and an `InPlaceUpdateFallback` event names the policy. Under `RoleRollingUpdate` this is decided per Role, so Roles without workers are still updated in place.
+- Under `ServingGroupRollingUpdate`, a `ServingGroup` whose update only changes the images of Roles without workers is updated in place without surge, even when other unchanged Roles have workers.
 
 Set `recoveryPolicy: None` to update Roles with workers in place only if your engine recovers on its own when one of its Pods restarts. Kthena then also leaves Pods that do not become Ready on the new image alone (see [Failure Handling](#failure-handling)).
 
@@ -97,15 +97,12 @@ For `RoleRollingUpdate`, see [`role-inplace-update.yaml`](https://github.com/vol
 - The change is not image-only. Examples include init container or sidecar images, commands, env, resources, probes, volumes, Pod labels or annotations, `workerReplicas`, `schedulerName`, `spec.plugins`, and added or removed containers.
 - A Pod or container restart policy prevents kubelet from restarting the container.
 - The live Pod differs from its template, for example because a webhook renamed a container or rewrote an image.
-- Under `ServingGroupRollingUpdate`, `recoveryPolicy` restarts a changed Pod together with other Pods (see [Recovery Policy and Multi-Pod Roles](#recovery-policy-and-multi-pod-roles)).
+- `recoveryPolicy` restarts a changed Pod together with other Pods (see [Recovery Policy and Multi-Pod Roles](#recovery-policy-and-multi-pod-roles)).
 
 Every outdated resource is recreated as with `Recreate`, including `maxSurge`, and with no fallback event, when:
 
 - A plugin in `spec.plugins` does not support in-place updates. `lws-standard-labels` supports them; `headless-service` does not.
-- `maxUnavailable` resolves to `0`.
-- `recoveryPolicy` lets no Pod restart on its own.
-
-Under `RoleRollingUpdate`, the last two are decided per Role.
+- `maxUnavailable` resolves to `0`. Under `RoleRollingUpdate`, this is decided per Role.
 
 :::note
 With a single `ServingGroup` and a single Role replica, an in-place update makes the service unavailable until the Pods are Ready on the new image. To avoid that, use `maxUnavailable: 0` and `maxSurge: 1`, which recreates the replica next to a surge replica, or run more than one `ServingGroup`.

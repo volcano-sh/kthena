@@ -53,6 +53,7 @@ func newInPlaceHistoryFixture(t *testing.T, strategy workloadv1alpha1.RolloutStr
 	f.old = appliedHistoryWorkload(strategy, "image:v1", 1)
 	f.current = appliedHistoryWorkload(strategy, "image:v2", 1)
 	for _, ms := range []*workloadv1alpha1.ModelServing{f.old, f.current} {
+		ms.Spec.RecoveryPolicy = workloadv1alpha1.NoneRestartPolicy
 		ms.Spec.RolloutStrategy.UpdateMethod = workloadv1alpha1.InPlaceUpdateMethod
 		ms.Spec.RolloutStrategy.RollingUpdateConfiguration = &workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: ptr.To(intstr.FromInt(1))}
 		ms.Spec.Template.Roles[0].MaxUnavailable = ptr.To(intstr.FromInt(1))
@@ -458,6 +459,7 @@ func TestInPlaceIntegrationRejectsSubstituteMembers(t *testing.T) {
 func TestInPlaceIntegrationCanonicalRoleRevertPatchesAbandonedImageBack(t *testing.T) {
 	c := newAppliedHistoryController(t)
 	old := appliedHistoryWorkload(workloadv1alpha1.RoleRollingUpdate, "image:v1", 1)
+	old.Spec.RecoveryPolicy = workloadv1alpha1.NoneRestartPolicy
 	old.Spec.Template.Roles[0].EntryTemplate.Spec.RestartPolicy = corev1.RestartPolicyAlways
 	old.Spec.Template.Roles[0].WorkerTemplate.Spec.RestartPolicy = corev1.RestartPolicyAlways
 	other := *old.Spec.Template.Roles[0].DeepCopy()

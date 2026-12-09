@@ -50,9 +50,12 @@ func (c *ModelServingController) completeInPlaceUpdates(ctx context.Context, ms 
 		if sg.Status == datastore.ServingGroupDeleting {
 			continue
 		}
-		pods, err := c.getPodsByIndex(GroupNameKey, fmt.Sprintf("%s/%s", ms.Namespace, sg.Name))
+		pods, err := c.ownedPodsByIndex(ms, GroupNameKey, fmt.Sprintf("%s/%s", ms.Namespace, sg.Name))
 		if err != nil {
 			return err
+		}
+		if !hasInPlaceState(pods) {
+			continue
 		}
 		for _, unit := range splitInPlaceUnits(ms, sg.Name, pods) {
 			if err := c.reconcileInPlaceUnit(ctx, ms, unit, desired); err != nil {
@@ -74,6 +77,7 @@ func (c *ModelServingController) completeInPlaceUpdates(ctx context.Context, ms 
 // inPlaceProgress), and acts on the first rule that matches:
 //
 //	a member is terminating            -> wait until it is gone
+//	no member is mid-update, split     -> update the unit to desired if a member runs it (see settleSplitUnit)
 //	no member is mid-update            -> repair the store record of a finished update
 //	the history of a member is unknown -> pause the unit
 //	members are pending, goal desired  -> patch them; recover the unit when overdue
@@ -85,6 +89,9 @@ func (c *ModelServingController) reconcileInPlaceUnit(ctx context.Context, ms *w
 		return nil
 	}
 	if !unit.inProgress() {
+		if c.splitByComplete(ms, unit) {
+			return c.settleSplitUnit(ctx, ms, unit, desired)
+		}
 		return c.repairInPlaceRevision(ctx, ms, unit)
 	}
 	if err := c.resolveInPlaceHistory(ctx, ms, unit); err != nil {
@@ -107,17 +114,11 @@ func (c *ModelServingController) reconcileInPlaceUnit(ctx context.Context, ms *w
 // decisions compare against it, so unknown history pauses the unit instead of
 // turning into a recreate.
 func (c *ModelServingController) resolveInPlaceHistory(ctx context.Context, ms *workloadv1alpha1.ModelServing, unit *inPlaceUnit) error {
-	history := c.revisionHistory(ctx, ms)
-	resolved := map[string]bool{}
+	round := roundOf(ctx)
 	for _, pod := range unit.pods {
-		source := utils.ObjectRevision(pod)
-		if resolved[source] {
-			continue
-		}
-		if _, err := history.roles(ctx, source); err != nil {
+		if _, err := round.source(ctx, c, ms, utils.ObjectRevision(pod)); err != nil {
 			return errors.Join(errInPlaceHistoryUnresolved, err)
 		}
-		resolved[source] = true
 	}
 	return nil
 }
@@ -162,8 +163,7 @@ func (c *ModelServingController) sourceIsDesired(ctx context.Context, ms *worklo
 	if source == desired {
 		return true
 	}
-	history := c.revisionHistory(ctx, ms)
-	sourceMS, err := history.workload(ctx, source)
+	sourceMS, err := roundOf(ctx).source(ctx, c, ms, source)
 	if err != nil {
 		return false
 	}
@@ -173,7 +173,7 @@ func (c *ModelServingController) sourceIsDesired(ctx context.Context, ms *worklo
 	} else {
 		equal, err = utils.EqualRoleRevisions(source, "", sourceMS, ms, unit.roleName)
 	}
-	history.recordComparisonError(unit.groupName+"/"+unit.roleID+" in-place revert", err)
+	c.revisionHistory(ctx, ms).recordComparisonError(unit.groupName+"/"+unit.roleID+" in-place revert", err)
 	return err == nil && equal
 }
 
@@ -229,7 +229,7 @@ func (c *ModelServingController) awaitRestarts(ctx context.Context, ms *workload
 
 func (c *ModelServingController) emitInPlaceTimeoutEvent(ms *workloadv1alpha1.ModelServing, unit *inPlaceUnit, deadline time.Duration) {
 	c.emitRoleStatusEvent(ms, corev1.EventTypeWarning, "InPlaceUpdateTimeout",
-		fmt.Sprintf("In-place update of %s exceeded progress deadline %s, applying recovery policy %s", unit, deadline, ms.Spec.RecoveryPolicy))
+		fmt.Sprintf("In-place update of %s exceeded progress deadline %s, applying recovery policy %s", unit, deadline, effectiveRecoveryPolicy(ms)))
 }
 
 func (c *ModelServingController) podInGracePeriod(pod *corev1.Pod) bool {
@@ -361,20 +361,20 @@ func (c *ModelServingController) unitFullyObserved(ctx context.Context, ms *work
 				return false, errors.Join(errInPlaceHistoryUnresolved, err)
 			}
 			members := make([]*corev1.Pod, 0, len(unit.pods))
-			for _, pod := range unit.pods {
-				if utils.IsPodTerminating(pod) {
-					return false, nil
-				}
+			for i, pod := range unit.pods {
 				observed := utils.ObjectRevision(pod)
-				state := inplace.StateOf(pod)
-				patchedForTarget := state != nil && !state.Done && state.Revision != "" && state.Revision == target
+				state := unit.states[i]
+				patchedForTarget := state.InProgress() && state.Revision != "" && state.Revision == target
 				if observed != source && observed != target && !patchedForTarget {
 					continue
 				}
 				// A previous Complete may have patched some labels before its
 				// response was lost. Both identities are valid during that retry.
-				member := pod.DeepCopy()
-				member.Labels[workloadv1alpha1.RevisionLabelKey] = source
+				member := pod
+				if observed != source {
+					member = pod.DeepCopy()
+					member.Labels[workloadv1alpha1.RevisionLabelKey] = source
+				}
 				members = append(members, member)
 			}
 			if !rolePodsComplete(ms, unit.groupName, instance.Name, applied, source, members, false) {
@@ -388,6 +388,52 @@ func (c *ModelServingController) unitFullyObserved(ctx context.Context, ms *work
 		}
 	}
 	return expected > 0 && len(unit.pods) == expected, nil
+}
+
+// splitByComplete reports whether an interrupted Complete left the members of a unit on
+// different revisions: Complete flipped some member to a revision the store does not
+// record for its Role instance, and another member carries a different revision. That
+// member lost its update when it was recreated, on the revision the store records,
+// before Complete was retried; otherwise it would still be mid-update.
+func (c *ModelServingController) splitByComplete(ms *workloadv1alpha1.ModelServing, unit *inPlaceUnit) bool {
+	if len(unit.pods) == 0 {
+		return false
+	}
+	roles, err := c.store.GetRolesByGroup(utils.GetNamespaceName(ms), unit.groupName)
+	if err != nil {
+		return false
+	}
+	first := utils.ObjectRevision(unit.pods[0])
+	mixed, flipped := false, false
+	for i, pod := range unit.pods {
+		revision := utils.ObjectRevision(pod)
+		mixed = mixed || revision != first
+		recorded := roles[utils.GetRoleName(pod)][utils.GetRoleID(pod)]
+		if state := unit.states[i]; state != nil && state.Done && state.Revision == revision && (recorded == nil || recorded.Revision != revision) {
+			flipped = true
+		}
+	}
+	return mixed && flipped
+}
+
+// settleSplitUnit puts a unit an interrupted Complete left split (see splitByComplete)
+// back on one revision. When a member runs the desired revision, for example because
+// the spec was reverted to the revision the store records, the rollout may see the unit
+// as current and never select it again, so the unit is updated to desired here, from
+// the source of each member. This ignores budget and partition: the Role instance of the
+// flipped member is incomplete on the revision the store records, so the unit already
+// counts as unavailable. Otherwise the store records an outdated revision, and the
+// rollout updates the unit when it selects it.
+func (c *ModelServingController) settleSplitUnit(ctx context.Context, ms *workloadv1alpha1.ModelServing, unit *inPlaceUnit, desired string) error {
+	if err := c.resolveInPlaceHistory(ctx, ms, unit); err != nil {
+		return err
+	}
+	for _, pod := range unit.pods {
+		if c.sourceIsDesired(ctx, ms, unit, pod, desired) {
+			return c.updateUnit(ctx, ms, unit, desired)
+		}
+	}
+	return nil
 }
 
 // repairInPlaceRevision re-records the revision of a unit whose Pods were all flipped by
@@ -408,7 +454,7 @@ func (c *ModelServingController) repairInPlaceRevision(ctx context.Context, ms *
 			flipped = true
 		}
 	}
-	if !flipped {
+	if !flipped || c.unitRevisionRecorded(ms, unit, revision) {
 		return nil
 	}
 	observed, err := c.unitFullyObserved(ctx, ms, unit, revision)
@@ -420,6 +466,42 @@ func (c *ModelServingController) repairInPlaceRevision(ctx context.Context, ms *
 		return err
 	}
 	return c.recordUnitRevision(ms, unit, revision, hashes)
+}
+
+// unitRevisionRecorded reports whether the in-memory store already records revision (and
+// a non-empty role template hash) for every Role instance in unit, as well as the
+// ServingGroup itself for group-level units.
+func (c *ModelServingController) unitRevisionRecorded(ms *workloadv1alpha1.ModelServing, unit *inPlaceUnit, revision string) bool {
+	name := utils.GetNamespaceName(ms)
+	if unit.roleName == "" {
+		if sgRev, ok := c.store.GetServingGroupRevision(name, unit.groupName); !ok || sgRev != revision {
+			return false
+		}
+	}
+	roles, err := c.store.GetRolesByGroup(name, unit.groupName)
+	if err != nil {
+		return false
+	}
+	roleRecorded := func(roleName, roleID string) bool {
+		role := roles[roleName][roleID]
+		return role != nil && role.Revision == revision && role.RoleTemplateHash != ""
+	}
+	if unit.roleName != "" {
+		return roleRecorded(unit.roleName, unit.roleID)
+	}
+	seen := map[string]bool{}
+	for _, pod := range unit.pods {
+		roleName, roleID := utils.GetRoleName(pod), utils.GetRoleID(pod)
+		key := roleName + "/" + roleID
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if !roleRecorded(roleName, roleID) {
+			return false
+		}
+	}
+	return true
 }
 
 // roleHashesAt returns, per Role of the unit, the template hash at revision. Pods are

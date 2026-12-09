@@ -70,8 +70,18 @@ func (u *inPlaceUnit) onlyImagesChanged(source, desired *workloadv1alpha1.ModelS
 	return inplace.OnlyRoleImagesChanged(source, desired, u.roleName)
 }
 
-// splitInPlaceUnits groups the Pods of a ServingGroup into update units, keyed by Role
-// ID with RoleRollingUpdate. Pods of another ModelServing incarnation are left out.
+func hasInPlaceState(pods []*corev1.Pod) bool {
+	for _, pod := range pods {
+		if _, ok := pod.Annotations[workloadv1alpha1.InPlaceUpdateStateAnnotationKey]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// splitInPlaceUnits groups the Pods of a ServingGroup into active update units, keyed
+// by Role ID with RoleRollingUpdate. Pods of another ModelServing incarnation and units
+// with no in-place update state are left out.
 func splitInPlaceUnits(ms *workloadv1alpha1.ModelServing, groupName string, pods []*corev1.Pod) map[string]*inPlaceUnit {
 	result := map[string]*inPlaceUnit{}
 	roleMode := ms.Spec.RolloutStrategy != nil && ms.Spec.RolloutStrategy.Type == workloadv1alpha1.RoleRollingUpdate
@@ -91,7 +101,21 @@ func splitInPlaceUnits(ms *workloadv1alpha1.ModelServing, groupName string, pods
 		unit.pods = append(unit.pods, pod)
 		unit.states = append(unit.states, inplace.StateOf(pod))
 	}
+	for key, unit := range result {
+		if !unit.hasState() {
+			delete(result, key)
+		}
+	}
 	return result
+}
+
+func (u *inPlaceUnit) hasState() bool {
+	for _, state := range u.states {
+		if state != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (u *inPlaceUnit) hasTerminatingPod() bool {

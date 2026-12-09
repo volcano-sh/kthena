@@ -891,7 +891,7 @@ func (c *ModelServingController) syncServingGroupReplicas(ctx context.Context, m
 		}
 		if maxSurge > 0 || surge.Len() > 0 {
 			if c.hasUpdateableOutdatedServingGroup(ctx, ms, servingGroupList, newRevision, partition) {
-				if !c.updatesInPlace(ms) {
+				if !c.servingGroupsUpdateInPlace(ctx, ms, servingGroupList, newRevision, partition) {
 					expectedCount += maxSurge
 				}
 			} else {
@@ -975,7 +975,7 @@ func (c *ModelServingController) scaleDownOnRevisionError(ctx context.Context, m
 	var errs []error
 	expectedGroups := modelServingReplicas(ms)
 	isServingGroupRollingUpdate := ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.Type == workloadv1alpha1.ServingGroupRollingUpdate
-	if expectedGroups > 0 && isServingGroupRollingUpdate && !c.updatesInPlace(ms) {
+	if expectedGroups > 0 && isServingGroupRollingUpdate && c.mayProvisionServingGroupSurge(ms) {
 		// An unresolved target cannot prove that rollout surge is obsolete.
 		// Retain its configured allowance until history is readable again, while
 		// still removing capacity above that bound and allowing scale-to-zero.
@@ -3446,7 +3446,10 @@ func (c *ModelServingController) createPod(
 			state := inplace.StateOf(existing)
 			// In-place updates change the revision label of members one by one on completion,
 			// the store follows only once all of them changed, and the spec may move on at any
-			// time. A Pod mid-update, or one an update moved to its label, is still this member.
+			// time. A Pod mid-update, or one an update moved to its label, is still this member,
+			// and the in-place drive puts it back on one revision with its unit. A terminating
+			// member is accepted like one on the expected revision: the drive waits for it, while
+			// failing here would stop the whole ModelServing for as long as the Pod terminates.
 			inPlaceMember := state != nil && state.Revision != "" && (!state.Done || utils.ObjectRevision(existing) == state.Revision)
 			identityMatches := utils.IsOwnedByModelServingWithUID(existing, ms.UID) &&
 				existing.Labels[workloadv1alpha1.GroupNameLabelKey] == servingGroupName &&

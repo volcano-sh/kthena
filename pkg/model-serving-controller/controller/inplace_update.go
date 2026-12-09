@@ -55,9 +55,10 @@ const defaultInPlaceProgressDeadline = 1800 * time.Second
 
 var errInPlaceHistoryUnresolved = errors.New("in-place source history is unresolved")
 
-// updatesInPlace reports whether the rolling update of ms may use in-place updates.
-// When it is false the controller behaves exactly as for the Recreate method.
-func (c *ModelServingController) updatesInPlace(ms *workloadv1alpha1.ModelServing) bool {
+// inPlaceConfiguredAndBudgeted reports whether ms requests InPlace, all configured
+// plugins support it, and the ServingGroup rollout budget allows unavailable units.
+// When false, units are recreated silently without an InPlaceUpdateFallback event.
+func (c *ModelServingController) inPlaceConfiguredAndBudgeted(ms *workloadv1alpha1.ModelServing) bool {
 	if inplace.UpdateMethodOf(ms) != workloadv1alpha1.InPlaceUpdateMethod {
 		return false
 	}
@@ -70,10 +71,6 @@ func (c *ModelServingController) updatesInPlace(ms *workloadv1alpha1.ModelServin
 		klog.V(2).Infof("plugin %s of ModelServing %s/%s does not support in-place update, fall back to recreate", name, ms.Namespace, ms.Name)
 		return false
 	}
-	if !anyRoleRestartsAlone(ms) {
-		klog.V(2).Infof("recoveryPolicy %s of ModelServing %s/%s restarts no Pod on its own, fall back to recreate", ms.Spec.RecoveryPolicy, ms.Namespace, ms.Name)
-		return false
-	}
 	if ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.Type == workloadv1alpha1.ServingGroupRollingUpdate {
 		// With no unavailable budget an in-place update could never start. Recreate uses surge instead.
 		maxUnavailable, err := utils.GetMaxUnavailable(ms)
@@ -82,59 +79,174 @@ func (c *ModelServingController) updatesInPlace(ms *workloadv1alpha1.ModelServin
 	return true
 }
 
+// updatesInPlace reports whether the rolling update of ms may use in-place updates.
+// When it is false the controller behaves as for Recreate, including maxSurge.
+func (c *ModelServingController) updatesInPlace(ms *workloadv1alpha1.ModelServing) bool {
+	if !c.inPlaceConfiguredAndBudgeted(ms) {
+		return false
+	}
+	if !anyRoleRestartsAlone(ms) {
+		klog.V(2).Infof("recoveryPolicy %s of ModelServing %s/%s restarts no Pod on its own, fall back to recreate", effectiveRecoveryPolicy(ms), ms.Namespace, ms.Name)
+		return false
+	}
+	return true
+}
+
+// servingGroupsUpdateInPlace refines updatesInPlace for ServingGroupRollingUpdate
+// surge provisioning: when every outdated ServingGroup outside partition changes a
+// Role whose recoveryPolicy forces recreation, none of them can update in place, so
+// maxSurge should be provisioned just like Recreate.
+func (c *ModelServingController) servingGroupsUpdateInPlace(
+	ctx context.Context,
+	ms *workloadv1alpha1.ModelServing,
+	groups []datastore.ServingGroup,
+	newRevision string,
+	partition int,
+) bool {
+	if !c.updatesInPlace(ms) {
+		return false
+	}
+	round := roundOf(ctx)
+	hasOutdated := false
+	for _, group := range groups {
+		if partitionProtected(group.Name, partition) || c.compareServingGroupTemplate(ctx, ms, group, newRevision) != templateDifferent {
+			continue
+		}
+		hasOutdated = true
+		source, err := round.source(ctx, c, ms, group.Revision)
+		if err != nil {
+			// Unknown history is conservative: do not provision surge prematurely.
+			return true
+		}
+		if groupChangesCanRestartAlone(round, ms, source, group.Revision) {
+			return true
+		}
+	}
+	return !hasOutdated
+}
+
+func groupChangesCanRestartAlone(round *inPlaceRound, ms, source *workloadv1alpha1.ModelServing, sourceRevision string) bool {
+	if restartScopeOf(ms, source, "") != "" {
+		return false
+	}
+	for _, role := range ms.Spec.Template.Roles {
+		if restartScopeOf(ms, source, role.Name) != "" && !round.isRoleEqual(sourceRevision, role.Name, source, ms) {
+			return false
+		}
+	}
+	return true
+}
+
+// mayProvisionServingGroupSurge reports whether a ServingGroupRollingUpdate of ms may add
+// maxSurge ServingGroups, judged without its target revision: always when in-place updates
+// are not used, and otherwise when some Role restarts together with other Pods, as a
+// rollout that changes such a Role recreates every outdated ServingGroup (see
+// servingGroupsUpdateInPlace).
+func (c *ModelServingController) mayProvisionServingGroupSurge(ms *workloadv1alpha1.ModelServing) bool {
+	if !c.updatesInPlace(ms) {
+		return true
+	}
+	for _, role := range ms.Spec.Template.Roles {
+		if roleReplicas(role) > 0 && restartScopeOf(ms, nil, role.Name) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // roleUpdatesInPlace is updatesInPlace for RoleRollingUpdate, where each Role owns its budget.
 func (c *ModelServingController) roleUpdatesInPlace(ms *workloadv1alpha1.ModelServing, roleName string) bool {
 	return c.updatesInPlace(ms) && roleMayUpdateInPlace(ms, roleName)
+}
+
+func roleBudgetAllowsInPlace(ms *workloadv1alpha1.ModelServing, roleName string) bool {
+	for _, role := range ms.Spec.Template.Roles {
+		if role.Name != roleName {
+			continue
+		}
+		maxUnavailable, configured, err := utils.GetMaxUnavailableForRole(role)
+		return err == nil && (!configured || maxUnavailable > 0)
+	}
+	return false
 }
 
 // roleMayUpdateInPlace reports whether the instances of a Role can be updated in place
 // under RoleRollingUpdate: the Role has an unavailable budget, and its Pods may restart
 // on their own.
 func roleMayUpdateInPlace(ms *workloadv1alpha1.ModelServing, roleName string) bool {
-	for _, role := range ms.Spec.Template.Roles {
-		if role.Name != roleName {
-			continue
-		}
-		maxUnavailable, configured, err := utils.GetMaxUnavailableForRole(role)
-		return err == nil && (!configured || maxUnavailable > 0) && restartScopeOf(ms, roleName) == ""
-	}
-	return false
+	return roleBudgetAllowsInPlace(ms, roleName) && restartScopeOf(ms, nil, roleName) == ""
 }
 
-// restartScopeOf returns why the recovery policy does not let a Pod of a Role restart
+func effectiveRecoveryPolicy(ms *workloadv1alpha1.ModelServing) workloadv1alpha1.RecoveryPolicy {
+	if ms.Spec.RecoveryPolicy == "" {
+		return workloadv1alpha1.RoleRecreate
+	}
+	return ms.Spec.RecoveryPolicy
+}
+
+// restartScopeOf returns why the recovery policy does not let a Pod of roleName restart
 // on its own, or "" when it does. RoleRecreate recreates the whole Role instance, and
 // ServingGroupRecreate the whole ServingGroup, when one of its containers restarts, so
 // that their Pods always start together. An in-place update restarts each Pod on its own
 // and exempts that restart from recovery, so it may only restart a Pod that is alone in
-// that scope. With recovery disabled, every restart stays with its Pod.
-func restartScopeOf(ms *workloadv1alpha1.ModelServing, roleName string) string {
-	if recoveryDisabled(ms) {
+// that scope. Only recoveryPolicy None allows coupled multi-Pod units to restart in place;
+// restartGracePeriodSeconds -1 merely suppresses automatic deletion of crashed Pods and
+// does not decouple distributed peers.
+func restartScopeOf(ms, source *workloadv1alpha1.ModelServing, roleName string) string {
+	switch effectiveRecoveryPolicy(ms) {
+	case workloadv1alpha1.NoneRestartPolicy:
 		return ""
-	}
-	switch ms.Spec.RecoveryPolicy {
 	case workloadv1alpha1.RoleRecreate:
-		for _, role := range ms.Spec.Template.Roles {
-			if role.Name == roleName && role.WorkerReplicas > 0 {
-				return fmt.Sprintf("recoveryPolicy RoleRecreate restarts all Pods of Role %s together", roleName)
-			}
+		if roleName != "" && roleHasWorkers(ms, source, roleName) {
+			return fmt.Sprintf("recoveryPolicy RoleRecreate restarts all Pods of Role %s together", roleName)
 		}
 	case workloadv1alpha1.ServingGroupRecreate:
-		pods := 0
-		for _, role := range ms.Spec.Template.Roles {
-			pods += roleReplicas(role) * (1 + int(role.WorkerReplicas))
-		}
-		if pods > 1 {
+		if servingGroupHasMultiplePods(ms, source) {
 			return "recoveryPolicy ServingGroupRecreate restarts all Pods of a ServingGroup together"
 		}
 	}
 	return ""
 }
 
+func workerReplicasOf(ms *workloadv1alpha1.ModelServing, roleName string) int32 {
+	if ms == nil {
+		return 0
+	}
+	for i := range ms.Spec.Template.Roles {
+		if ms.Spec.Template.Roles[i].Name == roleName {
+			return ms.Spec.Template.Roles[i].WorkerReplicas
+		}
+	}
+	return 0
+}
+
+func roleHasWorkers(ms, source *workloadv1alpha1.ModelServing, roleName string) bool {
+	return workerReplicasOf(ms, roleName) > 0 || workerReplicasOf(source, roleName) > 0
+}
+
+func servingGroupHasMultiplePods(ms, source *workloadv1alpha1.ModelServing) bool {
+	pods := 0
+	for _, role := range ms.Spec.Template.Roles {
+		replicas := roleReplicas(role)
+		if replicas <= 0 {
+			continue
+		}
+		if replicas > 1 || roleHasWorkers(ms, source, role.Name) {
+			return true
+		}
+		pods++
+		if pods > 1 {
+			return true
+		}
+	}
+	return false
+}
+
 // anyRoleRestartsAlone reports whether some Pod of ms may restart on its own, so that
 // an update could restart it in place.
 func anyRoleRestartsAlone(ms *workloadv1alpha1.ModelServing) bool {
 	for _, role := range ms.Spec.Template.Roles {
-		if roleReplicas(role) > 0 && restartScopeOf(ms, role.Name) == "" {
+		if roleReplicas(role) > 0 && restartScopeOf(ms, nil, role.Name) == "" {
 			return true
 		}
 	}
@@ -151,11 +263,11 @@ func (c *ModelServingController) updateRole(ctx context.Context, ms *workloadv1a
 	return c.updateUnit(ctx, ms, &inPlaceUnit{groupName: groupName, roleName: roleName, roleID: roleID}, revision)
 }
 
-// updateUnit moves a unit to revision: in place when only container images change,
-// by recreating it otherwise. It uses only the identity of unit and lists its Pods.
+// updateUnit moves a unit to revision: in place when only container images change and
+// recoveryPolicy allows independent Pod restarts, or by recreating it otherwise.
 func (c *ModelServingController) updateUnit(ctx context.Context, ms *workloadv1alpha1.ModelServing, unit *inPlaceUnit, revision string) error {
 	ctx = ensureRound(ctx)
-	if !roundOf(ctx).enabledFor(c, ms) || (unit.roleName != "" && !roleMayUpdateInPlace(ms, unit.roleName)) {
+	if !roundOf(ctx).enabledFor(c, ms) || (unit.roleName != "" && !roleBudgetAllowsInPlace(ms, unit.roleName)) {
 		return c.recreateUnit(ctx, ms, unit)
 	}
 	index, key := unit.podIndex(ms.Namespace)
@@ -212,6 +324,8 @@ func (c *ModelServingController) checkInPlace(ctx context.Context, ms *workloadv
 		return verdictWait, "", nil
 	}
 	var restarting []*corev1.Pod
+	var checkedSources []string
+	seenSources := map[string]bool{}
 	for _, pod := range pods {
 		if utils.IsPodTerminating(pod) {
 			return verdictWait, "", nil
@@ -240,6 +354,10 @@ func (c *ModelServingController) checkInPlace(ctx context.Context, ms *workloadv
 			// current plugin inputs for a legacy source revision.
 			return verdictWait, "", err
 		}
+		if !seenSources[sourceRevision] {
+			seenSources[sourceRevision] = true
+			checkedSources = append(checkedSources, sourceRevision)
+		}
 		if !round.onlyImagesChanged(unit, sourceRevision, source, ms) {
 			return verdictRecreate, "changes other than container images", nil
 		}
@@ -251,12 +369,75 @@ func (c *ModelServingController) checkInPlace(ctx context.Context, ms *workloadv
 			restarting = append(restarting, pod)
 		}
 	}
-	for _, pod := range restarting {
-		if reason := restartScopeOf(ms, utils.GetRoleName(pod)); reason != "" {
-			return verdictRecreate, reason, nil
-		}
+	reason, err := c.checkRestartScope(round, ms, unit, pods, restarting, checkedSources)
+	if err != nil {
+		return verdictWait, "", err
+	}
+	if reason != "" {
+		return verdictRecreate, reason, nil
 	}
 	return verdictPatch, "", nil
+}
+
+func (c *ModelServingController) checkRestartScope(
+	round *inPlaceRound,
+	ms *workloadv1alpha1.ModelServing,
+	unit *inPlaceUnit,
+	pods, restarting []*corev1.Pod,
+	checkedSources []string,
+) (string, error) {
+	switch effectiveRecoveryPolicy(ms) {
+	case workloadv1alpha1.NoneRestartPolicy:
+		return "", nil
+	case workloadv1alpha1.ServingGroupRecreate:
+		if len(pods) > 1 || restartScopeOf(ms, nil, "") != "" {
+			return "recoveryPolicy ServingGroupRecreate restarts all Pods of a ServingGroup together", nil
+		}
+		for _, rev := range checkedSources {
+			if restartScopeOf(ms, round.sources[rev], "") != "" {
+				return "recoveryPolicy ServingGroupRecreate restarts all Pods of a ServingGroup together", nil
+			}
+		}
+		if unit.roleName != "" {
+			groupPods, err := c.ownedPodsByIndex(ms, GroupNameKey, fmt.Sprintf("%s/%s", ms.Namespace, unit.groupName))
+			if err != nil {
+				return "", err
+			}
+			if len(groupPods) > 1 {
+				return "recoveryPolicy ServingGroupRecreate restarts all Pods of a ServingGroup together", nil
+			}
+		}
+		return "", nil
+	case workloadv1alpha1.RoleRecreate:
+		if unit.roleName != "" {
+			if reason := restartScopeOf(ms, nil, unit.roleName); reason != "" {
+				return reason, nil
+			}
+			for _, rev := range checkedSources {
+				if reason := restartScopeOf(ms, round.sources[rev], unit.roleName); reason != "" {
+					return reason, nil
+				}
+			}
+			return "", nil
+		}
+		for _, pod := range restarting {
+			roleName := utils.GetRoleName(pod)
+			if reason := restartScopeOf(ms, round.sources[utils.ObjectRevision(pod)], roleName); reason != "" {
+				return reason, nil
+			}
+		}
+		for _, rev := range checkedSources {
+			source := round.sources[rev]
+			for _, role := range ms.Spec.Template.Roles {
+				if reason := restartScopeOf(ms, source, role.Name); reason != "" && !round.isRoleEqual(rev, role.Name, source, ms) {
+					return reason, nil
+				}
+			}
+		}
+		return "", nil
+	default:
+		return "", nil
+	}
 }
 
 // restartPolicyBlocksInPlace returns why the kubelet may not restart a container

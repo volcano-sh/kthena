@@ -23,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
+	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
 
 // inPlaceRound is what the units of one rolling update round share. It memoizes what
@@ -36,6 +37,7 @@ type inPlaceRound struct {
 	sources map[string]*workloadv1alpha1.ModelServing
 	// imagesOnly is keyed by source revision and, for a Role unit, the Role name.
 	imagesOnly   map[string]bool
+	roleEqual    map[string]bool
 	written      map[string]bool
 	targetStored bool
 }
@@ -50,6 +52,7 @@ func newInPlaceRound() *inPlaceRound {
 	return &inPlaceRound{
 		sources:    map[string]*workloadv1alpha1.ModelServing{},
 		imagesOnly: map[string]bool{},
+		roleEqual:  map[string]bool{},
 		written:    map[string]bool{},
 	}
 }
@@ -70,13 +73,26 @@ func roundOf(ctx context.Context) *inPlaceRound {
 	return newInPlaceRound()
 }
 
-// enabledFor is updatesInPlace, evaluated once per round.
+// enabledFor reports whether updateMethod, plugins, and SG budget permit attempting
+// an in-place update, evaluated once per round.
 func (r *inPlaceRound) enabledFor(c *ModelServingController, ms *workloadv1alpha1.ModelServing) bool {
 	if r.enabled == nil {
-		enabled := c.updatesInPlace(ms)
+		enabled := c.inPlaceConfiguredAndBudgeted(ms)
 		r.enabled = &enabled
 	}
 	return *r.enabled
+}
+
+func (r *inPlaceRound) isRoleEqual(sourceRevision, roleName string, source, desired *workloadv1alpha1.ModelServing) bool {
+	key := sourceRevision + "/" + roleName
+	equal, ok := r.roleEqual[key]
+	if !ok {
+		var err error
+		equal, err = utils.EqualRoleRevisions("", "", source, desired, roleName)
+		equal = err == nil && equal
+		r.roleEqual[key] = equal
+	}
+	return equal
 }
 
 // source returns the template of a source revision, read from history once per round.
