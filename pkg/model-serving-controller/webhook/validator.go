@@ -166,14 +166,14 @@ func validGeneratedNameLength(ms *workloadv1alpha1.ModelServing) field.ErrorList
 	replicas := int(replicasOrDefault(ms.Spec.Replicas))
 	if !roleRollout && ms.Spec.Replicas != nil {
 		if surge, err := utils.GetMaxSurge(ms); err == nil && surge > 0 {
-			replicas += surge
+			replicas += surge - 1
 		}
 	}
 	for _, role := range ms.Spec.Template.Roles {
 		roleReplicas := int(replicasOrDefault(role.Replicas))
 		if roleRollout {
 			if surge, err := utils.GetMaxSurgeForRole(role); err == nil && surge > 0 {
-				roleReplicas += surge
+				roleReplicas += surge - 1
 			}
 		}
 		name := ms.GetName() + "-" + strconv.Itoa(replicas) + "-" + role.Name + "-" + strconv.Itoa(roleReplicas) + "-" + strconv.Itoa(int(role.WorkerReplicas))

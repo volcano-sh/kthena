@@ -1923,9 +1923,18 @@ func TestValidGeneratedNameLengthCountsSurgeOrdinals(t *testing.T) {
 	}
 	assert.NotEmpty(t, validGeneratedNameLength(groupSurge), "the surge ServingGroup %s-10 makes a 64 character Pod name", name)
 
+	groupSurgeFits := newMS()
+	groupSurgeFits.Spec.Replicas = ptr.To[int32](8)
+	groupSurgeFits.Spec.RolloutStrategy = groupSurge.Spec.RolloutStrategy
+	assert.Empty(t, validGeneratedNameLength(groupSurgeFits), "the last surge ServingGroup is %s-9", name)
+
 	roleSurge := newMS()
 	roleSurge.Spec.Replicas = ptr.To[int32](1)
 	roleSurge.Spec.RolloutStrategy = &workloadv1alpha1.RolloutStrategy{Type: workloadv1alpha1.RoleRollingUpdate}
 	roleSurge.Spec.Template.Roles[0].MaxSurge = ptr.To(intstr.FromInt32(2))
 	assert.NotEmpty(t, validGeneratedNameLength(roleSurge), "the surge Role prefill-10 makes a 64 character Pod name")
+
+	roleSurgeFits := roleSurge.DeepCopy()
+	roleSurgeFits.Spec.Template.Roles[0].Replicas = ptr.To[int32](8)
+	assert.Empty(t, validGeneratedNameLength(roleSurgeFits), "the last surge Role is prefill-9")
 }
