@@ -14,7 +14,19 @@ spec:
     singular: externalmodelprovider
   scope: Namespaced
   versions:
-  - name: v1alpha1
+  - additionalPrinterColumns:
+    - description: The protocol adapter used for this provider
+      jsonPath: .spec.providerType
+      name: Type
+      type: string
+    - description: Whether the provider can be used by the router
+      jsonPath: .status.conditions[?(@.type=='Ready')].status
+      name: Ready
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
     schema:
       openAPIV3Schema:
         description: ExternalModelProvider is the Schema for the externalmodelproviders
