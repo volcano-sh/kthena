@@ -5894,3 +5894,79 @@ func TestRouter_ProxyToPDDisaggregated_ReturnsCancellationWhenLastPairFails(t *t
 	assert.Equal(t, int32(2), activeContextCalls.Load())
 	assert.Empty(t, w.Body.String())
 }
+
+// TestRouter_FinalizeSessionSticky_CommitsOnlySelectedPod verifies that a
+// successful request binds the session to the candidate that served it, for
+// both aggregated and PD-disaggregated model servers.
+func TestRouter_FinalizeSessionSticky_CommitsOnlySelectedPod(t *testing.T) {
+	store := sessionsticky.NewMemoryStore()
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	router := &Router{sessionStickyStore: store}
+	key := "sticky:model-route:session"
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	// Aggregated: the pod that served the request is committed.
+	podInfo := testutil.PodInfoWithEngine("pod-b", "default", "10.0.0.2", "")
+	ctx := &framework.Context{BestPods: []*datastore.PodInfo{podInfo}}
+	router.finalizeSessionSticky(
+		c,
+		ctx,
+		&aiv1alpha1.SessionSticky{},
+		"session",
+		key,
+		sessionsticky.Binding{},
+		false,
+		"ms",
+	)
+	got, ok := store.Get(t.Context(), key)
+	require.True(t, ok)
+	require.Equal(t, sessionsticky.Binding{ModelServer: "ms", Pod: "pod-b"}, got)
+
+	// PD: the serving prefill/decode pair is committed.
+	prefill := datastore.NewPodInfo(&corev1.Pod{ObjectMeta: v1.ObjectMeta{Name: "prefill-1"}}, "")
+	decode := datastore.NewPodInfo(&corev1.Pod{ObjectMeta: v1.ObjectMeta{Name: "decode-1"}}, "")
+	pdCtx := &framework.Context{
+		PDGroup:     &aiv1alpha1.PDGroup{},
+		PrefillPods: []*datastore.PodInfo{prefill},
+		DecodePods:  []*datastore.PodInfo{decode},
+	}
+	router.finalizeSessionSticky(
+		c,
+		pdCtx,
+		&aiv1alpha1.SessionSticky{},
+		"session",
+		key,
+		got,
+		true,
+		"ms",
+	)
+	got, ok = store.Get(t.Context(), key)
+	require.True(t, ok)
+	require.Equal(t, sessionsticky.Binding{ModelServer: "ms", Pod: "decode-1", PrefillPod: "prefill-1"}, got)
+}
+
+// TestRouter_DropSessionStickyBinding_PinnedFailureUnbindsSession verifies the
+// failure path: when a request pinned to its sticky binding fails, the binding
+// is dropped so the next request is scheduled and retried normally instead of
+// being pinned to the failing candidate forever.
+func TestRouter_DropSessionStickyBinding_PinnedFailureUnbindsSession(t *testing.T) {
+	store := sessionsticky.NewMemoryStore()
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	router := &Router{sessionStickyStore: store}
+	key := "sticky:model-route:session"
+	binding := sessionsticky.Binding{ModelServer: "ms", Pod: "vllm-0"}
+	_, err := store.Commit(t.Context(), key, binding, time.Minute)
+	require.NoError(t, err)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	router.dropSessionStickyBinding(c, key, binding)
+
+	_, ok := store.Get(t.Context(), key)
+	require.False(t, ok, "binding must be dropped after a pinned request fails")
+}

@@ -867,7 +867,16 @@ func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error 
 		c.AbortWithStatusJSON(http.StatusServiceUnavailable, fmt.Sprintf("can't schedule to target pod: %v", err))
 		return fmt.Errorf("can't schedule to target pod: %v", err)
 	}
-	r.finalizeSessionSticky(c, ctx, stickySpec, sessionKey, stickyStoreKey, stickyBinding, stickyBindingFound, modelServerName.Name)
+	// The session sticky binding is committed only after the request succeeds
+	// (see finalizeSessionStickySuccess), and dropped when a pinned request
+	// fails, so a failing candidate never owns the session binding.
+	defer func() {
+		if stickyBindingFound && !stickyBindingOK && stickySpec != nil && sessionKey != "" {
+			// A pinned request (binding used as the only candidate) failed: drop
+			// the binding so the next request is scheduled and retried normally.
+			r.dropSessionStickyBinding(c, stickyStoreKey, stickyBinding)
+		}
+	}()
 
 	// Set complete request routing information in access log
 	modelServerFullName := ""
@@ -928,6 +937,10 @@ func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error 
 
 		return err
 	}
+	// The request was served by the first surviving attempt: bind the session
+	// to that candidate (BestPods[0], or PrefillPods[0]/DecodePods[0] for PD)
+	// only now, after success, instead of pinning a candidate that may fail.
+	r.finalizeSessionSticky(c, ctx, stickySpec, sessionKey, stickyStoreKey, stickyBinding, stickyBindingFound, modelServerName.Name)
 	return nil
 }
 
@@ -971,7 +984,16 @@ func (r *Router) lookupSessionStickyBinding(c *gin.Context, modelServer *v1alpha
 	return stickySpec, sessionKey, stickyStoreKey, binding, ok
 }
 
-// finalizeSessionSticky runs post-schedule session affinity bookkeeping (clear stale bindings, commit winner).
+// dropSessionStickyBinding removes a binding that pinned a request which
+// failed, so the session is scheduled and retried normally again.
+func (r *Router) dropSessionStickyBinding(c *gin.Context, stickyStoreKey string, binding sessionsticky.Binding) {
+	r.sessionStickyStore.Delete(c.Request.Context(), stickyStoreKey)
+	klog.InfoS("session sticky: pinned request failed, binding dropped",
+		"key", stickyStoreKey, "binding", binding.String())
+}
+
+// finalizeSessionSticky runs post-proxy session affinity bookkeeping: commit the binding
+// for the candidate that served the request after a successful response.
 func (r *Router) finalizeSessionSticky(
 	c *gin.Context,
 	ctx *framework.Context,
