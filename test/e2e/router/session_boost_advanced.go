@@ -167,26 +167,43 @@ func TestSessionBoostAdvancedShared(t *testing.T, testCtx *routercontext.RouterT
 		blocker := env.startBlocker(t, 3*time.Second)
 		results := make(chan chatResult, 3)
 		var wg sync.WaitGroup
+		// Each request carries its own X-Request-ID so its admission can be found in the
+		// router's "request dequeued" log. With a single inflight slot a queued request is
+		// only admitted after the previous one has released the slot, so the log order is
+		// the dequeue order.
+		requestIDs := map[string]string{}
+		send := func(name, session string) {
+			requestIDs[name] = "sb-priority-" + name + "-" + utils.RandomString(6)
+			env.sendAsync(&wg, results, name, shortSessionBoostMessages(),
+				map[string]string{sessionBoostHeader: session, "X-Request-ID": requestIDs[name]}, 30*time.Second)
+		}
 		for i := range 2 {
-			env.sendAsync(&wg, results, fmt.Sprintf("new-session-%d", i), shortSessionBoostMessages(),
-				map[string]string{sessionBoostHeader: "sb-new-" + utils.RandomString(6)}, 30*time.Second)
+			send(fmt.Sprintf("new-session-%d", i), "sb-new-"+utils.RandomString(6))
 			env.waitForQueueSize(t, float64(i+1))
 		}
-		env.sendAsync(&wg, results, "follow-up", shortSessionBoostMessages(), map[string]string{sessionBoostHeader: sessionID}, 30*time.Second)
+		send("follow-up", sessionID)
 		env.waitForQueueSize(t, 3)
 
 		wg.Wait()
 		close(results)
 		requireBlockerOK(t, blocker)
-
-		var order []string
 		for r := range results {
 			require.NoError(t, r.err, "request %s failed", r.name)
 			require.Equal(t, http.StatusOK, r.status, "request %s: %s", r.name, r.body)
-			order = append(order, r.name)
 		}
-		require.Equal(t, "follow-up", order[0], "the boosted follow-up should be dequeued before earlier queued requests, completion order: %v", order)
-		require.Equal(t, 1, countRouterPodLogs(t, testCtx, kthenaNamespace, env.routerPod, since, sessionBoostPromotedLog(sessionID)))
+
+		logs := routerPodLogs(t, testCtx, kthenaNamespace, env.routerPod, since)
+		dequeuedAt := func(name string) int {
+			idx := strings.Index(logs, fmt.Sprintf("request dequeued: reqID=%s ", requestIDs[name]))
+			require.GreaterOrEqual(t, idx, 0, "request %s (reqID=%s) was not dequeued", name, requestIDs[name])
+			return idx
+		}
+		followUp := dequeuedAt("follow-up")
+		for i := range 2 {
+			name := fmt.Sprintf("new-session-%d", i)
+			require.Less(t, followUp, dequeuedAt(name), "the boosted follow-up should be dequeued before %s, which was queued earlier", name)
+		}
+		require.Equal(t, 1, strings.Count(logs, sessionBoostPromotedLog(sessionID)))
 		env.waitForQueueIdle(t)
 	})
 
@@ -198,13 +215,7 @@ func TestSessionBoostAdvancedShared(t *testing.T, testCtx *routercontext.RouterT
 		_, _, err := doSessionBoostChat(chatURL, sessionBoostMockModel, shortSessionBoostMessages(), utils.DefaultChatMaxTokens, nil, time.Second)
 		require.Error(t, err, "the client should give up while the request is still queued")
 
-		require.Eventually(t, func() bool {
-			m, err := backendmetrics.ParseMetricsURL(metricsURL)
-			if err != nil {
-				return false
-			}
-			return env.counter(m, sessionBoostQueueCancelledMetric)-baseline == 1 && env.gauge(m, sessionBoostQueueSizeMetric) == 0
-		}, 15*time.Second, 200*time.Millisecond, "the cancelled request should be removed from the queue and counted as cancelled")
+		env.requireQueueCleanupWhileBlocked(t, baseline, "the cancelled request")
 
 		requireBlockerOK(t, blocker)
 		env.waitForQueueIdle(t)
@@ -223,13 +234,7 @@ func TestSessionBoostAdvancedShared(t *testing.T, testCtx *routercontext.RouterT
 		require.Equal(t, http.StatusGatewayTimeout, status, "unexpected response body: %s", body)
 		require.GreaterOrEqual(t, waited, sessionBoostAdvancedTimeout, "the request should be rejected only after SESSION_BOOST_TIMEOUT")
 
-		require.Eventually(t, func() bool {
-			m, err := backendmetrics.ParseMetricsURL(metricsURL)
-			if err != nil {
-				return false
-			}
-			return env.counter(m, sessionBoostQueueCancelledMetric)-baseline == 1 && env.gauge(m, sessionBoostQueueSizeMetric) == 0
-		}, 15*time.Second, 200*time.Millisecond, "the timed-out request should be removed from the queue and counted as cancelled")
+		env.requireQueueCleanupWhileBlocked(t, baseline, "the timed-out request")
 
 		requireBlockerOK(t, blocker)
 		env.waitForQueueIdle(t)
@@ -262,18 +267,22 @@ func TestSessionBoostAdvancedShared(t *testing.T, testCtx *routercontext.RouterT
 
 		// The router learns about the new pod asynchronously, so retry the burst until the
 		// higher limit is observed. It must never exceed SESSION_BOOST_INFLIGHT_PER_POD x pods.
+		// The condition runs in a separate goroutine, so it records the highest inflight value
+		// and the limit is asserted afterwards on the test goroutine.
+		var maxObserved float64
 		require.Eventually(t, func() bool {
 			results, sampled := env.sendConcurrentAndSample(t, 4, 10)
+			maxObserved = max(maxObserved, sampled.maxInflight)
 			for _, r := range results {
 				if r.err != nil || r.status != http.StatusOK {
 					t.Logf("request %s: status=%d err=%v body=%s", r.name, r.status, r.err, r.body)
 					return false
 				}
 			}
-			require.LessOrEqual(t, sampled.maxInflight, 2.0, "inflight must not exceed SESSION_BOOST_INFLIGHT_PER_POD x pods")
 			t.Logf("observed max inflight=%.0f with 2 backend pods", sampled.maxInflight)
 			return sampled.maxInflight == 2
 		}, 2*time.Minute, time.Second, "inflight limit should scale to SESSION_BOOST_INFLIGHT_PER_POD x 2 pods")
+		require.LessOrEqual(t, maxObserved, 2.0, "inflight must not exceed SESSION_BOOST_INFLIGHT_PER_POD x pods")
 		env.waitForQueueIdle(t)
 	})
 }
@@ -390,6 +399,26 @@ func (e *sessionBoostAdvancedEnv) waitForQueueIdle(t *testing.T) {
 		m, err := backendmetrics.ParseMetricsURL(e.metricsURL)
 		return err == nil && e.gauge(m, sessionBoostQueueSizeMetric) == 0 && e.gauge(m, sessionBoostQueueInflightMetric) == 0
 	}, 30*time.Second, 200*time.Millisecond, "session boost queue did not become idle")
+}
+
+// requireQueueCleanupWhileBlocked waits until one more request has been counted as cancelled
+// and the queue is empty, and requires that this happened while the blocker still held the
+// only inflight slot, i.e. the abandoned request was removed without waiting for capacity.
+func (e *sessionBoostAdvancedEnv) requireQueueCleanupWhileBlocked(t *testing.T, baseline float64, what string) {
+	t.Helper()
+	var inflightAtCleanup float64
+	require.Eventually(t, func() bool {
+		m, err := backendmetrics.ParseMetricsURL(e.metricsURL)
+		if err != nil {
+			return false
+		}
+		if e.counter(m, sessionBoostQueueCancelledMetric)-baseline != 1 || e.gauge(m, sessionBoostQueueSizeMetric) != 0 {
+			return false
+		}
+		inflightAtCleanup = e.gauge(m, sessionBoostQueueInflightMetric)
+		return true
+	}, 15*time.Second, 200*time.Millisecond, "%s should be removed from the queue and counted as cancelled", what)
+	require.Equal(t, 1.0, inflightAtCleanup, "%s should be removed from the queue while the blocker still holds the inflight slot", what)
 }
 
 func (e *sessionBoostAdvancedEnv) scrapeCounter(t *testing.T, name string) float64 {

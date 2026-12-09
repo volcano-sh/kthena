@@ -299,13 +299,28 @@ func waitForRouterPodLogs(t *testing.T, testCtx *routercontext.RouterTestContext
 	}, sessionBoostLogWaitPeriod, time.Second, "expected %d occurrence(s) of %q in kthena-router logs", want, substring)
 }
 
+func routerPodLogs(t *testing.T, testCtx *routercontext.RouterTestContext, kthenaNamespace string, pod corev1.Pod, since metav1.Time) string {
+	t.Helper()
+	logs, err := podLogs(testCtx, kthenaNamespace, pod, since)
+	require.NoError(t, err, "Failed to read kthena-router logs")
+	return logs
+}
+
 func countPodLogs(testCtx *routercontext.RouterTestContext, namespace string, pod corev1.Pod, since metav1.Time, substring string) (int, error) {
+	logs, err := podLogs(testCtx, namespace, pod, since)
+	if err != nil {
+		return 0, err
+	}
+	return strings.Count(logs, substring), nil
+}
+
+func podLogs(testCtx *routercontext.RouterTestContext, namespace string, pod corev1.Pod, since metav1.Time) (string, error) {
 	logs, err := testCtx.KubeClient.CoreV1().Pods(namespace).GetLogs(pod.Name, &corev1.PodLogOptions{
 		Container: routerContainerName,
 		SinceTime: &since,
 	}).Do(context.Background()).Raw()
 	if err != nil {
-		return 0, err
+		return "", err
 	}
-	return strings.Count(string(logs), substring), nil
+	return string(logs), nil
 }
