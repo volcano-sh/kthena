@@ -183,6 +183,10 @@ The queue uses two-level admission control to avoid flooding backends:
 
 When a request completes, the queue immediately attempts to dequeue the next request (release-driven dequeue) rather than waiting for the next metrics refresh.
 
+:::note
+Both checks are computed per model name over all backend pods the model can be routed to. The `ModelServer` a request actually reaches is chosen only after it leaves the queue (by rule matching on headers or URI and by target weights), so when a model is split across several `ModelServer`s the checks are approximate and can admit more requests than the selected `ModelServer` can absorb. For example, with 90/10 weights an idle pod of the 10% `ModelServer` lets a request through that most likely lands on the saturated 90% one; with 50/50 weights over a 1-pod and a 4-pod `ModelServer`, the limit is 5 x `SESSION_BOOST_INFLIGHT_PER_POD` but the 1-pod `ModelServer` receives about 2.5 times its share. This only loosens backpressure and never blocks requests. Backpressure is most accurate when a route targets a single `ModelServer`, or when target weights are roughly proportional to the pod counts of similarly sized `ModelServer`s.
+:::
+
 ### Queue Wait Timeout (504 Rejection)
 
 Under heavy load a request may sit in the queue for a long time before backend capacity frees up. Session boost does **not** apply the fairness queue timeout (`FAIRNESS_QUEUE_TIMEOUT` only governs the user-fairness queue). Instead, session boost bounds the wait with its own **queue wait timeout** so latency-sensitive front ends **fail fast** and can retry or shed load rather than waiting indefinitely.
