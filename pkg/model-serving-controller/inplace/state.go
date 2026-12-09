@@ -54,9 +54,23 @@ type State struct {
 // PatchedContainer identifies the container instance an image patch replaces.
 type PatchedContainer struct {
 	Image string `json:"image"`
-	// PrevContainerID and PrevImageID are empty when the container never started.
+	// PrevImage is the spec image of PrevContainerID before the patch, preserved
+	// across retargets so a rapid revert is recognized even when the container
+	// runtime reports a digest in ContainerStatus.Image.
+	PrevImage string `json:"prevImage,omitempty"`
+	// PrevContainerID and PrevImageID are empty when the container never started
+	// or when a rapid revert matched the still-running pre-patch container.
 	PrevContainerID string `json:"prevContainerID,omitempty"`
 	PrevImageID     string `json:"prevImageID,omitempty"`
+	// TargetImageID, when set, identifies the known image ID for Image (for
+	// example the pre-patch container's ImageID on a rapid revert) so ranTarget
+	// does not rely solely on runtime image-name formatting.
+	TargetImageID string `json:"targetImageID,omitempty"`
+	// Reverted marks a rapid revert back to the still-running pre-patch
+	// container before kubelet reported a new ContainerID. Complete retains
+	// Expected restarts for reverted containers because kubelet may still have
+	// the earlier image-change restart(s) in flight.
+	Reverted bool `json:"reverted,omitempty"`
 }
 
 // StateOf returns the Pod's in-place update state, or nil when there is none.
@@ -200,6 +214,9 @@ func (s *State) OnTarget(pod *corev1.Pod) bool {
 func ranTarget(status *corev1.ContainerStatus, patched PatchedContainer) bool {
 	if status.ContainerID == "" || status.ContainerID == patched.PrevContainerID {
 		return false
+	}
+	if patched.TargetImageID != "" && status.ImageID == patched.TargetImageID {
+		return true
 	}
 	return sameImage(status.Image, patched.Image) || imageIDChanged(status.ImageID, patched.PrevImageID)
 }
@@ -372,11 +389,12 @@ func normalizeImage(image string) string {
 // It is a no-op when the Pod is already being updated to revision. The
 // resourceVersion precondition makes a concurrent double start conflict.
 func Start(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, images map[string]string, revision string, now time.Time) (bool, error) {
-	if state := StateOf(pod); state != nil && !state.Done && state.Revision == revision {
+	prior := StateOf(pod)
+	if prior.InProgress() && prior.Revision == revision {
 		return false, nil
 	}
 	state := State{Revision: revision, StartedAt: metav1.NewTime(now), Patched: map[string]PatchedContainer{}, Expected: map[string]int32{}}
-	if prior := StateOf(pod); prior != nil {
+	if prior != nil {
 		for name, count := range prior.Expected {
 			state.Expected[name] = count
 		}
@@ -394,12 +412,32 @@ func Start(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, im
 			continue
 		}
 		patched := PatchedContainer{Image: image}
-		if status := containerStatus(pod, container.Name); status != nil {
+		status := containerStatus(pod, container.Name)
+		if status != nil {
 			patched.PrevContainerID, patched.PrevImageID = status.ContainerID, status.ImageID
+			prevImage := container.Image
+			earlier, hadEarlier := prior.patchedContainer(container.Name)
+			sameRunningInstance := hadEarlier && earlier.PrevContainerID != "" && earlier.PrevContainerID == status.ContainerID
+			if sameRunningInstance && earlier.PrevImage != "" {
+				// The container has not been replaced since the earlier patch, so its
+				// running image is still the original pre-patch image, not the spec's
+				// intermediate target.
+				prevImage = earlier.PrevImage
+			}
+			patched.PrevImage = prevImage
+			if sameRunningInstance && (sameImage(status.Image, image) || (prevImage != "" && sameImage(prevImage, image))) {
+				// Patched back before kubelet replaced the container for the earlier patch: the
+				// running instance already has the image, and kubelet may keep it. Retain its
+				// ImageID as TargetImageID (for digest-reporting runtimes) and mark Reverted so
+				// Complete keeps the Expected restart allowance for delayed kubelet updates.
+				patched.PrevContainerID, patched.PrevImageID = "", ""
+				patched.TargetImageID = status.ImageID
+				patched.Reverted = true
+			}
 		}
 		state.Patched[container.Name] = patched
 		// Restarts that happened before the patch stay behind the baseline; only the update restart is added.
-		if status := containerStatus(pod, container.Name); status != nil && status.RestartCount > state.Expected[container.Name] {
+		if status != nil && status.RestartCount > state.Expected[container.Name] {
 			state.Expected[container.Name] = status.RestartCount
 		}
 		state.Expected[container.Name]++
@@ -430,8 +468,13 @@ func Complete(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod,
 	}
 	state.Done = true
 	// Drop allowances the update did not use (first start, coalesced patches),
-	// otherwise a later real crash would hide behind them.
-	for name := range state.Patched {
+	// otherwise a later real crash would hide behind them. Keep allowances for
+	// rapid reverts where kubelet's status update for the in-flight image change
+	// may still be delayed.
+	for name, patched := range state.Patched {
+		if patched.Reverted {
+			continue
+		}
 		if status := containerStatus(pod, name); status != nil && status.RestartCount < state.Expected[name] {
 			state.Expected[name] = status.RestartCount
 		}

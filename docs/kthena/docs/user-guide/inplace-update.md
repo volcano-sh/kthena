@@ -24,18 +24,49 @@ Pods must use `restartPolicy: Always` (the default), and containers must not set
 
 ## How It Works
 
-Pods that move to the new revision together form an *update unit*: a whole `ServingGroup` with `ServingGroupRollingUpdate`, or one Role instance (entry Pod plus workers) with `RoleRollingUpdate`. For each unit selected by the rollout:
+Pods that move to the new revision together form an *update unit*: a whole `ServingGroup` with `ServingGroupRollingUpdate`, or one Role instance (entry Pod plus workers) with `RoleRollingUpdate`. The rollout selects outdated units within `maxUnavailable` and `partition`, and each selected unit goes through these steps:
 
-1. **Check.** If anything other than regular-container images changed, the unit is recreated instead (see [Fallback to Recreate](#fallback-to-recreate)).
+1. **Check.** If anything other than regular-container images changed, or `recoveryPolicy` restarts a changed Pod together with other Pods, the unit is recreated instead (see [Fallback to Recreate](#fallback-to-recreate)).
 2. **Patch.** Kthena patches the images on every Pod of the unit and records progress in the `modelserving.volcano.sh/inplace-update-state` Pod annotation. The unit now uses one slot of `maxUnavailable`.
 3. **Restart.** Kubelet restarts each changed container with the new image. This one restart is expected and does not trigger `recoveryPolicy`.
-4. **Complete.** Once every Pod in the unit is Ready on the new image, Kthena updates the Pods' `modelserving.volcano.sh/revision` label and moves on to the next unit.
+4. **Complete.** Once every Pod in the unit is Ready on the new image, Kthena switches the `modelserving.volcano.sh/revision` label of all its Pods at once, and the rollout moves on to the next unit.
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Patched: selected, only images changed
+    [*] --> Recreated: selected, cannot update in place
+    Patched --> Completed: all Pods Ready on the new images
+    Patched --> Recovered: progressDeadlineSeconds passed
+    Completed --> [*]
+    Recovered --> [*]: as recoveryPolicy says
+    Recreated --> [*]
+```
 
 A unit never finishes with mixed revisions. The update state lives on the Pods, so a restarted controller resumes unfinished updates.
 
+## Recovery Policy and Multi-Pod Roles
+
+A multi-node inference engine spans the entry Pod and the workers of a Role instance, and usually cannot survive one of them restarting on its own: the distributed group has to be formed again. `recoveryPolicy` expresses this. With `RoleRecreate`, a container restart recreates its whole Role instance; with `ServingGroupRecreate`, its whole `ServingGroup`.
+
+An in-place update restarts the changed containers of each Pod separately, which would leave such a group broken. Kthena therefore updates a Pod in place only when `recoveryPolicy` lets it restart on its own:
+
+| `recoveryPolicy` | Updated in place | Recreated instead |
+|---|---|---|
+| `RoleRecreate` (default) | Roles without workers | Roles with workers (`workerReplicas` greater than 0) |
+| `ServingGroupRecreate` | `ServingGroups` of a single Pod | `ServingGroups` of more than one Pod |
+| `None` | All Pods | None |
+
+How the other Pods are recreated depends on the update unit:
+
+- When every outdated unit is recreated because `recoveryPolicy` restarts its changed Pods together, `InPlace` provisions `maxSurge` just like `Recreate`, and an `InPlaceUpdateFallback` event names the policy. Under `RoleRollingUpdate` this is decided per Role, so Roles without workers are still updated in place.
+- Under `ServingGroupRollingUpdate`, a `ServingGroup` whose update only changes the images of Roles without workers is updated in place without surge, even when other unchanged Roles have workers.
+
+Set `recoveryPolicy: None` to update Roles with workers in place only if your engine recovers on its own when one of its Pods restarts. Kthena then also leaves Pods that do not become Ready on the new image alone (see [Failure Handling](#failure-handling)).
+
 ## Example
 
-Deploy [`examples/model-serving/updateMethod/inplace-update.yaml`](https://github.com/volcano-sh/kthena/blob/main/examples/model-serving/updateMethod/inplace-update.yaml). It creates two `ServingGroups`, each with a `prefill` and a `decode` Role, and uses `ServingGroupRollingUpdate` with `updateMethod: InPlace`:
+Deploy [`examples/model-serving/updateMethod/inplace-update.yaml`](https://github.com/volcano-sh/kthena/blob/main/examples/model-serving/updateMethod/inplace-update.yaml). It creates two `ServingGroups`, each with a `prefill` and a `decode` Role of one Pod, and uses `ServingGroupRollingUpdate` with `updateMethod: InPlace`. The Roles have no workers, so the default `recoveryPolicy: RoleRecreate` lets their Pods update in place:
 
 ```sh
 kubectl apply -f examples/model-serving/updateMethod/inplace-update.yaml
@@ -46,9 +77,7 @@ After all Pods are Ready, change only the images:
 ```sh
 kubectl patch modelserving sample-inplace --type=json -p '[
   {"op": "replace", "path": "/spec/template/roles/0/entryTemplate/spec/containers/0/image", "value": "nginx:1.27"},
-  {"op": "replace", "path": "/spec/template/roles/0/workerTemplate/spec/containers/0/image", "value": "nginx:1.27"},
-  {"op": "replace", "path": "/spec/template/roles/1/entryTemplate/spec/containers/0/image", "value": "nginx:1.27"},
-  {"op": "replace", "path": "/spec/template/roles/1/workerTemplate/spec/containers/0/image", "value": "nginx:1.27"}
+  {"op": "replace", "path": "/spec/template/roles/1/entryTemplate/spec/containers/0/image", "value": "nginx:1.27"}
 ]'
 ```
 
@@ -68,11 +97,12 @@ For `RoleRollingUpdate`, see [`role-inplace-update.yaml`](https://github.com/vol
 - The change is not image-only. Examples include init container or sidecar images, commands, env, resources, probes, volumes, Pod labels or annotations, `workerReplicas`, `schedulerName`, `spec.plugins`, and added or removed containers.
 - A Pod or container restart policy prevents kubelet from restarting the container.
 - The live Pod differs from its template, for example because a webhook renamed a container or rewrote an image.
+- `recoveryPolicy` restarts a changed Pod together with other Pods (see [Recovery Policy and Multi-Pod Roles](#recovery-policy-and-multi-pod-roles)).
 
-Every outdated resource is recreated, with no fallback event, when:
+Every outdated resource is recreated as with `Recreate`, including `maxSurge`, and with no fallback event, when:
 
 - A plugin in `spec.plugins` does not support in-place updates. `lws-standard-labels` supports them; `headless-service` does not.
-- `maxUnavailable` resolves to `0`. Under `RoleRollingUpdate`, this applies per Role. In that case `maxSurge` is used, as with `Recreate`.
+- `maxUnavailable` resolves to `0`. Under `RoleRollingUpdate`, this is decided per Role.
 
 :::note
 With a single `ServingGroup` and a single Role replica, an in-place update makes the service unavailable until the Pods are Ready on the new image. To avoid that, use `maxUnavailable: 0` and `maxSurge: 1`, which recreates the replica next to a surge replica, or run more than one `ServingGroup`.
@@ -92,7 +122,18 @@ Set the deadline longer than the time your engine needs to pull the image, load 
 
 A crash beyond the expected restart, such as a crash loop on the new image, is handled by `recoveryPolicy` like any other failed Pod, without waiting for the deadline.
 
-If you change the spec during an update, the latest spec always wins. A new image re-patches the unit. Reverting to the unit's previous revision, or switching to `updateMethod: Recreate`, recreates units whose in-place update is unfinished.
+## Changing the Spec During an Update
+
+The latest spec always wins. A unit that is being updated in place when you change the spec again is handled like this:
+
+| You change the spec to | What happens to the unit |
+|---|---|
+| Another image-only change | The rollout patches the unit again, to the new images, when it selects it within `maxUnavailable` and `partition`. |
+| The revision the unit came from (a revert) | The unit is patched back to its old images in place right away. The rollout does not need to select it. |
+| A change beyond container images | The rollout recreates the unit when it selects it. |
+| `updateMethod: Recreate` | The rollout recreates the unit when it selects it. |
+
+A unit the rollout does not select yet, for example one protected by `partition`, finishes the update it is in and keeps that revision until the rollout updates it, just like a recreated unit keeps the revision it was created with.
 
 ## Observability
 

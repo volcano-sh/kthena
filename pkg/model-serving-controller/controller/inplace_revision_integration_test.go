@@ -53,6 +53,7 @@ func newInPlaceHistoryFixture(t *testing.T, strategy workloadv1alpha1.RolloutStr
 	f.old = appliedHistoryWorkload(strategy, "image:v1", 1)
 	f.current = appliedHistoryWorkload(strategy, "image:v2", 1)
 	for _, ms := range []*workloadv1alpha1.ModelServing{f.old, f.current} {
+		ms.Spec.RecoveryPolicy = workloadv1alpha1.NoneRestartPolicy
 		ms.Spec.RolloutStrategy.UpdateMethod = workloadv1alpha1.InPlaceUpdateMethod
 		ms.Spec.RolloutStrategy.RollingUpdateConfiguration = &workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: ptr.To(intstr.FromInt(1))}
 		ms.Spec.Template.Roles[0].MaxUnavailable = ptr.To(intstr.FromInt(1))
@@ -182,13 +183,22 @@ func TestInPlaceIntegrationUnknownSourceDoesNotBlockIndependentBudget(t *testing
 					err = f.c.syncModelServing(context.Background(), namespacedKey(f.current.Namespace, f.current.Name))
 					require.ErrorContains(t, err, "ControllerRevision is missing", "unknown source history must remain retryable after independent progress")
 					require.NotContains(t, syncedPodGroups, f.group, "unknown applied layout must not overwrite its PodGroup")
+					known := map[string]bool{}
+					for name := range f.uids {
+						if _, found := unknown[name]; !found {
+							known[name] = true
+						}
+					}
 					for _, action := range client.Actions() {
 						if action.GetResource().Resource != "pods" {
 							continue
 						}
-						require.NotEqual(t, "delete", action.GetVerb(), "an expired update cannot authorize deleting a member with unknown source history")
-						require.NotEqual(t, "delete-collection", action.GetVerb(), "these image-only known units must use in-place updates; unknown units must remain untouched")
+						require.NotEqual(t, "delete-collection", action.GetVerb())
+						if action.GetVerb() == "delete" {
+							require.True(t, known[action.(kubetesting.DeleteAction).GetName()], "an expired update cannot authorize deleting a member with unknown source history")
+						}
 					}
+					knownLeft := 0
 					for _, pod := range f.pods(t) {
 						require.Equal(t, f.uids[pod.Name], pod.UID)
 						if before, found := unknown[pod.Name]; found {
@@ -196,16 +206,16 @@ func TestInPlaceIntegrationUnknownSourceDoesNotBlockIndependentBudget(t *testing
 							require.Equal(t, before.Annotations, pod.Annotations, "unknown source prevents completion, retargeting and deadline recovery")
 							continue
 						}
-						state := inplace.StateOf(&pod)
-						if unavailable == 2 {
-							require.NotNil(t, state, "minAvailable=0 lets the independently known unit start despite unknown source history elsewhere")
-							require.True(t, state.InProgress())
-							require.Equal(t, "target-alias", state.Revision)
-							require.Equal(t, "image:v2", pod.Spec.Containers[0].Image)
-						} else {
-							require.Nil(t, state, "the unknown unit contributes no Ready credit to the maxUnavailable=1 budget")
-							require.Equal(t, "image:v1", pod.Spec.Containers[0].Image)
-						}
+						// The known unit has a worker, and its recovery policy recreates it as a whole
+						// when a container restarts, so it is recreated instead of updated in place.
+						knownLeft++
+						require.Nil(t, inplace.StateOf(&pod))
+						require.Equal(t, "image:v1", pod.Spec.Containers[0].Image)
+					}
+					if unavailable == 2 {
+						require.Zero(t, knownLeft, "minAvailable=0 lets the independently known unit be recreated despite unknown source history elsewhere")
+					} else {
+						require.Equal(t, len(known), knownLeft, "the unknown unit contributes no Ready credit to the maxUnavailable=1 budget")
 					}
 					roles, err := f.c.store.GetRoleList(utils.GetNamespaceName(f.current), f.group, "decode")
 					require.NoError(t, err)
@@ -446,9 +456,10 @@ func TestInPlaceIntegrationRejectsSubstituteMembers(t *testing.T) {
 	}
 }
 
-func TestInPlaceIntegrationCanonicalRoleRevertRecreatesAbandonedImage(t *testing.T) {
+func TestInPlaceIntegrationCanonicalRoleRevertPatchesAbandonedImageBack(t *testing.T) {
 	c := newAppliedHistoryController(t)
 	old := appliedHistoryWorkload(workloadv1alpha1.RoleRollingUpdate, "image:v1", 1)
+	old.Spec.RecoveryPolicy = workloadv1alpha1.NoneRestartPolicy
 	old.Spec.Template.Roles[0].EntryTemplate.Spec.RestartPolicy = corev1.RestartPolicyAlways
 	old.Spec.Template.Roles[0].WorkerTemplate.Spec.RestartPolicy = corev1.RestartPolicyAlways
 	other := *old.Spec.Template.Roles[0].DeepCopy()
@@ -486,17 +497,24 @@ func TestInPlaceIntegrationCanonicalRoleRevertRecreatesAbandonedImage(t *testing
 	client := c.kubeClientSet.(*kubefake.Clientset)
 	client.ClearActions()
 	f.sync(t)
-	require.Equal(t, datastore.RoleDeleting, c.store.GetRoleStatus(utils.GetNamespaceName(reverted), group, "decode", "decode-0"), "a semantic Role revert cannot leave the abandoned image permanently settled")
-	deletes := 0
+	require.NotEqual(t, datastore.RoleDeleting, c.store.GetRoleStatus(utils.GetNamespaceName(reverted), group, "decode", "decode-0"), "a semantic Role revert is an ordinary in-place update")
 	for _, action := range client.Actions() {
-		if action.GetResource().Resource == "pods" && action.GetVerb() == "delete" {
-			deletion := action.(kubetesting.DeleteAction)
-			require.Contains(t, []string{utils.GeneratePodName(group, "decode-0", 0), utils.GeneratePodName(group, "decode-0", 1)}, deletion.GetName())
-			require.Equal(t, types.UID("original-"+deletion.GetName()), *deletion.GetDeleteOptions().Preconditions.UID)
-			deletes++
-		}
+		require.False(t, action.GetResource().Resource == "pods" && action.GetVerb() == "delete", "a revert keeps the Pods")
 	}
-	require.Equal(t, 2, deletes)
+	resolved, err := c.revisionHistory(context.Background(), reverted).desiredRevision(context.Background())
+	require.NoError(t, err)
+	decodePods := 0
+	for _, pod := range f.pods(t) {
+		if utils.GetRoleName(&pod) != "decode" {
+			continue
+		}
+		decodePods++
+		require.Equal(t, types.UID("original-"+pod.Name), pod.UID)
+		require.Equal(t, "image:v1", pod.Spec.Containers[0].Image, "the abandoned image is patched back")
+		require.Equal(t, resolved, inplace.StateOf(&pod).Revision)
+		require.Equal(t, "old", utils.ObjectRevision(&pod))
+	}
+	require.Equal(t, 2, decodePods)
 }
 
 // This plugin's existing Pod mutations survive an image patch, but a changed

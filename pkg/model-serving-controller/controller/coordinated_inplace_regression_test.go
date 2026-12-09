@@ -50,6 +50,9 @@ func newCoordinatedInPlaceFixture(t *testing.T) *coordinatedInPlaceFixture {
 	t.Helper()
 	old := createStandardModelServing("coordinated-inplace", 1, 4)
 	old.UID, old.ResourceVersion = "coordinated-inplace-owner", "1"
+	// Roles with workers are updated in place only when the recovery policy lets their
+	// Pods restart on their own; RoleRecreate would recreate them instead.
+	old.Spec.RecoveryPolicy = api.NoneRestartPolicy
 	old.Spec.RolloutStrategy = &api.RolloutStrategy{
 		Type: api.RoleRollingUpdate, UpdateMethod: api.InPlaceUpdateMethod,
 		RoleCoordination: coordinationForTest("25%"),
@@ -284,7 +287,16 @@ func TestCoordinatedInPlaceUsesCompleteRuntimeReadiness(t *testing.T) {
 func TestCoordinatedInPlaceExpectedRestartPreservesUIDs(t *testing.T) {
 	f := newCoordinatedInPlaceFixture(t)
 	f.controller.initialSync.Store(true)
-	require.NoError(t, f.controller.updateRole(context.Background(), f.ms, f.group, "prefill", "prefill-3", utils.ModelServingRevision(f.ms)))
+	// A restart misread as a crash only shows with recovery enabled. RoleRecreate recreates
+	// a Role with workers instead of updating it in place, so the update is started
+	// directly, as an earlier controller version did.
+	f.ms.Spec.RecoveryPolicy = api.RoleRecreate
+	require.NoError(t, f.controller.modelServingsInformer.GetIndexer().Update(f.ms))
+	for member := 0; member < 2; member++ {
+		pod := f.pod(t, "prefill", 3, member)
+		_, err := inplace.Start(context.Background(), f.controller.kubeClientSet, pod, inplace.TargetImages(f.ms, pod), f.newRev, time.Now())
+		require.NoError(t, err)
+	}
 	f.syncPodCache(t)
 	pod := f.pod(t, "prefill", 3, 0)
 	kubeletRestart("img:v2", "id-v2-entry")(&pod.Status.ContainerStatuses[0])
@@ -305,6 +317,7 @@ func TestCoordinatedInPlaceFallbackAndIndependentMode(t *testing.T) {
 		name         string
 		coordination bool
 		method       api.UpdateMethod
+		policy       api.RecoveryPolicy
 		nonImage     bool
 		inPlace      bool
 	}{
@@ -312,10 +325,14 @@ func TestCoordinatedInPlaceFallbackAndIndependentMode(t *testing.T) {
 		{name: "coordinated-recreate", coordination: true, method: api.RecreateUpdateMethod},
 		{name: "independent-recreate", method: api.RecreateUpdateMethod},
 		{name: "coordinated-non-image-fallback", coordination: true, method: api.InPlaceUpdateMethod, nonImage: true},
+		{name: "coordinated-role-recreate-fallback", coordination: true, method: api.InPlaceUpdateMethod, policy: api.RoleRecreate},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newCoordinatedInPlaceFixture(t)
 			f.ms.Spec.RolloutStrategy.UpdateMethod = tc.method
+			if tc.policy != "" {
+				f.ms.Spec.RecoveryPolicy = tc.policy
+			}
 			if !tc.coordination {
 				f.ms.Spec.RolloutStrategy.RoleCoordination = nil
 			}

@@ -152,8 +152,131 @@ func TestStartKeepsExpectedRestartsAcrossUpdates(t *testing.T) {
 	state := StateOf(got)
 	require.NotNil(t, state)
 	assert.Equal(t, map[string]int32{"a": 1, "b": 1}, state.Expected, "an earlier update restart stays expected")
-	assert.Equal(t, map[string]PatchedContainer{"b": {Image: "b:v2", PrevContainerID: "b0", PrevImageID: "ib1"}}, state.Patched)
+	assert.Equal(t, map[string]PatchedContainer{"b": {Image: "b:v2", PrevImage: "b:v1", PrevContainerID: "b0", PrevImageID: "ib1"}}, state.Patched)
 	assert.Equal(t, "b:v2", got.Spec.Containers[1].Image)
+}
+
+func TestStartBackToTheImageOfTheUnreplacedContainer(t *testing.T) {
+	running := corev1.ContainerStatus{Name: "main", ContainerID: "c1", Image: "registry/app:v1", ImageID: "id1"}
+	runningDigest := corev1.ContainerStatus{Name: "main", ContainerID: "c1", Image: "sha256:" + digest, ImageID: "id1"}
+	tests := []struct {
+		name         string
+		initial      corev1.ContainerStatus
+		intermediate string
+		image        string
+		wantPatched  PatchedContainer
+		// status is what kubelet reports after the final patch.
+		status        corev1.ContainerStatus
+		wantCompleted bool
+	}{
+		{
+			name: "kubelet keeps the running instance", initial: running, image: "registry/app:v1",
+			wantPatched: PatchedContainer{Image: "registry/app:v1", PrevImage: "registry/app:v1", TargetImageID: "id1", Reverted: true},
+			status:      running, wantCompleted: true,
+		},
+		{
+			name: "kubelet acted on the first patch meanwhile", initial: running, image: "registry/app:v1",
+			wantPatched: PatchedContainer{Image: "registry/app:v1", PrevImage: "registry/app:v1", TargetImageID: "id1", Reverted: true},
+			status:      corev1.ContainerStatus{Name: "main", RestartCount: 1, ContainerID: "c2", Image: "registry/app:v2", ImageID: "id2"},
+		},
+		{
+			name: "another image still needs a new instance", initial: running, image: "registry/app:v3",
+			wantPatched: PatchedContainer{Image: "registry/app:v3", PrevImage: "registry/app:v1", PrevContainerID: "c1", PrevImageID: "id1"},
+			status:      running,
+		},
+		{
+			name: "digest-reporting runtime recognizes rapid revert", initial: runningDigest, image: "registry/app:v1",
+			wantPatched: PatchedContainer{Image: "registry/app:v1", PrevImage: "registry/app:v1", TargetImageID: "id1", Reverted: true},
+			status:      runningDigest, wantCompleted: true,
+		},
+		{
+			name: "digest-reporting runtime rejects intermediate image on rapid revert", initial: runningDigest, image: "registry/app:v1",
+			wantPatched: PatchedContainer{Image: "registry/app:v1", PrevImage: "registry/app:v1", TargetImageID: "id1", Reverted: true},
+			status:      corev1.ContainerStatus{Name: "main", RestartCount: 1, ContainerID: "c2", Image: "sha256:bbbb", ImageID: "id2"},
+		},
+		{
+			name: "digest-reporting runtime recognizes v1->v2->v3->v1 revert before replacement", initial: runningDigest, intermediate: "registry/app:v3", image: "registry/app:v1",
+			wantPatched: PatchedContainer{Image: "registry/app:v1", PrevImage: "registry/app:v1", TargetImageID: "id1", Reverted: true},
+			status:      runningDigest, wantCompleted: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "p", UID: "uid", ResourceVersion: "7"},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "registry/app:v1"}}},
+				Status: corev1.PodStatus{
+					Phase:             corev1.PodRunning,
+					Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+					ContainerStatuses: []corev1.ContainerStatus{tt.initial},
+				},
+			}
+			client := kubefake.NewSimpleClientset(pod)
+			_, err := Start(context.Background(), client, pod, map[string]string{"main": "registry/app:v2"}, "v2", time.Now())
+			require.NoError(t, err)
+			pod, err = client.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
+			require.NoError(t, err)
+
+			if tt.intermediate != "" {
+				_, err = Start(context.Background(), client, pod, map[string]string{"main": tt.intermediate}, "v3", time.Now())
+				require.NoError(t, err)
+				pod, err = client.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
+				require.NoError(t, err)
+			}
+
+			// The spec changes again before kubelet replaced c1 for v2.
+			_, err = Start(context.Background(), client, pod, map[string]string{"main": tt.image}, "next", time.Now())
+			require.NoError(t, err)
+			pod, err = client.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
+			require.NoError(t, err)
+
+			assert.Equal(t, tt.wantPatched, StateOf(pod).Patched["main"])
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{tt.status}
+			assert.Equal(t, tt.wantCompleted, Completed(pod))
+		})
+	}
+}
+
+func TestCompleteRetainsExpectedRestartsAfterRapidRevert(t *testing.T) {
+	running := corev1.ContainerStatus{Name: "main", ContainerID: "c1", Image: "registry/app:v1", ImageID: "id1", RestartCount: 0}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "p", UID: "uid", ResourceVersion: "7"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "registry/app:v1"}}},
+		Status: corev1.PodStatus{
+			Phase:             corev1.PodRunning,
+			Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			ContainerStatuses: []corev1.ContainerStatus{running},
+		},
+	}
+	client := kubefake.NewSimpleClientset(pod)
+
+	_, err := Start(context.Background(), client, pod, map[string]string{"main": "registry/app:v2"}, "v2", time.Now())
+	require.NoError(t, err)
+	pod, err = client.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
+	require.NoError(t, err)
+
+	// Revert to v1 before kubelet updates status.ContainerID.
+	_, err = Start(context.Background(), client, pod, map[string]string{"main": "registry/app:v1"}, "v1", time.Now())
+	require.NoError(t, err)
+	pod, err = client.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.True(t, Completed(pod))
+
+	// Complete runs while status still lags at RestartCount=0.
+	require.NoError(t, Complete(context.Background(), client, pod, "v1", "hash-v1"))
+	pod, err = client.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), StateOf(pod).Expected["main"], "must keep allowance for delayed in-flight image restarts")
+
+	// Delayed kubelet restarts for v1->v2 and v2->v1 must not trigger UnexpectedRestart.
+	pod.Status.ContainerStatuses[0] = corev1.ContainerStatus{Name: "main", ContainerID: "c2", Image: "registry/app:v2", ImageID: "id2", RestartCount: 1}
+	assert.False(t, UnexpectedRestart(pod))
+	pod.Status.ContainerStatuses[0] = corev1.ContainerStatus{Name: "main", ContainerID: "c3", Image: "registry/app:v1", ImageID: "id1", RestartCount: 2}
+	assert.False(t, UnexpectedRestart(pod))
+
+	// A real crash after the image restarts is still detected.
+	pod.Status.ContainerStatuses[0].RestartCount = 3
+	assert.True(t, UnexpectedRestart(pod))
 }
 
 func TestUnexpectedRestartInitContainer(t *testing.T) {

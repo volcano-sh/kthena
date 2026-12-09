@@ -410,7 +410,7 @@ func TestInPlaceFallbackPropagatesCleanupFailure(t *testing.T) {
 				return false, nil, nil
 			})
 			if path == "resume-recreate" {
-				err = c.recreateInPlaceUnit(context.Background(), ms, &inPlaceUnit{groupName: "cleanup-0", roleName: "infer", roleID: "infer-0"})
+				err = c.recreateUnit(context.Background(), ms, &inPlaceUnit{groupName: "cleanup-0", roleName: "infer", roleID: "infer-0"})
 			} else {
 				err = c.updateRole(context.Background(), ms, "cleanup-0", "infer", "infer-0", utils.ModelServingRevision(ms))
 			}
