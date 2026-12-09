@@ -18,9 +18,12 @@ package cmd
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/volcano-sh/kthena/client-go/clientset/versioned/fake"
 	networkingv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
@@ -154,6 +157,28 @@ func TestLoadTemplateValuesNamespace(t *testing.T) {
 			}
 			if got := values["namespace"]; got != tt.want {
 				t.Errorf("namespace = %v, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestAskForConfirmation(t *testing.T) {
+	tests := []struct {
+		name  string
+		input io.Reader
+		want  bool
+	}{
+		{name: "line", input: strings.NewReader("Y\n"), want: true},
+		{name: "yes at EOF", input: strings.NewReader("yes"), want: true},
+		{name: "no at EOF", input: strings.NewReader("no")},
+		{name: "empty input", input: strings.NewReader("")},
+		{name: "read failure", input: io.MultiReader(strings.NewReader("yes"), iotest.ErrReader(io.ErrUnexpectedEOF))},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := askForConfirmation(tt.input, io.Discard, "Apply?"); got != tt.want {
+				t.Fatalf("askForConfirmation() = %t, want %t", got, tt.want)
 			}
 		})
 	}
