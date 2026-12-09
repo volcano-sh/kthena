@@ -156,6 +156,62 @@ func TestStartKeepsExpectedRestartsAcrossUpdates(t *testing.T) {
 	assert.Equal(t, "b:v2", got.Spec.Containers[1].Image)
 }
 
+func TestStartBackToTheImageOfTheUnreplacedContainer(t *testing.T) {
+	running := corev1.ContainerStatus{Name: "main", ContainerID: "c1", Image: "registry/app:v1", ImageID: "id1"}
+	tests := []struct {
+		name        string
+		image       string
+		wantPatched PatchedContainer
+		// status is what kubelet reports after the second patch.
+		status        corev1.ContainerStatus
+		wantCompleted bool
+	}{
+		{
+			name: "kubelet keeps the running instance", image: "registry/app:v1",
+			wantPatched: PatchedContainer{Image: "registry/app:v1"},
+			status:      running, wantCompleted: true,
+		},
+		{
+			name: "kubelet acted on the first patch meanwhile", image: "registry/app:v1",
+			wantPatched: PatchedContainer{Image: "registry/app:v1"},
+			status:      corev1.ContainerStatus{Name: "main", RestartCount: 1, ContainerID: "c2", Image: "registry/app:v2", ImageID: "id2"},
+		},
+		{
+			name: "another image still needs a new instance", image: "registry/app:v3",
+			wantPatched: PatchedContainer{Image: "registry/app:v3", PrevContainerID: "c1", PrevImageID: "id1"},
+			status:      running,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "p", UID: "uid", ResourceVersion: "7"},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "registry/app:v1"}}},
+				Status: corev1.PodStatus{
+					Phase:             corev1.PodRunning,
+					Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+					ContainerStatuses: []corev1.ContainerStatus{running},
+				},
+			}
+			client := kubefake.NewSimpleClientset(pod)
+			_, err := Start(context.Background(), client, pod, map[string]string{"main": "registry/app:v2"}, "v2", time.Now())
+			require.NoError(t, err)
+			pod, err = client.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
+			require.NoError(t, err)
+
+			// The spec changes again before kubelet replaced c1 for v2.
+			_, err = Start(context.Background(), client, pod, map[string]string{"main": tt.image}, "next", time.Now())
+			require.NoError(t, err)
+			pod, err = client.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
+			require.NoError(t, err)
+
+			assert.Equal(t, tt.wantPatched, StateOf(pod).Patched["main"])
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{tt.status}
+			assert.Equal(t, tt.wantCompleted, Completed(pod))
+		})
+	}
+}
+
 func TestUnexpectedRestartInitContainer(t *testing.T) {
 	pod := podWithState(t, nil, true, corev1.ContainerStatus{})
 	pod.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: "init", RestartCount: 1}}

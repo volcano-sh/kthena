@@ -372,11 +372,12 @@ func normalizeImage(image string) string {
 // It is a no-op when the Pod is already being updated to revision. The
 // resourceVersion precondition makes a concurrent double start conflict.
 func Start(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, images map[string]string, revision string, now time.Time) (bool, error) {
-	if state := StateOf(pod); state != nil && !state.Done && state.Revision == revision {
+	prior := StateOf(pod)
+	if prior.InProgress() && prior.Revision == revision {
 		return false, nil
 	}
 	state := State{Revision: revision, StartedAt: metav1.NewTime(now), Patched: map[string]PatchedContainer{}, Expected: map[string]int32{}}
-	if prior := StateOf(pod); prior != nil {
+	if prior != nil {
 		for name, count := range prior.Expected {
 			state.Expected[name] = count
 		}
@@ -394,12 +395,19 @@ func Start(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, im
 			continue
 		}
 		patched := PatchedContainer{Image: image}
-		if status := containerStatus(pod, container.Name); status != nil {
+		status := containerStatus(pod, container.Name)
+		if status != nil {
 			patched.PrevContainerID, patched.PrevImageID = status.ContainerID, status.ImageID
+			if earlier, ok := prior.patchedContainer(container.Name); ok && earlier.PrevContainerID == status.ContainerID && sameImage(status.Image, image) {
+				// Patched back before kubelet replaced the container for the earlier patch: the
+				// running instance already has the image, and kubelet may keep it. Any instance
+				// that runs the image completes the update, as for a container that never started.
+				patched.PrevContainerID, patched.PrevImageID = "", ""
+			}
 		}
 		state.Patched[container.Name] = patched
 		// Restarts that happened before the patch stay behind the baseline; only the update restart is added.
-		if status := containerStatus(pod, container.Name); status != nil && status.RestartCount > state.Expected[container.Name] {
+		if status != nil && status.RestartCount > state.Expected[container.Name] {
 			state.Expected[container.Name] = status.RestartCount
 		}
 		state.Expected[container.Name]++

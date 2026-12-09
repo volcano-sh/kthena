@@ -109,10 +109,74 @@ This scheduling floor permits larger instances to bind partially; readiness and
 rollout availability still require every member of each instance's own revision.
 It does not express atomic scheduling of arbitrary heterogeneous resource sets.
 
-In-place image updates use the same resolved revision identities and effective
-Role comparisons, including scheduler and applicable plugin inputs. Completing
-an update requires observing all expected members, so an informer delay cannot
-advance the unit's revision while a historical worker is still missing.
+### In-place image updates
+
+With `updateMethod: InPlace`, an outdated *update unit* (a whole ServingGroup,
+or one Role instance with `RoleRollingUpdate`) is moved to the desired revision
+by patching the container images of its Pods. Three revisions matter for a
+member Pod: its *source* (the revision it was created from, kept in its revision
+label), its *target* (the revision an unfinished update patched it for, kept in
+the `inplace-update-state` annotation), and the *desired* revision of the spec.
+The annotation is the only record of progress, so every step below only reads
+Pod state and resumes after a controller restart.
+
+Every rolling update round runs two parts, in this order:
+
+1. **Drive** (`runInPlaceUpdates`) moves every unit with an unfinished update on,
+   regardless of `maxUnavailable` and `partition`: the unit already holds its
+   budget.
+2. **Start** (`updateServingGroup`, `updateRole`) replaces deleting a unit the
+   rollout selected within `maxUnavailable` and `partition`. If the change from
+   each member's source template is image-only and the live Pods still match
+   their templates, every member is patched and counted unavailable at once.
+   Otherwise the unit is recreated, as with `Recreate`.
+
+```mermaid
+sequenceDiagram
+    participant R as Rolling update round
+    participant D as Drive (per unit)
+    participant S as Start (per selected unit)
+    participant API as Pods (API server)
+    participant K as kubelet
+    R->>D: unfinished units, desired revision
+    D->>API: patch pending members / recover overdue members
+    D->>API: all members finished: flip revision label + role hash at once
+    R->>S: outdated units within maxUnavailable and partition
+    S->>API: PATCH images + inplace-update-state (one request per Pod)
+    API-->>K: image changed
+    K->>API: container restarted on the new image, Pod Ready
+    API-->>R: Pod event, next round completes the unit
+```
+
+The rollout selects a unit when its source revision differs from the desired
+one. Drive therefore picks the *goal* of a unit as follows: it is the desired
+revision when some member is already patched for it (a member left behind joins
+the update), or when the desired revision is a member's source (the spec was
+reverted; the rollout sees the unit as current and never selects it again).
+Otherwise the unit finishes the update it is in and keeps that revision until the
+rollout selects it again, just like a recreated unit keeps the revision it was
+created with. Drive then classifies the members against the goal and acts on the
+first matching rule:
+
+| Unit state | Action |
+|---|---|
+| A member is terminating | Wait until it is gone |
+| No member is mid-update | Repair the store record of an update whose last response was lost |
+| A member's source history is unknown | Pause the unit |
+| Members are pending, goal is desired | Patch them; recover the unit if patching cannot go on past the deadline |
+| Members are pending, goal is stale | Leave it to the rollout; recover the whole unit at the deadline |
+| Patched members have not finished | Wait; members that miss `progressDeadlineSeconds` go to the recovery policy |
+| Every member finished | Flip all members to the goal at once |
+
+A pending member is one that still has to be patched for the goal: it was never
+patched, was recreated by recovery, or is patched for another revision. Members
+are never patched towards a stale target: if that target's image is broken,
+recovery would recreate members on the source revision and patch them again,
+forever. Completion requires observing every expected member of the unit, so an
+informer delay cannot advance the unit's revision while a historical worker is
+still missing. In-place updates use the same resolved revision identities and
+effective Role comparisons as recreation, including scheduler and applicable
+plugin inputs.
 
 ## Example
 

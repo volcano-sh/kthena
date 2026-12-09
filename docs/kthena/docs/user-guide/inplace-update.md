@@ -24,12 +24,24 @@ Pods must use `restartPolicy: Always` (the default), and containers must not set
 
 ## How It Works
 
-Pods that move to the new revision together form an *update unit*: a whole `ServingGroup` with `ServingGroupRollingUpdate`, or one Role instance (entry Pod plus workers) with `RoleRollingUpdate`. For each unit selected by the rollout:
+Pods that move to the new revision together form an *update unit*: a whole `ServingGroup` with `ServingGroupRollingUpdate`, or one Role instance (entry Pod plus workers) with `RoleRollingUpdate`. The rollout selects outdated units within `maxUnavailable` and `partition`, and each selected unit goes through these steps:
 
 1. **Check.** If anything other than regular-container images changed, the unit is recreated instead (see [Fallback to Recreate](#fallback-to-recreate)).
 2. **Patch.** Kthena patches the images on every Pod of the unit and records progress in the `modelserving.volcano.sh/inplace-update-state` Pod annotation. The unit now uses one slot of `maxUnavailable`.
 3. **Restart.** Kubelet restarts each changed container with the new image. This one restart is expected and does not trigger `recoveryPolicy`.
-4. **Complete.** Once every Pod in the unit is Ready on the new image, Kthena updates the Pods' `modelserving.volcano.sh/revision` label and moves on to the next unit.
+4. **Complete.** Once every Pod in the unit is Ready on the new image, Kthena switches the `modelserving.volcano.sh/revision` label of all its Pods at once, and the rollout moves on to the next unit.
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Patched: selected, only images changed
+    [*] --> Recreated: selected, other changes
+    Patched --> Completed: all Pods Ready on the new images
+    Patched --> Recovered: progressDeadlineSeconds passed
+    Completed --> [*]
+    Recovered --> [*]: as recoveryPolicy says
+    Recreated --> [*]
+```
 
 A unit never finishes with mixed revisions. The update state lives on the Pods, so a restarted controller resumes unfinished updates.
 
@@ -92,7 +104,18 @@ Set the deadline longer than the time your engine needs to pull the image, load 
 
 A crash beyond the expected restart, such as a crash loop on the new image, is handled by `recoveryPolicy` like any other failed Pod, without waiting for the deadline.
 
-If you change the spec during an update, the latest spec always wins. A new image re-patches the unit. Reverting to the unit's previous revision, or switching to `updateMethod: Recreate`, recreates units whose in-place update is unfinished.
+## Changing the Spec During an Update
+
+The latest spec always wins. A unit that is being updated in place when you change the spec again is handled like this:
+
+| You change the spec to | What happens to the unit |
+|---|---|
+| Another image-only change | The rollout patches the unit again, to the new images, when it selects it within `maxUnavailable` and `partition`. |
+| The revision the unit came from (a revert) | The unit is patched back to its old images in place right away. The rollout does not need to select it. |
+| A change beyond container images | The rollout recreates the unit when it selects it. |
+| `updateMethod: Recreate` | The rollout recreates the unit when it selects it. |
+
+A unit the rollout does not select yet, for example one protected by `partition`, finishes the update it is in and keeps that revision until the rollout updates it, just like a recreated unit keeps the revision it was created with.
 
 ## Observability
 

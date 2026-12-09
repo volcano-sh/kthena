@@ -446,7 +446,7 @@ func TestInPlaceIntegrationRejectsSubstituteMembers(t *testing.T) {
 	}
 }
 
-func TestInPlaceIntegrationCanonicalRoleRevertRecreatesAbandonedImage(t *testing.T) {
+func TestInPlaceIntegrationCanonicalRoleRevertPatchesAbandonedImageBack(t *testing.T) {
 	c := newAppliedHistoryController(t)
 	old := appliedHistoryWorkload(workloadv1alpha1.RoleRollingUpdate, "image:v1", 1)
 	old.Spec.Template.Roles[0].EntryTemplate.Spec.RestartPolicy = corev1.RestartPolicyAlways
@@ -486,17 +486,24 @@ func TestInPlaceIntegrationCanonicalRoleRevertRecreatesAbandonedImage(t *testing
 	client := c.kubeClientSet.(*kubefake.Clientset)
 	client.ClearActions()
 	f.sync(t)
-	require.Equal(t, datastore.RoleDeleting, c.store.GetRoleStatus(utils.GetNamespaceName(reverted), group, "decode", "decode-0"), "a semantic Role revert cannot leave the abandoned image permanently settled")
-	deletes := 0
+	require.NotEqual(t, datastore.RoleDeleting, c.store.GetRoleStatus(utils.GetNamespaceName(reverted), group, "decode", "decode-0"), "a semantic Role revert is an ordinary in-place update")
 	for _, action := range client.Actions() {
-		if action.GetResource().Resource == "pods" && action.GetVerb() == "delete" {
-			deletion := action.(kubetesting.DeleteAction)
-			require.Contains(t, []string{utils.GeneratePodName(group, "decode-0", 0), utils.GeneratePodName(group, "decode-0", 1)}, deletion.GetName())
-			require.Equal(t, types.UID("original-"+deletion.GetName()), *deletion.GetDeleteOptions().Preconditions.UID)
-			deletes++
-		}
+		require.False(t, action.GetResource().Resource == "pods" && action.GetVerb() == "delete", "a revert keeps the Pods")
 	}
-	require.Equal(t, 2, deletes)
+	resolved, err := c.revisionHistory(context.Background(), reverted).desiredRevision(context.Background())
+	require.NoError(t, err)
+	decodePods := 0
+	for _, pod := range f.pods(t) {
+		if utils.GetRoleName(&pod) != "decode" {
+			continue
+		}
+		decodePods++
+		require.Equal(t, types.UID("original-"+pod.Name), pod.UID)
+		require.Equal(t, "image:v1", pod.Spec.Containers[0].Image, "the abandoned image is patched back")
+		require.Equal(t, resolved, inplace.StateOf(&pod).Revision)
+		require.Equal(t, "old", utils.ObjectRevision(&pod))
+	}
+	require.Equal(t, 2, decodePods)
 }
 
 // This plugin's existing Pod mutations survive an image patch, but a changed
