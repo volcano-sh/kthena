@@ -17,6 +17,7 @@ limitations under the License.
 package utils
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -54,12 +55,21 @@ func ApplyRuntimeSidecar(pod *corev1.Pod, tmpl *corev1.PodSpec, ms *workloadv1al
 	engineContainer := findEngineContainer(tmpl)
 
 	model := spec.Model
+	var modelEnv []corev1.EnvVar
 	if model == "" && engineContainer != nil {
 		// Served name wins over --model, which may be a local path.
 		for _, flag := range []string{"--served-model-name", "--model", "--model-path"} {
-			if model = argValue(engineContainer, flag); model != "" {
+			raw := argValue(engineContainer, flag)
+			if raw == "" {
+				continue
+			}
+			resolved, envs, ok := resolveModelValue(engineContainer, raw)
+			if !ok {
+				klog.Warningf("ModelServing %s/%s: cannot resolve model value %q from container env variables; set spec.runtime.model or define the variable in the container env", ms.Namespace, ms.Name, raw)
 				break
 			}
+			model, modelEnv = resolved, envs
+			break
 		}
 	}
 	if model == "" {
@@ -109,7 +119,7 @@ func ApplyRuntimeSidecar(pod *corev1.Pod, tmpl *corev1.PodSpec, ms *workloadv1al
 			"--pod", "$(POD_NAME).$(NAMESPACE)",
 			"--model", model,
 		},
-		Env: runtimeEnv(spec.SyncMode, engine),
+		Env: mergeRuntimeEnv(runtimeEnv(spec.SyncMode, engine), modelEnv),
 		ReadinessProbe: &corev1.Probe{
 			ProbeHandler: corev1.ProbeHandler{
 				HTTPGet: &corev1.HTTPGetAction{Path: "/health", Port: intstr.FromInt32(port)},
@@ -173,6 +183,66 @@ func argValue(c *corev1.Container, names ...string) string {
 }
 
 func stripQuotes(s string) string { return strings.Trim(s, `"'`) }
+
+// runtimeModelEnvRef matches Kubernetes $(VAR) and shell ${VAR} references.
+var runtimeModelEnvRef = regexp.MustCompile(`\$(?:\(([A-Za-z_][A-Za-z0-9_.-]*)\)|\{([A-Za-z_][A-Za-z0-9_.-]*)\})`)
+
+// resolveModelValue expands $(VAR)/${VAR} from the container env. It reports
+// ok=false when a referenced variable is not declared on the container.
+func resolveModelValue(container *corev1.Container, raw string) (string, []corev1.EnvVar, bool) {
+	matches := runtimeModelEnvRef.FindAllStringSubmatch(raw, -1)
+	if len(matches) == 0 {
+		return raw, nil, true
+	}
+	expanded := raw
+	envs := make([]corev1.EnvVar, 0, len(matches))
+	for _, match := range matches {
+		name := match[1]
+		if name == "" {
+			name = match[2]
+		}
+		env := containerEnv(container, name)
+		if env == nil {
+			return "", nil, false
+		}
+		envs = append(envs, *env.DeepCopy())
+		switch {
+		case env.Value != "":
+			expanded = strings.ReplaceAll(expanded, match[0], env.Value)
+		case match[1] == "":
+			// kubelet only expands $(VAR); rewrite ${VAR} for the sidecar.
+			expanded = strings.ReplaceAll(expanded, match[0], "$("+name+")")
+		}
+	}
+	return expanded, envs, true
+}
+
+func containerEnv(container *corev1.Container, name string) *corev1.EnvVar {
+	for i := range container.Env {
+		if container.Env[i].Name == name {
+			return &container.Env[i]
+		}
+	}
+	return nil
+}
+
+// mergeRuntimeEnv keeps the sidecar's own env on name collisions.
+func mergeRuntimeEnv(base, extra []corev1.EnvVar) []corev1.EnvVar {
+	seen := make(map[string]struct{}, len(base))
+	out := make([]corev1.EnvVar, 0, len(base)+len(extra))
+	for _, env := range base {
+		seen[env.Name] = struct{}{}
+		out = append(out, env)
+	}
+	for _, env := range extra {
+		if _, ok := seen[env.Name]; ok {
+			continue
+		}
+		seen[env.Name] = struct{}{}
+		out = append(out, env)
+	}
+	return out
+}
 
 // engineFromImage infers the engine type from the image name.
 func engineFromImage(image string) string {

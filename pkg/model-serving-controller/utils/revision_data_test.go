@@ -677,3 +677,83 @@ func revisionTestRole(name, image string) workloadv1alpha1.Role {
 		},
 	}
 }
+
+func runtimeRevisionModelServing() *workloadv1alpha1.ModelServing {
+	return revisionTestModelServing(revisionTestRole("prefill", "prefill:v1"))
+}
+
+func TestRuntimeAffectsRevision(t *testing.T) {
+	base := runtimeRevisionModelServing()
+	base.Spec.Runtime = &workloadv1alpha1.RuntimeSpec{Enabled: true}
+	baseRevision := ModelServingRevision(base)
+	baseRoleRevision, err := RoleRevisionHash(base, "prefill")
+	if err != nil {
+		t.Fatalf("RoleRevisionHash: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*workloadv1alpha1.RuntimeSpec)
+	}{
+		{"image", func(r *workloadv1alpha1.RuntimeSpec) { r.Image = "runtime:v2" }},
+		{"port", func(r *workloadv1alpha1.RuntimeSpec) { r.Port = 9100 }},
+		{"sync mode", func(r *workloadv1alpha1.RuntimeSpec) { r.SyncMode = workloadv1alpha1.RuntimeSyncModeRedis }},
+		{"metrics path", func(r *workloadv1alpha1.RuntimeSpec) { r.MetricsPath = "/custom" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := runtimeRevisionModelServing()
+			ms.Spec.Runtime = &workloadv1alpha1.RuntimeSpec{Enabled: true}
+			tc.mutate(ms.Spec.Runtime)
+			if ModelServingRevision(ms) == baseRevision {
+				t.Fatal("runtime change must change the ModelServing revision")
+			}
+			roleRevision, err := RoleRevisionHash(ms, "prefill")
+			if err != nil {
+				t.Fatalf("RoleRevisionHash: %v", err)
+			}
+			if roleRevision == baseRoleRevision {
+				t.Fatal("runtime change must change the Role revision")
+			}
+		})
+	}
+}
+
+func TestRuntimeRevisionDefaultsAndDisabled(t *testing.T) {
+	enabled := runtimeRevisionModelServing()
+	enabled.Spec.Runtime = &workloadv1alpha1.RuntimeSpec{Enabled: true}
+	enabledRevision := ModelServingRevision(enabled)
+	enabledRoleRevision, err := RoleRevisionHash(enabled, "prefill")
+	if err != nil {
+		t.Fatalf("RoleRevisionHash: %v", err)
+	}
+
+	defaulted := runtimeRevisionModelServing()
+	defaulted.Spec.Runtime = &workloadv1alpha1.RuntimeSpec{
+		Enabled:     true,
+		Port:        9000,
+		SyncMode:    workloadv1alpha1.RuntimeSyncModeMemory,
+		MetricsPath: "/metrics",
+	}
+	if ModelServingRevision(defaulted) != enabledRevision {
+		t.Fatal("explicit defaults must not change the revision")
+	}
+	roleRevision, err := RoleRevisionHash(defaulted, "prefill")
+	if err != nil {
+		t.Fatalf("RoleRevisionHash: %v", err)
+	}
+	if roleRevision != enabledRoleRevision {
+		t.Fatal("explicit defaults must not change the Role revision")
+	}
+
+	disabledA := runtimeRevisionModelServing()
+	disabledA.Spec.Runtime = &workloadv1alpha1.RuntimeSpec{Enabled: false, Image: "a"}
+	disabledB := runtimeRevisionModelServing()
+	disabledB.Spec.Runtime = &workloadv1alpha1.RuntimeSpec{Enabled: false, Image: "b"}
+	if ModelServingRevision(disabledA) != ModelServingRevision(disabledB) {
+		t.Fatal("disabled runtime fields must not affect the revision")
+	}
+	if ModelServingRevision(disabledA) == enabledRevision {
+		t.Fatal("disabling the runtime must change the revision")
+	}
+}

@@ -155,3 +155,81 @@ func TestApplyRuntimeSidecarScript(t *testing.T) {
 		t.Fatalf("unexpected args: %v", pod.Spec.Containers[1].Args)
 	}
 }
+
+func TestApplyRuntimeSidecarModelFromEnv(t *testing.T) {
+	tmpl := engineTemplate("vllm/vllm-openai:latest", "--served-model-name", "$(MODEL_NAME)")
+	tmpl.Containers[0].Env = []corev1.EnvVar{{Name: "MODEL_NAME", Value: "Qwen/Qwen3-0.6B"}}
+	pod := &corev1.Pod{Spec: *tmpl.DeepCopy()}
+
+	ApplyRuntimeSidecar(pod, tmpl, runtimeMS(true, workloadv1alpha1.RuntimeSyncModeMemory))
+
+	args := argMap(pod.Spec.Containers[1].Args)
+	if args["--model"] != "Qwen/Qwen3-0.6B" {
+		t.Fatalf("want the env value, got %q", args["--model"])
+	}
+	envs := map[string]corev1.EnvVar{}
+	for _, e := range pod.Spec.Containers[1].Env {
+		envs[e.Name] = e
+	}
+	if envs["MODEL_NAME"].Value != "Qwen/Qwen3-0.6B" {
+		t.Fatalf("sidecar must carry MODEL_NAME, got %+v", envs["MODEL_NAME"])
+	}
+}
+
+func TestApplyRuntimeSidecarModelFromValueFrom(t *testing.T) {
+	tmpl := engineTemplate("vllm/vllm-openai:latest", "--served-model-name", "${MODEL_NAME}")
+	tmpl.Containers[0].Env = []corev1.EnvVar{{
+		Name: "MODEL_NAME",
+		ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: "models"},
+			Key:                  "MODEL_NAME",
+		}},
+	}}
+	pod := &corev1.Pod{Spec: *tmpl.DeepCopy()}
+
+	ApplyRuntimeSidecar(pod, tmpl, runtimeMS(true, workloadv1alpha1.RuntimeSyncModeMemory))
+
+	args := argMap(pod.Spec.Containers[1].Args)
+	// kubelet only expands $(VAR), so ${VAR} is rewritten for the sidecar.
+	if args["--model"] != "$(MODEL_NAME)" {
+		t.Fatalf("want $(MODEL_NAME), got %q", args["--model"])
+	}
+	envs := map[string]corev1.EnvVar{}
+	for _, e := range pod.Spec.Containers[1].Env {
+		envs[e.Name] = e
+	}
+	if envs["MODEL_NAME"].ValueFrom == nil || envs["MODEL_NAME"].ValueFrom.ConfigMapKeyRef == nil {
+		t.Fatalf("sidecar must carry the ValueFrom env, got %+v", envs["MODEL_NAME"])
+	}
+}
+
+func TestApplyRuntimeSidecarModelFallback(t *testing.T) {
+	tmpl := engineTemplate("vllm/vllm-openai:latest", "--model", "$(MODEL_NAME)")
+	tmpl.Containers[0].EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{
+		LocalObjectReference: corev1.LocalObjectReference{Name: "models"},
+	}}}
+	ms := runtimeMS(true, workloadv1alpha1.RuntimeSyncModeMemory)
+	ms.Spec.Runtime.Model = "explicit-model"
+	pod := &corev1.Pod{Spec: *tmpl.DeepCopy()}
+
+	ApplyRuntimeSidecar(pod, tmpl, ms)
+
+	args := argMap(pod.Spec.Containers[1].Args)
+	if args["--model"] != "explicit-model" {
+		t.Fatalf("want the spec.model fallback, got %q", args["--model"])
+	}
+}
+
+func TestApplyRuntimeSidecarModelUnresolvedSkipped(t *testing.T) {
+	tmpl := engineTemplate("vllm/vllm-openai:latest", "--model", "$(MODEL_NAME)")
+	tmpl.Containers[0].EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{
+		LocalObjectReference: corev1.LocalObjectReference{Name: "models"},
+	}}}
+	pod := &corev1.Pod{Spec: *tmpl.DeepCopy()}
+
+	ApplyRuntimeSidecar(pod, tmpl, runtimeMS(true, workloadv1alpha1.RuntimeSyncModeMemory))
+
+	if len(pod.Spec.Containers) != 1 {
+		t.Fatalf("sidecar must be skipped when the model value cannot be resolved")
+	}
+}
