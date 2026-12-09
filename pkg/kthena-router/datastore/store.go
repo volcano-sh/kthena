@@ -753,18 +753,26 @@ func (s *store) Enqueue(req *Request) error {
 	return nil
 }
 
-// sessionBoostBackendPods returns the pods of the ModelServers that the
-// ModelRoutes registered for modelName route to. The session-boost queue is keyed
-// by the requested model name, which is the ModelRoute's model name (or one of
-// its LoRA adapters) and may differ from the model name the backend engine
-// serves, so the backends are resolved through the routes rather than by the
-// models each pod reports.
+// sessionBoostBackendPods returns the pods the session-boost queue of modelName
+// can dispatch to: the pods of the ModelServers targeted by the ModelRoutes
+// registered for modelName. The queue is keyed by the requested model name,
+// which is the ModelRoute's model name (or one of its LoRA adapters) and may
+// differ from the model name the backend engine serves, so the backends are
+// resolved through the routes rather than by the models each pod reports.
+//
+// The queue is shared by all requests for modelName, so rules whose match
+// depends on the request (headers, URI) are all included. Targets that routing
+// never selects for modelName are excluded: rules whose body model match names
+// another model, rules with invalid target weights and zero-weight targets.
+// For LoRA adapters, only pods that have loaded the adapter are returned, as
+// the lora-affinity filter does for scheduling.
 func (s *store) sessionBoostBackendPods(modelName string) []*PodInfo {
 	servers := sets.New[types.NamespacedName]()
 	s.routeMutex.RLock()
 	// Same lookup order as matchModelRoute: model name first, then LoRA adapter.
 	routes, ok := s.routes[modelName]
-	if !ok {
+	isLora := !ok
+	if isLora {
 		routes = s.loraRoutes[modelName]
 	}
 	for _, mr := range routes {
@@ -772,8 +780,15 @@ func (s *store) sessionBoostBackendPods(modelName string) []*PodInfo {
 			if rule == nil {
 				continue
 			}
-			for _, target := range rule.TargetModels {
-				if target != nil && target.ModelServerName != "" {
+			if match := rule.ModelMatch; match != nil && match.Body != nil && match.Body.Model != nil && *match.Body.Model != modelName {
+				continue
+			}
+			weights, err := toWeightedSlice(rule.TargetModels)
+			if err != nil {
+				continue
+			}
+			for i, target := range rule.TargetModels {
+				if weights[i] > 0 && target.ModelServerName != "" {
 					servers.Insert(types.NamespacedName{Namespace: mr.Namespace, Name: target.ModelServerName})
 				}
 			}
@@ -789,9 +804,15 @@ func (s *store) sessionBoostBackendPods(modelName string) []*PodInfo {
 	}
 	pods := make([]*PodInfo, 0, podNames.Len())
 	for name := range podNames {
-		if value, ok := s.pods.Load(name); ok {
-			pods = append(pods, value.(*PodInfo))
+		value, ok := s.pods.Load(name)
+		if !ok {
+			continue
 		}
+		podInfo := value.(*PodInfo)
+		if isLora && !podInfo.Contains(modelName) {
+			continue
+		}
+		pods = append(pods, podInfo)
 	}
 	return pods
 }

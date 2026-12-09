@@ -3521,7 +3521,7 @@ func TestStorePodRemovalRechecksHeldRequests(t *testing.T) {
 			s := &store{
 				fairnessQueueConfig: newSessionBoostStoreConfig(),
 				routes: map[string][]*aiv1alpha1.ModelRoute{
-					"llama": {sessionBoostTestRoute("llama", nil, []string{"ms1", "ms2"})},
+					"llama": {sessionBoostTestRoute("llama", nil, sessionBoostTestRule(nil, "ms1", "ms2"))},
 				},
 			}
 			msPods := map[types.NamespacedName]sets.Set[types.NamespacedName]{}
@@ -3592,32 +3592,37 @@ func isClosed(ch chan struct{}) bool {
 	}
 }
 
-// sessionBoostTestRoute returns a ModelRoute in the default namespace with one
-// rule per entry of ruleTargets, each routing to the listed ModelServers.
-func sessionBoostTestRoute(model string, loras []string, ruleTargets ...[]string) *aiv1alpha1.ModelRoute {
-	mr := &aiv1alpha1.ModelRoute{
+// sessionBoostTestRoute returns a ModelRoute in the default namespace with the given rules.
+func sessionBoostTestRoute(model string, loras []string, rules ...*aiv1alpha1.Rule) *aiv1alpha1.ModelRoute {
+	return &aiv1alpha1.ModelRoute{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "route-" + model},
-		Spec:       aiv1alpha1.ModelRouteSpec{ModelName: model, LoraAdapters: loras},
+		Spec:       aiv1alpha1.ModelRouteSpec{ModelName: model, LoraAdapters: loras, Rules: rules},
 	}
-	for _, servers := range ruleTargets {
-		rule := &aiv1alpha1.Rule{}
-		for _, server := range servers {
-			rule.TargetModels = append(rule.TargetModels, &aiv1alpha1.TargetModel{ModelServerName: server})
+}
+
+// sessionBoostTestRule returns a rule routing to the listed ModelServers. A
+// non-nil weights slice sets the weight of each target in order.
+func sessionBoostTestRule(weights []uint32, servers ...string) *aiv1alpha1.Rule {
+	rule := &aiv1alpha1.Rule{}
+	for i, server := range servers {
+		target := &aiv1alpha1.TargetModel{ModelServerName: server}
+		if weights != nil {
+			target.Weight = &weights[i]
 		}
-		mr.Spec.Rules = append(mr.Spec.Rules, rule)
+		rule.TargetModels = append(rule.TargetModels, target)
 	}
-	return mr
+	return rule
 }
 
 func TestSessionBoostBackendPods(t *testing.T) {
-	externalRoute := &aiv1alpha1.ModelRoute{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "route-external"},
-		Spec: aiv1alpha1.ModelRouteSpec{
-			ModelName: "external",
-			Rules: []*aiv1alpha1.Rule{{
-				TargetModels: []*aiv1alpha1.TargetModel{{ExternalModelProviderName: "provider"}},
-			}},
-		},
+	externalRoute := sessionBoostTestRoute("external", nil, &aiv1alpha1.Rule{
+		TargetModels: []*aiv1alpha1.TargetModel{{ExternalModelProviderName: "provider"}},
+	})
+	// Routes the base model to ms1 and the LoRA adapter to ms2.
+	splitRoute := func() *aiv1alpha1.ModelRoute {
+		loraRule := sessionBoostTestRule(nil, "ms2")
+		loraRule.ModelMatch = &aiv1alpha1.ModelMatch{Body: &aiv1alpha1.BodyMatch{Model: ptr("lora-a")}}
+		return sessionBoostTestRoute("alias", []string{"lora-a"}, loraRule, sessionBoostTestRule(nil, "ms1"))
 	}
 
 	tests := []struct {
@@ -3630,7 +3635,7 @@ func TestSessionBoostBackendPods(t *testing.T) {
 	}{
 		{
 			name:         "route model name differs from the model served by the pods",
-			route:        sessionBoostTestRoute("alias", nil, []string{"ms1"}),
+			route:        sessionBoostTestRoute("alias", nil, sessionBoostTestRule(nil, "ms1")),
 			queue:        "alias",
 			busyPods:     []string{"pod-1"},
 			wantPods:     []string{"pod-1", "pod-2"},
@@ -3638,7 +3643,7 @@ func TestSessionBoostBackendPods(t *testing.T) {
 		},
 		{
 			name:         "all routed pods are busy",
-			route:        sessionBoostTestRoute("alias", nil, []string{"ms1"}),
+			route:        sessionBoostTestRoute("alias", nil, sessionBoostTestRule(nil, "ms1")),
 			queue:        "alias",
 			busyPods:     []string{"pod-1", "pod-2"},
 			wantPods:     []string{"pod-1", "pod-2"},
@@ -3646,22 +3651,46 @@ func TestSessionBoostBackendPods(t *testing.T) {
 		},
 		{
 			name:         "pods of model servers the route does not target are ignored",
-			route:        sessionBoostTestRoute("served", nil, []string{"ms1"}),
+			route:        sessionBoostTestRoute("served", nil, sessionBoostTestRule(nil, "ms1")),
 			queue:        "served",
 			busyPods:     []string{"pod-1", "pod-2"},
 			wantPods:     []string{"pod-1", "pod-2"},
 			wantCapacity: false,
 		},
 		{
-			name:         "LoRA adapter resolves to the route's model servers",
-			route:        sessionBoostTestRoute("base", []string{"lora-a"}, []string{"ms2"}),
+			name:         "LoRA adapter counts only routed pods that loaded the adapter",
+			route:        sessionBoostTestRoute("base", []string{"lora-a"}, sessionBoostTestRule(nil, "ms2")),
 			queue:        "lora-a",
-			wantPods:     []string{"pod-2", "pod-3"},
+			busyPods:     []string{"pod-3"},
+			wantPods:     []string{"pod-3"},
+			wantCapacity: false,
+		},
+		{
+			name:         "rule whose body model match names another model is skipped",
+			route:        splitRoute(),
+			queue:        "alias",
+			busyPods:     []string{"pod-1", "pod-2"},
+			wantPods:     []string{"pod-1", "pod-2"},
+			wantCapacity: false,
+		},
+		{
+			name:         "rule whose body model match names the LoRA adapter is used",
+			route:        splitRoute(),
+			queue:        "lora-a",
+			wantPods:     []string{"pod-3"},
 			wantCapacity: true,
 		},
 		{
+			name:         "zero-weight targets are ignored",
+			route:        sessionBoostTestRoute("alias", nil, sessionBoostTestRule([]uint32{1, 0}, "ms1", "ms3")),
+			queue:        "alias",
+			busyPods:     []string{"pod-1", "pod-2"},
+			wantPods:     []string{"pod-1", "pod-2"},
+			wantCapacity: false,
+		},
+		{
 			name:         "pods shared by targets of several rules are counted once",
-			route:        sessionBoostTestRoute("alias", nil, []string{"ms1"}, []string{"ms2", "ms-missing"}),
+			route:        sessionBoostTestRoute("alias", nil, sessionBoostTestRule(nil, "ms1"), sessionBoostTestRule(nil, "ms2", "ms-missing")),
 			queue:        "alias",
 			wantPods:     []string{"pod-1", "pod-2", "pod-3"},
 			wantCapacity: true,
@@ -3674,7 +3703,7 @@ func TestSessionBoostBackendPods(t *testing.T) {
 		},
 		{
 			name:         "model without a route has no backend pods",
-			route:        sessionBoostTestRoute("alias", nil, []string{"ms1"}),
+			route:        sessionBoostTestRoute("alias", nil, sessionBoostTestRule(nil, "ms1")),
 			queue:        "unknown",
 			wantCapacity: true,
 		},
@@ -3685,8 +3714,8 @@ func TestSessionBoostBackendPods(t *testing.T) {
 			s := newTestRouteStore()
 			assert.NoError(t, s.AddOrUpdateModelRoute(tt.route))
 
-			// ms1 = {pod-1, pod-2}, ms2 = {pod-2, pod-3}; every pod serves model "served".
-			// ms3 = {pod-4} also serves "served" but is not targeted by any route.
+			// ms1 = {pod-1, pod-2}, ms2 = {pod-2, pod-3}, ms3 = {pod-4}. Every pod serves
+			// model "served" and only pod-3 has loaded the LoRA adapter "lora-a".
 			servers := map[string][]string{
 				"ms1": {"pod-1", "pod-2"},
 				"ms2": {"pod-2", "pod-3"},
@@ -3702,9 +3731,13 @@ func TestSessionBoostBackendPods(t *testing.T) {
 					if busy.Has(pod) {
 						waiting = 3
 					}
+					models := sets.New("served")
+					if pod == "pod-3" {
+						models.Insert("lora-a")
+					}
 					s.pods.Store(name, &PodInfo{
 						Pod:               &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: pod}},
-						models:            sets.New("served"),
+						models:            models,
 						RequestWaitingNum: waiting,
 					})
 				}
