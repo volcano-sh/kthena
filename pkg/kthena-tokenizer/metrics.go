@@ -41,7 +41,46 @@ var (
 		Help:    "Time to serve a proxied tokenizer request, including the renderer call.",
 		Buckets: prometheus.ExponentialBuckets(0.001, 2, 14), // 1 ms to about 8 s
 	}, []string{"path", "model"})
+
+	rendererStatus = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "kthena_tokenizer_renderer_status",
+		Help: "Current status of each model's renderer: 1 for the status it is in, 0 for the others.",
+	}, []string{"model", "status"})
+
+	rendererRestarts = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "kthena_tokenizer_renderer_restarts_total",
+		Help: "Number of times a model's renderer was relaunched after it crashed or failed to start.",
+	}, []string{"model"})
+
+	rendererStartupDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "kthena_tokenizer_renderer_startup_duration_seconds",
+		Help:    "Time from launching a renderer process until it reports healthy.",
+		Buckets: prometheus.ExponentialBuckets(1, 2, 11), // 1 s to about 17 min
+	}, []string{"model"})
 )
+
+// rendererStatuses are the statuses reported by kthena_tokenizer_renderer_status.
+var rendererStatuses = []RendererStatus{StatusLoading, StatusReady, StatusFailed}
+
+// recordRendererStatus sets the status gauge of a model to its current status.
+func recordRendererStatus(model string, status RendererStatus) {
+	for _, s := range rendererStatuses {
+		value := 0.0
+		if s == status {
+			value = 1
+		}
+		rendererStatus.WithLabelValues(model, string(s)).Set(value)
+	}
+}
+
+// forgetRenderer removes the renderer series of a model that is no longer served.
+func forgetRenderer(model string) {
+	for _, s := range rendererStatuses {
+		rendererStatus.DeleteLabelValues(model, string(s))
+	}
+	rendererRestarts.DeleteLabelValues(model)
+	rendererStartupDuration.DeleteLabelValues(model)
+}
 
 // metricsRecorder captures the status code and model of one proxied request.
 type metricsRecorder struct {

@@ -17,13 +17,19 @@ limitations under the License.
 package tokenizer
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -88,4 +94,75 @@ func TestServerRecordsRequestMetrics(t *testing.T) {
 	assert.Equal(t, before[unknown]+2, scrape(t, frontend.URL, unknown))
 	assert.Equal(t, before[invalid]+1, scrape(t, frontend.URL, invalid))
 	assert.Zero(t, scrape(t, frontend.URL, `kthena_tokenizer_requests_total{code="503",model="random-name-1",path="/tokenize"}`))
+}
+
+// scrapeSeries returns the value of one series from the process metrics and
+// whether it is present. series is written as in the exposition format.
+func scrapeSeries(t *testing.T, series string) (float64, bool) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	promhttp.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	match := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(series) + ` (\S+)$`).FindStringSubmatch(rec.Body.String())
+	if match == nil {
+		return 0, false
+	}
+	value, err := strconv.ParseFloat(match[1], 64)
+	require.NoError(t, err)
+	return value, true
+}
+
+func statusSeries(model string, status RendererStatus) string {
+	return fmt.Sprintf(`kthena_tokenizer_renderer_status{model=%q,status=%q}`, model, status)
+}
+
+func TestRendererManagerRecordsLifecycleMetrics(t *testing.T) {
+	const model = "metrics-model"
+	cfg := testConfig(t, 18390, map[string]string{model: "some/source"})
+	marker := filepath.Join(t.TempDir(), "started-once")
+	// Fail the first start, then serve health (see TestRendererManagerRestartsStartupFailures).
+	cfg.RendererCommand = []string{"sh", "-c", fmt.Sprintf(
+		`if [ ! -f %q ]; then touch %q; exit 1; fi; exec %q -test.run=TestHelperRenderer -- "$@"`,
+		marker, marker, os.Args[0]), "renderer"}
+	m := NewRendererManager(cfg)
+	defer m.shutdown()
+
+	statusIs := func(want RendererStatus) bool {
+		for _, s := range []RendererStatus{StatusLoading, StatusReady, StatusFailed} {
+			value, found := scrapeSeries(t, statusSeries(model, s))
+			if !found || (s == want) != (value == 1) {
+				return false
+			}
+		}
+		return true
+	}
+
+	m.SetModels(map[string]struct{}{model: {}})
+	waitForStatus(t, m, model, StatusFailed)
+	assert.True(t, statusIs(StatusFailed), "the status gauge reports the failed start")
+
+	require.Eventually(t, func() bool {
+		m.restartCrashed()
+		_, ok := m.EndpointFor(model)
+		return ok
+	}, 20*time.Second, 100*time.Millisecond, "renderer did not recover after startup failure")
+	assert.True(t, statusIs(StatusReady), "the status gauge follows the renderer to ready")
+
+	restarts, found := scrapeSeries(t, fmt.Sprintf(`kthena_tokenizer_renderer_restarts_total{model=%q}`, model))
+	require.True(t, found)
+	infos := m.Snapshot()
+	require.Len(t, infos, 1)
+	assert.Equal(t, float64(infos[0].Restarts), restarts, "the restart counter matches /models")
+	starts, found := scrapeSeries(t, fmt.Sprintf(`kthena_tokenizer_renderer_startup_duration_seconds_count{model=%q}`, model))
+	require.True(t, found)
+	assert.Equal(t, 1.0, starts, "only the start that became healthy is timed")
+
+	// Removing the model drops its series, so no stale gauge stays behind.
+	m.SetModels(map[string]struct{}{})
+	for _, s := range []RendererStatus{StatusLoading, StatusReady, StatusFailed} {
+		_, found := scrapeSeries(t, statusSeries(model, s))
+		assert.False(t, found, "status %s of a removed model is still exported", s)
+	}
+	_, found = scrapeSeries(t, fmt.Sprintf(`kthena_tokenizer_renderer_restarts_total{model=%q}`, model))
+	assert.False(t, found)
 }
