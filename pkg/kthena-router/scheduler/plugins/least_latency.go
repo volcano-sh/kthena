@@ -121,11 +121,11 @@ func (l *LeastLatency) Score(ctx *framework.Context, pods []*datastore.PodInfo) 
 	for _, info := range pods {
 		ttft := info.GetTTFT()
 		tpot := info.GetTPOT()
-		// Pods with no observed latency yet (zero default) are uninitialized — assign
-		// MaxScore so they share the top rank with the best-performing warm pods.
+		// Pods without usable latency measurements receive MaxScore so they
+		// share the top rank with the best-performing warm pods.
 		// This ensures they receive a fair share of traffic via tie-breaking plugins
 		// (e.g., LeastRequest) instead of being starved by existing warm pods.
-		if ttft <= 0 || tpot <= 0 {
+		if !usableLatency(ttft) || !usableLatency(tpot) {
 			scoreResults[info] = int(MaxScore)
 			continue
 		}
@@ -144,6 +144,10 @@ func (l *LeastLatency) Score(ctx *framework.Context, pods []*datastore.PodInfo) 
 	return scoreResults
 }
 
+func usableLatency(value float64) bool {
+	return value > 0 && !math.IsInf(value, 1)
+}
+
 func calculateMinMaxMetrics(pods []*datastore.PodInfo) (minTTFT, maxTTFT, minTPOT, maxTPOT float64) {
 	minTTFT = math.MaxFloat64
 	maxTTFT = 0.0
@@ -153,8 +157,8 @@ func calculateMinMaxMetrics(pods []*datastore.PodInfo) (minTTFT, maxTTFT, minTPO
 	for _, info := range pods {
 		ttft := info.GetTTFT()
 		tpot := info.GetTPOT()
-		// Skip pods with no observed data (zero is the uninitialized default, not a valid measurement)
-		if ttft <= 0 || tpot <= 0 {
+		// Only pods with two usable measurements participate in normalization.
+		if !usableLatency(ttft) || !usableLatency(tpot) {
 			continue
 		}
 

@@ -17,6 +17,7 @@ limitations under the License.
 package plugins
 
 import (
+	"math"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -67,6 +68,17 @@ func TestLeastLatencyScore(t *testing.T) {
 				{Pod: schedulerTestPod("pod-2").Pod, TTFT: 10, TPOT: 20},
 			},
 			expectedScores: map[string]int{"pod-1": 100, "pod-2": 100},
+		},
+		{
+			name:         "non-finite latency leaves valid pods ranked",
+			weightFactor: 0.5,
+			pods: []*datastore.PodInfo{
+				{Pod: schedulerTestPod("fast").Pod, TTFT: 10, TPOT: 20},
+				{Pod: schedulerTestPod("slow").Pod, TTFT: 30, TPOT: 40},
+				{Pod: schedulerTestPod("infinite-ttft").Pod, TTFT: math.Inf(1), TPOT: 50},
+				{Pod: schedulerTestPod("nan-tpot").Pod, TTFT: 1, TPOT: math.NaN()},
+			},
+			expectedScores: map[string]int{"fast": 100, "slow": 0, "infinite-ttft": 100, "nan-tpot": 100},
 		},
 		{
 			name:         "only tpot matters",
