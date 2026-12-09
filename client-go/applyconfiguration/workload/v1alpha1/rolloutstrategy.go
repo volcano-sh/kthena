@@ -44,6 +44,8 @@ type RolloutStrategyApplyConfiguration struct {
 	//
 	// InPlace patches container images on existing Pods when only regular-container images change.
 	// Otherwise the ServingGroup, or the Role instance under RoleRollingUpdate, is recreated, and an InPlaceUpdateFallback event reports why.
+	// Only Pods that RecoveryPolicy lets restart on their own are updated in place: Roles without workers under RoleRecreate,
+	// ServingGroups of a single Pod under ServingGroupRecreate, and all Pods when recovery is disabled. Other Pods are recreated.
 	UpdateMethod *workloadv1alpha1.UpdateMethod `json:"updateMethod,omitempty"`
 	// ProgressDeadlineSeconds is the maximum time for a ServingGroup or Role instance updated in place to become ready on the target image.
 	// After it passes, unfinished Pods are handled according to RecoveryPolicy.

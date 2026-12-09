@@ -154,22 +154,25 @@ func (c *ModelServingController) inPlaceGoal(ctx context.Context, ms *workloadv1
 }
 
 // sourceIsDesired reports whether the rollout sees the template a Pod was created from
-// as the desired one. A ServingGroup unit is compared by its whole revision. A Role
-// unit is compared by its own Role only, which can match while other Roles changed.
+// as the desired one, comparing like the rollout does: a ServingGroup unit by its whole
+// template, a Role unit by its own Role only, which can match while other Roles changed.
+// The two must agree, or a unit could be left to neither of them.
 func (c *ModelServingController) sourceIsDesired(ctx context.Context, ms *workloadv1alpha1.ModelServing, unit *inPlaceUnit, pod *corev1.Pod, desired string) bool {
 	source := utils.ObjectRevision(pod)
 	if source == desired {
 		return true
-	}
-	if unit.roleName == "" {
-		return false
 	}
 	history := c.revisionHistory(ctx, ms)
 	sourceMS, err := history.workload(ctx, source)
 	if err != nil {
 		return false
 	}
-	equal, err := utils.EqualRoleRevisions(source, "", sourceMS, ms, unit.roleName)
+	var equal bool
+	if unit.roleName == "" {
+		equal, err = utils.EqualModelServingRevisions(source, desired, sourceMS, ms)
+	} else {
+		equal, err = utils.EqualRoleRevisions(source, "", sourceMS, ms, unit.roleName)
+	}
 	history.recordComparisonError(unit.groupName+"/"+unit.roleID+" in-place revert", err)
 	return err == nil && equal
 }

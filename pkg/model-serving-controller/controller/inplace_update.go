@@ -36,15 +36,16 @@ import (
 // images of its Pods instead of deleting and recreating them. Every rolling update
 // round (manageRollingUpdateWithPolicy) runs two parts:
 //
-//  1. Drive (runInPlaceUpdates, inplace_reconcile.go) runs first. It moves every unit
+//  1. Drive (completeInPlaceUpdates, inplace_reconcile.go) runs first. It moves every unit
 //     with an unfinished update on, regardless of budget and partition: it patches the
 //     members left behind, applies the recovery policy to members that miss the
 //     progress deadline, and once every member runs its new images and is Ready, flips
 //     all of them to the new revision at once.
 //  2. Start (updateServingGroup and updateRole, this file) replaces deleting a unit the
 //     rollout selected within maxUnavailable and partition. When only container images
-//     changed, it patches every member and counts the unit unavailable; otherwise it
-//     recreates the unit, as the Recreate method does.
+//     changed, and the recovery policy lets every Pod to restart do so on its own (see
+//     restartScopeOf), it patches every member and counts the unit unavailable; otherwise
+//     it recreates the unit, as the Recreate method does.
 //
 // Progress is recorded only on the Pods (the inplace-update-state annotation), and their
 // revision label keeps the source revision until the whole unit completes. Both parts
@@ -69,6 +70,10 @@ func (c *ModelServingController) updatesInPlace(ms *workloadv1alpha1.ModelServin
 		klog.V(2).Infof("plugin %s of ModelServing %s/%s does not support in-place update, fall back to recreate", name, ms.Namespace, ms.Name)
 		return false
 	}
+	if !anyRoleRestartsAlone(ms) {
+		klog.V(2).Infof("recoveryPolicy %s of ModelServing %s/%s restarts no Pod on its own, fall back to recreate", ms.Spec.RecoveryPolicy, ms.Namespace, ms.Name)
+		return false
+	}
 	if ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.Type == workloadv1alpha1.ServingGroupRollingUpdate {
 		// With no unavailable budget an in-place update could never start. Recreate uses surge instead.
 		maxUnavailable, err := utils.GetMaxUnavailable(ms)
@@ -79,16 +84,59 @@ func (c *ModelServingController) updatesInPlace(ms *workloadv1alpha1.ModelServin
 
 // roleUpdatesInPlace is updatesInPlace for RoleRollingUpdate, where each Role owns its budget.
 func (c *ModelServingController) roleUpdatesInPlace(ms *workloadv1alpha1.ModelServing, roleName string) bool {
-	return c.updatesInPlace(ms) && roleBudgetAllowsInPlace(ms, roleName)
+	return c.updatesInPlace(ms) && roleMayUpdateInPlace(ms, roleName)
 }
 
-func roleBudgetAllowsInPlace(ms *workloadv1alpha1.ModelServing, roleName string) bool {
+// roleMayUpdateInPlace reports whether the instances of a Role can be updated in place
+// under RoleRollingUpdate: the Role has an unavailable budget, and its Pods may restart
+// on their own.
+func roleMayUpdateInPlace(ms *workloadv1alpha1.ModelServing, roleName string) bool {
 	for _, role := range ms.Spec.Template.Roles {
 		if role.Name != roleName {
 			continue
 		}
 		maxUnavailable, configured, err := utils.GetMaxUnavailableForRole(role)
-		return err == nil && (!configured || maxUnavailable > 0)
+		return err == nil && (!configured || maxUnavailable > 0) && restartScopeOf(ms, roleName) == ""
+	}
+	return false
+}
+
+// restartScopeOf returns why the recovery policy does not let a Pod of a Role restart
+// on its own, or "" when it does. RoleRecreate recreates the whole Role instance, and
+// ServingGroupRecreate the whole ServingGroup, when one of its containers restarts, so
+// that their Pods always start together. An in-place update restarts each Pod on its own
+// and exempts that restart from recovery, so it may only restart a Pod that is alone in
+// that scope. With recovery disabled, every restart stays with its Pod.
+func restartScopeOf(ms *workloadv1alpha1.ModelServing, roleName string) string {
+	if recoveryDisabled(ms) {
+		return ""
+	}
+	switch ms.Spec.RecoveryPolicy {
+	case workloadv1alpha1.RoleRecreate:
+		for _, role := range ms.Spec.Template.Roles {
+			if role.Name == roleName && role.WorkerReplicas > 0 {
+				return fmt.Sprintf("recoveryPolicy RoleRecreate restarts all Pods of Role %s together", roleName)
+			}
+		}
+	case workloadv1alpha1.ServingGroupRecreate:
+		pods := 0
+		for _, role := range ms.Spec.Template.Roles {
+			pods += roleReplicas(role) * (1 + int(role.WorkerReplicas))
+		}
+		if pods > 1 {
+			return "recoveryPolicy ServingGroupRecreate restarts all Pods of a ServingGroup together"
+		}
+	}
+	return ""
+}
+
+// anyRoleRestartsAlone reports whether some Pod of ms may restart on its own, so that
+// an update could restart it in place.
+func anyRoleRestartsAlone(ms *workloadv1alpha1.ModelServing) bool {
+	for _, role := range ms.Spec.Template.Roles {
+		if roleReplicas(role) > 0 && restartScopeOf(ms, role.Name) == "" {
+			return true
+		}
 	}
 	return false
 }
@@ -107,7 +155,7 @@ func (c *ModelServingController) updateRole(ctx context.Context, ms *workloadv1a
 // by recreating it otherwise. It uses only the identity of unit and lists its Pods.
 func (c *ModelServingController) updateUnit(ctx context.Context, ms *workloadv1alpha1.ModelServing, unit *inPlaceUnit, revision string) error {
 	ctx = ensureRound(ctx)
-	if !roundOf(ctx).enabledFor(c, ms) || (unit.roleName != "" && !roleBudgetAllowsInPlace(ms, unit.roleName)) {
+	if !roundOf(ctx).enabledFor(c, ms) || (unit.roleName != "" && !roleMayUpdateInPlace(ms, unit.roleName)) {
 		return c.recreateUnit(ctx, ms, unit)
 	}
 	index, key := unit.podIndex(ms.Namespace)
@@ -153,6 +201,7 @@ const (
 // checkInPlace decides how the members of a unit move to revision. Each member is
 // compared from the template it was created from (its source revision) to ms: nothing
 // but container images may differ, and the live Pod must still match its template.
+// Finally, the recovery policy must let every member the update restarts restart alone.
 func (c *ModelServingController) checkInPlace(ctx context.Context, ms *workloadv1alpha1.ModelServing, unit *inPlaceUnit, pods []*corev1.Pod, revision string) (inPlaceVerdict, string, error) {
 	if len(pods) == 0 {
 		return verdictRecreate, "no pods found", nil
@@ -162,13 +211,18 @@ func (c *ModelServingController) checkInPlace(ctx context.Context, ms *workloadv
 		// This round already patched or completed the unit; the cached Pods predate that.
 		return verdictWait, "", nil
 	}
-	if allPatchedFor(pods, revision) {
-		// Already patched for revision and only waiting for kubelet: nothing to read again.
-		return verdictPatch, "", nil
-	}
+	var restarting []*corev1.Pod
 	for _, pod := range pods {
 		if utils.IsPodTerminating(pod) {
 			return verdictWait, "", nil
+		}
+		state := inplace.StateOf(pod)
+		if state.InProgress() {
+			restarting = append(restarting, pod)
+			if state.Revision == revision {
+				// Already patched for revision and waiting for kubelet: nothing to read again.
+				continue
+			}
 		}
 		if reason := restartPolicyBlocksInPlace(pod); reason != "" {
 			return verdictRecreate, reason, nil
@@ -189,21 +243,20 @@ func (c *ModelServingController) checkInPlace(ctx context.Context, ms *workloadv
 		if !round.onlyImagesChanged(unit, sourceRevision, source, ms) {
 			return verdictRecreate, "changes other than container images", nil
 		}
-		if _, drift := inplace.ImagesToPatch(pod, inplace.TargetImages(ms, pod), inplace.TargetImages(source, pod)); len(drift) > 0 {
+		images, drift := inplace.ImagesToPatch(pod, inplace.TargetImages(ms, pod), inplace.TargetImages(source, pod))
+		if len(drift) > 0 {
 			return verdictRecreate, fmt.Sprintf("pod %s runs images of containers %v that match neither the old nor the new template", pod.Name, drift), nil
+		}
+		if len(images) > 0 && !state.InProgress() {
+			restarting = append(restarting, pod)
+		}
+	}
+	for _, pod := range restarting {
+		if reason := restartScopeOf(ms, utils.GetRoleName(pod)); reason != "" {
+			return verdictRecreate, reason, nil
 		}
 	}
 	return verdictPatch, "", nil
-}
-
-// allPatchedFor is true when every Pod has an unfinished in-place update to revision.
-func allPatchedFor(pods []*corev1.Pod, revision string) bool {
-	for _, pod := range pods {
-		if state := inplace.StateOf(pod); !state.InProgress() || state.Revision != revision || utils.IsPodTerminating(pod) {
-			return false
-		}
-	}
-	return len(pods) > 0
 }
 
 // restartPolicyBlocksInPlace returns why the kubelet may not restart a container

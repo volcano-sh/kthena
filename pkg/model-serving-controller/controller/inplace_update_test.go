@@ -21,6 +21,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 
 	kthenafake "github.com/volcano-sh/kthena/client-go/clientset/versioned/fake"
@@ -499,6 +503,162 @@ func TestUpdateRoleInPlaceOrRecreate(t *testing.T) {
 			assert.Equal(t, f.oldRev, utils.ObjectRevision(pod))
 			assert.True(t, inplace.InProgress(pod))
 			assert.Equal(t, datastore.RoleCreating, f.roleStatus(), "role must count against its unavailable budget")
+		})
+	}
+}
+
+// restartScopeModelServing has a prefill Role with prefillWorkers workers and, when
+// decodeWorkers is set, a decode Role whose images never change.
+func restartScopeModelServing(image string, strategy workloadv1alpha1.RolloutStrategyType, policy workloadv1alpha1.RecoveryPolicy, grace *int64, prefillWorkers int32, decodeWorkers *int32) *workloadv1alpha1.ModelServing {
+	ms := newInPlaceModelServing(image, nil)
+	if strategy == workloadv1alpha1.RoleRollingUpdate {
+		roleModeMutate(1, nil)(ms)
+	}
+	ms.Spec.RecoveryPolicy = policy
+	ms.Spec.Template.RestartGracePeriodSeconds = grace
+	prefill := &ms.Spec.Template.Roles[0]
+	prefill.EntryTemplate.Spec.RestartPolicy = corev1.RestartPolicyAlways
+	if prefillWorkers > 0 {
+		prefill.WorkerReplicas = prefillWorkers
+		prefill.WorkerTemplate = prefill.EntryTemplate.DeepCopy()
+	}
+	if decodeWorkers != nil {
+		decode := workloadv1alpha1.Role{
+			Name:           "decode",
+			Replicas:       ptr.To[int32](1),
+			WorkerReplicas: *decodeWorkers,
+			EntryTemplate: workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyAlways,
+				Containers:    []corev1.Container{{Name: "decode-container", Image: "img:decode"}},
+			}},
+		}
+		if *decodeWorkers > 0 {
+			decode.WorkerTemplate = decode.EntryTemplate.DeepCopy()
+		}
+		ms.Spec.Template.Roles = append(ms.Spec.Template.Roles, decode)
+	}
+	return ms
+}
+
+// seedRunningServingGroup stores ServingGroup 0 of ms as Running with all its Pods Ready,
+// and returns its revision.
+func seedRunningServingGroup(t *testing.T, c *ModelServingController, kubeClient *kubefake.Clientset, ms *workloadv1alpha1.ModelServing) string {
+	t.Helper()
+	ctx := context.Background()
+	data, err := utils.BuildRevisionData(ms)
+	require.NoError(t, err)
+	cr, _, err := utils.RecordModelServingRevision(ctx, kubeClient, ms, data)
+	require.NoError(t, err)
+	revision := cr.Labels[utils.ControllerRevisionRevisionLabelKey]
+	key := utils.GetNamespaceName(ms)
+	c.store.AddServingGroup(key, 0, revision)
+	require.NoError(t, c.store.UpdateServingGroupStatus(key, inPlaceTestGroup, datastore.ServingGroupRunning))
+	for _, role := range ms.Spec.Template.Roles {
+		hash, err := utils.RoleRevisionHash(ms, role.Name)
+		require.NoError(t, err)
+		roleID := utils.GenerateRoleID(role.Name, 0)
+		c.store.AddRole(key, inPlaceTestGroup, role.Name, roleID, revision, hash)
+		require.NoError(t, c.store.UpdateRoleStatus(key, inPlaceTestGroup, role.Name, roleID, datastore.RoleRunning))
+		pods := []*corev1.Pod{utils.GenerateEntryPod(role, ms, inPlaceTestGroup, roleID, revision, hash)}
+		for worker := 1; worker <= int(role.WorkerReplicas); worker++ {
+			pods = append(pods, utils.GenerateWorkerPod(role, ms, inPlaceTestGroup, roleID, worker, revision, hash))
+		}
+		for _, pod := range pods {
+			pod.UID = types.UID(pod.Name)
+			pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}
+			for _, container := range pod.Spec.Containers {
+				pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{
+					Name: container.Name, Image: container.Image, ImageID: "id-" + container.Image, ContainerID: "containerd://" + pod.Name, Ready: true,
+				})
+			}
+			_, err := kubeClient.CoreV1().Pods(ms.Namespace).Create(ctx, pod, metav1.CreateOptions{})
+			require.NoError(t, err)
+			require.NoError(t, c.podsInformer.GetIndexer().Add(pod))
+		}
+	}
+	return revision
+}
+
+// RoleRecreate and ServingGroupRecreate restart all Pods of a Role or ServingGroup together.
+// An in-place update restarts Pods one by one, so it may only restart a Pod that is alone
+// in that scope; otherwise the unit is recreated, as with the Recreate method.
+func TestRecoveryPolicyDecidesWhichPodsUpdateInPlace(t *testing.T) {
+	groupMode, roleMode := workloadv1alpha1.ServingGroupRollingUpdate, workloadv1alpha1.RoleRollingUpdate
+	tests := []struct {
+		name           string
+		strategy       workloadv1alpha1.RolloutStrategyType
+		policy         workloadv1alpha1.RecoveryPolicy
+		grace          *int64
+		prefillWorkers int32
+		decodeWorkers  *int32
+		// wantUsable is whether in-place updates are used at all (they disable surge).
+		wantUsable   bool
+		wantInPlace  bool
+		wantFallback string
+	}{
+		{name: "RoleRecreate, Role without workers", strategy: groupMode, policy: workloadv1alpha1.RoleRecreate, wantUsable: true, wantInPlace: true},
+		{name: "RoleRecreate, every Role has workers", strategy: groupMode, policy: workloadv1alpha1.RoleRecreate, prefillWorkers: 1},
+		{
+			name: "RoleRecreate, the changed Role has workers", strategy: groupMode, policy: workloadv1alpha1.RoleRecreate, prefillWorkers: 1, decodeWorkers: ptr.To[int32](0),
+			wantUsable: true, wantFallback: "recoveryPolicy RoleRecreate restarts all Pods of Role prefill together",
+		},
+		{name: "RoleRecreate, only a Role without workers changes", strategy: groupMode, policy: workloadv1alpha1.RoleRecreate, decodeWorkers: ptr.To[int32](1), wantUsable: true, wantInPlace: true},
+		{name: "ServingGroupRecreate, ServingGroup of one Pod", strategy: groupMode, policy: workloadv1alpha1.ServingGroupRecreate, wantUsable: true, wantInPlace: true},
+		{name: "ServingGroupRecreate, ServingGroup of more Pods", strategy: groupMode, policy: workloadv1alpha1.ServingGroupRecreate, decodeWorkers: ptr.To[int32](0)},
+		{name: "None, Role with workers", strategy: groupMode, policy: workloadv1alpha1.NoneRestartPolicy, prefillWorkers: 1, wantUsable: true, wantInPlace: true},
+		{name: "restartGracePeriodSeconds -1, Role with workers", strategy: groupMode, policy: workloadv1alpha1.RoleRecreate, grace: ptr.To[int64](-1), prefillWorkers: 1, wantUsable: true, wantInPlace: true},
+		{name: "RoleRollingUpdate, RoleRecreate, Role with workers", strategy: roleMode, policy: workloadv1alpha1.RoleRecreate, prefillWorkers: 1, decodeWorkers: ptr.To[int32](0)},
+		{name: "RoleRollingUpdate, RoleRecreate, Role without workers", strategy: roleMode, policy: workloadv1alpha1.RoleRecreate, decodeWorkers: ptr.To[int32](1), wantUsable: true, wantInPlace: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			kubeClient := kubefake.NewSimpleClientset()
+			c, err := NewModelServingController(kubeClient, kthenafake.NewSimpleClientset(), nil, apiextfake.NewSimpleClientset())
+			require.NoError(t, err)
+			c.store = datastore.New()
+			events := record.NewFakeRecorder(16)
+			c.recorder = events
+			oldMS := restartScopeModelServing("img:v1", tt.strategy, tt.policy, tt.grace, tt.prefillWorkers, tt.decodeWorkers)
+			newMS := restartScopeModelServing("img:v2", tt.strategy, tt.policy, tt.grace, tt.prefillWorkers, tt.decodeWorkers)
+			oldRev := seedRunningServingGroup(t, c, kubeClient, oldMS)
+			newRev := utils.ModelServingRevision(newMS)
+			ctx, key := context.Background(), utils.GetNamespaceName(newMS)
+
+			if tt.strategy == roleMode {
+				assert.Equal(t, tt.wantUsable, c.roleUpdatesInPlace(newMS, "prefill"))
+				require.NoError(t, c.updateRole(ctx, newMS, inPlaceTestGroup, "prefill", "prefill-0", newRev))
+				assert.Equal(t, !tt.wantInPlace, c.store.GetRoleStatus(key, inPlaceTestGroup, "prefill", "prefill-0") == datastore.RoleDeleting)
+			} else {
+				assert.Equal(t, tt.wantUsable, c.updatesInPlace(newMS))
+				sg := datastore.ServingGroup{Name: inPlaceTestGroup, Revision: oldRev, Status: datastore.ServingGroupRunning}
+				require.NoError(t, c.updateServingGroup(ctx, newMS, sg, newRev))
+				assert.Equal(t, !tt.wantInPlace, c.store.GetServingGroupStatus(key, inPlaceTestGroup) == datastore.ServingGroupDeleting)
+			}
+			pods, err := kubeClient.CoreV1().Pods("default").List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			for _, pod := range pods.Items {
+				if utils.GetRoleName(&pod) != "prefill" {
+					assert.Equal(t, "img:decode", pod.Spec.Containers[0].Image, "the unchanged Role is not restarted")
+					continue
+				}
+				if tt.wantInPlace {
+					assert.Equal(t, "img:v2", pod.Spec.Containers[0].Image, pod.Name)
+					assert.Equal(t, newRev, inplace.StateOf(&pod).Revision, pod.Name)
+				} else {
+					assert.Nil(t, inplace.StateOf(&pod), pod.Name)
+				}
+			}
+			var fallbacks []string
+			for len(events.Events) > 0 {
+				if event := <-events.Events; strings.Contains(event, "InPlaceUpdateFallback") {
+					fallbacks = append(fallbacks, event)
+				}
+			}
+			if tt.wantFallback == "" {
+				assert.Empty(t, fallbacks)
+			} else if assert.Len(t, fallbacks, 1) {
+				assert.Contains(t, fallbacks[0], tt.wantFallback)
+			}
 		})
 	}
 }
@@ -1630,4 +1790,320 @@ func TestRetargetedHalfPatchedMultiRoleUnitRecoversBothRoles(t *testing.T) {
 		_, getErr := kubeClient.CoreV1().Pods("default").Get(ctx, "ms-0-decode-0-0", metav1.GetOptions{})
 		return apierrors.IsNotFound(getErr)
 	}, 5*time.Second, 20*time.Millisecond, "decode Pod on abandoned v2 must also be recovered so the unit can converge")
+}
+
+// continuousModelServing runs image in every container of one or two Roles.
+func continuousModelServing(image string, strategy workloadv1alpha1.RolloutStrategyType, policy workloadv1alpha1.RecoveryPolicy, roles int, workers int32) *workloadv1alpha1.ModelServing {
+	ms := newInPlaceModelServing(image, nil)
+	if strategy == workloadv1alpha1.RoleRollingUpdate {
+		roleModeMutate(1, nil)(ms)
+	}
+	ms.Spec.RecoveryPolicy = policy
+	base := ms.Spec.Template.Roles[0]
+	base.EntryTemplate.Spec.RestartPolicy = corev1.RestartPolicyAlways
+	base.WorkerReplicas = workers
+	if workers > 0 {
+		base.WorkerTemplate = base.EntryTemplate.DeepCopy()
+	}
+	ms.Spec.Template.Roles = []workloadv1alpha1.Role{base}
+	if roles > 1 {
+		decode := *base.DeepCopy()
+		decode.Name = "decode"
+		decode.EntryTemplate.Spec.Containers[0].Name = "decode-container"
+		if decode.WorkerTemplate != nil {
+			decode.WorkerTemplate.Spec.Containers[0].Name = "decode-container"
+		}
+		ms.Spec.Template.Roles = append(ms.Spec.Template.Roles, decode)
+	}
+	return ms
+}
+
+// TestInPlaceContinuousUpdatesConverge changes the spec again and again while units are
+// being updated, in random order with kubelet progress, failed PATCH requests and reverts.
+// Once the spec stops changing, every unit must end on the final revision, in place.
+func TestInPlaceContinuousUpdatesConverge(t *testing.T) {
+	increasing := []string{"img:v1", "img:v2", "img:v3", "img:v4"}
+	// Flapping makes most spec changes a revert to the source of a unit being updated.
+	flapping := []string{"img:v1", "img:v2"}
+	variants := []struct {
+		name     string
+		strategy workloadv1alpha1.RolloutStrategyType
+		policy   workloadv1alpha1.RecoveryPolicy
+		roles    int
+		workers  int32
+		versions []string
+	}{
+		{name: "two single-Pod Roles, RoleRecreate", strategy: workloadv1alpha1.ServingGroupRollingUpdate, policy: workloadv1alpha1.RoleRecreate, roles: 2, versions: increasing},
+		{name: "two single-Pod Roles, RoleRecreate, flapping", strategy: workloadv1alpha1.ServingGroupRollingUpdate, policy: workloadv1alpha1.RoleRecreate, roles: 2, versions: flapping},
+		{name: "Role with a worker, None", strategy: workloadv1alpha1.ServingGroupRollingUpdate, policy: workloadv1alpha1.NoneRestartPolicy, roles: 1, workers: 1, versions: increasing},
+		{name: "RoleRollingUpdate, Roles with a worker, None, flapping", strategy: workloadv1alpha1.RoleRollingUpdate, policy: workloadv1alpha1.NoneRestartPolicy, roles: 2, workers: 1, versions: flapping},
+	}
+	for _, variant := range variants {
+		for seed := int64(1); seed <= 40; seed++ {
+			t.Run(fmt.Sprintf("%s/seed-%d", variant.name, seed), func(t *testing.T) {
+				rng := rand.New(rand.NewSource(seed))
+				k := newInPlaceCluster(t, func(image string) *workloadv1alpha1.ModelServing {
+					return continuousModelServing(image, variant.strategy, variant.policy, variant.roles, variant.workers)
+				}, variant.versions[0])
+				k.failPatch = func(string) bool { return rng.Intn(4) == 0 }
+				for step := 0; step < 30; step++ {
+					switch n := rng.Intn(10); {
+					case n < 3:
+						k.setSpec(variant.versions[rng.Intn(len(variant.versions))])
+					case n < 6:
+						k.kubelet(k.names[rng.Intn(len(k.names))])
+					default:
+						// Injected PATCH failures fail some syncs.
+						_ = k.reconcile()
+					}
+				}
+				// The spec stops changing and requests succeed again.
+				k.requireConverged()
+			})
+		}
+	}
+}
+
+// Complete moves the members of a unit to the target one by one, and the store follows
+// once all of them moved. When only some moved before the spec changed, the unit carries
+// two revisions while it is updated again, and the sync recreates the Role on the store
+// revision. That must find the moved members to be its own: failing on them aborted every
+// later sync before the update could finish.
+func TestInPlaceUnitPartiallyCompletedBeforeSpecChangeConverges(t *testing.T) {
+	k := newInPlaceCluster(t, func(image string) *workloadv1alpha1.ModelServing {
+		return continuousModelServing(image, workloadv1alpha1.ServingGroupRollingUpdate, workloadv1alpha1.NoneRestartPolicy, 1, 1)
+	}, "img:v1")
+	v1 := utils.ModelServingRevision(k.ms)
+	v2 := k.setSpec("img:v2")
+	require.NoError(t, k.reconcile())
+	for _, name := range k.names {
+		k.kubelet(name)
+	}
+	// Only the first Complete request succeeds.
+	completed := ""
+	k.failPatch = func(pod string) bool {
+		if completed == "" {
+			completed = pod
+		}
+		return pod != completed
+	}
+	require.Error(t, k.reconcile())
+	k.failPatch = nil
+	for _, name := range k.names {
+		want := v1
+		if name == completed {
+			want = v2
+		}
+		require.Equal(t, want, utils.ObjectRevision(k.pod(name)), "Complete applied to %s only", completed)
+	}
+
+	// Back to v1: the completed member stays on v2, which is no longer desired.
+	k.setSpec("img:v1")
+	require.NoError(t, k.reconcile())
+	// v2 again before any restart: the completed member is patched back to v2, its own
+	// revision, while the store still records v1 for the unit.
+	k.setSpec("img:v2")
+	require.NoError(t, k.reconcile())
+	require.NoError(t, k.reconcile())
+	k.requireConverged()
+}
+
+// The rollout compares a ServingGroup with the spec semantically, so it never selects a
+// unit that runs an equivalent revision under another name, such as one an older
+// controller recorded. When the spec is reverted to such a revision while the unit is
+// updated, the unit must be patched back by itself: finishing the abandoned update first
+// would restart it twice, or leave it on the abandoned images where a partition protects it.
+func TestInPlaceRevertToEquivalentSourceIsPatchedBack(t *testing.T) {
+	k := newInPlaceCluster(t, func(image string) *workloadv1alpha1.ModelServing {
+		return continuousModelServing(image, workloadv1alpha1.ServingGroupRollingUpdate, workloadv1alpha1.RoleRecreate, 1, 0)
+	}, "img:v1")
+	source := utils.ObjectRevision(k.pod(k.names[0]))
+	// History holds an equivalent revision of the running template under another name.
+	recordTestRevision(t, k.kubeClient, k.ms, "legacy")
+	k.setSpec("img:v2")
+	require.NoError(t, k.reconcile())
+	require.Equal(t, "img:v2", k.pod(k.names[0]).Spec.Containers[0].Image)
+
+	k.setSpec("img:v1")
+	require.NoError(t, k.reconcile())
+	require.NotEqual(t, source, k.latest().Status.UpdateRevision, "the spec resolves to the other equivalent revision")
+	require.Equal(t, "img:v1", k.pod(k.names[0]).Spec.Containers[0].Image, "the abandoned update must not be finished first")
+	k.requireConverged()
+	require.Zero(t, k.restarts, "the container ran the desired image all along")
+}
+
+// inPlaceCluster runs ServingGroup 0 of a ModelServing against fake API servers. Pod
+// changes reach the informer and its handler, a kubelet restarts containers whose image
+// changed, and Pod PATCH requests fail while failPatch says so.
+type inPlaceCluster struct {
+	t            *testing.T
+	c            *ModelServingController
+	kubeClient   *kubefake.Clientset
+	kthenaClient *kthenafake.Clientset
+	spec         func(image string) *workloadv1alpha1.ModelServing
+	ms           *workloadv1alpha1.ModelServing
+	names        []string
+	uids         map[string]types.UID
+	restarts     int
+	failPatch    func(pod string) bool
+}
+
+func newInPlaceCluster(t *testing.T, spec func(image string) *workloadv1alpha1.ModelServing, image string) *inPlaceCluster {
+	t.Helper()
+	k := &inPlaceCluster{t: t, spec: spec, ms: spec(image), uids: map[string]types.UID{}}
+	k.kubeClient = kubefake.NewSimpleClientset()
+	k.kthenaClient = kthenafake.NewSimpleClientset(k.ms)
+	k.kubeClient.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if k.failPatch != nil && k.failPatch(action.(k8stesting.PatchAction).GetName()) {
+			return true, nil, errors.New("injected patch failure")
+		}
+		return false, nil, nil
+	})
+	var err error
+	k.c, err = NewModelServingController(k.kubeClient, k.kthenaClient, nil, apiextfake.NewSimpleClientset())
+	require.NoError(t, err)
+	k.c.store = datastore.New()
+	k.c.initialSync.Store(true)
+	require.NoError(t, k.c.modelServingsInformer.GetIndexer().Add(k.ms))
+	seedRunningServingGroup(t, k.c, k.kubeClient, k.ms)
+	for _, obj := range k.c.podsInformer.GetIndexer().List() {
+		pod := obj.(*corev1.Pod)
+		k.uids[pod.Name] = pod.UID
+		k.names = append(k.names, pod.Name)
+	}
+	sort.Strings(k.names)
+	return k
+}
+
+func (k *inPlaceCluster) pod(name string) *corev1.Pod {
+	k.t.Helper()
+	pod, err := k.kubeClient.CoreV1().Pods("default").Get(context.Background(), name, metav1.GetOptions{})
+	require.NoError(k.t, err)
+	return pod
+}
+
+// syncPods delivers the Pod changes to the informer and its handler.
+func (k *inPlaceCluster) syncPods() {
+	k.t.Helper()
+	list, err := k.kubeClient.CoreV1().Pods("default").List(context.Background(), metav1.ListOptions{})
+	require.NoError(k.t, err)
+	for i := range list.Items {
+		pod := list.Items[i].DeepCopy()
+		cached, exists, err := k.c.podsInformer.GetIndexer().Get(pod)
+		require.NoError(k.t, err)
+		require.NoError(k.t, k.c.podsInformer.GetIndexer().Update(pod))
+		if exists && cached.(*corev1.Pod).ResourceVersion != pod.ResourceVersion {
+			k.c.updatePod(cached, pod)
+		}
+	}
+}
+
+// kubelet restarts every container of Pod name whose image changed.
+func (k *inPlaceCluster) kubelet(name string) {
+	k.t.Helper()
+	pod := k.pod(name)
+	changed := false
+	for i, container := range pod.Spec.Containers {
+		status := &pod.Status.ContainerStatuses[i]
+		if status.Image != container.Image {
+			k.restarts++
+			status.RestartCount++
+			status.ContainerID = fmt.Sprintf("containerd://restart-%d", k.restarts)
+			status.Image, status.ImageID = container.Image, "id-"+container.Image
+			changed = true
+		}
+	}
+	if changed {
+		_, err := k.kubeClient.CoreV1().Pods("default").Update(context.Background(), pod, metav1.UpdateOptions{})
+		require.NoError(k.t, err)
+		k.syncPods()
+	}
+}
+
+// latest delivers the ModelServing as the API server stores it, status included.
+func (k *inPlaceCluster) latest() *workloadv1alpha1.ModelServing {
+	k.t.Helper()
+	stored, err := k.kthenaClient.WorkloadV1alpha1().ModelServings("default").Get(context.Background(), "ms", metav1.GetOptions{})
+	require.NoError(k.t, err)
+	require.NoError(k.t, k.c.modelServingsInformer.GetIndexer().Update(stored))
+	k.ms = stored
+	return stored
+}
+
+// setSpec runs image in every container from now on, and returns the revision of that spec.
+func (k *inPlaceCluster) setSpec(image string) string {
+	k.t.Helper()
+	stored := k.latest()
+	stored.Spec = k.spec(image).Spec
+	stored.Generation++
+	_, err := k.kthenaClient.WorkloadV1alpha1().ModelServings("default").Update(context.Background(), stored, metav1.UpdateOptions{})
+	require.NoError(k.t, err)
+	return utils.ModelServingRevision(k.latest())
+}
+
+// reconcile runs one sync and delivers the Pod changes it made.
+func (k *inPlaceCluster) reconcile() error {
+	k.t.Helper()
+	k.latest()
+	err := k.c.syncModelServing(context.Background(), "default/ms")
+	k.syncPods()
+	return err
+}
+
+// converged reports whether every Pod runs the spec, in place, and the Pods and the store
+// are on the revision the controller resolved the spec to.
+func (k *inPlaceCluster) converged() bool {
+	ms := k.latest()
+	revision := ms.Status.UpdateRevision
+	if revision == "" || ms.Status.ObservedGeneration != ms.Generation {
+		return false
+	}
+	image := ms.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image
+	for _, name := range k.names {
+		pod, err := k.kubeClient.CoreV1().Pods("default").Get(context.Background(), name, metav1.GetOptions{})
+		if err != nil || pod.UID != k.uids[name] || utils.ObjectRevision(pod) != revision || inplace.InProgress(pod) ||
+			pod.Spec.Containers[0].Image != image || pod.Status.ContainerStatuses[0].Image != image {
+			return false
+		}
+	}
+	key := utils.GetNamespaceName(ms)
+	for _, role := range ms.Spec.Template.Roles {
+		instances, err := k.c.store.GetRoleList(key, inPlaceTestGroup, role.Name)
+		if err != nil {
+			return false
+		}
+		for _, instance := range instances {
+			if instance.Revision != revision {
+				return false
+			}
+		}
+	}
+	group, _ := k.c.store.GetServingGroupRevision(key, inPlaceTestGroup)
+	return ms.Spec.RolloutStrategy.Type == workloadv1alpha1.RoleRollingUpdate || group == revision
+}
+
+// requireConverged lets the kubelet and the controller run, with every request
+// succeeding, until all units run the spec.
+func (k *inPlaceCluster) requireConverged() {
+	k.t.Helper()
+	k.failPatch = nil
+	for round := 0; round < 20 && !k.converged(); round++ {
+		for _, name := range k.names {
+			k.kubelet(name)
+		}
+		require.NoError(k.t, k.reconcile())
+	}
+	if !k.converged() {
+		for _, name := range k.names {
+			pod := k.pod(name)
+			k.t.Logf("%s uid=%s revision=%s image=%s running=%s ready=%t state=%s", name, pod.UID, utils.ObjectRevision(pod),
+				pod.Spec.Containers[0].Image, pod.Status.ContainerStatuses[0].Image, utils.IsPodRunningAndReady(pod),
+				pod.Annotations[workloadv1alpha1.InPlaceUpdateStateAnnotationKey])
+		}
+		key := utils.GetNamespaceName(k.ms)
+		group, _ := k.c.store.GetServingGroupRevision(key, inPlaceTestGroup)
+		k.t.Logf("store: ServingGroup revision=%s status=%s", group, k.c.store.GetServingGroupStatus(key, inPlaceTestGroup))
+	}
+	require.True(k.t, k.converged(), "every unit ends on revision %s (generation %d observed %d), in place",
+		k.ms.Status.UpdateRevision, k.ms.Generation, k.ms.Status.ObservedGeneration)
 }

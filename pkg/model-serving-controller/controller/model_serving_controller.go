@@ -3444,13 +3444,15 @@ func (c *ModelServingController) createPod(
 				}
 			}
 			state := inplace.StateOf(existing)
-			completedTarget := state != nil && state.Done && state.Revision != "" && state.Revision == c.revisionTarget(ctx, ms) && utils.ObjectRevision(existing) == state.Revision
-			inProgressTarget := state != nil && !state.Done && state.Revision != "" && state.Revision == utils.ObjectRevision(pod)
+			// In-place updates change the revision label of members one by one on completion,
+			// the store follows only once all of them changed, and the spec may move on at any
+			// time. A Pod mid-update, or one an update moved to its label, is still this member.
+			inPlaceMember := state != nil && state.Revision != "" && (!state.Done || utils.ObjectRevision(existing) == state.Revision)
 			identityMatches := utils.IsOwnedByModelServingWithUID(existing, ms.UID) &&
 				existing.Labels[workloadv1alpha1.GroupNameLabelKey] == servingGroupName &&
 				existing.Labels[workloadv1alpha1.RoleLabelKey] == roleName &&
 				existing.Labels[workloadv1alpha1.RoleIDKey] == roleID &&
-				((utils.ObjectRevision(existing) == utils.ObjectRevision(pod) && roleTemplateHashMatches) || completedTarget || inProgressTarget)
+				((utils.ObjectRevision(existing) == utils.ObjectRevision(pod) && roleTemplateHashMatches) || inPlaceMember)
 			if !identityMatches {
 				c.enqueueModelServingAfter(ms, enqueueAfter)
 				return fmt.Errorf("existing %s pod %s does not match expected identity: owner=%t group=%q/%q role=%q/%q roleID=%q/%q revision=%q/%q roleTemplateHash=%q/%q",

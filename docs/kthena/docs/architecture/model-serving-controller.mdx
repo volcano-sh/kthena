@@ -122,14 +122,22 @@ Pod state and resumes after a controller restart.
 
 Every rolling update round runs two parts, in this order:
 
-1. **Drive** (`runInPlaceUpdates`) moves every unit with an unfinished update on,
+1. **Drive** (`completeInPlaceUpdates`) moves every unit with an unfinished update on,
    regardless of `maxUnavailable` and `partition`: the unit already holds its
    budget.
 2. **Start** (`updateServingGroup`, `updateRole`) replaces deleting a unit the
    rollout selected within `maxUnavailable` and `partition`. If the change from
-   each member's source template is image-only and the live Pods still match
-   their templates, every member is patched and counted unavailable at once.
-   Otherwise the unit is recreated, as with `Recreate`.
+   each member's source template is image-only, the live Pods still match
+   their templates, and every Pod to restart is alone in its *restart scope*,
+   every member is patched and counted unavailable at once. Otherwise the unit
+   is recreated, as with `Recreate`. The restart scope is what the recovery
+   policy recreates when a container restarts: the Role instance under
+   `RoleRecreate`, the ServingGroup under `ServingGroupRecreate`, and only the
+   Pod itself when recovery is disabled. An in-place update exempts its restart
+   from recovery, so a restart that recovery would spread to other Pods (a
+   multi-node engine that must start together) is only done by recreation. When
+   no Pod may restart alone, in-place updates are not used at all, and the
+   rollout behaves exactly as with `Recreate`, surge included.
 
 ```mermaid
 sequenceDiagram
@@ -177,6 +185,27 @@ informer delay cannot advance the unit's revision while a historical worker is
 still missing. In-place updates use the same resolved revision identities and
 effective Role comparisons as recreation, including scheduler and applicable
 plugin inputs.
+
+The spec may change at any time, also between the requests of one step: Start
+and completion patch Pods one by one, and any request can fail. Every decision is
+therefore taken again from Pod state in each round, and once the spec stops
+changing every unit converges: the goal rule moves an unfinished unit either to
+the desired revision or to the target it is in, and the rollout then selects it
+again if it is still outdated. Two details keep a unit from stalling on the way:
+
+- Completion may flip only some members before a request fails, and the spec may
+  change before the retry. The unit then carries two revisions while it is
+  updated again, so replica sync finds its Role incomplete on the revision the
+  store records and recreates the missing members. The existing Pods are accepted
+  as those members when they are mid-update, or when an in-place update moved
+  them to their revision label, instead of failing the sync, which would stop the
+  rollout and the drive behind it.
+- Drive compares a member's source with the desired revision as the rollout
+  does: a ServingGroup unit semantically by its whole template, a Role unit by
+  its own Role. A unit whose source is equivalent to the desired revision under
+  another name is current for the rollout, so the drive must patch it back
+  itself, rather than finish an abandoned update that the rollout would then
+  undo with a second restart.
 
 ## Example
 

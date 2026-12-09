@@ -225,6 +225,8 @@ type RolloutStrategy struct {
 	//
 	// InPlace patches container images on existing Pods when only regular-container images change.
 	// Otherwise the ServingGroup, or the Role instance under RoleRollingUpdate, is recreated, and an InPlaceUpdateFallback event reports why.
+	// Only Pods that RecoveryPolicy lets restart on their own are updated in place: Roles without workers under RoleRecreate,
+	// ServingGroups of a single Pod under ServingGroupRecreate, and all Pods when recovery is disabled. Other Pods are recreated.
 	//
 	// +kubebuilder:default=Recreate
 	// +kubebuilder:validation:Enum={Recreate,InPlace}
