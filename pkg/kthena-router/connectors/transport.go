@@ -58,24 +58,28 @@ func upstreamRoundTripper(c *gin.Context) http.RoundTripper {
 }
 
 func roundTrip(req *http.Request, timeout time.Duration, rt http.RoundTripper) (*http.Response, error) {
-	// Stop the timeout after response headers so long-running streams can finish.
-	cancel := context.CancelFunc(func() {})
-	if timeout > 0 {
-		var ctx context.Context
-		ctx, cancel = context.WithCancel(req.Context())
-		timer := time.AfterFunc(timeout, cancel)
-		defer timer.Stop()
-		req = req.WithContext(ctx)
+	if timeout <= 0 {
+		return rt.RoundTrip(req)
 	}
 
-	resp, err := rt.RoundTrip(req)
-	if err != nil {
+	ctx, cancel := context.WithCancel(req.Context())
+	timer := time.AfterFunc(timeout, cancel)
+	release := func() {
+		timer.Stop()
 		cancel()
+	}
+
+	resp, err := rt.RoundTrip(req.WithContext(ctx))
+	if err != nil {
+		release()
 		return nil, err
 	}
-	if timeout > 0 {
-		resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
+	// Stop the timeout after successful response headers so long-running streams can
+	// finish. Error bodies are read in full before retrying, so they stay bounded.
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		timer.Stop()
 	}
+	resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: release}
 	return resp, nil
 }
 

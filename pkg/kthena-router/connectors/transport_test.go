@@ -1330,6 +1330,33 @@ func TestDecoderProxyTimeoutDoesNotTruncateStream(t *testing.T) {
 	assert.Contains(t, w.Body.String(), "data: [DONE]")
 }
 
+// TestDecoderProxyTimeoutIncludesErrorBody checks that a decode pod that sends
+// error headers and then stalls does not block the retry loop until the client
+// gives up.
+func TestDecoderProxyTimeoutIncludesErrorBody(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer server.Close()
+	defer close(release)
+
+	// Stands in for the client giving up, so the test fails instead of hanging.
+	clientCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, _ := gin.CreateTestContext(CreateTestResponseRecorder())
+	req, err := http.NewRequestWithContext(clientCtx, http.MethodPost, server.URL, nil)
+	require.NoError(t, err)
+
+	_, err = decoderProxy(c, req, 50*time.Millisecond, upstreamTransport)
+
+	require.Error(t, err)
+	assert.NoError(t, clientCtx.Err(), "decoderProxy only returned once the client gave up")
+	assert.False(t, c.Writer.Written(), "the response must be left to the retry loop")
+}
+
 type marshalFailer struct{}
 
 func (marshalFailer) MarshalJSON() ([]byte, error) {
