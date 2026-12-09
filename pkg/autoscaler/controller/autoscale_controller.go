@@ -114,9 +114,9 @@ func (ac *AutoscaleController) Run(ctx context.Context) {
 	)
 
 	klog.Info("start autoscale controller")
-	go wait.Until(func() {
-		ac.Reconcile(ctx)
-	}, time.Duration(ac.syncPeriodSeconds)*time.Second, ctx.Done())
+	// UntilWithContext takes its stop signal from ctx, so the reconcile loop
+	// always ends when the controller shuts down.
+	go wait.UntilWithContext(ctx, ac.Reconcile, time.Duration(ac.syncPeriodSeconds)*time.Second)
 
 	<-ctx.Done()
 	klog.Info("shut down autoscale controller")

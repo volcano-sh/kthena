@@ -742,19 +742,19 @@ func TestRunGoroutineStopsOnContextCancel(t *testing.T) {
 		ac.Run(ctx)
 	}()
 
-	// Give informers time to start and cache-sync (fake client syncs instantly).
-	time.Sleep(100 * time.Millisecond)
-
+	// Run starts the reconcile goroutine before it blocks on ctx.Done(), so it
+	// exists by the time runDone closes; no extra wait is needed.
 	cancel()
 	<-runDone // Run itself exits on ctx.Done()
 
-	// After Run returns all goroutines it spawned (informers + wait.Until) should stop.
-	// Allow a small slack for test infrastructure goroutines.
+	// After Run returns, every goroutine it spawned (informers and the
+	// reconcile loop) must stop. The leak is exactly one goroutine, so any
+	// slack above the baseline would hide it.
 	deadline := time.Now().Add(2 * time.Second)
 	var final int
 	for time.Now().Before(deadline) {
 		final = runtime.NumGoroutine()
-		if final <= baseline+2 {
+		if final <= baseline {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
