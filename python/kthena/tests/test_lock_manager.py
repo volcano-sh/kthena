@@ -126,14 +126,18 @@ class TestLockManager(unittest.TestCase):
             self.lock_manager.is_locked, "is_locked should be False after release"
         )
 
-    @patch("kthena.downloader.lock.logger.error")
-    def test_lock_manager_acquire_exception_handling(self, mock_logger_error):
-        with patch("os.makedirs", side_effect=OSError("Mocked error")):
-            self.assertFalse(
-                self.lock_manager.try_acquire(),
-                "Acquire should fail due to mocked OSError",
-            )
-            mock_logger_error.assert_called_with("Error acquiring lock: Mocked error")
+    def test_lock_open_permission_error_propagates(self):
+        with patch("os.open", side_effect=PermissionError("read-only cache")):
+            with self.assertRaisesRegex(PermissionError, "read-only cache"):
+                self.lock_manager.try_acquire()
+        self.assertFalse(self.lock_manager.is_locked)
+
+    def test_flock_io_error_closes_file(self):
+        with patch("fcntl.flock", side_effect=OSError("I/O error")) as flock:
+            with self.assertRaisesRegex(OSError, "I/O error"):
+                self.lock_manager.try_acquire()
+        self.assertTrue(flock.call_args.args[0].closed)
+        self._acquire_lock()
 
     @patch("kthena.downloader.lock.logger.error")
     def test_lock_manager_release_exception_handling(self, mock_logger_error):
