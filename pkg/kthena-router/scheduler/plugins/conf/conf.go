@@ -33,6 +33,8 @@ type RouterConfiguration struct {
 	Auth          AuthenticationConfig   `yaml:"auth"`
 	SessionSticky *SessionStickyConfig   `yaml:"sessionSticky,omitempty"`
 	AccessLog     AccessLogConfig        `yaml:"accessLog,omitempty"`
+	// WatchScope is read only at startup; changing it requires a restart.
+	WatchScope *WatchScopeConfig `yaml:"watchScope,omitempty"`
 }
 
 // AccessLogConfig holds access-log options that do not fit the ACCESS_LOG_*
@@ -136,6 +138,9 @@ func ParseRouterConfig(configMapPath string) (*RouterConfiguration, error) {
 	}
 	if err := accesslog.ValidateClaimFields(routerConfig.AccessLog.ClaimFields); err != nil {
 		return nil, fmt.Errorf("invalid accessLog.claimFields: %w", err)
+	}
+	if err := validateWatchScope(routerConfig.WatchScope); err != nil {
+		return nil, fmt.Errorf("invalid watchScope: %w", err)
 	}
 	return &routerConfig, nil
 }

@@ -34,6 +34,9 @@ spec:
             - name: MODEL_TOKENIZERS
               value: {{ toJson . | quote }}
             {{- end }}
+            {{- with include "kthena.tokenizer.watchScopeEnv" $ }}
+            {{- . | trim | nindent 12 }}
+            {{- end }}
             {{- with .extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

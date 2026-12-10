@@ -17,6 +17,9 @@ limitations under the License.
 package tokenizer
 
 import (
+	"fmt"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
@@ -41,6 +44,15 @@ func NewModelServerWatcher(client clientset.Interface, cfg Config, manager *Rend
 	opts := []kthenainformers.SharedInformerOption{}
 	if cfg.WatchNamespace != "" {
 		opts = append(opts, kthenainformers.WithNamespace(cfg.WatchNamespace))
+	}
+	if cfg.WatchLabelSelector != "" {
+		selector, err := labels.Parse(cfg.WatchLabelSelector)
+		if err != nil {
+			return nil, fmt.Errorf("invalid WATCH_LABEL_SELECTOR %q: %w", cfg.WatchLabelSelector, err)
+		}
+		opts = append(opts, kthenainformers.WithTweakListOptions(func(o *metav1.ListOptions) {
+			o.LabelSelector = selector.String()
+		}))
 	}
 	factory := kthenainformers.NewSharedInformerFactoryWithOptions(client, cfg.ResyncPeriod, opts...)
 	informer := factory.Networking().V1alpha1().ModelServers()

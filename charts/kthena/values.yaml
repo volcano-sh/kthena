@@ -150,6 +150,17 @@ networking:
       # rejected with HTTP 504. Defaults to `30s`; set a non-positive duration<br/>
       # (e.g. `0s`) to disable it (bounded only by client disconnect).
       timeout: "30s"
+    # watchScope limits the objects Kthena Router watches, so that it serves only a subset of models.
+    # The router reads it only at startup, so restart the router after changing it. Not supported together with `gatewayAPI.enabled`.
+    # It is also passed to kthena-tokenizer, which then loads tokenizers only for the ModelServers in scope.
+    watchScope:
+      # -- Namespace whose ModelRoutes, ModelServers, ExternalModelProviders, credential Secrets and Pods the router watches.<br/>
+      # Empty watches all namespaces.
+      namespace: ""
+      labelSelector:
+        # -- Labels a ModelRoute, ModelServer or ExternalModelProvider must carry to be watched by the router.<br/>
+        # Pods are not filtered by these labels. Empty watches all of them.
+        matchLabels: {}
     gatewayAPI:
       # -- Enable Gateway API related features.
       enabled: false

@@ -135,6 +135,18 @@ kthenaRouter:
     #       user_id: sub
     #       tenant: https://example.com/tenant
     claimFields: {}
+  # watchScope limits the objects kthena-router watches, so that it serves only
+  # a subset of models. It is rendered into the router ConfigMap as watchScope
+  # and is not supported together with gatewayAPI.enabled. It is also passed to
+  # kthena-tokenizer as WATCH_NAMESPACE and WATCH_LABEL_SELECTOR.
+  watchScope:
+    # namespace limits ModelRoutes, ModelServers, ExternalModelProviders,
+    # credential Secrets and Pods to this namespace. Empty watches all namespaces.
+    namespace: ""
+    labelSelector:
+      # matchLabels limits ModelRoutes, ModelServers and ExternalModelProviders to
+      # those carrying all of these labels. Pods are not filtered by these labels.
+      matchLabels: {}
   # gatewayAPI configuration
   gatewayAPI:
     # enabled controls whether Gateway API related features are enabled

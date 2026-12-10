@@ -1,3 +1,20 @@
+{{- $watchScope := .Values.kthenaRouter.watchScope | default dict }}
+{{- range $key, $_ := $watchScope }}
+{{- if not (has $key (list "namespace" "labelSelector")) }}
+{{- fail (printf "kthenaRouter.watchScope.%s is not supported, supported fields are: namespace, labelSelector" $key) }}
+{{- end }}
+{{- end }}
+{{- $watchSelector := $watchScope.labelSelector | default dict }}
+{{- range $key, $_ := $watchSelector }}
+{{- if ne $key "matchLabels" }}
+{{- fail (printf "kthenaRouter.watchScope.labelSelector.%s is not supported, only matchLabels is supported" $key) }}
+{{- end }}
+{{- end }}
+{{- $watchLabels := $watchSelector.matchLabels }}
+{{- $watchScoped := or $watchScope.namespace $watchLabels }}
+{{- if and $watchScoped .Values.kthenaRouter.gatewayAPI.enabled }}
+{{- fail "kthenaRouter.watchScope is not supported together with kthenaRouter.gatewayAPI.enabled" }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -54,5 +71,16 @@ data:
       {{- with .Values.kthenaRouter.accessLog.claimFields }}
       claimFields:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- if $watchScoped }}
+    watchScope:
+      {{- with $watchScope.namespace }}
+      namespace: {{ . | quote }}
+      {{- end }}
+      {{- with $watchLabels }}
+      labelSelector:
+        matchLabels:
+          {{- toYaml . | nindent 10 }}
       {{- end }}
     {{- end }}
