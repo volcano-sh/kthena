@@ -579,7 +579,7 @@ func testModelRoutePrefillDecodeDisaggregationSharedWithFixtures(
 	// Without this, CheckChatCompletions' 65s limit might be exceeded if image pull + startup is slow.
 	utils.WaitForChatModelReady(t, utils.DefaultRouterURL, modelRoute.Spec.ModelName, messages, 3*time.Minute)
 
-	utils.CheckChatCompletions(t, modelRoute.Spec.ModelName, messages)
+	verifyPDDisaggregatedChat(t, utils.DefaultRouterURL, defaultMetricsURL, modelRoute.Spec.ModelName)
 }
 
 // subsetCanaryBackendCountsFromRouterLogs counts canary traffic to each mock pool using

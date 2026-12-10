@@ -40,10 +40,11 @@ import (
 )
 
 const (
-	sessionBoostHeader        = "X-Session-ID"
-	sessionBoostModelName     = "deepseek-session-boost"
-	routerContainerName       = "kthena-router"
-	sessionBoostLogVerbosity  = "--v=4"
+	sessionBoostHeader    = "X-Session-ID"
+	sessionBoostModelName = "deepseek-session-boost"
+	routerContainerName   = "kthena-router"
+	// routerVerboseLogFlag enables the V(4) router logs that the tests assert on.
+	routerVerboseLogFlag      = "--v=4"
 	sessionBoostLogWaitPeriod = 30 * time.Second
 )
 
@@ -171,6 +172,29 @@ func TestSessionBoostShared(t *testing.T, testCtx *routercontext.RouterTestConte
 // extraEnv sets additional SESSION_BOOST_* options on top of the defaults.
 func enableRouterSessionBoost(t *testing.T, testCtx *routercontext.RouterTestContext, testNamespace, kthenaNamespace string, extraEnv ...corev1.EnvVar) {
 	t.Helper()
+	patchRouterContainer(t, testCtx, testNamespace, kthenaNamespace, "session boost", func(c *corev1.Container) {
+		env := make([]corev1.EnvVar, 0, len(c.Env)+2+len(extraEnv))
+		for _, e := range c.Env {
+			// Fairness scheduling is mutually exclusive with session boost.
+			if e.Name == "ENABLE_FAIRNESS_SCHEDULING" || e.Name == "ENABLE_SESSION_BOOST" || strings.HasPrefix(e.Name, "SESSION_BOOST_") {
+				continue
+			}
+			env = append(env, e)
+		}
+		env = append(env,
+			corev1.EnvVar{Name: "ENABLE_SESSION_BOOST", Value: "true"},
+			corev1.EnvVar{Name: "SESSION_BOOST_HEADER", Value: sessionBoostHeader},
+		)
+		c.Env = append(env, extraEnv...)
+		c.Args = append(append([]string{}, c.Args...), routerVerboseLogFlag)
+	})
+}
+
+// patchRouterContainer applies mutate to the kthena-router container, waits for the rollout and the
+// router webhook, and restores the original container env and args on cleanup. feature is only
+// used in log and failure messages.
+func patchRouterContainer(t *testing.T, testCtx *routercontext.RouterTestContext, testNamespace, kthenaNamespace, feature string, mutate func(c *corev1.Container)) {
+	t.Helper()
 	ctx := context.Background()
 
 	deploy, err := testCtx.KubeClient.AppsV1().Deployments(kthenaNamespace).Get(ctx, utils.RouterDeploymentName, metav1.GetOptions{})
@@ -181,7 +205,7 @@ func enableRouterSessionBoost(t *testing.T, testCtx *routercontext.RouterTestCon
 
 	t.Cleanup(func() {
 		cleanupCtx := context.Background()
-		t.Log("Restoring kthena-router deployment without session boost...")
+		t.Logf("Restoring kthena-router deployment without %s...", feature)
 		err := utils.UpdateDeploymentAndWaitForRollout(cleanupCtx, testCtx.KubeClient, kthenaNamespace, utils.RouterDeploymentName, func(d *appsv1.Deployment) {
 			if c := findContainer(d, routerContainerName); c != nil {
 				c.Env = original.Env
@@ -196,36 +220,21 @@ func enableRouterSessionBoost(t *testing.T, testCtx *routercontext.RouterTestCon
 		if err := framework.RestartRouterPortForwards(kthenaNamespace); err != nil {
 			t.Logf("Warning: Failed to re-establish suite-wide router port-forwards: %v", err)
 		}
-		if err := utils.WaitForKthenaRouterModelRouteValidatingWebhook(cleanupCtx, testCtx.KthenaClient, testNamespace, routercontext.ModelServer1_5bName, "sb-webhook-probe-", 3*time.Second, 4*time.Minute, t.Logf); err != nil {
+		if err := utils.WaitForKthenaRouterModelRouteValidatingWebhook(cleanupCtx, testCtx.KthenaClient, testNamespace, routercontext.ModelServer1_5bName, "router-webhook-probe-", 3*time.Second, 4*time.Minute, t.Logf); err != nil {
 			t.Logf("Warning: kthena-router webhook not ready after restore: %v", err)
 		}
 	})
 
-	t.Log("Enabling session boost on kthena-router deployment...")
+	t.Logf("Enabling %s on kthena-router deployment...", feature)
 	err = utils.UpdateDeploymentAndWaitForRollout(ctx, testCtx.KubeClient, kthenaNamespace, utils.RouterDeploymentName, func(d *appsv1.Deployment) {
-		c := findContainer(d, routerContainerName)
-		if c == nil {
-			return
+		if c := findContainer(d, routerContainerName); c != nil {
+			mutate(c)
 		}
-		env := make([]corev1.EnvVar, 0, len(c.Env)+2+len(extraEnv))
-		for _, e := range c.Env {
-			// Fairness scheduling is mutually exclusive with session boost.
-			if e.Name == "ENABLE_FAIRNESS_SCHEDULING" || e.Name == "ENABLE_SESSION_BOOST" || strings.HasPrefix(e.Name, "SESSION_BOOST_") {
-				continue
-			}
-			env = append(env, e)
-		}
-		env = append(env,
-			corev1.EnvVar{Name: "ENABLE_SESSION_BOOST", Value: "true"},
-			corev1.EnvVar{Name: "SESSION_BOOST_HEADER", Value: sessionBoostHeader},
-		)
-		c.Env = append(env, extraEnv...)
-		c.Args = append(append([]string{}, original.Args...), sessionBoostLogVerbosity)
 	}, utils.RouterRolloutTimeout)
-	require.NoError(t, err, "Failed to enable session boost on kthena-router")
+	require.NoError(t, err, "Failed to enable %s on kthena-router", feature)
 
-	require.NoError(t, utils.WaitForKthenaRouterModelRouteValidatingWebhook(ctx, testCtx.KthenaClient, testNamespace, routercontext.ModelServer1_5bName, "sb-webhook-probe-", 3*time.Second, 4*time.Minute, t.Logf),
-		"kthena-router ModelRoute validating webhook did not become ready after enabling session boost")
+	require.NoError(t, utils.WaitForKthenaRouterModelRouteValidatingWebhook(ctx, testCtx.KthenaClient, testNamespace, routercontext.ModelServer1_5bName, "router-webhook-probe-", 3*time.Second, 4*time.Minute, t.Logf),
+		"kthena-router ModelRoute validating webhook did not become ready after enabling %s", feature)
 }
 
 // sendSessionBoostChat sends a single chat request without retries, so that every measured request
