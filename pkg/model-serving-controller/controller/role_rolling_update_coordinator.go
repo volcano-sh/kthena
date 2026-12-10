@@ -937,6 +937,8 @@ func calculateRoleRolloutLimits(
 	policy := roleRolloutGroupPolicy{
 		roles: make(map[string]roleRolloutLimits, len(states)),
 	}
+	var blockerPriority int
+	var blockerRole string
 	for i := range states {
 		state := &states[i]
 		policy.inProgress = policy.inProgress || state.inProgress
@@ -1014,13 +1016,19 @@ func calculateRoleRolloutLimits(
 			limits.effectivePartition = state.stablePopulation.boundary(state.userPartition, offset)
 		}
 		policy.roles[state.roleName] = limits
-		if policy.blocker == nil {
-			for _, blocker := range []*coordinatedRoleBlocker{dependencyBlocker, retentionBlocker, skewBlocker} {
-				if blocker != nil {
-					policy.blocker = blocker
-					break
-				}
+		// Apply the same blocker priority across the group as within a Role.
+		// Break ties by Role name so status does not depend on declaration order.
+		for priority, blocker := range []*coordinatedRoleBlocker{dependencyBlocker, retentionBlocker, skewBlocker} {
+			if blocker == nil {
+				continue
 			}
+			if policy.blocker == nil || priority < blockerPriority ||
+				(priority == blockerPriority && state.roleName < blockerRole) {
+				policy.blocker = blocker
+				blockerPriority = priority
+				blockerRole = state.roleName
+			}
+			break
 		}
 	}
 	return policy, nil
