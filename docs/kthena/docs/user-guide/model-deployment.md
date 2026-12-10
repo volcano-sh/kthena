@@ -314,7 +314,7 @@ spec:
                     mountPath: /models
             containers:
               - name: prefill
-                image: kvcache-container-image-hb2-cn-beijing.cr.volces.com/aibrix/vllm-openai:v0.10.0-cu128-nixl-v0.4.1-lmcache-0.3.2
+                image: vllm/vllm-openai:v0.13.0
                 command: [ "sh", "-c" ]
                 args:
                   - |
@@ -403,7 +403,7 @@ spec:
                     mountPath: /models
             containers:
               - name: decode
-                image: kvcache-container-image-hb2-cn-beijing.cr.volces.com/aibrix/vllm-openai:v0.10.0-cu128-nixl-v0.4.1-lmcache-0.3.2
+                image: vllm/vllm-openai:v0.13.0
                 command: [ "sh", "-c" ]
                 args:
                   - |
