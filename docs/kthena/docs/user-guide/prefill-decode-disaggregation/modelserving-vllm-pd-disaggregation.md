@@ -125,6 +125,7 @@ spec:
                     --uvicorn-log-level warning \
                     --model /models/Qwen3-0.6B \
                     --served-model-name Qwen/Qwen3-0.6B \
+                    --enable-log-requests \
                     --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'
                 env:
                   - name: PYTHONHASHSEED
@@ -210,6 +211,7 @@ spec:
                     --uvicorn-log-level warning \
                     --model /models/Qwen3-0.6B \
                     --served-model-name Qwen/Qwen3-0.6B \
+                    --enable-log-requests \
                     --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'
                 env:
                   - name: PYTHONHASHSEED
