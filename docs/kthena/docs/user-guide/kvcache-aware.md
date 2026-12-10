@@ -32,7 +32,7 @@ Because the router may run with multiple replicas, each router instance **pulls 
 
 The router attributes the events of a stream to the pod it connected to, so the router does not expose any endpoint for KV events. The blocks of a pod are only kept while its stream is open: when the stream ends (the pod is deleted or stops being Ready, its sidecar restarts, the connection breaks), the router drops them, and the next stream sends them again. In particular, a pod that is Ready again after a readiness probe failure gets its warm cache back as soon as the router reconnects.
 
-Stale entries are garbage-collected in the router after 24 hours, and ownership written before the owning pod's containers last restarted is ignored, same as in Redis mode.
+Entries of pods that are no longer registered are garbage-collected in the router after 24 hours, and ownership written before the owning pod's containers last restarted is ignored, same as in Redis mode.
 
 **Trade-offs of memory mode:**
 
@@ -75,7 +75,7 @@ Stale entries are garbage-collected in the router after 24 hours, and ownership 
           fallbackToEngine: false            # engine has no /tokenize on 1.0.0
   ```
 
-> **Upgrading from a version before v1.2:** Starting with v1.2, a block's hash includes the blocks before it. Entries written before the upgrade can still give a pod credit for blocks it cannot reuse, until they are garbage-collected after 24 hours or evicted. Upgrade the router and the runtime sidecars together, and delete the old `matrix:kv:block:*`, `vllm:kv:block:*` and `sglang:kv:block:*` keys from Redis if you do not want to wait.
+> **Upgrading from a version before v1.2:** Starting with v1.2, a block's hash includes the blocks before it. Entries written before the upgrade can still give a pod credit for blocks it cannot reuse. A live pod keeps those entries until it restarts, the block is evicted, or the keys are deleted, so upgrade the router and the runtime sidecars together and delete the old `matrix:kv:block:*`, `vllm:kv:block:*` and `sglang:kv:block:*` keys from Redis after the upgrade.
 
 ## Architecture
 
@@ -520,6 +520,8 @@ redis-cli HGETALL "matrix:kv:block:<model-name>@<hash>"
 
 The output shows pod identifiers (e.g., `pod-name.namespace`) as field names and timestamps as values.
 
+In Redis mode the router keeps, however old they are, the blocks that registered pods stored since their containers last started. Ownership stored before that start is dropped, and the fields of pods that are no longer registered are garbage-collected 24 hours after they were written. A `BlockRemoved` event that the runtime sidecar never receives is not resent, so the pod stays listed as an owner of that block until the pod or its containers restart.
+
 ### 4. Check Router Metrics
 
 The router exposes scheduler plugin metrics at the `/metrics` endpoint. You can check for score plugin activity:
@@ -572,4 +574,4 @@ Memory backend (`indexMode: memory`):
 | Runtime log: `Runtime is not in memory KV event sync mode`                 | Sidecar not started in memory mode                                                                                                  | Set `KV_EVENT_SYNC_MODE=memory` on the runtime sidecar                                                                             |
 | Runtime log: `KV event queue of router ... is full; ending its stream`     | The router does not read its stream fast enough                                                                                     | The router reconnects and receives the full block index again; check router CPU load                                              |
 | Router log: `reached the limit of ... indexed blocks` (`-v=2`)             | The pod holds more blocks than `maxBlocksPerPod`, so its oldest blocks are evicted                                                  | Raise `maxBlocksPerPod` if the engine KV cache legitimately holds more blocks                                                      |
-| Scores stale after pod deletion                                            | Missed removal events                                                                                                               | Blocks of deleted or not Ready pods are dropped as soon as the router notices; other stale entries are garbage-collected after 24 hours |
+| Scores stale after pod deletion                                            | Missed removal events                                                                                                               | Blocks of deleted or not Ready pods are dropped as soon as the router notices; blocks of live pods are never dropped for age alone   |

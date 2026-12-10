@@ -42,6 +42,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/yaml"
 )
 
@@ -546,35 +547,39 @@ func TestKVCacheAware_GCStaleFields(t *testing.T) {
 	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	defer client.Close()
 
+	now := time.Now()
+	liveSince := now.Add(-72 * time.Hour)
 	plugin := &KVCacheAware{
 		keyPrefix:   kvCacheKeyPrefix,
 		redisClient: client,
+		podLister: newTestPodLister(t,
+			startedPod("pod-live", "default", &liveSince),
+			startedPod("pod-restarted", "default", ptrTime(now.Add(-24*time.Hour))),
+			startedPod("pod-recent-restart", "default", ptrTime(now.Add(-time.Hour))),
+			startedPod("pod-static", "default"), // static endpoint: no container status
+		),
 	}
 
 	ctx := context.Background()
 	hash := uint64(444)
 	key := KVCacheAwareBlock{ModelName: "qwen", ChunkHash: hash}.String(kvCacheKeyPrefix)
-	now := fmt.Sprintf("%d", time.Now().Unix())
-	stale := fmt.Sprintf("%d", time.Now().Add(-25*time.Hour).Unix())
+	stale := fmt.Sprintf("%d", now.Add(-48*time.Hour).Unix())
+	recent := fmt.Sprintf("%d", now.Add(-2*time.Hour).Unix())
 	if err := client.HSet(ctx, key,
-		"pod-1", now,
-		"pod-1.default", now,
-		"pod-2.default", now,
-		"pod-3.default", stale,
+		"pod-live.default", stale, // live pod, hot block: must stay
+		"pod-static.default", stale, // static endpoint: must stay
+		"pod-restarted.default", stale, // restarted after the write: must go
+		"pod-recent-restart.default", recent, // restarted after a recent write: must go
+		"pod-deleted.default", stale, // pod is gone: must go
+		"pod-recent-deleted.default", recent, // gone but inside the grace window: must stay
+		"pod-unparsable.default", "not-a-number",
 	).Err(); err != nil {
 		t.Fatalf("failed to seed redis: %v", err)
 	}
 
 	plugin.gcStaleFields()
 
-	exists, err := client.HExists(ctx, key, "pod-3.default").Result()
-	if err != nil {
-		t.Fatalf("failed to check pod-3.default: %v", err)
-	}
-	if exists {
-		t.Errorf("expected pod-3.default to be removed")
-	}
-	for _, pod := range []string{"pod-1", "pod-1.default", "pod-2.default"} {
+	for _, pod := range []string{"pod-live.default", "pod-static.default", "pod-recent-deleted.default", "pod-unparsable.default"} {
 		exists, err := client.HExists(ctx, key, pod).Result()
 		if err != nil {
 			t.Fatalf("failed to check %s: %v", pod, err)
@@ -583,6 +588,31 @@ func TestKVCacheAware_GCStaleFields(t *testing.T) {
 			t.Errorf("expected %s to remain", pod)
 		}
 	}
+	for _, pod := range []string{"pod-restarted.default", "pod-recent-restart.default", "pod-deleted.default"} {
+		exists, err := client.HExists(ctx, key, pod).Result()
+		if err != nil {
+			t.Fatalf("failed to check %s: %v", pod, err)
+		}
+		if exists {
+			t.Errorf("expected %s to be removed", pod)
+		}
+	}
+}
+
+func ptrTime(t time.Time) *time.Time {
+	return &t
+}
+
+func newTestPodLister(t *testing.T, pods ...*datastore.PodInfo) podLister {
+	t.Helper()
+	lister := newFakePodLister()
+	lister.mu.Lock()
+	defer lister.mu.Unlock()
+	for _, pod := range pods {
+		obj := pod.GetPod()
+		lister.pods[types.NamespacedName{Namespace: obj.Namespace, Name: obj.Name}] = pod
+	}
+	return lister
 }
 
 // Helper function to create test pods

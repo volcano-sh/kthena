@@ -263,7 +263,7 @@ func TestKVBlockMemoryIndex_GCStaleEntries(t *testing.T) {
 		}
 	}
 
-	idx.gcStaleEntries(kvCacheFieldFreshDuration)
+	idx.gcStaleEntries(map[string]int64{})
 
 	got := idx.GetBlockOwners("qwen", []uint64{1, 2})
 	if len(got) != 1 {
@@ -304,7 +304,7 @@ func TestKVBlockMemoryIndex_GCRemovesEmptyParentEntries(t *testing.T) {
 		}
 	}
 
-	idx.gcStaleEntries(kvCacheFieldFreshDuration)
+	idx.gcStaleEntries(map[string]int64{})
 
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
@@ -393,9 +393,104 @@ func TestKVBlockMemoryIndex_ClampsStoreTime(t *testing.T) {
 		owners["pod-1.default"] = time.Now().Add(-25 * time.Hour).Unix()
 	}
 	idx.mu.Unlock()
-	idx.gcStaleEntries(kvCacheFieldFreshDuration)
+	idx.gcStaleEntries(map[string]int64{})
 	if got := idx.GetBlockOwners("qwen", []uint64{1, 2, 3, 4, 5}); len(got) != 0 {
 		t.Errorf("expected all entries to be garbage collected, got %v", got)
+	}
+}
+
+// TestKVBlockMemoryIndex_GCKeepsLiveOwner guards the reported bug: a prefix
+// that stays cached and keeps getting hits is never re-stored, so its timestamp
+// stays old. Age alone must not evict a block a live pod still serves.
+func TestKVBlockMemoryIndex_GCKeepsLiveOwner(t *testing.T) {
+	idx := NewKVBlockMemoryIndex(0)
+	now := time.Now()
+	written := now.Add(-48 * time.Hour).Unix()
+
+	payload := KVEventPayload{
+		ModelName: "qwen",
+		Events:    []KVEvent{{Type: kvEventStored, BlockHashes: []uint64{1}, Timestamp: written}},
+	}
+	if err := idx.Apply("pod-live.default", &payload); err != nil {
+		t.Fatalf("Apply() failed: %v", err)
+	}
+
+	idx.gcStaleEntries(map[string]int64{
+		"pod-live.default": now.Add(-72 * time.Hour).Unix(),
+	})
+
+	if got := idx.GetBlockOwners("qwen", []uint64{1}); len(got) != 1 {
+		t.Errorf("expected the block of a live pod to survive GC, got %v", got)
+	}
+}
+
+// A static endpoint has no container status, so its start time is unknown.
+// It is still registered and can serve its blocks, so the GC must keep them.
+func TestKVBlockMemoryIndex_GCKeepsStaticEndpoint(t *testing.T) {
+	idx := NewKVBlockMemoryIndex(0)
+	now := time.Now()
+	written := now.Add(-48 * time.Hour).Unix()
+
+	payload := KVEventPayload{
+		ModelName: "qwen",
+		Events:    []KVEvent{{Type: kvEventStored, BlockHashes: []uint64{1}, Timestamp: written}},
+	}
+	if err := idx.Apply("endpoint.default", &payload); err != nil {
+		t.Fatalf("Apply() failed: %v", err)
+	}
+
+	idx.gcStaleEntries(map[string]int64{"endpoint.default": 0})
+
+	if got := idx.GetBlockOwners("qwen", []uint64{1}); len(got) != 1 {
+		t.Errorf("expected the block of a static endpoint to survive GC, got %v", got)
+	}
+}
+
+// A pod that restarted after the write lost the cache the field describes, so
+// the field is stale even though the pod is live.
+func TestKVBlockMemoryIndex_GCDropsOwnerRestartedAfterWrite(t *testing.T) {
+	idx := NewKVBlockMemoryIndex(0)
+	now := time.Now()
+	written := now.Add(-48 * time.Hour).Unix()
+
+	payload := KVEventPayload{
+		ModelName: "qwen",
+		Events:    []KVEvent{{Type: kvEventStored, BlockHashes: []uint64{1}, Timestamp: written}},
+	}
+	if err := idx.Apply("pod-restarted.default", &payload); err != nil {
+		t.Fatalf("Apply() failed: %v", err)
+	}
+
+	idx.gcStaleEntries(map[string]int64{
+		"pod-restarted.default": now.Add(-24 * time.Hour).Unix(),
+	})
+
+	if got := idx.GetBlockOwners("qwen", []uint64{1}); len(got) != 0 {
+		t.Errorf("expected the block written before the restart to be dropped, got %v", got)
+	}
+}
+
+// A recent write from before a restart is still stale: freshOwners already
+// ignores it, so the GC does not need to wait for the age window.
+func TestKVBlockMemoryIndex_GCDropsRecentWriteFromBeforeRestart(t *testing.T) {
+	idx := NewKVBlockMemoryIndex(0)
+	now := time.Now()
+	written := now.Add(-2 * time.Hour).Unix()
+
+	payload := KVEventPayload{
+		ModelName: "qwen",
+		Events:    []KVEvent{{Type: kvEventStored, BlockHashes: []uint64{1}, Timestamp: written}},
+	}
+	if err := idx.Apply("pod-recent-restart.default", &payload); err != nil {
+		t.Fatalf("Apply() failed: %v", err)
+	}
+
+	idx.gcStaleEntries(map[string]int64{
+		"pod-recent-restart.default": now.Add(-time.Hour).Unix(),
+	})
+
+	if got := idx.GetBlockOwners("qwen", []uint64{1}); len(got) != 0 {
+		t.Errorf("expected the recent block written before the restart to be dropped, got %v", got)
 	}
 }
 
