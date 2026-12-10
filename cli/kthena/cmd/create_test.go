@@ -184,6 +184,29 @@ func TestAskForConfirmation(t *testing.T) {
 	}
 }
 
+func TestDecodeManifest(t *testing.T) {
+	first := "kind: ModelServing\nmetadata:\n  name: first\n"
+	second := "kind: ModelServer\nmetadata:\n  name: second\n"
+	t.Run("documents stay in order and empty documents are skipped", func(t *testing.T) {
+		resources, err := decodeManifest(first + "---\n# empty\n---\n" + second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(resources) != 2 || resources[0].GetName() != "first" || resources[1].GetName() != "second" {
+			t.Fatalf("expected both resources in document order, got %v", resources)
+		}
+	})
+	t.Run("malformed later document returns no resources", func(t *testing.T) {
+		resources, err := decodeManifest(first + "---\nmetadata: [\n")
+		if err == nil || !strings.Contains(err.Error(), "document 2") {
+			t.Fatalf("expected error for document 2, got %v", err)
+		}
+		if len(resources) != 0 {
+			t.Fatalf("received %d resources from an invalid manifest", len(resources))
+		}
+	})
+}
+
 func TestCreateManifestRejectsPositionalArguments(t *testing.T) {
 	cmd, args, err := GetRootCmd().Find([]string{"create", "manifest", "my-model"})
 	if err != nil {
