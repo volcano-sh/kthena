@@ -239,7 +239,7 @@ users:
 }
 
 func TestGetListOnlyCommandsRejectPositionalArguments(t *testing.T) {
-	for _, name := range []string{"model-servings", "autoscaling-policies", "model-routes", "model-servers"} {
+	for _, name := range []string{"templates", "model-servings", "autoscaling-policies", "model-routes", "model-servers"} {
 		t.Run(name, func(t *testing.T) {
 			cmd, args, err := GetRootCmd().Find([]string{"get", name, "my-resource"})
 			require.NoError(t, err)
