@@ -19,7 +19,9 @@ package cmd
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -121,7 +123,7 @@ func runCreateManifest(cmd *cobra.Command, args []string) error {
 	}
 
 	// Ask for confirmation
-	if !askForConfirmation("Do you want to apply these resources to the cluster?") {
+	if !askForConfirmation(cmd.InOrStdin(), cmd.OutOrStdout(), "Do you want to apply these resources to the cluster?") {
 		fmt.Println("Aborted.")
 		return nil
 	}
@@ -217,11 +219,11 @@ func renderTemplate(templateName string, values map[string]interface{}) (string,
 	return renderedContent, nil
 }
 
-func askForConfirmation(question string) bool {
-	fmt.Printf("%s [y/N]: ", question)
-	reader := bufio.NewReader(os.Stdin)
+func askForConfirmation(input io.Reader, output io.Writer, question string) bool {
+	fmt.Fprintf(output, "%s [y/N]: ", question)
+	reader := bufio.NewReader(input)
 	response, err := reader.ReadString('\n')
-	if err != nil {
+	if err != nil && !errors.Is(err, io.EOF) {
 		return false
 	}
 
