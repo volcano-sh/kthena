@@ -55,13 +55,16 @@ type createBatchRequest struct {
 func (s *Service) serveBatches(c *gin.Context) {
 	method := c.Request.Method
 	rest := strings.Trim(strings.TrimPrefix(c.Request.URL.Path, batchesPath), "/")
+	id, action, nested := strings.Cut(rest, "/")
 	switch {
 	case rest == "" && method == http.MethodPost:
 		s.createBatch(c)
 	case rest == "" && method == http.MethodGet:
 		s.listBatches(c)
-	case rest != "" && !strings.Contains(rest, "/") && method == http.MethodGet:
-		s.getBatch(c, rest)
+	case rest != "" && !nested && method == http.MethodGet:
+		s.getBatch(c, id)
+	case nested && action == "cancel" && method == http.MethodPost:
+		s.cancelBatch(c, id)
 	default:
 		fail(c, http.StatusNotFound, errInvalidRequest, "", "unknown route "+method+" "+c.Request.URL.Path)
 	}
@@ -191,6 +194,24 @@ func (s *Service) getBatch(c *gin.Context, id string) {
 	c.JSON(http.StatusOK, batchObject(job))
 }
 
+// cancelBatch cancels the caller's batch: one that never ran ends at once, one that ran stops within a few seconds.
+func (s *Service) cancelBatch(c *gin.Context, id string) {
+	status, err := s.store.CancelJob(c.Request.Context(), tenantOf(c), id)
+	if errors.Is(err, ErrNotFound) {
+		fail(c, http.StatusNotFound, errInvalidRequest, "id", "no such batch: "+id)
+		return
+	}
+	if err != nil {
+		unavailable(c, "cannot cancel the batch", err)
+		return
+	}
+	if status != StatusCancelling && status != StatusCancelled {
+		fail(c, http.StatusBadRequest, errInvalidRequest, "", "cannot cancel a batch that is "+string(status))
+		return
+	}
+	s.getBatch(c, id)
+}
+
 // listBatches answers one page of the caller's batches, newest first; OpenAI's batch list has no order.
 func (s *Service) listBatches(c *gin.Context) {
 	limit, ok := pageLimit(c)
@@ -233,8 +254,8 @@ func batchObject(job *Job) gin.H {
 		"completed_at":      orNull(job.CompletedAt),
 		"failed_at":         nil,
 		"expired_at":        nil,
-		"cancelling_at":     nil,
-		"cancelled_at":      nil,
+		"cancelling_at":     orNull(job.CancellingAt),
+		"cancelled_at":      orNull(job.CancelledAt),
 		"request_counts":    gin.H{"total": job.Total, "completed": job.Completed, "failed": job.Failed},
 		"usage":             nil,
 		"metadata":          nil,

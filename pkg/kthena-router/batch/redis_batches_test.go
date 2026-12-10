@@ -286,10 +286,14 @@ func TestProgressIsWrittenOnlyByTheOwner(t *testing.T) {
 	lease, err := store.Claim(ctx, "pod-a", newFence())
 	require.NoError(t, err)
 
-	require.NoError(t, store.Progress(ctx, lease, 10, 4, 1))
-	require.NoError(t, store.Progress(ctx, lease, 10, 4, 1), "a retry writes the same counts")
+	end, err := store.Progress(ctx, lease, 10, 4, 1)
+	require.NoError(t, err)
+	assert.Empty(t, end, "a running batch goes on")
+	_, err = store.Progress(ctx, lease, 10, 4, 1)
+	require.NoError(t, err, "a retry writes the same counts")
 	stale := &Lease{JobID: "batch_1", Holder: "pod-b", Fence: "0123"}
-	assert.ErrorIs(t, store.Progress(ctx, stale, 10, 9, 0), ErrNotOwner)
+	_, err = store.Progress(ctx, stale, 10, 9, 0)
+	assert.ErrorIs(t, err, ErrNotOwner)
 
 	job, err := store.GetJob(ctx, "batch_1")
 	require.NoError(t, err)
@@ -304,7 +308,8 @@ func TestALateProgressWriteKeepsTheFinalCounts(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusCompleted, map[string]string{"total": "10", "completed": "9", "failed": "1"}, nil))
 
-	assert.ErrorIs(t, store.Progress(ctx, lease, 10, 4, 1), ErrStatusChanged, "counts sent while running that arrive after the end are refused")
+	_, err = store.Progress(ctx, lease, 10, 4, 1)
+	assert.ErrorIs(t, err, ErrStatusChanged, "counts sent while running that arrive after the end are refused")
 	job, err := store.GetJob(ctx, "batch_1")
 	require.NoError(t, err)
 	assert.Equal(t, []int64{10, 9, 1}, []int64{job.Total, job.Completed, job.Failed})
@@ -397,7 +402,8 @@ func TestReleaseHandsTheBatchBackAtItsPlace(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, job.Holder)
 	assert.Empty(t, job.Fence)
-	assert.ErrorIs(t, store.Progress(ctx, lease, 1, 1, 0), ErrNotOwner, "the old run can no longer write")
+	_, err = store.Progress(ctx, lease, 1, 1, 0)
+	assert.ErrorIs(t, err, ErrNotOwner, "the old run can no longer write")
 
 	next, err := store.Claim(ctx, "pod-b", newFence())
 	require.NoError(t, err)
@@ -497,4 +503,163 @@ func TestListJobsSkipsIndexEntriesWithoutARecord(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"batch_3", "batch_2"}, jobIDsOf(jobs), "the page is still full")
 	assert.True(t, more)
+}
+
+func TestCancelJob(t *testing.T) {
+	ctx := context.Background()
+	input := "file-input-alice"
+	claim := func(t *testing.T, store *RedisStore) *Lease {
+		lease, err := store.Claim(ctx, "pod-a", newFence())
+		require.NoError(t, err)
+		require.NotNil(t, lease)
+		return lease
+	}
+	cancelAt := func(t *testing.T, mini *miniredis.Miniredis, store *RedisStore, at int64) {
+		mini.SetTime(time.Unix(at, 0))
+		_, err := store.CancelJob(ctx, "alice", "batch_1")
+		require.NoError(t, err)
+	}
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, mini *miniredis.Miniredis, store *RedisStore)
+		want  Status
+		check func(t *testing.T, mini *miniredis.Miniredis, store *RedisStore, job *Job)
+	}{
+		{"never ran", func(*testing.T, *miniredis.Miniredis, *RedisStore) {}, StatusCancelled, func(t *testing.T, mini *miniredis.Miniredis, store *RedisStore, job *Job) {
+			assert.False(t, mini.Exists(store.queueKey()), "it leaves the queue")
+			assert.False(t, mini.Exists(store.fileRefsKey(input)), "it lets go of its input")
+			assert.Equal(t, []int64{3000, 3000}, []int64{job.CancellingAt, job.CancelledAt})
+		}},
+		{"running", func(t *testing.T, _ *miniredis.Miniredis, store *RedisStore) { claim(t, store) }, StatusCancelling, func(t *testing.T, mini *miniredis.Miniredis, store *RedisStore, job *Job) {
+			assert.Equal(t, []int64{3000, 0}, []int64{job.CancellingAt, job.CancelledAt})
+			assert.NotEmpty(t, job.Fence, "its run keeps it and ends it")
+			assert.True(t, mini.Exists(store.fileRefsKey(input)), "its run still reads the input")
+		}},
+		{"handed back after it ran", func(t *testing.T, _ *miniredis.Miniredis, store *RedisStore) {
+			require.NoError(t, store.Release(ctx, claim(t, store), false))
+		}, StatusCancelling, func(t *testing.T, mini *miniredis.Miniredis, store *RedisStore, job *Job) {
+			score, err := mini.ZScore(store.queueKey(), "batch_1")
+			require.NoError(t, err)
+			assert.Equal(t, float64(1000), score, "the next run ends it")
+			assert.Equal(t, int64(3000), job.CancellingAt)
+		}},
+		{"already cancelling", func(t *testing.T, mini *miniredis.Miniredis, store *RedisStore) {
+			claim(t, store)
+			cancelAt(t, mini, store, 2500)
+		}, StatusCancelling, func(t *testing.T, _ *miniredis.Miniredis, _ *RedisStore, job *Job) {
+			assert.Equal(t, int64(2500), job.CancellingAt, "the first cancel keeps its time")
+		}},
+		{"already cancelled", func(t *testing.T, mini *miniredis.Miniredis, store *RedisStore) {
+			cancelAt(t, mini, store, 2500)
+		}, StatusCancelled, func(t *testing.T, _ *miniredis.Miniredis, _ *RedisStore, job *Job) {
+			assert.Equal(t, int64(2500), job.CancelledAt)
+		}},
+		{"completed", func(t *testing.T, _ *miniredis.Miniredis, store *RedisStore) {
+			require.NoError(t, store.Transition(ctx, claim(t, store), StatusInProgress, StatusCompleted, nil, nil))
+		}, StatusCompleted, func(t *testing.T, _ *miniredis.Miniredis, _ *RedisStore, job *Job) {
+			assert.Equal(t, []int64{0, 0}, []int64{job.CancellingAt, job.CancelledAt})
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mini, store := newTestStore(t)
+			queueJob(t, store, "batch_1", 1000)
+			tc.setup(t, mini, store)
+			mini.SetTime(time.Unix(3000, 0))
+
+			first, err := store.CancelJob(ctx, "alice", "batch_1")
+			require.NoError(t, err)
+			before, err := store.GetJob(ctx, "batch_1")
+			require.NoError(t, err)
+			// A retry after a lost reply runs the script again.
+			again, err := store.CancelJob(ctx, "alice", "batch_1")
+			require.NoError(t, err)
+			after, err := store.GetJob(ctx, "batch_1")
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.want, first)
+			assert.Equal(t, tc.want, again, "a retry answers the same")
+			assert.Equal(t, before, after, "a retry changes nothing")
+			assert.Equal(t, tc.want, after.Status)
+			tc.check(t, mini, store, after)
+		})
+	}
+}
+
+func TestCancelJobOfAMissingOrOtherTenantsBatch(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	queueJob(t, store, "batch_1", 1000)
+	for _, who := range [][2]string{{"alice", "batch_none"}, {"bob", "batch_1"}} {
+		_, err := store.CancelJob(ctx, who[0], who[1])
+		assert.ErrorIs(t, err, ErrNotFound, who[0]+" "+who[1])
+	}
+	job, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, StatusValidating, job.Status)
+	assert.True(t, mini.Exists(store.queueKey()), "alice's batch stays queued")
+}
+
+func TestClaimTakesACancellingBatchAsItIs(t *testing.T) {
+	_, store := newTestStore(t)
+	ctx := context.Background()
+	queueJob(t, store, "batch_1", 1000)
+	first, err := store.Claim(ctx, "pod-a", newFence())
+	require.NoError(t, err)
+	require.NoError(t, store.Release(ctx, first, false))
+	_, err = store.CancelJob(ctx, "alice", "batch_1")
+	require.NoError(t, err)
+	before, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+
+	fence := newFence()
+	lease, err := store.Claim(ctx, "pod-b", fence)
+	require.NoError(t, err)
+	require.NotNil(t, lease, "a run must end a cancelling batch")
+	assert.Equal(t, "batch_1", lease.JobID)
+	after, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, StatusCancelling, after.Status)
+	assert.Equal(t, []string{"pod-b", fence}, []string{after.Holder, after.Fence})
+	assert.Equal(t, before.InProgressAt, after.InProgressAt)
+}
+
+func TestReleaseHandsBackACancellingBatch(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	queueJob(t, store, "batch_1", 1000)
+	lease, err := store.Claim(ctx, "pod-a", newFence())
+	require.NoError(t, err)
+	_, err = store.CancelJob(ctx, "alice", "batch_1")
+	require.NoError(t, err)
+
+	require.NoError(t, store.Release(ctx, lease, false), "a run that stops hands a cancelling batch back")
+	require.NoError(t, store.Release(ctx, lease, false), "a retry finds the batch queued")
+	score, err := mini.ZScore(store.queueKey(), "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, float64(1000), score)
+	job, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, StatusCancelling, job.Status)
+	assert.Empty(t, job.Fence)
+}
+
+func TestProgressTellsARunItWasCancelled(t *testing.T) {
+	_, store := newTestStore(t)
+	ctx := context.Background()
+	queueJob(t, store, "batch_1", 1000)
+	lease, err := store.Claim(ctx, "pod-a", newFence())
+	require.NoError(t, err)
+	_, err = store.CancelJob(ctx, "alice", "batch_1")
+	require.NoError(t, err)
+
+	end, err := store.Progress(ctx, lease, 10, 4, 1)
+	require.NoError(t, err)
+	assert.Equal(t, StatusCancelled, end, "the run must end the batch cancelled")
+	job, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, []int64{10, 4, 1}, []int64{job.Total, job.Completed, job.Failed}, "the counts are still written")
+	stale := &Lease{JobID: "batch_1", Holder: "pod-b", Fence: "0123"}
+	_, err = store.Progress(ctx, stale, 10, 9, 0)
+	assert.ErrorIs(t, err, ErrNotOwner)
 }

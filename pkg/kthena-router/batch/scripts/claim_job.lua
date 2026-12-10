@@ -10,7 +10,7 @@ for _ = 1, tonumber(ARGV[4]) do
   end
   local job = ARGV[1] .. 'job:' .. item[1]
   local status = redis.call('HGET', job, 'status')
-  if status == 'validating' or status == 'in_progress' then
+  if status == 'validating' or status == 'in_progress' or status == 'cancelling' then
     redis.call('HSET', job, 'holder', ARGV[2], 'fence', ARGV[3])
     if status == 'validating' then
       redis.call('HSET', job, 'status', 'in_progress', 'in_progress_at', redis.call('TIME')[1])

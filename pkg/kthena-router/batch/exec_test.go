@@ -534,9 +534,9 @@ type flakyCounts struct {
 	calls atomic.Int32
 }
 
-func (s *flakyCounts) Progress(ctx context.Context, lease *Lease, total, completed, failed int64) error {
+func (s *flakyCounts) Progress(ctx context.Context, lease *Lease, total, completed, failed int64) (Status, error) {
 	if s.calls.Add(1) > 1 {
-		return errors.New("i/o timeout")
+		return "", errors.New("i/o timeout")
 	}
 	return s.Store.Progress(ctx, lease, total, completed, failed)
 }
@@ -606,4 +606,275 @@ func TestRunAcceptsAByteOrderMarkBeforeAFirstLineAtTheLimit(t *testing.T) {
 	_, lease := f.claimBatch(t, "\xEF\xBB\xBF"+line+"\n"+line+"\n")
 	require.NoError(t, f.exec.run(context.Background(), lease))
 	assert.Equal(t, int64(2), f.job(t).Completed, "the mark does not count toward the first line")
+}
+
+const cancelledMessage = "This request could not be executed before the batch was cancelled."
+
+// customIDs lists the custom_id of each result line.
+func customIDs(lines []map[string]any) []any {
+	ids := make([]any, 0, len(lines))
+	for _, line := range lines {
+		ids = append(ids, line["custom_id"])
+	}
+	return ids
+}
+
+// assertUnfinished checks that every line says it never ran because the batch ended early with code.
+func assertUnfinished(t *testing.T, lines []map[string]any, code, message string) {
+	t.Helper()
+	for _, line := range lines {
+		assert.Nil(t, line["response"])
+		assert.Equal(t, map[string]any{"code": code, "message": message}, line["error"], line["custom_id"])
+	}
+}
+
+// hang keeps every line in flight until its run stops it.
+func hang(ctx context.Context, _ *Request) *Response {
+	<-ctx.Done()
+	return &Response{Err: ctx.Err()}
+}
+
+// runInBackground starts the run and returns where its result arrives.
+func (f *runFixture) runInBackground(ctx context.Context, lease *Lease) <-chan error {
+	finished := make(chan error, 1)
+	go func() { finished <- f.exec.run(ctx, lease) }()
+	return finished
+}
+
+func waitForRun(t *testing.T, finished <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-finished:
+		return err
+	case <-time.After(eventually):
+		t.Fatal("the run did not end")
+		return nil
+	}
+}
+
+func (f *runFixture) cancel(t *testing.T, job *Job) {
+	t.Helper()
+	_, err := f.store.CancelJob(context.Background(), job.Tenant, job.ID)
+	require.NoError(t, err)
+}
+
+func TestCancelStopsARunningBatchAndKeepsItsAnswers(t *testing.T) {
+	f := newRunFixture(t)
+	f.exec.concurrency = 2
+	f.exec.progressEvery = 1
+	f.exec.progressAfter = 10 * time.Millisecond
+	f.model.answer = func(ctx context.Context, request *Request) *Response {
+		if strings.Contains(string(request.Body), `"q4"`) || strings.Contains(string(request.Body), `"q5"`) {
+			return hang(ctx, request)
+		}
+		return &Response{StatusCode: http.StatusOK, Body: []byte(`{}`)}
+	}
+	var input strings.Builder
+	for i := 0; i < 10; i++ {
+		input.WriteString(chat(fmt.Sprintf("q%d", i)))
+	}
+	job, lease := f.claimBatch(t, input.String())
+	finished := f.runInBackground(context.Background(), lease)
+	require.Eventually(t, func() bool { return f.job(t).Completed == 4 }, eventually, 5*time.Millisecond)
+	f.cancel(t, job)
+	require.NoError(t, waitForRun(t, finished))
+
+	done := f.job(t)
+	assert.Equal(t, StatusCancelled, done.Status)
+	assert.NotZero(t, done.CancelledAt)
+	assert.Equal(t, []int64{10, 4, 6}, []int64{done.Total, done.Completed, done.Failed})
+	assert.ElementsMatch(t, []any{"q0", "q1", "q2", "q3"}, customIDs(f.resultLines(t, done.OutputFileID)), "the answers stay")
+	unfinished := f.resultLines(t, done.ErrorFileID)
+	assert.ElementsMatch(t, []any{"q4", "q5", "q6", "q7", "q8", "q9"}, customIDs(unfinished), "every other line once")
+	assertUnfinished(t, unfinished, "batch_cancelled", cancelledMessage)
+	for _, request := range f.model.sent() {
+		for _, late := range []string{"q6", "q7", "q8", "q9"} {
+			assert.NotContains(t, string(request.Body), `"`+late+`"`, "no line is sent after the stop")
+		}
+	}
+}
+
+func TestCancelReachesARunWhoseLinesHang(t *testing.T) {
+	f := newRunFixture(t)
+	f.exec.concurrency = 2
+	f.exec.progressAfter = 10 * time.Millisecond
+	f.model.answer = hang
+	job, lease := f.claimBatch(t, chat("a")+chat("b")+chat("c"))
+	finished := f.runInBackground(context.Background(), lease)
+	require.Eventually(t, func() bool { return len(f.model.sent()) == 2 }, eventually, 5*time.Millisecond)
+	f.cancel(t, job)
+	require.NoError(t, waitForRun(t, finished), "the timer brings the cancel to a run that gets no answers")
+
+	done := f.job(t)
+	assert.Equal(t, StatusCancelled, done.Status)
+	assert.Empty(t, done.OutputFileID)
+	assert.Equal(t, []int64{3, 0, 3}, []int64{done.Total, done.Completed, done.Failed})
+	assert.ElementsMatch(t, []any{"a", "b", "c"}, customIDs(f.resultLines(t, done.ErrorFileID)))
+}
+
+func TestAnAnswerThatArrivesWhileTheRunStopsIsKept(t *testing.T) {
+	f := newRunFixture(t)
+	f.exec.concurrency = 2
+	f.exec.progressAfter = 10 * time.Millisecond
+	f.model.answer = func(ctx context.Context, request *Request) *Response {
+		<-ctx.Done()
+		if strings.Contains(string(request.Body), `"slow"`) {
+			return &Response{StatusCode: http.StatusOK, Body: []byte(`{}`)}
+		}
+		return &Response{Err: ctx.Err()}
+	}
+	job, lease := f.claimBatch(t, chat("slow")+chat("hang")+chat("rest"))
+	finished := f.runInBackground(context.Background(), lease)
+	require.Eventually(t, func() bool { return len(f.model.sent()) == 2 }, eventually, 5*time.Millisecond)
+	f.cancel(t, job)
+	require.NoError(t, waitForRun(t, finished))
+
+	done := f.job(t)
+	assert.Equal(t, StatusCancelled, done.Status)
+	assert.Equal(t, []any{"slow"}, customIDs(f.resultLines(t, done.OutputFileID)), "a whole answer is kept")
+	assert.ElementsMatch(t, []any{"hang", "rest"}, customIDs(f.resultLines(t, done.ErrorFileID)))
+}
+
+func TestACancellingBatchEndsWithoutSendingALine(t *testing.T) {
+	f := newRunFixture(t)
+	f.exec.maxLine = 200
+	long := `{"custom_id":"long","note":"` + strings.Repeat("x", 300) + `"}` + "\n"
+	job, lease := f.claimBatch(t, chat("a")+"not json\n"+`{"custom_id":7}`+"\n"+long+chat("b"))
+	f.cancel(t, job)
+	require.NoError(t, f.exec.run(context.Background(), lease))
+
+	assert.Empty(t, f.model.sent(), "a batch cancelled before its run sends nothing")
+	done := f.job(t)
+	assert.Equal(t, StatusCancelled, done.Status)
+	assert.Empty(t, done.OutputFileID)
+	assert.Equal(t, []int64{5, 0, 5}, []int64{done.Total, done.Completed, done.Failed})
+	unfinished := f.resultLines(t, done.ErrorFileID)
+	assert.Equal(t, []any{"a", nil, nil, nil, "b"}, customIDs(unfinished), "each line once, named when it can be")
+	assertUnfinished(t, unfinished, "batch_cancelled", cancelledMessage)
+	assert.False(t, f.mini.Exists(f.store.fileRefsKey("file-input")), "the input is let go")
+}
+
+func TestCancellingAnEmptyBatchEndsItWithoutFiles(t *testing.T) {
+	f := newRunFixture(t)
+	job, lease := f.claimBatch(t, "")
+	f.cancel(t, job)
+	require.NoError(t, f.exec.run(context.Background(), lease))
+
+	done := f.job(t)
+	assert.Equal(t, StatusCancelled, done.Status)
+	assert.NotZero(t, done.CancelledAt)
+	assert.Empty(t, done.OutputFileID)
+	assert.Empty(t, done.ErrorFileID)
+	assert.Equal(t, []int64{0, 0, 0}, []int64{done.Total, done.Completed, done.Failed})
+}
+
+// stopOnSecondOpen ends the run's context when the input is opened a second time, the pass over unfinished lines here.
+type stopOnSecondOpen struct {
+	FileStore
+	opens atomic.Int32
+	stop  context.CancelFunc
+}
+
+func (v *stopOnSecondOpen) Open(ctx context.Context, tenant, id string) (ReadFile, error) {
+	if v.opens.Add(1) == 2 {
+		v.stop()
+	}
+	return v.FileStore.Open(ctx, tenant, id)
+}
+
+func TestAShutdownWhileEndingACancelPublishesNothing(t *testing.T) {
+	f := newRunFixture(t)
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	f.exec.files = &stopOnSecondOpen{FileStore: f.files, stop: stop}
+	job, lease := f.claimBatch(t, chat("a")+chat("b"))
+	f.cancel(t, job)
+	require.ErrorIs(t, f.exec.run(ctx, lease), context.Canceled)
+
+	done := f.job(t)
+	assert.Equal(t, StatusCancelling, done.Status, "the worker hands it back for the next run to end")
+	assert.Empty(t, done.OutputFileID)
+	assert.Empty(t, done.ErrorFileID)
+	entries, err := os.ReadDir(filepath.Join(f.root, tenantID("", "alice")))
+	require.NoError(t, err)
+	assert.Len(t, entries, 1, "only the input is left")
+}
+
+// failsTheCancelOnce fails the first count write that would tell the run about a cancel.
+type failsTheCancelOnce struct {
+	Store
+	failed atomic.Bool
+}
+
+func (s *failsTheCancelOnce) Progress(ctx context.Context, lease *Lease, total, completed, failed int64) (Status, error) {
+	end, err := s.Store.Progress(ctx, lease, total, completed, failed)
+	if end != "" && s.failed.CompareAndSwap(false, true) {
+		return "", errors.New("i/o timeout")
+	}
+	return end, err
+}
+
+func TestACancelIsSeenAfterACountWriteFails(t *testing.T) {
+	f := newRunFixture(t)
+	counts := &failsTheCancelOnce{Store: f.store}
+	f.exec.store = counts
+	f.exec.concurrency = 2
+	f.exec.progressAfter = 10 * time.Millisecond
+	f.model.answer = hang
+	job, lease := f.claimBatch(t, chat("a")+chat("b")+chat("c"))
+	finished := f.runInBackground(context.Background(), lease)
+	require.Eventually(t, func() bool { return len(f.model.sent()) == 2 }, eventually, 5*time.Millisecond)
+	f.cancel(t, job)
+	require.NoError(t, waitForRun(t, finished))
+
+	assert.True(t, counts.failed.Load(), "one write that would have told the run failed")
+	assert.Equal(t, StatusCancelled, f.job(t).Status, "the next write tells it")
+}
+
+// cancelBeforeTheLastStep cancels the batch just before the run's final step reaches the store.
+type cancelBeforeTheLastStep struct {
+	Store
+	tenant    string
+	once      sync.Once
+	cancelErr error
+}
+
+func (s *cancelBeforeTheLastStep) Transition(ctx context.Context, lease *Lease, from, to Status, fields map[string]string, results []*File) error {
+	s.once.Do(func() { _, s.cancelErr = s.CancelJob(ctx, s.tenant, lease.JobID) })
+	return s.Store.Transition(ctx, lease, from, to, fields, results)
+}
+
+func TestACancelDuringPublishEndsTheBatchCancelledWithEveryAnswer(t *testing.T) {
+	f := newRunFixture(t)
+	job, lease := f.claimBatch(t, chat("a")+chat("b")+chat("c"))
+	store := &cancelBeforeTheLastStep{Store: f.store, tenant: job.Tenant}
+	f.exec.store = store
+	require.NoError(t, f.exec.run(context.Background(), lease))
+	require.NoError(t, store.cancelErr)
+
+	done := f.job(t)
+	assert.Equal(t, StatusCancelled, done.Status, "the cancel wins over a batch that is ending")
+	assert.NotZero(t, done.CancelledAt)
+	assert.Zero(t, done.FinalizingAt)
+	assert.ElementsMatch(t, []any{"a", "b", "c"}, customIDs(f.resultLines(t, done.OutputFileID)), "with every answer")
+	assert.Empty(t, done.ErrorFileID)
+	assert.Equal(t, []int64{3, 3, 0}, []int64{done.Total, done.Completed, done.Failed})
+	assert.Equal(t, []string{done.OutputFileID}, f.listedResults(t), "its result file is listed")
+}
+
+func TestNoLineIsSentOnceTheRunIsStopped(t *testing.T) {
+	f := newRunFixture(t)
+	ctx, stop := context.WithCancel(context.Background())
+	stop()
+	job := &Job{ID: "batch_1", Endpoint: chatCompletions}
+	// A free slot and the stop are both ready here and select picks one at random, so one try proves little.
+	for i := 0; i < 100; i++ {
+		answered := make(chan lineResult, 1)
+		readErr := make(chan error, 1)
+		f.exec.send(ctx, job, newLineReader(strings.NewReader(chat("a")), f.exec.maxLine), answered, readErr)
+		for range answered {
+		}
+		require.ErrorIs(t, <-readErr, context.Canceled)
+	}
+	assert.Empty(t, f.model.sent())
 }

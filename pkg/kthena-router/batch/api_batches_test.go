@@ -249,6 +249,84 @@ func TestListBatches(t *testing.T) {
 	assert.Equal(t, false, body["has_more"])
 }
 
+func cancelRequest(id string) *http.Request {
+	return httptest.NewRequest(http.MethodPost, batchesPath+"/"+id+"/cancel", nil)
+}
+
+func TestCancelAQueuedBatch(t *testing.T) {
+	api := newTestAPI(t)
+	input := mustUpload(t, api, "alice", chatLine)
+	id := mustCreate(t, api, "alice", input)["id"].(string)
+
+	for _, try := range []string{"cancel", "a retried cancel"} {
+		rec := api.call(t, "alice", cancelRequest(id))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		body := decode(t, rec)
+		assert.Equal(t, "cancelled", body["status"], try)
+		assert.NotNil(t, body["cancelling_at"], try)
+		assert.NotNil(t, body["cancelled_at"], try)
+	}
+	assert.False(t, api.mini.Exists(api.store.fileRefsKey(input)), "the input is no longer held")
+}
+
+func TestCancelABatchThatRan(t *testing.T) {
+	api := newTestAPI(t)
+	id := mustCreate(t, api, "alice", mustUpload(t, api, "alice", chatLine))["id"].(string)
+	lease, err := api.store.Claim(context.Background(), "pod-a", newFence())
+	require.NoError(t, err)
+	require.NotNil(t, lease)
+
+	rec := api.call(t, "alice", cancelRequest(id))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	body := decode(t, rec)
+	assert.Equal(t, "cancelling", body["status"])
+	assert.NotNil(t, body["cancelling_at"])
+	assert.Nil(t, body["cancelled_at"], "its run ends it")
+}
+
+func TestCancelAFinishedBatchIsRefused(t *testing.T) {
+	api := newTestAPI(t)
+	ctx := context.Background()
+	id := mustCreate(t, api, "alice", mustUpload(t, api, "alice", chatLine))["id"].(string)
+	lease, err := api.store.Claim(ctx, "pod-a", newFence())
+	require.NoError(t, err)
+	require.NoError(t, api.store.Transition(ctx, lease, StatusInProgress, StatusCompleted, nil, nil))
+
+	rec := api.call(t, "alice", cancelRequest(id))
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	body := errorOf(t, rec)
+	assert.Equal(t, errInvalidRequest, body["type"])
+	assert.Equal(t, "cannot cancel a batch that is completed", body["message"])
+}
+
+func TestCancelBatchIsOnlyForItsOwner(t *testing.T) {
+	api := newTestAPI(t)
+	id := mustCreate(t, api, "alice", mustUpload(t, api, "alice", chatLine))["id"].(string)
+	for _, who := range [][2]string{{"bob", id}, {"alice", "batch_none"}} {
+		rec := api.call(t, who[0], cancelRequest(who[1]))
+		require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+		assert.Equal(t, "id", errorOf(t, rec)["param"])
+	}
+	rec := api.call(t, "alice", httptest.NewRequest(http.MethodGet, batchesPath+"/"+id, nil))
+	assert.Equal(t, "validating", decode(t, rec)["status"], "another tenant cannot cancel it")
+}
+
+func TestCancelNeedsItsExactRoute(t *testing.T) {
+	api := newTestAPI(t)
+	id := mustCreate(t, api, "alice", mustUpload(t, api, "alice", chatLine))["id"].(string)
+	for _, req := range []*http.Request{
+		httptest.NewRequest(http.MethodPost, batchesPath+"/"+id+"/stop", nil),
+		httptest.NewRequest(http.MethodPost, batchesPath+"/"+id+"/cancel/now", nil),
+		httptest.NewRequest(http.MethodGet, batchesPath+"/"+id+"/cancel", nil),
+		httptest.NewRequest(http.MethodPut, batchesPath+"/"+id+"/cancel", nil),
+	} {
+		rec := api.call(t, "alice", req)
+		assert.Equal(t, http.StatusNotFound, rec.Code, "%s %s", req.Method, req.URL.Path)
+	}
+	rec := api.call(t, "alice", httptest.NewRequest(http.MethodGet, batchesPath+"/"+id, nil))
+	assert.Equal(t, "validating", decode(t, rec)["status"], "only POST .../cancel cancels")
+}
+
 // failingJobs answers every batch call with an outage, while files keep working.
 type failingJobs struct{ Store }
 
@@ -264,6 +342,10 @@ func (failingJobs) ListJobs(context.Context, string, string, int) ([]*Job, bool,
 	return nil, false, errors.New("i/o timeout")
 }
 
+func (failingJobs) CancelJob(context.Context, string, string) (Status, error) {
+	return "", errors.New("i/o timeout")
+}
+
 func TestBatchesAnswer503WhenTheStoreIsDown(t *testing.T) {
 	api := newTestAPI(t)
 	input := mustUpload(t, api, "alice", chatLine)
@@ -272,6 +354,7 @@ func TestBatchesAnswer503WhenTheStoreIsDown(t *testing.T) {
 		"create": createRequest(createBody(input)),
 		"get":    httptest.NewRequest(http.MethodGet, batchesPath+"/batch_1", nil),
 		"list":   httptest.NewRequest(http.MethodGet, batchesPath, nil),
+		"cancel": cancelRequest("batch_1"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			rec := api.call(t, "alice", req)
@@ -302,6 +385,7 @@ func TestUnknownBatchRoutesAre404(t *testing.T) {
 		httptest.NewRequest(http.MethodPost, batchesPath+"/batch_1", nil),
 		httptest.NewRequest(http.MethodGet, batchesPath+"/batch_1/results", nil),
 		httptest.NewRequest(http.MethodPut, batchesPath, nil),
+		httptest.NewRequest(http.MethodDelete, batchesPath, nil),
 	} {
 		rec := api.call(t, "alice", req)
 		assert.Equal(t, http.StatusNotFound, rec.Code, "%s %s", req.Method, req.URL.Path)

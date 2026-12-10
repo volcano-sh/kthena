@@ -87,13 +87,14 @@ type executor struct {
 	concurrency   int
 	maxLine       int64
 	progressEvery int
+	progressAfter time.Duration
 }
 
 func newExecutor(store Store, files FileStore, dispatcher Dispatcher) *executor {
-	return &executor{store: store, files: files, dispatcher: dispatcher, now: time.Now, newID: newID, concurrency: defaultConcurrency, maxLine: defaultMaxLineBytes, progressEvery: progressEvery}
+	return &executor{store: store, files: files, dispatcher: dispatcher, now: time.Now, newID: newID, concurrency: defaultConcurrency, maxLine: defaultMaxLineBytes, progressEvery: progressEvery, progressAfter: progressAfter}
 }
 
-// run answers every line of the batch and publishes the result files; a run that stops early publishes nothing.
+// run answers every line of the batch and publishes the result files; a cancel ends it early with an error line for each line not answered, and any other stop publishes nothing.
 func (e *executor) run(ctx context.Context, lease *Lease) error {
 	job, err := e.store.GetJob(ctx, lease.JobID)
 	if err != nil {
@@ -103,7 +104,8 @@ func (e *executor) run(ctx context.Context, lease *Lease) error {
 	if err != nil {
 		return err
 	}
-	if err := e.store.Progress(ctx, lease, total, 0, 0); err != nil {
+	end, err := e.store.Progress(ctx, lease, total, 0, 0)
+	if err != nil {
 		return err
 	}
 	out, err := e.newResults(ctx, job)
@@ -111,10 +113,18 @@ func (e *executor) run(ctx context.Context, lease *Lease) error {
 		return err
 	}
 	defer out.abort()
-	if err := e.answer(ctx, lease, job, total, out); err != nil {
-		return err
+	done := newLineSet(total)
+	if end == "" {
+		if end, err = e.answer(ctx, lease, job, total, out, done); err != nil {
+			return err
+		}
 	}
-	return e.publish(ctx, lease, job, total, out)
+	if end != "" {
+		if err := e.writeUnfinished(ctx, job, end, out, done); err != nil {
+			return err
+		}
+	}
+	return e.publish(ctx, lease, job, total, out, end)
 }
 
 // count reads the input once, so the batch shows its total before the first line is sent.
@@ -139,11 +149,11 @@ func (e *executor) count(ctx context.Context, job *Job) (int64, error) {
 	}
 }
 
-// answer sends the lines with at most concurrency in flight, and writes each answer as it arrives.
-func (e *executor) answer(ctx context.Context, lease *Lease, job *Job, total int64, out *results) error {
+// answer sends the lines with at most concurrency in flight and writes each answer as it arrives, until every line is answered or a cancel ends the batch early.
+func (e *executor) answer(ctx context.Context, lease *Lease, job *Job, total int64, out *results, done lineSet) (Status, error) {
 	input, err := e.files.Open(ctx, job.Tenant, job.InputFileID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer input.Close()
 	runCtx, stop := context.WithCancel(ctx)
@@ -152,37 +162,60 @@ func (e *executor) answer(ctx context.Context, lease *Lease, job *Job, total int
 	readErr := make(chan error, 1)
 	go e.send(runCtx, job, newLineReader(input, e.maxLine), answered, readErr)
 
+	// The counts are also written on a timer, so a cancel reaches a run whose lines take long.
+	ticker := time.NewTicker(e.progressAfter)
+	defer ticker.Stop()
 	var failure error
-	since, last := 0, e.now()
-	for result := range answered {
-		// After a stop the remaining answers are dropped: nothing of this run is published.
-		if failure != nil || runCtx.Err() != nil {
-			continue
-		}
-		if failure = out.write(result); failure != nil {
-			stop()
-			continue
-		}
-		since++
-		if since >= e.progressEvery || e.now().Sub(last) >= progressAfter {
-			if err := e.store.Progress(ctx, lease, total, out.completed, out.failed); errors.Is(err, ErrNotOwner) {
-				failure = err
+	var end Status
+	since := 0
+	for answered != nil {
+		select {
+		case result, ok := <-answered:
+			if !ok {
+				answered = nil
+				continue
+			}
+			// A run that stops for good publishes nothing, and a line cut off by an early end gets its error line later.
+			if failure != nil || ctx.Err() != nil || result.aborted {
+				continue
+			}
+			if failure = out.write(result); failure != nil {
 				stop()
 				continue
-			} else if err != nil {
-				// The counts are only for the client to watch; publishing writes the final ones.
-				klog.Errorf("batch: cannot update the counts of %s: %v", job.ID, err)
 			}
-			since, last = 0, e.now()
+			done.add(result.index)
+			since++
+			if since < e.progressEvery {
+				continue
+			}
+		case <-ticker.C:
+		}
+		if end != "" || failure != nil || ctx.Err() != nil {
+			continue
+		}
+		since = 0
+		next, err := e.store.Progress(ctx, lease, total, out.completed, out.failed)
+		switch {
+		case errors.Is(err, ErrNotOwner):
+			failure = err
+			stop()
+		case err != nil:
+			// The counts are only for the client to watch; publishing writes the final ones.
+			klog.Errorf("batch: cannot update the counts of %s: %v", job.ID, err)
+		case next != "":
+			// The lines in flight are aborted; every line not answered gets its error line once the sender has stopped.
+			end = next
+			stop()
 		}
 	}
 	if failure != nil {
-		return failure
+		return "", failure
 	}
-	if err := <-readErr; err != nil {
-		return err
+	// After an early end the reader stops on purpose.
+	if err := <-readErr; err != nil && end == "" {
+		return "", err
 	}
-	return ctx.Err()
+	return end, ctx.Err()
 }
 
 // send reads the lines and answers each in its own goroutine, closing answered once every one has reported.
@@ -193,7 +226,7 @@ func (e *executor) send(ctx context.Context, job *Job, lines *lineReader, answer
 		close(answered)
 	}()
 	slots := make(chan struct{}, e.concurrency)
-	for {
+	for index := int64(0); ; index++ {
 		line, tooLong, err := lines.next()
 		if errors.Is(err, io.EOF) {
 			readErr <- nil
@@ -209,19 +242,95 @@ func (e *executor) send(ctx context.Context, job *Job, lines *lineReader, answer
 			readErr <- ctx.Err()
 			return
 		}
+		// A slot freed by an aborted line can come with the stop; the stop wins, so no line is sent after it.
+		if ctx.Err() != nil {
+			<-slots
+			readErr <- ctx.Err()
+			return
+		}
 		sending.Add(1)
 		go func() {
 			defer sending.Done()
 			defer func() { <-slots }()
-			answered <- e.line(ctx, job, line, tooLong)
+			result := e.line(ctx, job, line, tooLong)
+			result.index = index
+			answered <- result
 		}()
 	}
 }
 
-// lineResult is one line of the output or the error file.
+// unfinished is the error of a line that a cancel kept from finishing.
+var unfinished = map[Status]lineError{
+	StatusCancelled: {Code: "batch_cancelled", Message: "This request could not be executed before the batch was cancelled."},
+}
+
+// writeUnfinished reads the input again and writes an error line for every line the run did not finish.
+func (e *executor) writeUnfinished(ctx context.Context, job *Job, end Status, out *results, done lineSet) error {
+	input, err := e.files.Open(ctx, job.Tenant, job.InputFileID)
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	reason := unfinished[end]
+	lines := newLineReader(input, e.maxLine)
+	for index := int64(0); ; index++ {
+		if index%1000 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		raw, tooLong, err := lines.next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if done.has(index) {
+			continue
+		}
+		result := resultLine{ID: e.newID("batch_req_"), Error: &reason}
+		if !tooLong {
+			result.CustomID = orNull(customIDOf(raw))
+		}
+		if err := out.write(encodeResult(result, true)); err != nil {
+			return err
+		}
+	}
+}
+
+// customIDOf reads only the custom_id of a line, so a line that was never sent is still named when it can be.
+func customIDOf(raw []byte) string {
+	var line struct {
+		CustomID string `json:"custom_id"`
+	}
+	if json.Unmarshal(raw, &line) != nil {
+		return ""
+	}
+	return line.CustomID
+}
+
+// lineSet marks the lines of the input that are finished, one bit per line.
+type lineSet []uint64
+
+func newLineSet(lines int64) lineSet {
+	return make(lineSet, (lines+63)/64)
+}
+
+func (s lineSet) add(line int64) {
+	if line < int64(len(s))*64 {
+		s[line/64] |= 1 << (line % 64)
+	}
+}
+
+func (s lineSet) has(line int64) bool {
+	return line < int64(len(s))*64 && s[line/64]&(1<<(line%64)) != 0
+}
+
+// lineResult is one line of the output or the error file, or a line the run stopped before it finished.
 type lineResult struct {
-	record []byte
-	failed bool
+	record  []byte
+	failed  bool
+	index   int64
+	aborted bool
 }
 
 // resultLine is the OpenAI shape of one result line.
@@ -257,6 +366,10 @@ func (e *executor) line(ctx context.Context, job *Job, raw []byte, tooLong bool)
 		return encodeResult(result, true)
 	}
 	response := e.dispatcher.Dispatch(ctx, &Request{JobID: job.ID, RequestID: result.ID, Endpoint: job.Endpoint, Subject: job.Subject, Body: body})
+	// A request the run stopped on its way did not finish; it gets its error line after the stop.
+	if ctx.Err() != nil && (response == nil || response.Err != nil) {
+		return lineResult{aborted: true}
+	}
 	switch {
 	case response == nil:
 		result.Error = &lineError{Code: "request_failed", Message: "the request got no answer"}
@@ -436,8 +549,8 @@ type resultPart struct {
 	suffix string
 }
 
-// publish makes the result files durable, then records them and completes the batch in one fenced step, so a client lists only the files of a completed batch.
-func (e *executor) publish(ctx context.Context, lease *Lease, job *Job, total int64, out *results) error {
+// publish makes the result files durable, then records them and ends the batch in one fenced step, so a client lists only the files of a batch that has ended.
+func (e *executor) publish(ctx context.Context, lease *Lease, job *Job, total int64, out *results, end Status) error {
 	// The answers are paid for, so a shutdown that starts now does not throw them away.
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), publishTimeout)
 	defer cancel()
@@ -465,7 +578,16 @@ func (e *executor) publish(ctx context.Context, lease *Lease, job *Job, total in
 		fields[part.field] = part.id
 	}
 	out.published = true
-	err := e.store.Transition(finish, lease, StatusInProgress, StatusCompleted, fields, records)
+	from, to := StatusInProgress, StatusCompleted
+	if end == StatusCancelled {
+		from, to = StatusCancelling, StatusCancelled
+	}
+	err := e.store.Transition(finish, lease, from, to, fields, records)
+	// A cancel that came while the run was ending ends the batch with the same files.
+	if errors.Is(err, ErrStatusChanged) && from == StatusInProgress {
+		to = StatusCancelled
+		err = e.store.Transition(finish, lease, StatusCancelling, to, fields, records)
+	}
 	if err == nil {
 		return nil
 	}
@@ -475,7 +597,7 @@ func (e *executor) publish(ctx context.Context, lease *Lease, job *Job, total in
 		return err
 	}
 	// The step may have landed with only its answer lost; a batch finished under this fence is published.
-	if current, getErr := e.store.GetJob(finish, job.ID); getErr == nil && current.Status == StatusCompleted && current.Fence == lease.Fence {
+	if current, getErr := e.store.GetJob(finish, job.ID); getErr == nil && current.Status == to && current.Fence == lease.Fence {
 		return nil
 	}
 	// The step may still land and point at these bytes, so they stay for the cleanup; without records no client lists them.

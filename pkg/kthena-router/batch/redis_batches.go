@@ -34,6 +34,7 @@ var (
 	progressJobScript   = mustLoadScript("progress_job.lua")
 	transitionJobScript = mustLoadScript("transition_job.lua")
 	releaseJobScript    = mustLoadScript("release_job.lua")
+	cancelJobScript     = mustLoadScript("cancel_job.lua")
 )
 
 // claimScan bounds how many queue entries one claim reads past batches that cannot run.
@@ -66,10 +67,13 @@ func (s *RedisStore) Claim(ctx context.Context, holder, fence string) (*Lease, e
 	return &Lease{JobID: id, Holder: holder, Fence: fence}, nil
 }
 
-// Progress records the counts of the run that holds lease.
-func (s *RedisStore) Progress(ctx context.Context, lease *Lease, total, completed, failed int64) error {
+// Progress records the counts of the run that holds lease, and returns the status that run must end the batch in now, or "" to go on.
+func (s *RedisStore) Progress(ctx context.Context, lease *Lease, total, completed, failed int64) (Status, error) {
 	res, err := progressJobScript.Run(ctx, s.client, []string{s.jobKey(lease.JobID)}, lease.Fence, total, completed, failed).Text()
-	return fencedResult(res, err, lease.JobID)
+	if err == nil && res == "CANCELLED" {
+		return StatusCancelled, nil
+	}
+	return "", fencedResult(res, err, lease.JobID)
 }
 
 // Transition moves the batch of lease from one status to the next and records its result files in the same step; a final status lets go of the input file.
@@ -110,6 +114,18 @@ func (s *RedisStore) Release(ctx context.Context, lease *Lease, last bool) error
 	}
 	res, err := releaseJobScript.Run(ctx, s.client, []string{s.jobKey(lease.JobID), s.queueKey()}, lease.Fence, lease.JobID, place).Text()
 	return fencedResult(res, err, lease.JobID)
+}
+
+// CancelJob cancels a tenant's batch and returns its status after the step; a retry changes nothing.
+func (s *RedisStore) CancelJob(ctx context.Context, tenant, id string) (Status, error) {
+	res, err := cancelJobScript.Run(ctx, s.client, []string{s.jobKey(id), s.queueKey()}, tenant, id, s.prefix).Text()
+	if err != nil {
+		return "", err
+	}
+	if res == "NOT_FOUND" {
+		return "", ErrNotFound
+	}
+	return Status(res), nil
 }
 
 // fencedResult turns the reply of a fenced script into an error.
@@ -242,6 +258,8 @@ func (j *Job) toHash() ([]any, error) {
 		"in_progress_at", j.InProgressAt,
 		"finalizing_at", j.FinalizingAt,
 		"completed_at", j.CompletedAt,
+		"cancelling_at", j.CancellingAt,
+		"cancelled_at", j.CancelledAt,
 		"holder", j.Holder,
 		"fence", j.Fence,
 	}, nil
@@ -267,6 +285,8 @@ func jobFromHash(raw map[string]string) (*Job, error) {
 		InProgressAt:     parseInt(raw["in_progress_at"]),
 		FinalizingAt:     parseInt(raw["finalizing_at"]),
 		CompletedAt:      parseInt(raw["completed_at"]),
+		CancellingAt:     parseInt(raw["cancelling_at"]),
+		CancelledAt:      parseInt(raw["cancelled_at"]),
 		Holder:           raw["holder"],
 		Fence:            raw["fence"],
 	}
