@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
@@ -235,4 +236,16 @@ users:
 	_, contextNamespace, err := getKthenaClient()
 	assert.NoError(t, err)
 	assert.Equal(t, "kubeconfig-env-namespace", contextNamespace)
+}
+
+func TestGetListOnlyCommandsRejectPositionalArguments(t *testing.T) {
+	for _, name := range []string{"model-servings", "autoscaling-policies", "model-routes", "model-servers"} {
+		t.Run(name, func(t *testing.T) {
+			cmd, args, err := GetRootCmd().Find([]string{"get", name, "my-resource"})
+			require.NoError(t, err)
+			require.Equal(t, name, cmd.Name())
+			require.ErrorContains(t, cmd.ValidateArgs(args), "my-resource")
+			require.NoError(t, cmd.ValidateArgs(nil))
+		})
+	}
 }
