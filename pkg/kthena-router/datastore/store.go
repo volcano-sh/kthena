@@ -753,60 +753,104 @@ func (s *store) Enqueue(req *Request) error {
 	return nil
 }
 
+// sessionBoostBackendPods returns the pods the session-boost queue of modelName
+// can dispatch to: the pods of the ModelServers targeted by the ModelRoutes
+// registered for modelName. The queue is keyed by the requested model name,
+// which is the ModelRoute's model name (or one of its LoRA adapters) and may
+// differ from the model name the backend engine serves, so the backends are
+// resolved through the routes rather than by the models each pod reports.
+//
+// The queue is shared by all requests for modelName, so rules whose match
+// depends on the request (headers, URI) are all included. Targets that routing
+// never selects for modelName are excluded: rules whose body model match names
+// another model, rules with invalid target weights and zero-weight targets.
+// For LoRA adapters, only pods that have loaded the adapter are returned, as
+// the lora-affinity filter does for scheduling.
+func (s *store) sessionBoostBackendPods(modelName string) []*PodInfo {
+	servers := sets.New[types.NamespacedName]()
+	s.routeMutex.RLock()
+	// Same lookup order as matchModelRoute: model name first, then LoRA adapter.
+	routes, ok := s.routes[modelName]
+	isLora := !ok
+	if isLora {
+		routes = s.loraRoutes[modelName]
+	}
+	for _, mr := range routes {
+		for _, rule := range mr.Spec.Rules {
+			if rule == nil {
+				continue
+			}
+			if match := rule.ModelMatch; match != nil && match.Body != nil && match.Body.Model != nil && *match.Body.Model != modelName {
+				continue
+			}
+			weights, err := toWeightedSlice(rule.TargetModels)
+			if err != nil {
+				continue
+			}
+			for i, target := range rule.TargetModels {
+				if weights[i] > 0 && target.ModelServerName != "" {
+					servers.Insert(types.NamespacedName{Namespace: mr.Namespace, Name: target.ModelServerName})
+				}
+			}
+		}
+	}
+	s.routeMutex.RUnlock()
+
+	podNames := sets.New[types.NamespacedName]()
+	for name := range servers {
+		if value, ok := s.modelServer.Load(name); ok {
+			podNames.Insert(value.(*modelServer).getPods()...)
+		}
+	}
+	pods := make([]*PodInfo, 0, podNames.Len())
+	for name := range podNames {
+		value, ok := s.pods.Load(name)
+		if !ok {
+			continue
+		}
+		podInfo := value.(*PodInfo)
+		if isLora && !podInfo.Contains(modelName) {
+			continue
+		}
+		pods = append(pods, podInfo)
+	}
+	return pods
+}
+
 // makeBackendWaitingChecker returns a BackendWaitingChecker function that checks
-// whether any backend pod serving the given model has an empty waiting queue
+// whether any backend pod of the given model has an empty waiting queue
 // (RequestWaitingNum == 0). Returns true when at least one such pod has capacity,
 // allowing the session boost queue to dequeue a request.
 func (s *store) makeBackendWaitingChecker(modelName string) BackendWaitingChecker {
 	return func() bool {
+		pods := s.sessionBoostBackendPods(modelName)
+		// If no pods are registered yet, allow dequeue to avoid deadlock
+		if len(pods) == 0 {
+			return true
+		}
 		hasCapacity := false
-		podCount := 0
 		var totalWaiting float64
-		s.pods.Range(func(key, value any) bool {
-			podInfo, ok := value.(*PodInfo)
-			if !ok || podInfo == nil {
-				return true
-			}
-			if !podInfo.Contains(modelName) {
-				return true
-			}
-			podCount++
+		for _, podInfo := range pods {
 			waitingNum := podInfo.GetRequestWaitingNum()
 			totalWaiting += waitingNum
 			if waitingNum == 0 {
 				hasCapacity = true
-				return false // stop iterating, found a pod with capacity
+				break
 			}
-			return true
-		})
-		// If no pods are registered yet, allow dequeue to avoid deadlock
-		if podCount == 0 {
-			return true
 		}
 		if !hasCapacity {
-			klog.Infof("[BackendWaitingChecker] model %s: all %d pods busy, totalWaiting=%.0f", modelName, podCount, totalWaiting)
+			klog.Infof("[BackendWaitingChecker] model %s: all %d pods busy, totalWaiting=%.0f", modelName, len(pods), totalWaiting)
 		}
 		return hasCapacity
 	}
 }
 
 // makeBackendPodCounter returns a PodCounter that counts how many backend pods
-// serve the given model. Session-boost mode uses it to scale the total inflight
-// limit (InflightPerPod * podCount).
+// the given model is routed to. Session-boost mode uses it to scale the total
+// inflight limit (InflightPerPod * podCount).
 func (s *store) makeBackendPodCounter(modelName string) PodCounter {
 	return func() int {
-		podCount := 0
-		s.pods.Range(func(key, value any) bool {
-			podInfo, ok := value.(*PodInfo)
-			if !ok || podInfo == nil {
-				return true
-			}
-			if podInfo.Contains(modelName) {
-				podCount++
-			}
-			return true
-		})
-		return podCount
+		return len(s.sessionBoostBackendPods(modelName))
 	}
 }
 
