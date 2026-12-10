@@ -354,6 +354,7 @@ func (h *revisionHistory) desiredRevision(ctx context.Context) (string, error) {
 	}
 	if round := coordinatedRoundOf(ctx, h.ms); round != nil {
 		round.snapshots[revision] = controllerRevisionObservation{revision: cr}
+		delete(round.revisions, revision)
 	}
 	h.collisionCount = collisions
 	h.snapshots[revision] = h.decode(cr)

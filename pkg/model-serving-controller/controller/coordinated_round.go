@@ -60,7 +60,16 @@ func withCoordinatedRound(ctx context.Context, ms *api.ModelServing) context.Con
 	if roleCoordination(ms) == nil || ms.ResourceVersion == "" {
 		return ctx
 	}
-	return context.WithValue(ctx, coordinatedRoundKey{}, &coordinatedRound{owner: ms.UID, revisions: make(map[string]coordinatedRevision), snapshots: make(map[string]controllerRevisionObservation)})
+	round := &coordinatedRound{owner: ms.UID}
+	if previous := coordinatedRoundOf(ctx, ms); previous != nil {
+		// Action rounds refresh Pods, while revision reads belong to the sync.
+		round.revisions = previous.revisions
+		round.snapshots = previous.snapshots
+	} else {
+		round.revisions = make(map[string]coordinatedRevision)
+		round.snapshots = make(map[string]controllerRevisionObservation)
+	}
+	return context.WithValue(ctx, coordinatedRoundKey{}, round)
 }
 
 // Full rendering and coordination must share the same immutable snapshot within
