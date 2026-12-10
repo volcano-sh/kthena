@@ -56,6 +56,9 @@ const (
 	standaloneServedModel = "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"
 	standaloneRequests    = 12
 	standalonePDRequests  = 20
+	// standaloneMaxBatches bounds how many request batches are sent while waiting for random
+	// scheduling to use every expected endpoint or PD group.
+	standaloneMaxBatches = 5
 	// standaloneReloadTimeout bounds how long a ConfigMap change takes to reach the mounted
 	// directory and to be picked up by the next directory sync.
 	standaloneReloadTimeout = 3 * time.Minute
@@ -146,20 +149,14 @@ func TestRouterStandalone(t *testing.T) {
 		baseline, err := sr.counter("kthena_router_requests_total", labels)
 		require.NoError(t, err)
 
-		entries := sr.chat(t, model, standaloneRequests)
-		seen := map[string]int{}
+		entries := sr.chatUntilSeen(t, model, endpointName(modelServer, "ep-0"), endpointName(modelServer, "ep-1"))
 		for _, entry := range entries {
 			assert.Equal(t, standaloneNamespace+"/"+modelServer, entry.ModelServer)
-			seen[entry.SelectedPod]++
 		}
-		require.Equal(t, map[string]bool{
-			endpointName(modelServer, "ep-0"): true,
-			endpointName(modelServer, "ep-1"): true,
-		}, keys(seen), "random scheduling should use both static endpoints, got %v", seen)
 
 		require.Eventually(t, func() bool {
 			current, err := sr.counter("kthena_router_requests_total", labels)
-			return err == nil && current-baseline == standaloneRequests
+			return err == nil && current-baseline == float64(len(entries))
 		}, 15*time.Second, time.Second, "kthena_router_requests_total should count every request")
 	})
 
@@ -177,14 +174,7 @@ func TestRouterStandalone(t *testing.T) {
 		}, standaloneReloadTimeout, time.Second, "added and removed endpoints should be applied without restart")
 
 		utils.WaitForChatModelReady(t, sr.chatURL, extraModel, standaloneMessages(), standaloneReloadTimeout)
-		seen := map[string]int{}
-		for _, entry := range sr.chat(t, model, standaloneRequests) {
-			seen[entry.SelectedPod]++
-		}
-		require.Equal(t, map[string]bool{
-			endpointName(modelServer, "ep-1"): true,
-			endpointName(modelServer, "ep-2"): true,
-		}, keys(seen), "removed endpoint must not be scheduled, got %v", seen)
+		sr.chatUntilSeen(t, model, endpointName(modelServer, "ep-1"), endpointName(modelServer, "ep-2"))
 
 		sr.apply(t, baseResources...)
 		require.Eventually(t, func() bool {
@@ -258,31 +248,35 @@ func TestRouterStandalone(t *testing.T) {
 		labels := map[string]string{"model": pdModel, "path": "/v1/chat/completions", "status_code": "200"}
 		baselinePrefill, baselineDecode, err := sr.pdHistogramCounts(labels)
 		require.NoError(t, err)
-		since := metav1.Now()
-		sr.chatWithoutAccessLog(t, pdModel, standalonePDRequests)
-
-		var pairs [][]string
-		require.Eventually(t, func() bool {
-			logs, err := standalonePodLogs(sr.namespace, sr.pod, &since)
-			if err != nil {
-				return false
-			}
-			pairs = standalonePDPairRE.FindAllStringSubmatch(logs, -1)
-			return len(pairs) >= standalonePDRequests
-		}, 30*time.Second, time.Second, "every request should be served by a prefill/decode pair")
 		seenGroups := map[string]bool{}
-		for _, pair := range pairs {
-			prefill, decode := pair[1], pair[2]
-			require.True(t, strings.HasPrefix(prefill, pdServer+":prefill-"), "unexpected prefill endpoint %s", prefill)
-			require.True(t, strings.HasPrefix(decode, pdServer+":decode-"), "unexpected decode endpoint %s", decode)
-			require.Equal(t, groups[prefill], groups[decode], "prefill %s and decode %s must share a PD group", prefill, decode)
-			seenGroups[groups[decode]] = true
+		sent := 0
+		for batch := 0; len(seenGroups) < 2; batch++ {
+			require.Less(t, batch, standaloneMaxBatches, "random scheduling should use both PD groups, got %v after %d requests", seenGroups, sent)
+			since := metav1.Now()
+			sr.chatWithoutAccessLog(t, pdModel, standalonePDRequests)
+			sent += standalonePDRequests
+
+			var pairs [][]string
+			require.Eventually(t, func() bool {
+				logs, err := standalonePodLogs(sr.namespace, sr.pod, &since)
+				if err != nil {
+					return false
+				}
+				pairs = standalonePDPairRE.FindAllStringSubmatch(logs, -1)
+				return len(pairs) >= standalonePDRequests
+			}, 30*time.Second, time.Second, "every request should be served by a prefill/decode pair")
+			for _, pair := range pairs {
+				prefill, decode := pair[1], pair[2]
+				require.True(t, strings.HasPrefix(prefill, pdServer+":prefill-"), "unexpected prefill endpoint %s", prefill)
+				require.True(t, strings.HasPrefix(decode, pdServer+":decode-"), "unexpected decode endpoint %s", decode)
+				require.Equal(t, groups[prefill], groups[decode], "prefill %s and decode %s must share a PD group", prefill, decode)
+				seenGroups[groups[decode]] = true
+			}
 		}
-		require.Len(t, seenGroups, 2, "random scheduling should use both PD groups")
 
 		require.Eventually(t, func() bool {
 			prefill, decode, err := sr.pdHistogramCounts(labels)
-			return err == nil && prefill-baselinePrefill >= standalonePDRequests && decode-baselineDecode >= standalonePDRequests
+			return err == nil && prefill-baselinePrefill >= uint64(sent) && decode-baselineDecode >= uint64(sent)
 		}, 15*time.Second, time.Second, "prefill and decode duration metrics should record every request")
 	})
 }
@@ -294,6 +288,10 @@ func TestModelServerStaticEndpoints(t *testing.T) {
 	ctx := context.Background()
 	suffix := utils.RandomString(5)
 	WaitForKthenaRouterValidatingWebhook(t, ctx, testCtx.KthenaClient, testNamespace)
+	// Earlier tests in the suite may restart the router, which breaks the suite-wide
+	// port-forward, so connect to the current router pod.
+	routerURL, _, closePF := utils.SetupRouterPortForwardAfterRestart(t, kthenaNamespace)
+	t.Cleanup(closePF)
 
 	t.Run("RejectsEndpointsWithMatchLabels", func(t *testing.T) {
 		invalid := staticModelServer("static-ep-invalid-"+suffix, map[string]string{"app": "invalid"},
@@ -348,9 +346,9 @@ func TestModelServerStaticEndpoints(t *testing.T) {
 
 	messages := standaloneMessages()
 	t.Run("RoutesToDNSEndpointWithPort", func(t *testing.T) {
-		utils.WaitForChatModelReady(t, utils.DefaultRouterURL, route.Spec.ModelName, messages, standaloneStartTimeout)
+		utils.WaitForChatModelReady(t, routerURL, route.Spec.ModelName, messages, standaloneStartTimeout)
 		for range 3 {
-			pod := utils.SelectedPodAfterChatURLHeaders(t, testCtx.KubeClient, kthenaNamespace, utils.DefaultRouterURL, route.Spec.ModelName, messages, nil)
+			pod := utils.SelectedPodAfterChatURLHeaders(t, testCtx.KubeClient, kthenaNamespace, routerURL, route.Spec.ModelName, messages, nil)
 			require.Equal(t, endpointName(created.Name, dnsEndpoint.Name), pod)
 		}
 	})
@@ -366,14 +364,14 @@ func TestModelServerStaticEndpoints(t *testing.T) {
 
 		want := endpointName(created.Name, ipEndpoint.Name)
 		deadline := time.Now().Add(time.Minute)
-		for utils.SelectedPodAfterChatURLHeaders(t, testCtx.KubeClient, kthenaNamespace, utils.DefaultRouterURL, route.Spec.ModelName, messages, nil) != want {
+		for utils.SelectedPodAfterChatURLHeaders(t, testCtx.KubeClient, kthenaNamespace, routerURL, route.Spec.ModelName, messages, nil) != want {
 			require.True(t, time.Now().Before(deadline), "updated endpoints should be applied")
 			time.Sleep(time.Second)
 		}
 		// The update replaces the endpoint list at once, so the removed endpoint is gone as
 		// soon as the new one is used.
 		for range 3 {
-			pod := utils.SelectedPodAfterChatURLHeaders(t, testCtx.KubeClient, kthenaNamespace, utils.DefaultRouterURL, route.Spec.ModelName, messages, nil)
+			pod := utils.SelectedPodAfterChatURLHeaders(t, testCtx.KubeClient, kthenaNamespace, routerURL, route.Spec.ModelName, messages, nil)
 			require.Equal(t, want, pod, "removed endpoint must not be scheduled")
 		}
 	})
@@ -580,6 +578,31 @@ func (sr *standaloneRouter) chat(t *testing.T, model string, count int) map[stri
 	return entries
 }
 
+// chatUntilSeen sends batches of requests to model until every endpoint in want has been
+// selected, and returns the access log entries of all requests. It fails as soon as an
+// endpoint outside want is selected.
+func (sr *standaloneRouter) chatUntilSeen(t *testing.T, model string, want ...string) []accessLogRouting {
+	t.Helper()
+	expected := map[string]bool{}
+	for _, endpoint := range want {
+		expected[endpoint] = true
+	}
+	var entries []accessLogRouting
+	seen := map[string]int{}
+	for range standaloneMaxBatches {
+		for _, entry := range sr.chat(t, model, standaloneRequests) {
+			require.True(t, expected[entry.SelectedPod], "unexpected endpoint %s selected, want one of %v", entry.SelectedPod, want)
+			seen[entry.SelectedPod]++
+			entries = append(entries, entry)
+		}
+		if len(seen) == len(expected) {
+			return entries
+		}
+	}
+	require.Failf(t, "not every endpoint was selected", "want %v, got %v after %d requests", want, seen, len(entries))
+	return nil
+}
+
 func (sr *standaloneRouter) chatWithoutAccessLog(t *testing.T, model string, count int) map[string]bool {
 	t.Helper()
 	ids := map[string]bool{}
@@ -609,7 +632,8 @@ type debugModelServer struct {
 // it can be polled.
 func (sr *standaloneRouter) getModelServer(name string) (debugModelServer, int, error) {
 	var ms debugModelServer
-	resp, err := http.Get(fmt.Sprintf("%s/debug/config_dump/namespaces/%s/modelservers/%s", sr.debugURL, standaloneNamespace, name))
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Get(fmt.Sprintf("%s/debug/config_dump/namespaces/%s/modelservers/%s", sr.debugURL, standaloneNamespace, name))
 	if err != nil {
 		return ms, 0, err
 	}
@@ -697,14 +721,6 @@ func endpointName(modelServer, endpoint string) string {
 
 func endpointPodKey(modelServer, endpoint string) string {
 	return standaloneNamespace + "/" + endpointName(modelServer, endpoint)
-}
-
-func keys(m map[string]int) map[string]bool {
-	out := make(map[string]bool, len(m))
-	for k := range m {
-		out[k] = true
-	}
-	return out
 }
 
 func sameElements(got, want []string) bool {
