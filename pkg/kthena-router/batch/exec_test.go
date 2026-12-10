@@ -878,3 +878,81 @@ func TestNoLineIsSentOnceTheRunIsStopped(t *testing.T) {
 	}
 	assert.Empty(t, f.model.sent())
 }
+
+const expiredMessage = "This request could not be executed before the completion window expired."
+
+func TestARunPastItsWindowEndsExpired(t *testing.T) {
+	f := newRunFixture(t)
+	f.exec.concurrency = 1
+	f.exec.progressEvery = 1
+	f.exec.progressAfter = 10 * time.Millisecond
+	f.model.answer = func(ctx context.Context, request *Request) *Response {
+		if strings.Contains(string(request.Body), `"q2"`) {
+			return hang(ctx, request)
+		}
+		return &Response{StatusCode: http.StatusOK, Body: []byte(`{}`)}
+	}
+	var input strings.Builder
+	for i := 0; i < 5; i++ {
+		input.WriteString(chat(fmt.Sprintf("q%d", i)))
+	}
+	job, lease := f.claimBatch(t, input.String())
+	finished := f.runInBackground(context.Background(), lease)
+	require.Eventually(t, func() bool { return f.job(t).Completed == 2 }, eventually, 5*time.Millisecond)
+	f.mini.SetTime(time.Unix(job.ExpiresAt, 0))
+	require.NoError(t, waitForRun(t, finished))
+
+	done := f.job(t)
+	assert.Equal(t, StatusExpired, done.Status)
+	assert.Equal(t, job.ExpiresAt, done.ExpiredAt)
+	assert.Zero(t, done.FinalizingAt)
+	assert.Equal(t, []int64{5, 2, 3}, []int64{done.Total, done.Completed, done.Failed})
+	assert.ElementsMatch(t, []any{"q0", "q1"}, customIDs(f.resultLines(t, done.OutputFileID)), "the answers stay")
+	unfinished := f.resultLines(t, done.ErrorFileID)
+	assert.ElementsMatch(t, []any{"q2", "q3", "q4"}, customIDs(unfinished))
+	assertUnfinished(t, unfinished, "batch_expired", expiredMessage)
+}
+
+// claimPastItsWindow hands the claimed batch back, moves Redis past its window and claims it again.
+func (f *runFixture) claimPastItsWindow(t *testing.T, job *Job, first *Lease) *Lease {
+	t.Helper()
+	require.NoError(t, f.store.Release(context.Background(), first, false))
+	f.mini.SetTime(time.Unix(job.ExpiresAt, 0))
+	lease, err := f.store.Claim(context.Background(), "pod-b", newFence())
+	require.NoError(t, err)
+	require.NotNil(t, lease)
+	return lease
+}
+
+func TestABatchClaimedPastItsWindowSendsNothing(t *testing.T) {
+	f := newRunFixture(t)
+	job, first := f.claimBatch(t, chat("a")+chat("b"))
+	lease := f.claimPastItsWindow(t, job, first)
+	require.NoError(t, f.exec.run(context.Background(), lease))
+
+	assert.Empty(t, f.model.sent(), "no line is sent after the window")
+	done := f.job(t)
+	assert.Equal(t, StatusExpired, done.Status)
+	assert.Equal(t, []int64{2, 0, 2}, []int64{done.Total, done.Completed, done.Failed})
+	unfinished := f.resultLines(t, done.ErrorFileID)
+	assert.Equal(t, []any{"a", "b"}, customIDs(unfinished))
+	assertUnfinished(t, unfinished, "batch_expired", expiredMessage)
+	assert.False(t, f.mini.Exists(f.store.fileRefsKey("file-input")), "the input is let go")
+}
+
+func TestACancelAfterTheRunDecidedItExpiredEndsCancelled(t *testing.T) {
+	f := newRunFixture(t)
+	job, first := f.claimBatch(t, chat("a")+chat("b"))
+	lease := f.claimPastItsWindow(t, job, first)
+	store := &cancelBeforeTheLastStep{Store: f.store, tenant: job.Tenant}
+	f.exec.store = store
+	require.NoError(t, f.exec.run(context.Background(), lease))
+	require.NoError(t, store.cancelErr)
+
+	assert.Empty(t, f.model.sent(), "the run decided at its start that the window was over")
+	done := f.job(t)
+	assert.Equal(t, StatusCancelled, done.Status, "a cancelling batch can only end cancelled")
+	unfinished := f.resultLines(t, done.ErrorFileID)
+	assert.Equal(t, []any{"a", "b"}, customIDs(unfinished))
+	assertUnfinished(t, unfinished, "batch_expired", expiredMessage)
+}

@@ -44,7 +44,8 @@ func newJob(id, tenant, input string) *Job {
 		InputFileID:      input,
 		CompletionWindow: "24h",
 		CreatedAt:        2000,
-		ExpiresAt:        2000 + 24*3600,
+		// Redis judges the window on its clock, which follows the real one unless a test sets it.
+		ExpiresAt: time.Now().Add(batchWindow).Unix(),
 	}
 }
 
@@ -662,4 +663,128 @@ func TestProgressTellsARunItWasCancelled(t *testing.T) {
 	stale := &Lease{JobID: "batch_1", Holder: "pod-b", Fence: "0123"}
 	_, err = store.Progress(ctx, stale, 10, 9, 0)
 	assert.ErrorIs(t, err, ErrNotOwner)
+}
+
+func TestClaimExpiresAQueuedBatchPastItsWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		offset  int64
+		claimed bool
+	}{
+		{"a second before its window ends", -1, true},
+		{"when its window ends", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mini, store := newTestStore(t)
+			ctx := context.Background()
+			queueJob(t, store, "batch_1", 1000)
+			queued, err := store.GetJob(ctx, "batch_1")
+			require.NoError(t, err)
+			mini.SetTime(time.Unix(queued.ExpiresAt+tc.offset, 0))
+
+			lease, err := store.Claim(ctx, "pod-a", newFence())
+			require.NoError(t, err)
+			job, err := store.GetJob(ctx, "batch_1")
+			require.NoError(t, err)
+			if tc.claimed {
+				require.NotNil(t, lease)
+				assert.Equal(t, StatusInProgress, job.Status)
+				return
+			}
+			assert.Nil(t, lease, "a batch past its window never runs")
+			assert.Equal(t, StatusExpired, job.Status)
+			assert.Equal(t, queued.ExpiresAt, job.ExpiredAt)
+			assert.Empty(t, job.Fence)
+			assert.Zero(t, job.InProgressAt)
+			assert.False(t, mini.Exists(store.queueKey()))
+			assert.False(t, mini.Exists(store.fileRefsKey("file-input-alice")), "it lets go of its input")
+		})
+	}
+}
+
+func TestClaimTakesTheNextBatchAfterAnExpiredOne(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	queueJob(t, store, "batch_old", 1000)
+	old, err := store.GetJob(ctx, "batch_old")
+	require.NoError(t, err)
+	next := newJob("batch_new", "alice", addInput(t, store, "alice"))
+	next.ExpiresAt = old.ExpiresAt + 1000
+	require.NoError(t, store.CreateJob(ctx, next))
+	mini.SetTime(time.Unix(old.ExpiresAt, 0))
+
+	lease, err := store.Claim(ctx, "pod-a", newFence())
+	require.NoError(t, err)
+	require.NotNil(t, lease)
+	assert.Equal(t, "batch_new", lease.JobID, "one claim passes over the expired batch")
+	assert.Equal(t, StatusExpired, statusOf(t, store, "batch_old"))
+}
+
+func TestClaimTakesABatchThatRanEvenPastItsWindow(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	queueJob(t, store, "batch_1", 1000)
+	first, err := store.Claim(ctx, "pod-a", newFence())
+	require.NoError(t, err)
+	require.NoError(t, store.Release(ctx, first, false))
+	job, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+	mini.SetTime(time.Unix(job.ExpiresAt, 0))
+
+	lease, err := store.Claim(ctx, "pod-b", newFence())
+	require.NoError(t, err)
+	require.NotNil(t, lease, "a batch that started is ended by a run, with a line for each of its lines")
+	assert.Equal(t, StatusInProgress, statusOf(t, store, "batch_1"))
+}
+
+func TestProgressTellsARunItsWindowEnded(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	queueJob(t, store, "batch_1", 1000)
+	lease, err := store.Claim(ctx, "pod-a", newFence())
+	require.NoError(t, err)
+	job, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+
+	mini.SetTime(time.Unix(job.ExpiresAt-1, 0))
+	end, err := store.Progress(ctx, lease, 10, 4, 1)
+	require.NoError(t, err)
+	assert.Empty(t, end, "inside its window the run goes on")
+
+	mini.SetTime(time.Unix(job.ExpiresAt, 0))
+	end, err = store.Progress(ctx, lease, 10, 5, 1)
+	require.NoError(t, err)
+	assert.Equal(t, StatusExpired, end)
+	stored, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, []int64{10, 5, 1}, []int64{stored.Total, stored.Completed, stored.Failed}, "the counts are still written")
+	assert.Equal(t, StatusInProgress, stored.Status, "the run ends it once its files are built")
+
+	_, err = store.CancelJob(ctx, "alice", "batch_1")
+	require.NoError(t, err)
+	end, err = store.Progress(ctx, lease, 10, 5, 1)
+	require.NoError(t, err)
+	assert.Equal(t, StatusCancelled, end, "a cancel wins over the window")
+}
+
+func TestTransitionStampsFinalizingOnlyWhenTheBatchCompletes(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	queueJob(t, store, "batch_1", 1000)
+	queueJob(t, store, "batch_2", 2000)
+	mini.SetTime(time.Unix(5000, 0))
+	expiring, err := store.Claim(ctx, "pod-a", newFence())
+	require.NoError(t, err)
+	require.NoError(t, store.Transition(ctx, expiring, StatusInProgress, StatusExpired, nil, nil))
+	completing, err := store.Claim(ctx, "pod-a", newFence())
+	require.NoError(t, err)
+	require.NoError(t, store.Transition(ctx, completing, StatusInProgress, StatusCompleted, nil, nil))
+
+	expired, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, int64(5000), expired.ExpiredAt)
+	assert.Zero(t, expired.FinalizingAt, "finalizing means the batch ran to its end")
+	completed, err := store.GetJob(ctx, "batch_2")
+	require.NoError(t, err)
+	assert.Equal(t, []int64{5000, 5000}, []int64{completed.FinalizingAt, completed.CompletedAt})
 }

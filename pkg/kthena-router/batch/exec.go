@@ -94,7 +94,7 @@ func newExecutor(store Store, files FileStore, dispatcher Dispatcher) *executor 
 	return &executor{store: store, files: files, dispatcher: dispatcher, now: time.Now, newID: newID, concurrency: defaultConcurrency, maxLine: defaultMaxLineBytes, progressEvery: progressEvery, progressAfter: progressAfter}
 }
 
-// run answers every line of the batch and publishes the result files; a cancel ends it early with an error line for each line not answered, and any other stop publishes nothing.
+// run answers every line of the batch and publishes the result files; a cancel or the end of its window ends it early with an error line for each line not answered, and any other stop publishes nothing.
 func (e *executor) run(ctx context.Context, lease *Lease) error {
 	job, err := e.store.GetJob(ctx, lease.JobID)
 	if err != nil {
@@ -149,7 +149,7 @@ func (e *executor) count(ctx context.Context, job *Job) (int64, error) {
 	}
 }
 
-// answer sends the lines with at most concurrency in flight and writes each answer as it arrives, until every line is answered or a cancel ends the batch early.
+// answer sends the lines with at most concurrency in flight and writes each answer as it arrives, until every line is answered or a cancel or the end of the window ends the batch early.
 func (e *executor) answer(ctx context.Context, lease *Lease, job *Job, total int64, out *results, done lineSet) (Status, error) {
 	input, err := e.files.Open(ctx, job.Tenant, job.InputFileID)
 	if err != nil {
@@ -162,7 +162,7 @@ func (e *executor) answer(ctx context.Context, lease *Lease, job *Job, total int
 	readErr := make(chan error, 1)
 	go e.send(runCtx, job, newLineReader(input, e.maxLine), answered, readErr)
 
-	// The counts are also written on a timer, so a cancel reaches a run whose lines take long.
+	// The counts are also written on a timer, so a cancel or the end of the window reaches a run whose lines take long.
 	ticker := time.NewTicker(e.progressAfter)
 	defer ticker.Stop()
 	var failure error
@@ -259,9 +259,10 @@ func (e *executor) send(ctx context.Context, job *Job, lines *lineReader, answer
 	}
 }
 
-// unfinished is the error of a line that a cancel kept from finishing.
+// unfinished is the error of a line that a cancel or the end of the window kept from finishing.
 var unfinished = map[Status]lineError{
 	StatusCancelled: {Code: "batch_cancelled", Message: "This request could not be executed before the batch was cancelled."},
+	StatusExpired:   {Code: "batch_expired", Message: "This request could not be executed before the completion window expired."},
 }
 
 // writeUnfinished reads the input again and writes an error line for every line the run did not finish.
@@ -579,8 +580,11 @@ func (e *executor) publish(ctx context.Context, lease *Lease, job *Job, total in
 	}
 	out.published = true
 	from, to := StatusInProgress, StatusCompleted
-	if end == StatusCancelled {
+	switch end {
+	case StatusCancelled:
 		from, to = StatusCancelling, StatusCancelled
+	case StatusExpired:
+		to = StatusExpired
 	}
 	err := e.store.Transition(finish, lease, from, to, fields, records)
 	// A cancel that came while the run was ending ends the batch with the same files.

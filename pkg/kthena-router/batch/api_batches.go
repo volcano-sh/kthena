@@ -253,7 +253,7 @@ func batchObject(job *Job) gin.H {
 		"finalizing_at":     orNull(job.FinalizingAt),
 		"completed_at":      orNull(job.CompletedAt),
 		"failed_at":         nil,
-		"expired_at":        nil,
+		"expired_at":        orNull(job.ExpiredAt),
 		"cancelling_at":     orNull(job.CancellingAt),
 		"cancelled_at":      orNull(job.CancelledAt),
 		"request_counts":    gin.H{"total": job.Total, "completed": job.Completed, "failed": job.Failed},

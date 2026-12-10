@@ -40,14 +40,18 @@ later closes it again until a check passes.
    which happens every 200 lines and every 5 seconds, so it stops within about 5 seconds: the lines in
    flight are aborted, the answers it has stay, and every line not answered gets a `batch_cancelled` line
    in the error file. Then the files are published as above and the batch is `cancelled`.
-6. On shutdown a run stops, throws its files away and hands the batch back to the queue at its old
+6. A batch has 24 hours from its creation, its `completion_window`. A queued batch that never ran is
+   `expired` without result files when a runner reaches it in the queue. A running batch learns it from
+   the write of its counts and ends the way a cancel ends it, with a `batch_expired` line for every line
+   not answered; the batch is then `expired`.
+7. On shutdown a run stops, throws its files away and hands the batch back to the queue at its old
    place; the router waits up to 15 seconds for that. A run that fails hands its batch back last
    instead, so a batch that keeps failing does not hold up the others. The next run starts from the first line,
-   and the counts of the batch start again from zero. A batch handed back while `cancelling` is ended by the
-   next run without sending a line.
+   and the counts of the batch start again from zero. A batch handed back while `cancelling`, or past its
+   window, is ended by the next run without sending a line.
 
-Not there yet: a batch whose pod dies stays `in_progress` or `cancelling` until the takeover comes, a bad line becomes an
-error line instead of failing the whole batch, and the 24 hour window is recorded but not enforced. In
+Not there yet: a batch whose pod dies stays `in_progress` or `cancelling` until the takeover comes, and a bad line becomes
+an error line instead of failing the whole batch. In
 Gateway API mode creating a batch is refused: a line does not carry the Gateway listener its batch came
 in on, so it would skip the namespace check that requests through a Gateway get.
 

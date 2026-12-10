@@ -70,8 +70,11 @@ func (s *RedisStore) Claim(ctx context.Context, holder, fence string) (*Lease, e
 // Progress records the counts of the run that holds lease, and returns the status that run must end the batch in now, or "" to go on.
 func (s *RedisStore) Progress(ctx context.Context, lease *Lease, total, completed, failed int64) (Status, error) {
 	res, err := progressJobScript.Run(ctx, s.client, []string{s.jobKey(lease.JobID)}, lease.Fence, total, completed, failed).Text()
-	if err == nil && res == "CANCELLED" {
+	switch {
+	case err == nil && res == "CANCELLED":
 		return StatusCancelled, nil
+	case err == nil && res == "EXPIRED":
+		return StatusExpired, nil
 	}
 	return "", fencedResult(res, err, lease.JobID)
 }
@@ -87,8 +90,8 @@ func (s *RedisStore) Transition(ctx context.Context, lease *Lease, from, to Stat
 		release = "1"
 	}
 	stamps := to.stampField()
-	// A run that publishes straight from in_progress finalizes in the same step.
-	if from == StatusInProgress && to.terminal() {
+	// A run that completes straight from in_progress finalizes in the same step; finalizing means the batch ran to its end.
+	if from == StatusInProgress && to == StatusCompleted {
 		stamps = StatusFinalizing.stampField() + "," + stamps
 	}
 	keys := []string{s.jobKey(lease.JobID), s.fileRefsKey(job.InputFileID), s.fileIndexKey(job.Tenant)}
@@ -260,6 +263,7 @@ func (j *Job) toHash() ([]any, error) {
 		"completed_at", j.CompletedAt,
 		"cancelling_at", j.CancellingAt,
 		"cancelled_at", j.CancelledAt,
+		"expired_at", j.ExpiredAt,
 		"holder", j.Holder,
 		"fence", j.Fence,
 	}, nil
@@ -287,6 +291,7 @@ func jobFromHash(raw map[string]string) (*Job, error) {
 		CompletedAt:      parseInt(raw["completed_at"]),
 		CancellingAt:     parseInt(raw["cancelling_at"]),
 		CancelledAt:      parseInt(raw["cancelled_at"]),
+		ExpiredAt:        parseInt(raw["expired_at"]),
 		Holder:           raw["holder"],
 		Fence:            raw["fence"],
 	}

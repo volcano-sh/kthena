@@ -470,3 +470,19 @@ func TestACreateWhoseAnswerWasLostStillAnswersTheBatch(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{decode(t, rec)["id"].(string)}, members)
 }
+
+func TestGetShowsWhenABatchExpired(t *testing.T) {
+	api := newTestAPI(t)
+	created := mustCreate(t, api, "alice", mustUpload(t, api, "alice", chatLine))
+	expires := int64(created["expires_at"].(float64))
+	api.mini.SetTime(time.Unix(expires, 0))
+	lease, err := api.store.Claim(context.Background(), "pod-a", newFence())
+	require.NoError(t, err)
+	assert.Nil(t, lease, "a batch past its window is not run")
+
+	body := decode(t, api.call(t, "alice", httptest.NewRequest(http.MethodGet, batchesPath+"/"+created["id"].(string), nil)))
+	assert.Equal(t, "expired", body["status"])
+	assert.Equal(t, float64(expires), body["expired_at"])
+	assert.Nil(t, body["in_progress_at"])
+	assert.Nil(t, body["output_file_id"])
+}
