@@ -109,6 +109,7 @@ type RuntimeSpec struct {
 	SyncMode RuntimeSyncMode `json:"syncMode,omitempty"`
 
 	// Image overrides the sidecar image.
+	// If empty, kthena uses the default image ghcr.io/volcano-sh/runtime:latest.
 	// +optional
 	Image string `json:"image,omitempty"`
 

@@ -1166,7 +1166,7 @@ _Appears in:_
 | `enabled` _boolean_ | Enabled turns on sidecar injection. |  |  |
 | `port` _integer_ | Port is the sidecar HTTP port; must equal the router plugin's runtimePort. | 9000 | Maximum: 65535 <br />Minimum: 1 <br /> |
 | `syncMode` _[RuntimeSyncMode](#runtimesyncmode)_ | SyncMode selects memory or redis KV event sync. | memory | Enum: [memory redis] <br /> |
-| `image` _string_ | Image overrides the sidecar image. |  |  |
+| `image` _string_ | Image overrides the sidecar image.<br />If empty, kthena uses the default image ghcr.io/volcano-sh/runtime:latest. |  |  |
 | `metricsPath` _string_ | MetricsPath is the engine metrics path. | /metrics |  |
 | `model` _string_ | Model overrides the derived model name. |  |  |
 | `engine` _string_ | Engine overrides the derived engine type (vllm\|sglang). |  |  |

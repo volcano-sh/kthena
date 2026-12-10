@@ -35,6 +35,7 @@ type RuntimeSpecApplyConfiguration struct {
 	// SyncMode selects memory or redis KV event sync.
 	SyncMode *workloadv1alpha1.RuntimeSyncMode `json:"syncMode,omitempty"`
 	// Image overrides the sidecar image.
+	// If empty, kthena uses the default image ghcr.io/volcano-sh/runtime:latest.
 	Image *string `json:"image,omitempty"`
 	// MetricsPath is the engine metrics path.
 	MetricsPath *string `json:"metricsPath,omitempty"`

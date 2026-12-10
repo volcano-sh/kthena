@@ -410,7 +410,8 @@ spec:
                     description: Engine overrides the derived engine type (vllm|sglang).
                     type: string
                   image:
-                    description: Image overrides the sidecar image.
+                    description: Image overrides the sidecar image. If empty, kthena
+                      uses the default image ghcr.io/volcano-sh/runtime:latest.
                     type: string
                   metricsPath:
                     default: /metrics
