@@ -131,31 +131,39 @@ Service environment variables (advanced, set via `extraEnv`):
 
 ## Verification
 
-1. Check that the tokenizer discovered your models:
+1. Run the port-forward command for your deployment mode and leave it running. If you changed the Helm `port` value, replace the second `8100` with that value:
 
    ```bash
+   # Sidecar mode (default)
+   kubectl -n kthena-system port-forward deployment/kthena-router 8100:8100
+
    # Standalone mode
-   kubectl -n kthena-system port-forward svc/kthena-tokenizer 8100:8100 &
-   curl -s localhost:8100/models | jq
+   kubectl -n kthena-system port-forward svc/kthena-tokenizer 8100:8100
    ```
 
-   Expected output once the renderer is ready:
+2. In a second terminal, check that the tokenizer discovered your models:
+
+   ```bash
+   curl -fsS http://localhost:8100/models | jq
+   ```
+
+   Look for `"status": "ready"` for the model you want to test. For the `qwen3` mapping above, the response looks like this:
 
    ```json
-   {"models": [{"model": "qwen3", "source": "Qwen/Qwen3-0.6B", "status": "ready", "port": 8200, "restarts": 0, "lastError": ""}]}
+   {"models": [{"model": "qwen3", "source": "/models/qwen3", "status": "ready", "port": 8200, "restarts": 0, "lastError": ""}]}
    ```
 
-2. Tokenize directly against the service:
+3. Tokenize directly against the service. Substitute a model name listed as ready in the previous step:
 
    ```bash
-   curl -s localhost:8100/tokenize \
+   curl -fsS http://localhost:8100/tokenize \
      -H 'Content-Type: application/json' \
      -d '{"model": "qwen3", "prompt": "Hello, world!"}' | jq
    ```
 
-3. Send an inference request through the router and confirm in the router logs (`-v=4`) that tokenization no longer targets engine pod IPs, and that `KVCacheAware.Score` reports tokens.
+4. Send an inference request through the router and confirm in the router logs (`-v=4`) that tokenization no longer targets engine pod IPs, and that `KVCacheAware.Score` reports tokens.
 
-4. Test the fallback: scale the tokenizer to zero (or request a model it has not loaded) and confirm requests still route successfully with a router log line like `tokenizer service failed for model ..., falling back to engine`.
+5. With fallback enabled, send a text-only request through the router for a model that has a healthy inference backend but no tokenizer mapping. Confirm that the request succeeds and the router logs `tokenizer service failed for model ..., falling back to engine`.
 
 ## Troubleshooting
 
