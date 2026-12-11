@@ -63,6 +63,7 @@ var getTemplatesCmd = &cobra.Command{
 
 Templates are predefined combinations of kthena resources that can be
 customized with your specific values.`,
+	Args: cobra.NoArgs,
 	RunE: runGetTemplates,
 }
 

@@ -183,3 +183,16 @@ func TestAskForConfirmation(t *testing.T) {
 		})
 	}
 }
+
+func TestCreateManifestRejectsPositionalArguments(t *testing.T) {
+	cmd, args, err := GetRootCmd().Find([]string{"create", "manifest", "my-model"})
+	if err != nil {
+		t.Fatalf("Find() error = %v", err)
+	}
+	if err := cmd.ValidateArgs(args); err == nil || !strings.Contains(err.Error(), "my-model") {
+		t.Fatalf("ValidateArgs(%q) = %v, want an error naming my-model", args, err)
+	}
+	if err := cmd.ValidateArgs(nil); err != nil {
+		t.Fatalf("ValidateArgs(nil) error = %v", err)
+	}
+}

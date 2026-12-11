@@ -75,6 +75,7 @@ Examples:
   kthena create manifest --template basic-inference --name my-model --image my-registry/model:v1.0
   kthena create manifest --template basic-inference --values-file values.yaml
   kthena create manifest --template basic-inference --name my-model --dry-run`,
+	Args: cobra.NoArgs,
 	RunE: runCreateManifest,
 }
 
