@@ -18,6 +18,8 @@ package datastore
 import (
 	"context"
 	"fmt"
+	"math"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -933,4 +935,255 @@ func TestRun_SemaphoreMode_EmptyQueueDoesNotConsumePermit(t *testing.T) {
 		t.Fatal("Request should have been dequeued after queue starts empty")
 	}
 	req.Release()
+}
+
+func TestPriorityRefresh_PreservesPriorityOffset(t *testing.T) {
+	t.Run("reorders dequeues using historical usage plus priority offset", func(t *testing.T) {
+		tracker := newMockTokenTracker()
+		tracker.SetTokenCount("user-a", "model-1", 1.0)
+		tracker.SetTokenCount("user-b", "model-1", 22.0)
+
+		cfg := FairnessQueueConfig{
+			MaxConcurrent:             0,
+			MaxQPS:                    100,
+			MaxPriorityRefreshRetries: 3,
+			RebuildThreshold:          64,
+		}
+		pq := NewRequestPriorityQueueWithConfig(nil, cfg, tracker, nil)
+		defer pq.Close()
+
+		now := time.Now()
+		// user-a initially leads (1 + 20 = 21 < 22 + 1 = 23) because of low historical usage.
+		reqA := &Request{
+			UserID:         "user-a",
+			ModelName:      "model-1",
+			Priority:       21.0,
+			PriorityOffset: 20.0,
+			RequestTime:    now,
+		}
+		reqB := &Request{
+			UserID:         "user-b",
+			ModelName:      "model-1",
+			Priority:       23.0,
+			PriorityOffset: 1.0,
+			RequestTime:    now.Add(time.Second),
+		}
+		pq.PushRequest(reqA)
+		pq.PushRequest(reqB)
+
+		// user-a historical usage grows from 1 to 6. With PriorityOffset=20 preserved,
+		// refreshed priority is 26 > 23 (user-b). Without PriorityOffset, it would drop to 6
+		// and wrongly beat user-b.
+		tracker.SetTokenCount("user-a", "model-1", 6.0)
+
+		first, err := pq.popWhenAvailable(context.Background())
+		if err != nil {
+			t.Fatalf("first popWhenAvailable failed: %v", err)
+		}
+		if first.UserID != "user-b" {
+			t.Fatalf("expected user-b first when user-a refreshes to 26, got %s (priority=%v)", first.UserID, first.Priority)
+		}
+
+		second, err := pq.popWhenAvailable(context.Background())
+		if err != nil {
+			t.Fatalf("second popWhenAvailable failed: %v", err)
+		}
+		if second.UserID != "user-a" {
+			t.Fatalf("expected user-a second, got %s", second.UserID)
+		}
+		if second.Priority != 26.0 {
+			t.Fatalf("expected refreshed Priority=26.0 with offset preserved, got %v", second.Priority)
+		}
+	})
+
+	t.Run("unchanged final priority equality preserves offset without stripping request cost", func(t *testing.T) {
+		tracker := newMockTokenTracker()
+		// Composite historical usage: 5*1.0 + 1*2.0 = 7.0, plus PriorityOffset 8.0 = 15.0.
+		tracker.SetTokenCount("user-eq", "model-1", 5.0)
+		tracker.SetRequestCount("user-eq", "model-1", 1)
+		tracker.SetTokenCount("user-other", "model-1", 16.0)
+
+		cfg := FairnessQueueConfig{
+			MaxConcurrent:             0,
+			MaxQPS:                    100,
+			TokenWeight:               1.0,
+			RequestNumWeight:          2.0,
+			MaxPriorityRefreshRetries: 3,
+			RebuildThreshold:          64,
+		}
+		pq := NewRequestPriorityQueueWithConfig(nil, cfg, tracker, nil)
+		defer pq.Close()
+
+		now := time.Now()
+		reqEq := &Request{
+			UserID:         "user-eq",
+			ModelName:      "model-1",
+			Priority:       15.0,
+			PriorityOffset: 8.0,
+			RequestTime:    now,
+		}
+		reqOther := &Request{
+			UserID:         "user-other",
+			ModelName:      "model-1",
+			Priority:       16.0,
+			PriorityOffset: 0.0,
+			RequestTime:    now.Add(time.Second),
+		}
+		pq.PushRequest(reqEq)
+		pq.PushRequest(reqOther)
+
+		// Change underlying components while keeping final historical + offset == 15.0:
+		// 3*1.0 + 2*2.0 = 7.0 historical, 7.0 + 8.0 = 15.0 == reqEq.Priority.
+		tracker.SetTokenCount("user-eq", "model-1", 3.0)
+		tracker.SetRequestCount("user-eq", "model-1", 2)
+
+		popped, err := pq.popWhenAvailable(context.Background())
+		if err != nil {
+			t.Fatalf("popWhenAvailable failed: %v", err)
+		}
+		if popped.UserID != "user-eq" {
+			t.Fatalf("expected user-eq first, got %s", popped.UserID)
+		}
+		if popped.Priority != 15.0 {
+			t.Fatalf("expected unchanged Priority=15.0, got %v", popped.Priority)
+		}
+	})
+
+	t.Run("sanitizes invalid priority offsets during refresh", func(t *testing.T) {
+		tracker := newMockTokenTracker()
+		tracker.SetTokenCount("user-nan", "model-1", 4.0)
+		tracker.SetTokenCount("user-inf", "model-1", 6.0)
+		tracker.SetTokenCount("user-neg", "model-1", 8.0)
+
+		cfg := FairnessQueueConfig{
+			MaxConcurrent:             0,
+			MaxQPS:                    100,
+			MaxPriorityRefreshRetries: 3,
+			RebuildThreshold:          64,
+		}
+		pq := NewRequestPriorityQueueWithConfig(nil, cfg, tracker, nil)
+		defer pq.Close()
+
+		now := time.Now()
+		pq.PushRequest(&Request{UserID: "user-nan", ModelName: "model-1", Priority: 1.0, PriorityOffset: math.NaN(), RequestTime: now})
+		pq.PushRequest(&Request{UserID: "user-inf", ModelName: "model-1", Priority: 5.0, PriorityOffset: math.Inf(1), RequestTime: now})
+		pq.PushRequest(&Request{UserID: "user-neg", ModelName: "model-1", Priority: 7.0, PriorityOffset: -5.0, RequestTime: now})
+
+		pq.mu.Lock()
+		pq.rebuildHeap()
+		pq.mu.Unlock()
+
+		for _, wantUser := range []string{"user-nan", "user-inf", "user-neg"} {
+			got, err := pq.popWhenAvailable(context.Background())
+			if err != nil {
+				t.Fatalf("popWhenAvailable failed: %v", err)
+			}
+			if got.UserID != wantUser {
+				t.Fatalf("expected %s, got %s", wantUser, got.UserID)
+			}
+		}
+	})
+}
+
+func TestPriorityRefresh_HeapRebuild_PreservesPriorityOffset(t *testing.T) {
+	tracker := newMockTokenTracker()
+	cfg := FairnessQueueConfig{
+		MaxConcurrent:             0,
+		MaxQPS:                    100,
+		MaxPriorityRefreshRetries: 1,
+		RebuildThreshold:          64,
+	}
+	pq := NewRequestPriorityQueueWithConfig(nil, cfg, tracker, nil)
+	defer pq.Close()
+
+	now := time.Now()
+	// Initial priorities: user-a = 1 + 30 = 31, user-b = 28 + 5 = 33, user-c = 38 + 2 = 40.
+	tracker.SetTokenCount("user-a", "model-1", 1.0)
+	tracker.SetTokenCount("user-b", "model-1", 28.0)
+	tracker.SetTokenCount("user-c", "model-1", 38.0)
+
+	pq.PushRequest(&Request{UserID: "user-a", ModelName: "model-1", Priority: 31.0, PriorityOffset: 30.0, RequestTime: now})
+	pq.PushRequest(&Request{UserID: "user-b", ModelName: "model-1", Priority: 33.0, PriorityOffset: 5.0, RequestTime: now.Add(time.Second)})
+	pq.PushRequest(&Request{UserID: "user-c", ModelName: "model-1", Priority: 40.0, PriorityOffset: 2.0, RequestTime: now.Add(2 * time.Second)})
+
+	// Drift historical usage so with PriorityOffset preserved:
+	// user-c = 20 + 2 = 22, user-b = 30 + 5 = 35, user-a = 10 + 30 = 40.
+	// (Without PriorityOffset, user-a=10 would falsely beat user-c=20 and user-b=30.)
+	tracker.SetTokenCount("user-a", "model-1", 10.0)
+	tracker.SetTokenCount("user-b", "model-1", 30.0)
+	tracker.SetTokenCount("user-c", "model-1", 20.0)
+
+	wantOrder := []struct {
+		userID   string
+		priority float64
+	}{
+		{userID: "user-c", priority: 22.0},
+		{userID: "user-b", priority: 35.0},
+		{userID: "user-a", priority: 40.0},
+	}
+	for _, want := range wantOrder {
+		got, err := pq.popWhenAvailable(context.Background())
+		if err != nil {
+			t.Fatalf("popWhenAvailable failed: %v", err)
+		}
+		if got.UserID != want.userID || got.Priority != want.priority {
+			t.Fatalf("expected (%s, %.1f), got (%s, %.1f)", want.userID, want.priority, got.UserID, got.Priority)
+		}
+	}
+}
+
+func TestParseFairnessTokenWeights(t *testing.T) {
+	tests := []struct {
+		name       string
+		inputEnv   string
+		outputEnv  string
+		wantInput  float64
+		wantOutput float64
+	}{
+		{
+			name:       "defaults when unset",
+			wantInput:  defaultInputTokenWeight,
+			wantOutput: defaultOutputTokenWeight,
+		},
+		{
+			name:       "custom positive and zero weights",
+			inputEnv:   "0",
+			outputEnv:  "3.25",
+			wantInput:  0,
+			wantOutput: 3.25,
+		},
+		{
+			name:       "invalid input weight falls back independently",
+			inputEnv:   "-1.5",
+			outputEnv:  "4.5",
+			wantInput:  defaultInputTokenWeight,
+			wantOutput: 4.5,
+		},
+		{
+			name:       "invalid output weight falls back independently",
+			inputEnv:   "0.75",
+			outputEnv:  "NaN",
+			wantInput:  0.75,
+			wantOutput: defaultOutputTokenWeight,
+		},
+		{
+			name:       "infinite and non-numeric env vars fall back to defaults",
+			inputEnv:   strconv.FormatFloat(math.Inf(1), 'f', -1, 64),
+			outputEnv:  "not-a-number",
+			wantInput:  defaultInputTokenWeight,
+			wantOutput: defaultOutputTokenWeight,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("FAIRNESS_INPUT_TOKEN_WEIGHT", tt.inputEnv)
+			t.Setenv("FAIRNESS_OUTPUT_TOKEN_WEIGHT", tt.outputEnv)
+
+			gotInput, gotOutput := ParseFairnessTokenWeights()
+			if gotInput != tt.wantInput || gotOutput != tt.wantOutput {
+				t.Fatalf("ParseFairnessTokenWeights() = (%v, %v), want (%v, %v)", gotInput, gotOutput, tt.wantInput, tt.wantOutput)
+			}
+		})
+	}
 }

@@ -20,6 +20,7 @@ import (
 	"container/heap"
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -143,11 +144,12 @@ func CalculateFairnessPriority(source FairnessPrioritySource, userID, modelName 
 
 // Request represents a request item in the priority queue
 type Request struct {
-	UserID       string  // User ID for fairness scheduling
-	ModelName    string  // Target model for per-model fair queuing
-	SessionID    string  // Session identifier for multi-turn conversations
-	Priority     float64 // Priority (lower value means higher priority)
-	SessionBoost bool    // Whether this request has session priority boost (recently completed session)
+	UserID         string  // User ID for fairness scheduling
+	ModelName      string  // Target model for per-model fair queuing
+	SessionID      string  // Session identifier for multi-turn conversations
+	Priority       float64 // Priority (lower value means higher priority)
+	PriorityOffset float64 // Per-request priority offset (e.g., estimated request cost) preserved across refreshes
+	SessionBoost   bool    // Whether this request has session priority boost (recently completed session)
 	// LastTurnCompletedAt is the time the session's previous turn completed, captured
 	// when the request is boosted. Boosted requests are ordered by this timestamp
 	// (most recent first) so the session with the warmest prefix cache runs first.
@@ -388,13 +390,7 @@ func (pq *RequestPriorityQueue) popWhenAvailable(ctx context.Context) (*Request,
 
 			// Bounded priority refresh: re-evaluate root priority at dequeue time
 			if pq.tokenTracker != nil && pq.config.MaxPriorityRefreshRetries > 0 {
-				newPri, err := CalculateFairnessPriority(
-					pq.tokenTracker,
-					req.UserID,
-					req.ModelName,
-					pq.config.TokenWeight,
-					pq.config.RequestNumWeight,
-				)
+				newPri, err := pq.refreshedRequestPriority(req)
 				if err == nil && newPri != req.Priority {
 					req.Priority = newPri
 					// Check if this request should still be dequeued
@@ -462,6 +458,27 @@ func (pq *RequestPriorityQueue) shouldRebuildLocked() bool {
 	return pq.config.RebuildThreshold <= 0 || len(pq.heap) <= pq.config.RebuildThreshold
 }
 
+func sanitizedPriorityOffset(offset float64) float64 {
+	if math.IsNaN(offset) || math.IsInf(offset, 0) || offset < 0 {
+		return 0
+	}
+	return offset
+}
+
+func (pq *RequestPriorityQueue) refreshedRequestPriority(req *Request) (float64, error) {
+	historicalPri, err := CalculateFairnessPriority(
+		pq.tokenTracker,
+		req.UserID,
+		req.ModelName,
+		pq.config.TokenWeight,
+		pq.config.RequestNumWeight,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return historicalPri + sanitizedPriorityOffset(req.PriorityOffset), nil
+}
+
 // rebuildHeap refreshes priorities for all queued items and rebuilds the heap.
 // Caller must hold pq.mu.
 func (pq *RequestPriorityQueue) rebuildHeap() {
@@ -469,13 +486,7 @@ func (pq *RequestPriorityQueue) rebuildHeap() {
 		return
 	}
 	for _, req := range pq.heap {
-		if newPri, err := CalculateFairnessPriority(
-			pq.tokenTracker,
-			req.UserID,
-			req.ModelName,
-			pq.config.TokenWeight,
-			pq.config.RequestNumWeight,
-		); err == nil {
+		if newPri, err := pq.refreshedRequestPriority(req); err == nil {
 			req.Priority = newPri
 		}
 	}
