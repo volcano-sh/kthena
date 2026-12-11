@@ -407,7 +407,8 @@ spec:
                     description: Enabled turns on sidecar injection.
                     type: boolean
                   engine:
-                    description: Engine overrides the derived engine type (vllm|sglang).
+                    description: 'Engine overrides the derived engine type. Supported
+                      values: vllm, sglang.'
                     type: string
                   image:
                     description: |-

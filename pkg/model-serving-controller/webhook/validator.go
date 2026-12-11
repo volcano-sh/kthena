@@ -160,6 +160,13 @@ func validateRuntime(ms *workloadv1alpha1.ModelServing) field.ErrorList {
 	if rt.Port != 0 && (rt.Port < 1 || rt.Port > 65535) {
 		allErrs = append(allErrs, field.Invalid(path.Child("port"), rt.Port, "port must be within [1, 65535]"))
 	}
+	if rt.Engine != "" {
+		switch strings.ToLower(rt.Engine) {
+		case "vllm", "sglang":
+		default:
+			allErrs = append(allErrs, field.Invalid(path.Child("engine"), rt.Engine, "engine must be vllm or sglang"))
+		}
+	}
 	switch rt.SyncMode {
 	case "", workloadv1alpha1.RuntimeSyncModeMemory, workloadv1alpha1.RuntimeSyncModeRedis:
 	default:

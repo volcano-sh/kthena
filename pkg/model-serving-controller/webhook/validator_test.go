@@ -1951,6 +1951,8 @@ func TestValidateRuntime(t *testing.T) {
 		{"valid", &workloadv1alpha1.RuntimeSpec{Enabled: true, Port: 9000, SyncMode: workloadv1alpha1.RuntimeSyncModeMemory}, false},
 		{"bad port", &workloadv1alpha1.RuntimeSpec{Enabled: true, Port: 70000}, true},
 		{"bad mode", &workloadv1alpha1.RuntimeSpec{Enabled: true, SyncMode: "bogus"}, true},
+		{"bad engine", &workloadv1alpha1.RuntimeSpec{Enabled: true, Engine: "vlllm"}, true},
+		{"engine", &workloadv1alpha1.RuntimeSpec{Enabled: true, Engine: "sglang"}, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

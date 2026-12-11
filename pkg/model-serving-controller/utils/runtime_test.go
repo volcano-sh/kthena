@@ -233,3 +233,34 @@ func TestApplyRuntimeSidecarModelUnresolvedSkipped(t *testing.T) {
 		t.Fatalf("sidecar must be skipped when the model value cannot be resolved")
 	}
 }
+
+func TestApplyRuntimeSidecarModelFromShellVar(t *testing.T) {
+	tmpl := &corev1.PodSpec{Containers: []corev1.Container{{
+		Name:    "server",
+		Image:   "vllm/vllm-openai:latest",
+		Command: []string{"sh", "-c"},
+		Args:    []string{`vllm --served-model-name "$MODEL_NAME" --port 8000`},
+		Env:     []corev1.EnvVar{{Name: "MODEL_NAME", Value: "Qwen/Qwen3-0.6B"}},
+	}}}
+	pod := &corev1.Pod{Spec: *tmpl.DeepCopy()}
+
+	ApplyRuntimeSidecar(pod, tmpl, runtimeMS(true, workloadv1alpha1.RuntimeSyncModeMemory))
+
+	args := argMap(pod.Spec.Containers[1].Args)
+	if args["--model"] != "Qwen/Qwen3-0.6B" {
+		t.Fatalf("want the shell variable value, got %q", args["--model"])
+	}
+}
+
+func TestApplyRuntimeSidecarModelLiteralDollarArg(t *testing.T) {
+	tmpl := engineTemplate("vllm/vllm-openai:latest", "--model", "$MODEL_NAME")
+	tmpl.Containers[0].Env = []corev1.EnvVar{{Name: "MODEL_NAME", Value: "Qwen/Qwen3-0.6B"}}
+	pod := &corev1.Pod{Spec: *tmpl.DeepCopy()}
+
+	ApplyRuntimeSidecar(pod, tmpl, runtimeMS(true, workloadv1alpha1.RuntimeSyncModeMemory))
+
+	args := argMap(pod.Spec.Containers[1].Args)
+	if args["--model"] != "$MODEL_NAME" {
+		t.Fatalf("bare $VAR in direct argv must stay literal, got %q", args["--model"])
+	}
+}

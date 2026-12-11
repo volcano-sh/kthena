@@ -757,3 +757,50 @@ func TestRuntimeRevisionDefaultsAndDisabled(t *testing.T) {
 		t.Fatal("disabling the runtime must change the revision")
 	}
 }
+
+func TestApplyRevisionRestoresRuntime(t *testing.T) {
+	current := revisionTestModelServing(revisionTestRole("prefill", "prefill:current"))
+	current.ObjectMeta = metav1.ObjectMeta{Name: "test-ms", Namespace: "default", UID: "test-uid"}
+	current.Spec.Runtime = &workloadv1alpha1.RuntimeSpec{Enabled: true, Image: "runtime:current"}
+
+	target := revisionTestModelServing(revisionTestRole("prefill", "prefill:old"))
+	target.Spec.Runtime = &workloadv1alpha1.RuntimeSpec{Enabled: true, Image: "runtime:old", Port: 9100}
+	data, err := BuildRevisionData(target)
+	if err != nil {
+		t.Fatalf("BuildRevisionData: %v", err)
+	}
+	revision := &appsv1.ControllerRevision{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-revision",
+			Namespace: current.Namespace,
+			Annotations: map[string]string{
+				ControllerRevisionDataVersionAnnotation: ControllerRevisionDataVersionV1,
+			},
+			OwnerReferences: []metav1.OwnerReference{newModelServingOwnerRef(current)},
+		},
+		Data: runtime.RawExtension{Raw: data},
+	}
+
+	applied, err := ApplyRevision(current, revision)
+	if err != nil {
+		t.Fatalf("ApplyRevision: %v", err)
+	}
+	if applied.Spec.Runtime == nil || applied.Spec.Runtime.Image != "runtime:old" || applied.Spec.Runtime.Port != 9100 {
+		t.Fatalf("runtime not restored: %+v", applied.Spec.Runtime)
+	}
+
+	// A snapshot without runtime restores nil instead of inheriting the current config.
+	noRuntime := revisionTestModelServing(revisionTestRole("prefill", "prefill:old"))
+	data, err = BuildRevisionData(noRuntime)
+	if err != nil {
+		t.Fatalf("BuildRevisionData: %v", err)
+	}
+	revision.Data = runtime.RawExtension{Raw: data}
+	applied, err = ApplyRevision(current, revision)
+	if err != nil {
+		t.Fatalf("ApplyRevision: %v", err)
+	}
+	if applied.Spec.Runtime != nil {
+		t.Fatalf("want nil runtime, got %+v", applied.Spec.Runtime)
+	}
+}

@@ -41,7 +41,7 @@ type RuntimeSpecApplyConfiguration struct {
 	MetricsPath *string `json:"metricsPath,omitempty"`
 	// Model overrides the derived model name.
 	Model *string `json:"model,omitempty"`
-	// Engine overrides the derived engine type (vllm|sglang).
+	// Engine overrides the derived engine type. Supported values: vllm, sglang.
 	Engine *string `json:"engine,omitempty"`
 	// Resources configures the sidecar resources.
 	Resources *v1.ResourceRequirements `json:"resources,omitempty"`

@@ -121,7 +121,7 @@ type RuntimeSpec struct {
 	// +optional
 	Model string `json:"model,omitempty"`
 
-	// Engine overrides the derived engine type (vllm|sglang).
+	// Engine overrides the derived engine type. Supported values: vllm, sglang.
 	// +optional
 	Engine string `json:"engine,omitempty"`
 

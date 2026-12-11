@@ -403,6 +403,7 @@ func ApplyRevision(ms *workloadv1alpha1.ModelServing, cr *appsv1.ControllerRevis
 	result := ms.DeepCopy()
 	result.Spec.SchedulerName = patch.Spec.SchedulerName
 	result.Spec.Plugins = patch.Spec.Plugins
+	result.Spec.Runtime = patch.Spec.Runtime.DeepCopy()
 	result.Spec.Template.Roles = make([]workloadv1alpha1.Role, 0, len(targetRoles))
 	used := make(map[string]struct{}, len(targetRoles))
 	for i := range ms.Spec.Template.Roles {

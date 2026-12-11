@@ -17,6 +17,7 @@ limitations under the License.
 package utils
 
 import (
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -58,18 +59,14 @@ func ApplyRuntimeSidecar(pod *corev1.Pod, tmpl *corev1.PodSpec, ms *workloadv1al
 	var modelEnv []corev1.EnvVar
 	if model == "" && engineContainer != nil {
 		// Served name wins over --model, which may be a local path.
-		for _, flag := range []string{"--served-model-name", "--model", "--model-path"} {
-			raw := argValue(engineContainer, flag)
-			if raw == "" {
-				continue
-			}
-			resolved, envs, ok := resolveModelValue(engineContainer, raw)
+		raw, fromShell := modelArg(engineContainer)
+		if raw != "" {
+			resolved, envs, ok := resolveModelValue(engineContainer, raw, fromShell)
 			if !ok {
 				klog.Warningf("ModelServing %s/%s: cannot resolve model value %q from container env variables; set spec.runtime.model or define the variable in the container env", ms.Namespace, ms.Name, raw)
-				break
+			} else {
+				model, modelEnv = resolved, envs
 			}
-			model, modelEnv = resolved, envs
-			break
 		}
 	}
 	if model == "" {
@@ -184,12 +181,55 @@ func argValue(c *corev1.Container, names ...string) string {
 
 func stripQuotes(s string) string { return strings.Trim(s, `"'`) }
 
-// runtimeModelEnvRef matches Kubernetes $(VAR) and shell ${VAR} references.
-var runtimeModelEnvRef = regexp.MustCompile(`\$(?:\(([A-Za-z_][A-Za-z0-9_.-]*)\)|\{([A-Za-z_][A-Za-z0-9_.-]*)\})`)
+// modelArg returns the model flag value and whether it came from a shell script.
+func modelArg(c *corev1.Container) (string, bool) {
+	names := []string{"--served-model-name", "--model", "--model-path"}
+	for _, n := range names {
+		for _, seq := range [][]string{c.Command, c.Args} {
+			for i, a := range seq {
+				if a == n && i+1 < len(seq) {
+					return stripQuotes(seq[i+1]), false
+				}
+				if strings.HasPrefix(a, n+"=") {
+					return stripQuotes(strings.TrimPrefix(a, n+"=")), false
+				}
+			}
+		}
+		for _, seq := range [][]string{c.Command, c.Args} {
+			for _, a := range seq {
+				toks := strings.Fields(a)
+				for i, tok := range toks {
+					if tok == n && i+1 < len(toks) {
+						return stripQuotes(toks[i+1]), isShellContainer(c)
+					}
+					if strings.HasPrefix(tok, n+"=") {
+						return stripQuotes(strings.TrimPrefix(tok, n+"=")), isShellContainer(c)
+					}
+				}
+			}
+		}
+	}
+	return "", false
+}
 
-// resolveModelValue expands $(VAR)/${VAR} from the container env. It reports
-// ok=false when a referenced variable is not declared on the container.
-func resolveModelValue(container *corev1.Container, raw string) (string, []corev1.EnvVar, bool) {
+func isShellContainer(c *corev1.Container) bool {
+	if len(c.Command) < 2 || c.Command[1] != "-c" {
+		return false
+	}
+	switch path.Base(c.Command[0]) {
+	case "sh", "bash", "dash", "ash", "zsh":
+		return true
+	}
+	return false
+}
+
+// runtimeModelEnvRef matches $(VAR), ${VAR} and bare $VAR references.
+var runtimeModelEnvRef = regexp.MustCompile(`\$(?:\(([A-Za-z_][A-Za-z0-9_.-]*)\)|\{([A-Za-z_][A-Za-z0-9_.-]*)\}|([A-Za-z_][A-Za-z0-9_]*))`)
+
+// resolveModelValue expands env references in a model flag value. Bare $VAR is
+// only expanded for shell script arguments. It reports ok=false when a
+// referenced variable is not declared on the container.
+func resolveModelValue(container *corev1.Container, raw string, fromShell bool) (string, []corev1.EnvVar, bool) {
 	matches := runtimeModelEnvRef.FindAllStringSubmatch(raw, -1)
 	if len(matches) == 0 {
 		return raw, nil, true
@@ -197,9 +237,16 @@ func resolveModelValue(container *corev1.Container, raw string) (string, []corev
 	expanded := raw
 	envs := make([]corev1.EnvVar, 0, len(matches))
 	for _, match := range matches {
+		if match[3] != "" && !fromShell {
+			// Bare $VAR is literal in direct argv; kubelet does not expand it.
+			continue
+		}
 		name := match[1]
 		if name == "" {
 			name = match[2]
+		}
+		if name == "" {
+			name = match[3]
 		}
 		env := containerEnv(container, name)
 		if env == nil {
@@ -210,7 +257,7 @@ func resolveModelValue(container *corev1.Container, raw string) (string, []corev
 		case env.Value != "":
 			expanded = strings.ReplaceAll(expanded, match[0], env.Value)
 		case match[1] == "":
-			// kubelet only expands $(VAR); rewrite ${VAR} for the sidecar.
+			// kubelet only expands $(VAR); rewrite other forms for the sidecar.
 			expanded = strings.ReplaceAll(expanded, match[0], "$("+name+")")
 		}
 	}

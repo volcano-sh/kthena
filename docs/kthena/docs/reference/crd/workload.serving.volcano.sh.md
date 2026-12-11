@@ -1169,7 +1169,7 @@ _Appears in:_
 | `image` _string_ | Image overrides the sidecar image.<br />If empty, kthena uses the default image ghcr.io/volcano-sh/runtime:latest. |  |  |
 | `metricsPath` _string_ | MetricsPath is the engine metrics path. | /metrics |  |
 | `model` _string_ | Model overrides the derived model name. |  |  |
-| `engine` _string_ | Engine overrides the derived engine type (vllm\|sglang). |  |  |
+| `engine` _string_ | Engine overrides the derived engine type. Supported values: vllm, sglang. |  |  |
 | `resources` _[ResourceRequirements](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#resourcerequirements-v1-core)_ | Resources configures the sidecar resources. |  |  |
 
 
