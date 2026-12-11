@@ -112,6 +112,11 @@ func runCreateManifest(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to render template: %v", err)
 	}
 
+	resources, err := decodeManifest(renderedYAML)
+	if err != nil {
+		return err
+	}
+
 	// Show rendered YAML
 	fmt.Println("Generated YAML:")
 	fmt.Println("================")
@@ -130,7 +135,7 @@ func runCreateManifest(cmd *cobra.Command, args []string) error {
 	}
 
 	// Apply resources to cluster
-	return applyResources(renderedYAML)
+	return applyResources(resources)
 }
 
 // loadTemplateValues merges the values file, --set and --name. An explicit
@@ -232,7 +237,25 @@ func askForConfirmation(input io.Reader, output io.Writer, question string) bool
 	return response == "y" || response == "yes"
 }
 
-func applyResources(yamlContent string) error {
+func decodeManifest(yamlContent string) ([]*unstructured.Unstructured, error) {
+	decoder := utilyaml.NewYAMLOrJSONDecoder(strings.NewReader(yamlContent), 1024)
+	var resources []*unstructured.Unstructured
+	for document := 1; ; document++ {
+		var rawObj map[string]interface{}
+		err := decoder.Decode(&rawObj)
+		if errors.Is(err, io.EOF) {
+			return resources, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to decode rendered YAML document %d: %w", document, err)
+		}
+		if rawObj != nil {
+			resources = append(resources, &unstructured.Unstructured{Object: rawObj})
+		}
+	}
+}
+
+func applyResources(resources []*unstructured.Unstructured) error {
 	// Load kubeconfig with kubectl's precedence: KUBECONFIG first, then ~/.kube/config.
 	config, err := newKubeConfig().ClientConfig()
 	if err != nil {
@@ -247,24 +270,7 @@ func applyResources(yamlContent string) error {
 
 	ctx := context.Background()
 
-	// Parse YAML documents
-	decoder := utilyaml.NewYAMLOrJSONDecoder(strings.NewReader(yamlContent), 1024)
-
-	for {
-		var rawObj map[string]interface{}
-		if err := decoder.Decode(&rawObj); err != nil {
-			if err.Error() == "EOF" {
-				break
-			}
-			return fmt.Errorf("failed to decode YAML: %v", err)
-		}
-
-		if rawObj == nil {
-			continue
-		}
-
-		obj := &unstructured.Unstructured{Object: rawObj}
-
+	for _, obj := range resources {
 		// Get resource info
 		gvk := obj.GetObjectKind().GroupVersionKind()
 		resourceName := obj.GetName()
