@@ -19,7 +19,6 @@ package webhook
 import (
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -125,8 +124,7 @@ func validateRoleCoordination(ms *workloadv1alpha1.ModelServing) field.ErrorList
 			allErrs = append(allErrs, field.Invalid(maxSkewPath, coordination.MaxSkew, msg))
 		}
 		if len(percentErrors) == 0 {
-			percent, err := strconv.Atoi(strings.TrimSuffix(coordination.MaxSkew.StrVal, "%"))
-			if err != nil || percent <= 0 || percent > 100 {
+			if _, err := utils.ParseMaxSkewPercent(coordination.MaxSkew); err != nil {
 				allErrs = append(allErrs, field.Invalid(maxSkewPath, coordination.MaxSkew, "must be greater than 0% and no greater than 100%"))
 			}
 		}
