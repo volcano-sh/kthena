@@ -72,6 +72,30 @@ type Context struct {
 	// prompt could not be tokenized.
 	KVCacheBlockHashes         []uint64
 	KVCacheBlockHashesComputed bool
+
+	// ScheduleChain is the plugin chain this scheduling round uses; the
+	// router resolves it (profile chain or global chain) before Schedule
+	// and RunPostHooks reads it back. Must not be nil when Schedule runs.
+	ScheduleChain ScheduleChain
+}
+
+// WeightedScorePlugin pairs a score plugin with the weight its chain
+// configuration assigns it for aggregation.
+type WeightedScorePlugin struct {
+	Plugin ScorePlugin
+	Weight int
+}
+
+// ScheduleChain is the request-scoped handle to the plugin chain in use.
+type ScheduleChain interface {
+	// Filters returns the chain's filter plugins.
+	Filters() []FilterPlugin
+	// Scores returns the chain's score plugins with their weights.
+	Scores() []WeightedScorePlugin
+	// PreScheduleHooks returns the chain's pre-schedule hooks.
+	PreScheduleHooks() []PreScheduleHook
+	// PostScheduleHooks returns the chain's post-schedule hooks.
+	PostScheduleHooks() []PostScheduleHook
 }
 
 type ScorePlugin interface {
@@ -87,8 +111,21 @@ type FilterPlugin interface {
 	Filter(ctx *Context, pods []*datastore.PodInfo) []*datastore.PodInfo
 }
 
+// PreScheduleHook is executed before the scoring round, once per schedule.
+type PreScheduleHook interface {
+	Name() string
+	PreSchedule(ctx *Context)
+}
+
 // PostHook is an interface that is executed after the scheduling is complete.
 type PostScheduleHook interface {
 	Name() string
 	PostSchedule(ctx *Context, index int)
+}
+
+// PluginCloser is implemented by plugins that hold per-chain resources
+// (background workers, store callbacks). The PluginChainManager closes the plugins
+// of replaced or deleted chains. Close must be idempotent.
+type PluginCloser interface {
+	Close() error
 }

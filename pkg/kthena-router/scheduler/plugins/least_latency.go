@@ -51,9 +51,8 @@ type LeastLatencyArgs struct {
 	TTFTTPOTWeightFactor float64 `yaml:"TTFTTPOTWeightFactor,omitempty"`
 }
 
-// ValidateLeastLatencyArgs validates least-latency plugin arguments supplied
-// through router configuration.
-func ValidateLeastLatencyArgs(pluginArg runtime.RawExtension) error {
+// ValidateLeastLatencyArgs validates least-latency plugin arguments.
+func ValidateLeastLatencyArgs(pluginArg runtime.RawExtension, strict bool) error {
 	if len(pluginArg.Raw) == 0 {
 		return nil
 	}
@@ -61,7 +60,11 @@ func ValidateLeastLatencyArgs(pluginArg runtime.RawExtension) error {
 	leastLatencyArgs := LeastLatencyArgs{
 		TTFTTPOTWeightFactor: defaultTTFTTPOTWeightFactor,
 	}
-	if err := yaml.Unmarshal(pluginArg.Raw, &leastLatencyArgs); err != nil {
+	decoder := yaml.Unmarshal
+	if strict {
+		decoder = yaml.UnmarshalStrict
+	}
+	if err := decoder(pluginArg.Raw, &leastLatencyArgs); err != nil {
 		return fmt.Errorf("unmarshal least-latency arguments: %w", err)
 	}
 
@@ -74,12 +77,12 @@ func ValidateLeastLatencyArgs(pluginArg runtime.RawExtension) error {
 	return nil
 }
 
-func NewLeastLatency(pluginArg runtime.RawExtension) *LeastLatency {
+func NewLeastLatency(buildCtx BuildContext) *LeastLatency {
 	leastLatencyArgs := LeastLatencyArgs{
 		TTFTTPOTWeightFactor: defaultTTFTTPOTWeightFactor,
 	}
-	if len(pluginArg.Raw) > 0 {
-		if err := yaml.Unmarshal(pluginArg.Raw, &leastLatencyArgs); err != nil {
+	if len(buildCtx.Args.Raw) > 0 {
+		if err := yaml.Unmarshal(buildCtx.Args.Raw, &leastLatencyArgs); err != nil {
 			klog.Errorf("Unmarshal LeastLatencyArgs error, setting default value: %v", err)
 		}
 	}

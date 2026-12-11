@@ -31,6 +31,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -39,12 +40,13 @@ import (
 	"github.com/volcano-sh/kthena/pkg/kthena-router/datastore"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/metrics"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler/framework"
+	"k8s.io/klog/v2"
+
 	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler/plugins/tokenization"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/utils"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/klog/v2"
 	"sigs.k8s.io/yaml"
 )
 
@@ -136,10 +138,17 @@ type KVCacheAware struct {
 	indexMode        string
 	redisClient      *redis.Client
 	memoryIndex      *KVBlockMemoryIndex
-	podLister        podLister
+	buildCtx         BuildContext
 	processor        *TokenBlockProcessor
 	tokenizerManager *tokenization.TokenizerManager
-	gcCursor         uint64
+	// modeStop tears down the memory mode's background workers (KV event
+	// subscriber + index GC) and the pod-event callback when the plugin is
+	// closed. Redis mode uses the process-wide RedisGC instead.
+	modeStop func()
+	// breaker is this chain's own redis circuit breaker: whether a query
+	// succeeds depends on this chain's query size, so availability is tracked
+	// per chain, not on the shared RedisGC.
+	breaker redisBreaker
 }
 
 var _ framework.ScorePlugin = &KVCacheAware{}
@@ -169,12 +178,12 @@ func (b KVCacheAwareBlock) String(prefix string) string {
 	return fmt.Sprintf("%s%s@%d", prefix, b.ModelName, b.ChunkHash)
 }
 
-func NewKVCacheAware(store datastore.Store, pluginArg runtime.RawExtension) *KVCacheAware {
-	klog.Infof("KVCacheAware: initializing plugin, raw args length=%d", len(pluginArg.Raw))
+func NewKVCacheAware(buildCtx BuildContext) (*KVCacheAware, error) {
+	klog.Infof("KVCacheAware: initializing plugin, raw args length=%d", len(buildCtx.Args.Raw))
 
 	var args KVCacheAwareArgs
-	if len(pluginArg.Raw) > 0 {
-		if err := yaml.Unmarshal(pluginArg.Raw, &args); err != nil {
+	if len(buildCtx.Args.Raw) > 0 {
+		if err := yaml.Unmarshal(buildCtx.Args.Raw, &args); err != nil {
 			klog.Warningf("Failed to unmarshal KVCacheAwareArgs: %v", err)
 		}
 	}
@@ -187,7 +196,10 @@ func NewKVCacheAware(store datastore.Store, pluginArg runtime.RawExtension) *KVC
 	if maxBlocksToMatch <= 0 {
 		maxBlocksToMatch = defaultMaxBlocksToMatch
 	}
-	indexMode := normalizeIndexMode(args.IndexMode)
+	indexMode, err := normalizeIndexMode(args.IndexMode)
+	if err != nil {
+		return nil, err
+	}
 
 	vllmPort := normalizeTokenizerPort(tokenization.EngineVLLM, args.VLLMTokenizerPort, defaultVLLMTokenizerPort)
 	sglangPort := normalizeTokenizerPort(tokenization.EngineSGLang, args.SGLangTokenizerPort, defaultSGLangTokenizerPort)
@@ -209,62 +221,74 @@ func NewKVCacheAware(store datastore.Store, pluginArg runtime.RawExtension) *KVC
 	plugin := &KVCacheAware{
 		name:             KVCacheAwarePluginName,
 		maxBlocksToMatch: maxBlocksToMatch,
-		keyPrefix:        kvCacheKeyPrefix,
 		indexMode:        indexMode,
-		podLister:        store,
+		buildCtx:         buildCtx,
+		keyPrefix:        kvCacheKeyPrefix,
 		processor:        &TokenBlockProcessor{blockSize: blockSizeToHash},
 		tokenizerManager: manager,
 	}
 
 	if indexMode == kvCacheIndexModeMemory {
 		plugin.memoryIndex = NewKVBlockMemoryIndex(args.MaxBlocksPerPod)
-		plugin.startMemoryMode(store, args)
-		return plugin
+		if err := plugin.startMemoryMode(buildCtx.Store, args); err != nil {
+			return nil, err
+		}
+		return plugin, nil
 	}
 
-	redisClient := utils.TryGetRedisClient()
-	if redisClient == nil {
-		klog.Warningf("KVCacheAware: Redis client is nil — kvcache-aware scoring will not work")
-	} else {
-		klog.Infof("KVCacheAware: Redis client initialized successfully")
-	}
-	plugin.redisClient = redisClient
-	plugin.startGC()
-	return plugin
+	plugin.redisClient = utils.NewRedisClient()
+	// The block-index GC is process-wide: started once, shared by all chains.
+	runSharedRedisGC(buildCtx.Store, plugin.keyPrefix)
+	return plugin, nil
 }
 
-func normalizeIndexMode(mode string) string {
+func normalizeIndexMode(mode string) (string, error) {
 	switch mode {
 	case "", kvCacheIndexModeRedis:
-		return kvCacheIndexModeRedis
+		return kvCacheIndexModeRedis, nil
 	case kvCacheIndexModeMemory:
-		return kvCacheIndexModeMemory
+		return kvCacheIndexModeMemory, nil
 	default:
-		klog.Fatalf("KVCacheAware: invalid indexMode %q, must be %q or %q",
+		return "", fmt.Errorf("invalid indexMode %q, must be %q or %q",
 			mode, kvCacheIndexModeRedis, kvCacheIndexModeMemory)
-		return ""
 	}
 }
 
 // startMemoryMode starts streaming KV events from the runtime sidecars and the
 // in-memory index GC.
-func (t *KVCacheAware) startMemoryMode(store datastore.Store, args KVCacheAwareArgs) {
+func (t *KVCacheAware) startMemoryMode(store datastore.Store, args KVCacheAwareArgs) error {
 	if store == nil {
-		klog.Fatalf("KVCacheAware: memory mode requires a datastore to find runtime sidecars")
+		return fmt.Errorf("memory mode requires a datastore to find runtime sidecars")
 	}
 	runtimePort := args.RuntimePort
 	if runtimePort == 0 {
 		runtimePort = defaultRuntimePort
 	} else if runtimePort < 1 || runtimePort > maxTokenizerPort {
-		klog.Fatalf("KVCacheAware: invalid runtimePort %d, must be within [1, %d]", runtimePort, maxTokenizerPort)
+		return fmt.Errorf("invalid runtimePort %d, must be within [1, %d]", runtimePort, maxTokenizerPort)
 	}
 
-	go t.memoryIndex.runGC(context.Background(), kvCacheGCInterval, t.liveOwners)
-	subscriber := newKVEventSubscriber(store, t.memoryIndex, routerInstanceID(), runtimePort)
-	store.RegisterCallback("Pod", subscriber.onPodEvent)
-	go subscriber.run(context.Background())
-	klog.Infof("KVCacheAware: memory mode active, runtimePort=%d, maxBlocksPerPod=%d",
-		runtimePort, t.memoryIndex.maxBlocksPerOwner)
+	// Profile chains register with a per-chain router id so a rebuilt chain
+	// never kicks the streams of the draining old chain.
+	routerID := routerInstanceID()
+	if !t.buildCtx.IsGlobal() {
+		routerID = routerChainInstanceID(t.buildCtx.Profile)
+	}
+	subscriber := newKVEventSubscriber(store, t.memoryIndex, t.buildCtx.Profile, routerID, runtimePort)
+	ctx, cancel := context.WithCancel(context.Background())
+	// Wake on Pod lifecycle and ModelServer changes (pod membership and
+	// SchedulerProfile references) instead of waiting for the resync.
+	unregisterPod := store.RegisterCallback("Pod", subscriber.onStoreEvent)
+	unregisterModelServer := store.RegisterCallback("ModelServer", subscriber.onStoreEvent)
+	go subscriber.run(ctx)
+	go t.memoryIndex.runGC(ctx, kvCacheGCInterval, func() map[string]int64 { return liveOwners(store) })
+	t.modeStop = func() {
+		cancel()
+		unregisterPod()
+		unregisterModelServer()
+	}
+	klog.Infof("KVCacheAware: memory mode active, routerID=%s, runtimePort=%d, maxBlocksPerPod=%d",
+		routerID, runtimePort, t.memoryIndex.maxBlocksPerOwner)
+	return nil
 }
 
 func normalizeTokenizerPort(engine string, configuredPort, defaultPort int) int {
@@ -302,6 +326,25 @@ func normalizeTokenizerServiceArgs(args *TokenizerServiceArgs) tokenization.Toke
 
 func (t *KVCacheAware) Name() string {
 	return t.name
+}
+
+// Close stops the active mode's background workers, unregisters the pod
+// event callback, and closes the Redis client if one was created. In-flight
+// requests keep working against the index; it just stops receiving updates.
+// Runs only after the chain's in-flight count has drained.
+func (t *KVCacheAware) Close() error {
+	if t.modeStop != nil {
+		t.modeStop()
+		t.modeStop = nil
+		klog.V(2).Infof("KVCacheAware: stopped %s mode workers", t.indexMode)
+	}
+	if t.redisClient != nil {
+		// Tolerate ErrClosed so Close stays idempotent.
+		if err := t.redisClient.Close(); err != nil && !errors.Is(err, redis.ErrClosed) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (t *KVCacheAware) normalizeAndTokenizePrompt(ctx *framework.Context, pods []*datastore.PodInfo) ([]uint32, error) {
@@ -454,7 +497,15 @@ func (t *KVCacheAware) queryBlocks(blockHashes []uint64, modelName string, owner
 	if t.indexMode == kvCacheIndexModeMemory {
 		return t.queryMemoryForBlocks(blockHashes, modelName, ownerStartedAt)
 	}
-	return t.queryRedisForBlocks(blockHashes, modelName, ownerStartedAt)
+	// Fail fast while this chain's breaker is open, so other score plugins still
+	// rank the pods instead of every request waiting on the query timeout.
+	ok, probe := t.breaker.allowQuery()
+	if !ok {
+		return nil, errRedisCircuitOpen
+	}
+	result, err := t.queryRedisForBlocks(blockHashes, modelName, ownerStartedAt)
+	t.breaker.report(probe, err)
+	return result, err
 }
 
 // queryMemoryForBlocks resolves block ownership from the in-memory index fed
@@ -544,75 +595,18 @@ func cacheOwnerIdentifier(podName types.NamespacedName) string {
 	return fmt.Sprintf("%s.%s", podName.Name, podName.Namespace)
 }
 
-func (t *KVCacheAware) startGC() {
-	if t.redisClient == nil {
-		return
-	}
-	go t.runGC()
-}
-
-func (t *KVCacheAware) runGC() {
-	ticker := time.NewTicker(kvCacheGCInterval)
-	defer ticker.Stop()
-	for range ticker.C {
-		t.gcStaleFields()
-	}
-}
-
-func (t *KVCacheAware) gcStaleFields() {
-	if t.redisClient == nil {
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	keys, nextCursor, err := t.redisClient.Scan(ctx, t.gcCursor, t.keyPrefix+"*", kvCacheGCScanSize).Result()
-	if err != nil {
-		klog.V(4).Infof("KVCacheAware.gcStaleFields: scan failed: %v", err)
-		return
-	}
-	t.gcCursor = nextCursor
-
-	live := t.liveOwners()
-	now := time.Now()
-	staleFields := make(map[string][]string)
-	for _, key := range keys {
-		podTimes, err := t.redisClient.HGetAll(ctx, key).Result()
-		if err != nil {
-			klog.V(4).Infof("KVCacheAware.gcStaleFields: failed to read %s: %v", key, err)
-			continue
-		}
-		for pod, ts := range podTimes {
-			updatedAt, err := strconv.ParseInt(ts, 10, 64)
-			if err != nil {
-				// An unparsable timestamp is kept, as freshOwners keeps it:
-				// a future higher-precision format would otherwise drop every
-				// owner at once.
-				continue
-			}
-			if staleOwnership(pod, updatedAt, live, now) {
-				staleFields[key] = append(staleFields[key], pod)
-			}
-		}
-	}
-	if len(staleFields) > 0 {
-		t.deleteStaleFields(staleFields)
-	}
-}
-
 // liveOwners maps every cache owner that can still serve its blocks to the
 // start time of the newest running container of its pod. Owners are keyed the
 // same way the runtime writes them, so a field whose owner is absent was
 // written by a pod that no longer exists. A zero start time means the pod has
 // no running container status: either a static endpoint, which has no
 // containers, or a pod whose status has not been filled in yet.
-func (t *KVCacheAware) liveOwners() map[string]int64 {
+func liveOwners(store subscriberStore) map[string]int64 {
 	owners := make(map[string]int64)
-	if t.podLister == nil {
+	if store == nil {
 		return owners
 	}
-	for name, info := range t.podLister.GetAllPods() {
+	for name, info := range store.GetAllPods() {
 		owners[cacheOwnerIdentifier(name)] = podLastContainerStartUnix(info.GetPod())
 	}
 	return owners
@@ -646,19 +640,6 @@ func staleOwnership(owner string, writtenAt int64, live map[string]int64, now ti
 		return false
 	}
 	return true
-}
-
-func (t *KVCacheAware) deleteStaleFields(staleFields map[string][]string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	pipe := t.redisClient.Pipeline()
-	for key, pods := range staleFields {
-		pipe.HDel(ctx, key, pods...)
-	}
-	if _, err := pipe.Exec(ctx); err != nil {
-		klog.V(4).Infof("KVCacheAware.gcStaleFields: failed to delete stale fields: %v", err)
-	}
 }
 
 // podLastContainerStartUnix reports when the pod's containers last started, or 0 if none are
@@ -918,4 +899,49 @@ func (tbp *TokenBlockProcessor) computeBlockHashes(chunks [][]uint32) []uint64 {
 		}
 	}
 	return hashes
+}
+
+// ValidateKVCacheAwareArgs validates the kvcache-aware plugin arguments:
+// indexMode must be "redis" or "memory", the tokenizer/runtime ports must be
+// within [0, 65535], and size knobs must not be negative.
+func ValidateKVCacheAwareArgs(pluginArg runtime.RawExtension, strict bool) error {
+	if len(pluginArg.Raw) == 0 {
+		return nil
+	}
+
+	var args KVCacheAwareArgs
+	decoder := yaml.Unmarshal
+	if strict {
+		decoder = yaml.UnmarshalStrict
+	}
+	if err := decoder(pluginArg.Raw, &args); err != nil {
+		return fmt.Errorf("unmarshal kvcache-aware arguments: %w", err)
+	}
+
+	if args.IndexMode != "" && args.IndexMode != kvCacheIndexModeRedis && args.IndexMode != kvCacheIndexModeMemory {
+		return fmt.Errorf("indexMode must be %q or %q, got %q", kvCacheIndexModeRedis, kvCacheIndexModeMemory, args.IndexMode)
+	}
+	for name, port := range map[string]int{
+		"vllmTokenizerPort":   args.VLLMTokenizerPort,
+		"sglangTokenizerPort": args.SGLangTokenizerPort,
+		"runtimePort":         args.RuntimePort,
+	} {
+		if port < 0 || port > maxTokenizerPort {
+			return fmt.Errorf("%s must be within [0, %d], got %d", name, maxTokenizerPort, port)
+		}
+	}
+
+	if args.BlockSizeToHash < 0 {
+		return fmt.Errorf("blockSizeToHash must not be negative, got %d", args.BlockSizeToHash)
+	}
+	if args.MaxBlocksToMatch < 0 {
+		return fmt.Errorf("maxBlocksToMatch must not be negative, got %d", args.MaxBlocksToMatch)
+	}
+	if args.MaxBlocksPerPod < 0 {
+		return fmt.Errorf("maxBlocksPerPod must not be negative, got %d", args.MaxBlocksPerPod)
+	}
+	if args.TokenizerService != nil && args.TokenizerService.Enabled && args.TokenizerService.Endpoint == "" {
+		return fmt.Errorf("tokenizerService.endpoint must be set when tokenizerService is enabled")
+	}
+	return nil
 }

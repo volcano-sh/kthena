@@ -33,10 +33,13 @@ const LeastRequestPluginName = "least-request"
 
 var _ framework.ScorePlugin = &LeastRequest{}
 var _ framework.FilterPlugin = &LeastRequest{}
+var _ framework.PreScheduleHook = &LeastRequest{}
 
 type LeastRequest struct {
 	name               string
 	maxWaitingRequests int
+	// store syncs cross-router on-flight counts before scoring (see PreSchedule).
+	store datastore.Store
 }
 
 type LeastRequestArgs struct {
@@ -46,15 +49,18 @@ type LeastRequestArgs struct {
 	MaxWaitingRequests int `yaml:"maxWaitingRequests,omitempty"`
 }
 
-// ValidateLeastRequestArgs validates least-request plugin arguments supplied
-// through router configuration.
-func ValidateLeastRequestArgs(pluginArg runtime.RawExtension) error {
+// ValidateLeastRequestArgs validates least-request plugin arguments.
+func ValidateLeastRequestArgs(pluginArg runtime.RawExtension, strict bool) error {
 	if len(pluginArg.Raw) == 0 {
 		return nil
 	}
 
 	var leastRequestArgs LeastRequestArgs
-	if err := yaml.Unmarshal(pluginArg.Raw, &leastRequestArgs); err != nil {
+	decoder := yaml.Unmarshal
+	if strict {
+		decoder = yaml.UnmarshalStrict
+	}
+	if err := decoder(pluginArg.Raw, &leastRequestArgs); err != nil {
 		return fmt.Errorf("unmarshal least-request arguments: %w", err)
 	}
 
@@ -65,9 +71,9 @@ func ValidateLeastRequestArgs(pluginArg runtime.RawExtension) error {
 	return nil
 }
 
-func NewLeastRequest(pluginArg runtime.RawExtension) *LeastRequest {
+func NewLeastRequest(buildCtx BuildContext) *LeastRequest {
 	var leastRequestArgs LeastRequestArgs
-	if pluginArg.Raw == nil || yaml.Unmarshal(pluginArg.Raw, &leastRequestArgs) != nil {
+	if buildCtx.Args.Raw == nil || yaml.Unmarshal(buildCtx.Args.Raw, &leastRequestArgs) != nil {
 		klog.Errorf("Unmarshal LeastRequestArgs error, setting default value")
 		leastRequestArgs = LeastRequestArgs{
 			MaxWaitingRequests: 10,
@@ -80,11 +86,20 @@ func NewLeastRequest(pluginArg runtime.RawExtension) *LeastRequest {
 	return &LeastRequest{
 		name:               LeastRequestPluginName,
 		maxWaitingRequests: leastRequestArgs.MaxWaitingRequests,
+		store:              buildCtx.Store,
 	}
 }
 
 func (l *LeastRequest) Name() string {
 	return l.name
+}
+
+// PreSchedule syncs on-flight counts from Redis before scoring so scores reflect
+// cross-router traffic.
+func (l *LeastRequest) PreSchedule(_ *framework.Context) {
+	if l.store != nil {
+		l.store.SyncOnFlightCounts()
+	}
 }
 
 func (l *LeastRequest) Filter(ctx *framework.Context, pods []*datastore.PodInfo) []*datastore.PodInfo {
