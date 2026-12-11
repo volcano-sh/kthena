@@ -98,7 +98,13 @@ Use Redis whenever you run more than one router replica and need cross-replica s
 
 ## End-to-end example
 
-Assume a `ModelRoute` targets `deepseek-r1-1-5b-sticky`, and sticky is configured with header `X-Session-ID` as above.
+To try it without a GPU, deploy the [mock model server](https://github.com/volcano-sh/kthena/blob/main/examples/kthena-router/LLM-Mock-ds1.5b.yaml) (3 replicas), then apply the [ModelServer](https://github.com/volcano-sh/kthena/blob/main/examples/kthena-router/ModelServer-sticky.yaml) shown above and a [ModelRoute](https://github.com/volcano-sh/kthena/blob/main/examples/kthena-router/ModelRoute-sticky.yaml) that routes the model name to it. Sticky is configured with header `X-Session-ID`.
+
+```bash
+kubectl apply -f https://raw.githubusercontent.com/volcano-sh/kthena/refs/heads/main/examples/kthena-router/LLM-Mock-ds1.5b.yaml
+kubectl rollout status deploy/deepseek-r1-1-5b --timeout=240s
+kubectl apply -f https://raw.githubusercontent.com/volcano-sh/kthena/refs/heads/main/examples/kthena-router/ModelServer-sticky.yaml -f https://raw.githubusercontent.com/volcano-sh/kthena/refs/heads/main/examples/kthena-router/ModelRoute-sticky.yaml
+```
 
 ```bash
 # Same session key → same backend (verify as below)
@@ -112,6 +118,34 @@ curl -s http://$ROUTER_IP/v1/chat/completions \
   -H "X-Session-ID: conv-1" \
   -d '{"model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B","messages":[{"role":"user","content":"Hi again"}]}'
 ```
+
+**Try it out**: requests sent one at a time to idle pods often all land on the same pod, even without sticky, so they do not show the difference. Send them in parallel instead, first without a session key and then with the same key:
+
+```bash
+URL=http://$ROUTER_IP/v1/chat/completions
+body='{"model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B","messages":[{"role":"user","content":"Hi"}]}'
+send() { seq 1 30 | xargs -P 15 -I{} curl -s -o /dev/null -H "Content-Type: application/json" -d "$body" "$@"; }
+count() { kubectl logs -n kthena-system deploy/kthena-router | grep "POST /v1/chat/completions" | tail -n 30 | grep -o "selected_pod=[^ ]*" | sort | uniq -c; }
+
+send $URL; count
+```
+```
+  15 selected_pod=deepseek-r1-1-5b-78fb9549f7-8qz6d
+   9 selected_pod=deepseek-r1-1-5b-78fb9549f7-fz8rx
+   6 selected_pod=deepseek-r1-1-5b-78fb9549f7-mksm6
+```
+
+The first request with a new key creates the binding, so send it once before the burst. The 30 requests that follow all use that binding:
+
+```bash
+curl -s -o /dev/null -H "Content-Type: application/json" -H "X-Session-ID: conv-2" -d "$body" $URL
+send $URL -H "X-Session-ID: conv-2"; count
+```
+```
+  30 selected_pod=deepseek-r1-1-5b-78fb9549f7-8qz6d
+```
+
+Without a session key the requests are spread over the pods. With the same key, all of them go to one pod.
 
 Different session keys get independent bindings. Omitting the session key disables sticky for that request only; other requests for the ModelServer still stick when they present a key.
 
