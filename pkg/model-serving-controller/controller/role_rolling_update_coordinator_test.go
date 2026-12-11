@@ -768,6 +768,30 @@ func TestCalculateRoleRolloutLimitsInfersRootFromSelectedGraph(t *testing.T) {
 	assert.Equal(t, coordinatedRoleDependencyNotReady, decision.blocker.reason)
 }
 
+func TestCalculateRoleRolloutLimitsChoosesBlockerIndependentOfRoleOrder(t *testing.T) {
+	coordination := coordinationForTest("25%")
+	coordination.Dependencies = []workloadv1alpha1.RoleRolloutDependency{
+		{Role: "prefill", DependsOn: []string{"decode"}},
+		{Role: "prefill-secondary", DependsOn: []string{"decode"}},
+	}
+	decode := newCoordinatedRoleStateForTest("decode", 4, 0, 1)
+	prefill := newCoordinatedRoleStateForTest("prefill", 4, 0, 0)
+	secondary := newCoordinatedRoleStateForTest("prefill-secondary", 4, 0, 0)
+	for _, states := range [][]coordinatedRoleState{
+		{prefill, decode, secondary},
+		{decode, prefill, secondary},
+		{secondary, prefill, decode},
+	} {
+		decision, err := calculateRoleRolloutLimits(states, coordination)
+		require.NoError(t, err)
+		require.NotNil(t, decision.blocker)
+		assert.Equal(t, coordinatedRoleDependencyNotReady, decision.blocker.reason)
+		assert.Contains(t, decision.blocker.message, "root Role prefill is waiting")
+		assert.False(t, decision.roles["prefill"].allowTargetStart)
+		assert.Zero(t, decision.roles["decode"].remainingDeletions)
+	}
+}
+
 func TestCalculateRoleRolloutLimitsCountsInFlightReservations(t *testing.T) {
 	states := []coordinatedRoleState{
 		newCoordinatedRoleStateForTest("a", 10, 0, 1),
