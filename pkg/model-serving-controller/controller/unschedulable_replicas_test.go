@@ -340,3 +340,63 @@ func TestUpdatePodEnqueuesWhenUnschedulableStateChanges(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdatePodFiltersCoordinatedRolloutEnqueues(t *testing.T) {
+	tests := []struct {
+		name        string
+		change      func(*corev1.Pod)
+		add         bool
+		wasReady    bool
+		wantEnqueue bool
+	}{
+		{name: "initial add", add: true, wantEnqueue: true},
+		{name: "resync"},
+		{name: "scheduler assigns a node", change: func(p *corev1.Pod) {
+			p.Spec.NodeName = "node-a"
+			p.Status.Conditions = scheduled()
+		}},
+		{name: "unrelated annotation", change: func(p *corev1.Pod) {
+			p.Annotations = map[string]string{"example.com/updated": "true"}
+		}},
+		{name: "readiness loss", wasReady: true, wantEnqueue: true},
+		{name: "revision changes", change: func(p *corev1.Pod) {
+			p.Labels[workloadv1alpha1.RevisionLabelKey] = "new-revision"
+		}, wantEnqueue: true},
+		{name: "surge marker changes", change: func(p *corev1.Pod) {
+			setSurgeScope(p, surgeRole)
+		}, wantEnqueue: true},
+		{name: "termination starts", change: func(p *corev1.Pod) {
+			p.DeletionTimestamp = &unschedulableT2
+		}, wantEnqueue: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ms := unschedulableTestModelServing(1)
+			ms.Spec.RolloutStrategy = &workloadv1alpha1.RolloutStrategy{
+				Type:             workloadv1alpha1.RoleRollingUpdate,
+				RoleCoordination: coordinationForTest("25%"),
+			}
+			c := newUnschedulableTestController(t, ms)
+			pod, _ := unschedulableTestPods(ms, 0)
+			old := pod.DeepCopy()
+			if tt.wasReady {
+				old.Status.Phase, pod.Status.Phase = corev1.PodRunning, corev1.PodRunning
+				old.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+			}
+			if tt.change != nil {
+				tt.change(pod)
+			}
+			require.NoError(t, c.podsInformer.GetIndexer().Add(pod))
+			if tt.add {
+				c.addPod(pod)
+			} else {
+				c.updatePod(old, pod)
+			}
+			if tt.wantEnqueue {
+				assertQueuedKey(t, c.workqueue, namespacedKey(ms.Namespace, ms.Name))
+			}
+			assertQueueEmpty(t, c.workqueue)
+		})
+	}
+}
