@@ -67,7 +67,7 @@ func (s *RedisStore) Claim(ctx context.Context, holder, fence string) (*Lease, e
 	return &Lease{JobID: id, Holder: holder, Fence: fence}, nil
 }
 
-// Progress records the counts of the run that holds lease, and returns the status that run must end the batch in now, or "" to go on.
+// Progress records the run's counts and returns the status to end the batch in now, or "" to go on.
 func (s *RedisStore) Progress(ctx context.Context, lease *Lease, total, completed, failed int64) (Status, error) {
 	res, err := progressJobScript.Run(ctx, s.client, []string{s.jobKey(lease.JobID)}, lease.Fence, total, completed, failed).Text()
 	switch {
@@ -90,7 +90,7 @@ func (s *RedisStore) Transition(ctx context.Context, lease *Lease, from, to Stat
 		release = "1"
 	}
 	stamps := to.stampField()
-	// A run that completes straight from in_progress finalizes in the same step; finalizing means the batch ran to its end.
+	// Completing from in_progress also stamps finalizing, which means the batch ran to its end.
 	if from == StatusInProgress && to == StatusCompleted {
 		stamps = StatusFinalizing.stampField() + "," + stamps
 	}
@@ -119,7 +119,7 @@ func (s *RedisStore) Release(ctx context.Context, lease *Lease, last bool) error
 	return fencedResult(res, err, lease.JobID)
 }
 
-// CancelJob cancels a tenant's batch and returns its status after the step; a retry changes nothing.
+// CancelJob cancels a tenant's batch and returns its new status, and a retry changes nothing.
 func (s *RedisStore) CancelJob(ctx context.Context, tenant, id string) (Status, error) {
 	res, err := cancelJobScript.Run(ctx, s.client, []string{s.jobKey(id), s.queueKey()}, tenant, id, s.prefix).Text()
 	if err != nil {
@@ -149,7 +149,7 @@ func fencedResult(res string, err error, id string) error {
 	return fmt.Errorf("batch: unexpected reply %q for %s", res, id)
 }
 
-// CreateJob holds the input file, queues and indexes the batch and writes its record in one step; a retry of the same ID changes nothing.
+// CreateJob holds the input, then queues, indexes and records the batch in one retry-safe step.
 func (s *RedisStore) CreateJob(ctx context.Context, job *Job) error {
 	if job == nil || job.ID == "" {
 		return errors.New("batch: job id is required")
@@ -188,7 +188,7 @@ func (s *RedisStore) GetJob(ctx context.Context, id string) (*Job, error) {
 	return jobFromHash(raw)
 }
 
-// ListJobs returns one page of a tenant's batches, newest first; batches are never filtered, so only index entries without a record are passed over.
+// ListJobs returns one page of a tenant's batches, newest first.
 func (s *RedisStore) ListJobs(ctx context.Context, tenant, after string, limit int) ([]*Job, bool, error) {
 	from := ""
 	if after != "" {
@@ -201,6 +201,7 @@ func (s *RedisStore) ListJobs(ctx context.Context, tenant, after string, limit i
 		}
 		from = indexMember(cursor.IndexedAt, cursor.ID)
 	}
+	// Batches are never filtered, so only index entries without a record are passed over.
 	return readPage(ctx, s, s.batchIndexKey(tenant), from, limit, false, s.getJobs, func(*Job) bool { return true })
 }
 

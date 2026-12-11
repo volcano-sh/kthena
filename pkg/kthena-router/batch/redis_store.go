@@ -202,7 +202,7 @@ func (s *RedisStore) ListFiles(ctx context.Context, query FileQuery) ([]*File, b
 	})
 }
 
-// readPage reads the index past after, keeps the records keep accepts until a page of limit is full, and tells whether more follow.
+// readPage reads the index past after until limit records pass keep, and tells if more follow.
 func readPage[T any](ctx context.Context, s *RedisStore, index, after string, limit int, ascending bool, get func(context.Context, []string) ([]T, error), keep func(T) bool) ([]T, bool, error) {
 	limit = min(max(limit, 1), maxPageSize)
 	page := make([]T, 0, min(limit, listScan))

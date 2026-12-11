@@ -1,4 +1,4 @@
--- Takes the oldest runnable batch in KEYS[1] for holder ARGV[2] with fence ARGV[3], noted in KEYS[2] so a retry returns the same one; a batch that never ran and is past its window expires instead.
+-- Claims the oldest runnable batch in KEYS[1] for holder ARGV[2] with fence ARGV[3].
 local claimed = redis.call('GET', KEYS[2])
 if claimed then
   return claimed
@@ -13,6 +13,7 @@ for _ = 1, tonumber(ARGV[4]) do
   local found = redis.call('HMGET', job, 'status', 'expires_at', 'input_file_id')
   local status = found[1]
   local expires = tonumber(found[2]) or 0
+  -- A batch that never ran and is past its window expires instead.
   if status == 'validating' and expires > 0 and tonumber(now) >= expires then
     redis.call('HSET', job, 'status', 'expired', 'expired_at', now)
     redis.call('SREM', ARGV[1] .. 'fileref:' .. found[3], item[1])
@@ -21,6 +22,7 @@ for _ = 1, tonumber(ARGV[4]) do
     if status == 'validating' then
       redis.call('HSET', job, 'status', 'in_progress', 'in_progress_at', now)
     end
+    -- KEYS[2] notes the claim, so a retry with this fence returns the same batch.
     redis.call('SET', KEYS[2], item[1], 'EX', 600)
     return item[1]
   end

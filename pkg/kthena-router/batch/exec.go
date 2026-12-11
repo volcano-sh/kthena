@@ -94,7 +94,7 @@ func newExecutor(store Store, files FileStore, dispatcher Dispatcher) *executor 
 	return &executor{store: store, files: files, dispatcher: dispatcher, now: time.Now, newID: newID, concurrency: defaultConcurrency, maxLine: defaultMaxLineBytes, progressEvery: progressEvery, progressAfter: progressAfter}
 }
 
-// run answers every line of the batch and publishes the result files; a cancel or the end of its window ends it early with an error line for each line not answered, and any other stop publishes nothing.
+// run answers every line of the batch and publishes the result files.
 func (e *executor) run(ctx context.Context, lease *Lease) error {
 	job, err := e.store.GetJob(ctx, lease.JobID)
 	if err != nil {
@@ -112,6 +112,7 @@ func (e *executor) run(ctx context.Context, lease *Lease) error {
 	if err != nil {
 		return err
 	}
+	// A run that stops before publishing leaves no files.
 	defer out.abort()
 	done := newLineSet(total)
 	if end == "" {
@@ -119,6 +120,7 @@ func (e *executor) run(ctx context.Context, lease *Lease) error {
 			return err
 		}
 	}
+	// After a cancel or the end of the window, each line not answered gets an error line.
 	if end != "" {
 		if err := e.writeUnfinished(ctx, job, end, out, done); err != nil {
 			return err
@@ -149,7 +151,7 @@ func (e *executor) count(ctx context.Context, job *Job) (int64, error) {
 	}
 }
 
-// answer sends the lines with at most concurrency in flight and writes each answer as it arrives, until every line is answered or a cancel or the end of the window ends the batch early.
+// answer sends the lines, concurrency at a time, until all are answered or the batch ends early.
 func (e *executor) answer(ctx context.Context, lease *Lease, job *Job, total int64, out *results, done lineSet) (Status, error) {
 	input, err := e.files.Open(ctx, job.Tenant, job.InputFileID)
 	if err != nil {
@@ -162,7 +164,7 @@ func (e *executor) answer(ctx context.Context, lease *Lease, job *Job, total int
 	readErr := make(chan error, 1)
 	go e.send(runCtx, job, newLineReader(input, e.maxLine), answered, readErr)
 
-	// The counts are also written on a timer, so a cancel or the end of the window reaches a run whose lines take long.
+	// A timer also writes the counts, so a cancel or the window's end reaches a run with slow lines.
 	ticker := time.NewTicker(e.progressAfter)
 	defer ticker.Stop()
 	var failure error
@@ -175,7 +177,7 @@ func (e *executor) answer(ctx context.Context, lease *Lease, job *Job, total int
 				answered = nil
 				continue
 			}
-			// A run that stops for good publishes nothing, and a line cut off by an early end gets its error line later.
+			// A stopped run publishes nothing, and an aborted line gets its error line later.
 			if failure != nil || ctx.Err() != nil || result.aborted {
 				continue
 			}
@@ -200,10 +202,10 @@ func (e *executor) answer(ctx context.Context, lease *Lease, job *Job, total int
 			failure = err
 			stop()
 		case err != nil:
-			// The counts are only for the client to watch; publishing writes the final ones.
+			// Only logged: the counts are for the client to watch, and publish writes the final ones.
 			klog.Errorf("batch: cannot update the counts of %s: %v", job.ID, err)
 		case next != "":
-			// The lines in flight are aborted; every line not answered gets its error line once the sender has stopped.
+			// Lines in flight are aborted, and every unanswered line gets its error line once sending stops.
 			end = next
 			stop()
 		}
@@ -242,7 +244,7 @@ func (e *executor) send(ctx context.Context, job *Job, lines *lineReader, answer
 			readErr <- ctx.Err()
 			return
 		}
-		// A slot freed by an aborted line can come with the stop; the stop wins, so no line is sent after it.
+		// A slot freed by an aborted line can race the stop, which wins, so no line goes out after it.
 		if ctx.Err() != nil {
 			<-slots
 			readErr <- ctx.Err()
@@ -298,7 +300,7 @@ func (e *executor) writeUnfinished(ctx context.Context, job *Job, end Status, ou
 	}
 }
 
-// customIDOf reads only the custom_id of a line, so a line that was never sent is still named when it can be.
+// customIDOf reads only a line's custom_id, so even a line never sent is named when possible.
 func customIDOf(raw []byte) string {
 	var line struct {
 		CustomID string `json:"custom_id"`
@@ -367,7 +369,7 @@ func (e *executor) line(ctx context.Context, job *Job, raw []byte, tooLong bool)
 		return encodeResult(result, true)
 	}
 	response := e.dispatcher.Dispatch(ctx, &Request{JobID: job.ID, RequestID: result.ID, Endpoint: job.Endpoint, Subject: job.Subject, Body: body})
-	// A request the run stopped on its way did not finish; it gets its error line after the stop.
+	// A request the run stopped did not finish, so it gets its error line after the stop.
 	if ctx.Err() != nil && (response == nil || response.Err != nil) {
 		return lineResult{aborted: true}
 	}
@@ -550,7 +552,7 @@ type resultPart struct {
 	suffix string
 }
 
-// publish makes the result files durable, then records them and ends the batch in one fenced step, so a client lists only the files of a batch that has ended.
+// publish makes the result files durable, then lists them as it ends the batch in one fenced step.
 func (e *executor) publish(ctx context.Context, lease *Lease, job *Job, total int64, out *results, end Status) error {
 	// The answers are paid for, so a shutdown that starts now does not throw them away.
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), publishTimeout)

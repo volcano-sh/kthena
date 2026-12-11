@@ -448,7 +448,7 @@ func jobIDsOf(jobs []*Job) []string {
 	return ids
 }
 
-// queueThreeAndOneOfBob queues alice's batch_1, batch_2 and batch_3 a second apart and bob's batch_b among them.
+// queueThreeAndOneOfBob queues alice's batch_1..3 a second apart, with bob's batch_b among them.
 func queueThreeAndOneOfBob(t *testing.T, store *RedisStore) {
 	t.Helper()
 	queueJob(t, store, "batch_1", 1000)

@@ -768,7 +768,7 @@ func TestCancellingAnEmptyBatchEndsItWithoutFiles(t *testing.T) {
 	assert.Equal(t, []int64{0, 0, 0}, []int64{done.Total, done.Completed, done.Failed})
 }
 
-// stopOnSecondOpen ends the run's context when the input is opened a second time, the pass over unfinished lines here.
+// stopOnSecondOpen ends the run's context on the input's second open, the unfinished-lines pass.
 type stopOnSecondOpen struct {
 	FileStore
 	opens atomic.Int32
@@ -914,7 +914,7 @@ func TestNoLineIsSentOnceTheRunIsStopped(t *testing.T) {
 	ctx, stop := context.WithCancel(context.Background())
 	stop()
 	job := &Job{ID: "batch_1", Endpoint: chatCompletions}
-	// A free slot and the stop are both ready here and select picks one at random, so one try proves little.
+	// A free slot and the stop are both ready, and select picks at random, so one try proves little.
 	for i := 0; i < 100; i++ {
 		answered := make(chan lineResult, 1)
 		readErr := make(chan error, 1)

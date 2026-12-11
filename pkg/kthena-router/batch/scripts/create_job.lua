@@ -1,4 +1,4 @@
--- Checks the input file KEYS[1], holds it in KEYS[2] for batch ARGV[2], queues it in KEYS[4], lists it in KEYS[5] as ARGV[4] and writes the job KEYS[3] last, all at once.
+-- Creates batch ARGV[2] from input file KEYS[1] in one step.
 if redis.call('EXISTS', KEYS[3]) == 1 then
   return 'EXISTS'
 end
@@ -13,6 +13,7 @@ end
 if file[4] ~= 'batch' then
   return 'NOT_BATCH'
 end
+-- Hold the input, queue and list the batch, and write the job KEYS[3] last.
 redis.call('SADD', KEYS[2], ARGV[2])
 redis.call('ZADD', KEYS[4], ARGV[3], ARGV[2])
 redis.call('ZADD', KEYS[5], 0, ARGV[4])

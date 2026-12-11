@@ -201,7 +201,7 @@ func TestGetBatchIsOnlyForItsOwner(t *testing.T) {
 
 func TestListBatches(t *testing.T) {
 	api := newTestAPI(t)
-	// Redis checks the input's expiry on its own clock, so this clock starts now and steps a second per call.
+	// Redis checks the input's expiry on its own clock, so this clock starts now, one second per call.
 	clock := time.Now()
 	api.service.now = func() time.Time { clock = clock.Add(time.Second); return clock }
 	var ids []string

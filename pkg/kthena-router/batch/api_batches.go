@@ -194,7 +194,7 @@ func (s *Service) getBatch(c *gin.Context, id string) {
 	c.JSON(http.StatusOK, batchObject(job))
 }
 
-// cancelBatch cancels the caller's batch: one that never ran ends at once, one that ran stops within a few seconds.
+// cancelBatch cancels the caller's batch: at once if it never ran, within seconds if it is running.
 func (s *Service) cancelBatch(c *gin.Context, id string) {
 	status, err := s.store.CancelJob(c.Request.Context(), tenantOf(c), id)
 	if errors.Is(err, ErrNotFound) {
@@ -212,7 +212,7 @@ func (s *Service) cancelBatch(c *gin.Context, id string) {
 	s.getBatch(c, id)
 }
 
-// listBatches answers one page of the caller's batches, newest first; OpenAI's batch list has no order.
+// listBatches answers one page of the caller's batches, newest first (OpenAI's list has no set order).
 func (s *Service) listBatches(c *gin.Context) {
 	limit, ok := pageLimit(c)
 	if !ok {
