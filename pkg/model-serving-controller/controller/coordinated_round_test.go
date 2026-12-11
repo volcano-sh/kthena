@@ -170,7 +170,7 @@ func TestCoordinatedRoundReusesReadsAndRefreshesLiveFactsBetweenRounds(t *testin
 	ready, err = c.checkRoleReadyInRound(nextRound, ms, group, role.Name, instances[0].Name)
 	require.NoError(t, err)
 	require.False(t, ready, "a new round observes readiness loss without an informer update")
-	assertReads(2, 2)
+	assertReads(2, 1)
 
 	require.NoError(t, client.CoreV1().Pods(ms.Namespace).Delete(context.Background(), pod.Name, metav1.DeleteOptions{}))
 	replacement := pod.DeepCopy()
@@ -183,7 +183,7 @@ func TestCoordinatedRoundReusesReadsAndRefreshesLiveFactsBetweenRounds(t *testin
 	_, latest, err := c.coordinatedLiveRole(withCoordinatedRound(nextRound, ms), ms, group, role.Name, instances[0])
 	require.NoError(t, err)
 	require.Equal(t, replacement.UID, latest.UID, "same-name replacement must not retain the previous round's UID")
-	assertReads(3, 2)
+	assertReads(3, 1)
 }
 
 func TestCoordinatedActionRechecksDependencyBudgetAndReplacementAfterPlanning(t *testing.T) {

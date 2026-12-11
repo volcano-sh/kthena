@@ -360,6 +360,7 @@ func (c *ModelServingController) persistCoordinatedRoleRevision(
 	if err == nil {
 		if round := coordinatedRoundOf(ctx, ms); round != nil {
 			round.snapshots[revision] = controllerRevisionObservation{revision: updated}
+			delete(round.revisions, revision)
 		}
 	}
 	return err

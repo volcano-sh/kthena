@@ -26,6 +26,8 @@ import (
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	kubefake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
 )
 
@@ -113,4 +115,54 @@ func TestCanonicalCoordinatedHistoryReusesLegacyIdentityAndAnchorsLiveEntry(t *t
 	policy, err := c.resolveRoleRolloutPolicy(observations, ms, target)
 	require.NoError(t, err)
 	require.Empty(t, policy.groups, "semantically equal legacy identity must not initiate coordinated replacement")
+}
+
+func TestCoordinatedActionRoundsReuseRevisionReads(t *testing.T) {
+	ms := mergeReadyModelServing("reuse-history", 1, 4)
+	c := newRevisionTestController(t, ms)
+	revision := utils.ModelServingRevision(ms)
+	client := c.kubeClientSet.(*kubefake.Clientset)
+	client.ClearActions()
+
+	ctx := c.withRevisionHistory(context.Background(), ms)
+	for range 3 {
+		ctx = withCoordinatedRound(ctx, ms)
+		_, err := c.coordinatedPods(ctx, ms, labels.Everything())
+		require.NoError(t, err)
+		roles, err := c.roleSpecsFromRevisionInRound(ctx, ms, revision)
+		require.NoError(t, err)
+		require.NotEmpty(t, roles)
+	}
+
+	var revisionReads, podLists int
+	for _, action := range client.Actions() {
+		if action.Matches("get", "controllerrevisions") {
+			revisionReads++
+		}
+		if action.Matches("list", "pods") {
+			podLists++
+		}
+	}
+	require.Equal(t, 3, podLists, "each action round still refreshes its Pods")
+	require.Equal(t, 1, revisionReads, "the revision is read once per reconcile")
+}
+
+func TestCoordinatedActionRoundsObserveUpdatedReplicaBaseline(t *testing.T) {
+	ms := mergeReadyModelServing("refresh-history", 1, 4)
+	c := newRevisionTestController(t, ms)
+	revision := utils.ModelServingRevision(ms)
+	ctx := withCoordinatedRound(c.withRevisionHistory(context.Background(), ms), ms)
+	roles, err := c.roleSpecsFromRevisionInRound(ctx, ms, revision)
+	require.NoError(t, err)
+	require.EqualValues(t, 4, *roles["prefill"].Replicas)
+
+	changed := ms.DeepCopy()
+	for i := range changed.Spec.Template.Roles {
+		changed.Spec.Template.Roles[i].Replicas = ptr.To[int32](2)
+	}
+	require.NoError(t, c.persistCoordinatedRoleRevision(withCoordinatedRound(ctx, changed), changed, revision))
+
+	roles, err = c.roleSpecsFromRevisionInRound(withCoordinatedRound(ctx, changed), changed, revision)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, *roles["prefill"].Replicas)
 }
