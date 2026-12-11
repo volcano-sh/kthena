@@ -833,3 +833,41 @@ func TestGlobalPluginChainRejectsDuplicateEntries(t *testing.T) {
 		})
 	}
 }
+
+func TestGlobalPluginChainValidatesLeastRequestWeights(t *testing.T) {
+	tt := []struct {
+		name    string
+		args    string
+		wantErr string
+	}{
+		{name: "inflight negative", args: `{"inflightRequestWeight": -1}`, wantErr: "inflightRequestWeight must not be negative"},
+		{name: "inflight fraction", args: `{"inflightRequestWeight": 1.5}`, wantErr: "cannot unmarshal number 1.5"},
+		{name: "inflight string", args: `{"inflightRequestWeight": "abc"}`, wantErr: "cannot unmarshal string"},
+		{name: "inflight zero keeps the default", args: `{"inflightRequestWeight": 0}`},
+		{name: "waiting negative", args: `{"waitingRequestWeight": -1}`, wantErr: "waitingRequestWeight must not be negative"},
+		{name: "waiting fraction", args: `{"waitingRequestWeight": 1.5}`, wantErr: "cannot unmarshal number 1.5"},
+		{name: "waiting string", args: `{"waitingRequestWeight": "abc"}`, wantErr: "cannot unmarshal string"},
+		{name: "waiting zero", args: `{"waitingRequestWeight": 0}`},
+		{name: "both set", args: `{"inflightRequestWeight": 10, "waitingRequestWeight": 1}`},
+	}
+
+	for _, tc := range tt {
+		t.Run(tc.name, func(t *testing.T) {
+			routerConfig := &conf.RouterConfiguration{
+				Scheduler: conf.SchedulerConfiguration{
+					PluginConfig: []conf.PluginConfig{{
+						Name: plugins.LeastRequestPluginName,
+						Args: runtime.RawExtension{Raw: []byte(tc.args)},
+					}},
+				},
+			}
+			_, err := NewPluginChainManager(datastore.New(), routerConfig)
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
