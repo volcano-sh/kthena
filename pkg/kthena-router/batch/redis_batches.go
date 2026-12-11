@@ -143,6 +143,8 @@ func fencedResult(res string, err error, id string) error {
 		return ErrNotOwner
 	case "STATUS_CHANGED":
 		return ErrStatusChanged
+	case "EXPIRED":
+		return ErrExpired
 	}
 	return fmt.Errorf("batch: unexpected reply %q for %s", res, id)
 }

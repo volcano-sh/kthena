@@ -862,6 +862,53 @@ func TestACancelDuringPublishEndsTheBatchCancelledWithEveryAnswer(t *testing.T) 
 	assert.Equal(t, []string{done.OutputFileID}, f.listedResults(t), "its result file is listed")
 }
 
+// expireBeforeTheLastStep closes the batch's window just before the final step.
+type expireBeforeTheLastStep struct {
+	Store
+	mini      *miniredis.Miniredis
+	expires   int64
+	tenant    string // set it to also cancel the batch before the expired step
+	cancelErr error
+}
+
+func (s *expireBeforeTheLastStep) Transition(ctx context.Context, lease *Lease, from, to Status, fields map[string]string, results []*File) error {
+	s.mini.SetTime(time.Unix(s.expires, 0))
+	if s.tenant != "" && to == StatusExpired {
+		_, s.cancelErr = s.CancelJob(ctx, s.tenant, lease.JobID)
+	}
+	return s.Store.Transition(ctx, lease, from, to, fields, results)
+}
+
+func TestAWindowThatClosesDuringPublishEndsTheBatchExpiredWithEveryAnswer(t *testing.T) {
+	f := newRunFixture(t)
+	job, lease := f.claimBatch(t, chat("a")+chat("b")+chat("c"))
+	f.exec.store = &expireBeforeTheLastStep{Store: f.store, mini: f.mini, expires: job.ExpiresAt}
+	require.NoError(t, f.exec.run(context.Background(), lease))
+
+	done := f.job(t)
+	assert.Equal(t, StatusExpired, done.Status, "no batch completes after its window, even one that is ending")
+	assert.Equal(t, job.ExpiresAt, done.ExpiredAt)
+	assert.Zero(t, done.FinalizingAt)
+	assert.Zero(t, done.CompletedAt)
+	assert.ElementsMatch(t, []any{"a", "b", "c"}, customIDs(f.resultLines(t, done.OutputFileID)), "with every answer")
+	assert.Empty(t, done.ErrorFileID)
+	assert.Equal(t, []int64{3, 3, 0}, []int64{done.Total, done.Completed, done.Failed})
+	assert.Equal(t, []string{done.OutputFileID}, f.listedResults(t), "its result file is listed")
+}
+
+func TestACancelBetweenTheRefusedCompletionAndTheExpiredStepStillWins(t *testing.T) {
+	f := newRunFixture(t)
+	job, lease := f.claimBatch(t, chat("a")+chat("b"))
+	store := &expireBeforeTheLastStep{Store: f.store, mini: f.mini, expires: job.ExpiresAt, tenant: job.Tenant}
+	f.exec.store = store
+	require.NoError(t, f.exec.run(context.Background(), lease))
+	require.NoError(t, store.cancelErr)
+
+	done := f.job(t)
+	assert.Equal(t, StatusCancelled, done.Status, "a cancelling batch can only end cancelled")
+	assert.ElementsMatch(t, []any{"a", "b"}, customIDs(f.resultLines(t, done.OutputFileID)), "with every answer")
+}
+
 func TestNoLineIsSentOnceTheRunIsStopped(t *testing.T) {
 	f := newRunFixture(t)
 	ctx, stop := context.WithCancel(context.Background())

@@ -587,6 +587,11 @@ func (e *executor) publish(ctx context.Context, lease *Lease, job *Job, total in
 		to = StatusExpired
 	}
 	err := e.store.Transition(finish, lease, from, to, fields, records)
+	// Past its window the batch ends expired, with the same files.
+	if errors.Is(err, ErrExpired) {
+		to = StatusExpired
+		err = e.store.Transition(finish, lease, from, to, fields, records)
+	}
 	// A cancel that came while the run was ending ends the batch with the same files.
 	if errors.Is(err, ErrStatusChanged) && from == StatusInProgress {
 		to = StatusCancelled

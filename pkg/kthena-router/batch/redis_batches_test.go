@@ -788,3 +788,44 @@ func TestTransitionStampsFinalizingOnlyWhenTheBatchCompletes(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []int64{5000, 5000}, []int64{completed.FinalizingAt, completed.CompletedAt})
 }
+
+func TestTransitionWillNotCompleteABatchPastItsWindow(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	queueJob(t, store, "batch_1", 1000)
+	job, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+	lease, err := store.Claim(ctx, "pod-a", newFence())
+	require.NoError(t, err)
+	mini.SetTime(time.Unix(job.ExpiresAt, 0))
+	result := &File{ID: "file-out", Tenant: "alice", Filename: "batch_1_output.jsonl", Purpose: PurposeBatchOutput, Status: FileProcessed, Bytes: 42, CreatedAt: 3000, ExpiresAt: 4000}
+
+	assert.ErrorIs(t, store.Transition(ctx, lease, StatusInProgress, StatusCompleted, nil, []*File{result}), ErrExpired)
+	assert.False(t, mini.Exists(store.fileKey("file-out")), "a refused step records nothing")
+	unchanged, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, StatusInProgress, unchanged.Status)
+	assert.Zero(t, unchanged.CompletedAt)
+	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusExpired, nil, []*File{result}), "the run can still end it expired")
+}
+
+func TestTransitionRetriedAfterTheWindowKeepsACompletionThatLanded(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	queueJob(t, store, "batch_1", 1000)
+	job, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+	mini.SetTime(time.Unix(job.ExpiresAt-1, 0))
+	lease, err := store.Claim(ctx, "pod-a", newFence())
+	require.NoError(t, err)
+	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusCompleted, nil, nil))
+
+	// go-redis retries a script whose answer was lost, here after the window closed.
+	mini.SetTime(time.Unix(job.ExpiresAt+1, 0))
+	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusCompleted, nil, nil), "the retry of a step that landed answers OK")
+	done, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, StatusCompleted, done.Status)
+	assert.Equal(t, job.ExpiresAt-1, done.CompletedAt)
+	assert.Zero(t, done.ExpiredAt)
+}

@@ -98,6 +98,9 @@ var ErrNotOwner = errors.New("batch: this run no longer owns the batch")
 // ErrStatusChanged means the batch is not in the status this run expected.
 var ErrStatusChanged = errors.New("batch: the batch status changed")
 
+// ErrExpired means the batch's window is over, so it cannot complete.
+var ErrExpired = errors.New("batch: the batch's completion window is over")
+
 // Lease is one run's claim on a batch; every claim gets a new random fence.
 type Lease struct {
 	JobID  string
