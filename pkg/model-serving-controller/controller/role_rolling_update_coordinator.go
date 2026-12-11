@@ -23,14 +23,12 @@ import (
 	"fmt"
 	"math/bits"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 
@@ -888,17 +886,6 @@ func (c *ModelServingController) resolveRoleRolloutPolicy(
 	return policy, nil
 }
 
-func parseMaxSkewPercent(value *intstr.IntOrString) (int, error) {
-	if value == nil || value.Type != intstr.String || !strings.HasSuffix(value.StrVal, "%") {
-		return 0, fmt.Errorf("maxSkew must be a percentage string")
-	}
-	percent, err := strconv.Atoi(strings.TrimSuffix(value.StrVal, "%"))
-	if err != nil || percent <= 0 || percent > 100 {
-		return 0, fmt.Errorf("maxSkew must be greater than 0%% and no greater than 100%%")
-	}
-	return percent, nil
-}
-
 // calculateRoleRolloutLimits converts dependency and maxSkew constraints into
 // per-Role limits without mutating the user-supplied partition.
 func calculateRoleRolloutLimits(
@@ -908,7 +895,7 @@ func calculateRoleRolloutLimits(
 	if coordination == nil {
 		return roleRolloutGroupPolicy{}, nil
 	}
-	maxSkewPercent, err := parseMaxSkewPercent(coordination.MaxSkew)
+	maxSkewPercent, err := utils.ParseMaxSkewPercent(coordination.MaxSkew)
 	if err != nil {
 		return roleRolloutGroupPolicy{}, err
 	}
