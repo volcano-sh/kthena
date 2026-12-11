@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"reflect"
 	"slices"
@@ -376,17 +377,15 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 	}
 	klog.V(4).Infof("updatePod: %s/%s, %v", newPod.Namespace, newPod.Name, newPod.Status.Phase)
 
+	oldPod, _ := oldObj.(*corev1.Pod)
 	if newPod.DeletionTimestamp != nil {
-		// If the pod is being deleted, we do not need to handle it.
-		// After deleted, following work will be done in deletePod.
-		// However, an unschedulable Pod stops counting toward UnschedulableReplicas
-		// as soon as it starts terminating, so enqueue a status refresh on that transition.
-		oldPod, _ := oldObj.(*corev1.Pod)
+		// Deletion is handled by deletePod. Refresh status and coordinated
+		// rollout capacity when a Pod first starts terminating.
 		if oldPod != nil && !utils.IsPodTerminating(oldPod) {
-			if _, wasUnschedulable := utils.PodUnschedulableSince(oldPod); wasUnschedulable {
-				if ms, servingGroupName, err := c.getModelServingByChildResource(newPod); err == nil && !c.shouldSkipHandling(ms, servingGroupName, newPod) {
-					c.enqueueModelServing(ms)
-				}
+			_, wasUnschedulable := utils.PodUnschedulableSince(oldPod)
+			ms, servingGroupName, err := c.getModelServingByChildResource(newPod)
+			if err == nil && (wasUnschedulable || roleCoordination(ms) != nil) && !c.shouldSkipHandling(ms, servingGroupName, newPod) {
+				c.enqueueModelServing(ms)
 			}
 		}
 		return
@@ -417,7 +416,6 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 
 	// An unschedulable Pod changes nothing in the store, but status reports the
 	// ServingGroups the scheduler cannot place and since when.
-	oldPod, _ := oldObj.(*corev1.Pod)
 	oldSince, oldUnschedulable := utils.PodUnschedulableSince(oldPod)
 	newSince, newUnschedulable := utils.PodUnschedulableSince(newPod)
 	if oldUnschedulable != newUnschedulable || !oldSince.Equal(newSince) {
@@ -453,12 +451,25 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 			klog.Errorf("handle error pod %s/%s failed for ModelServing %s/%s: %v", newPod.Namespace, newPod.Name, ms.Namespace, ms.Name, err)
 		}
 	default:
-		if roleCoordination(ms) != nil {
+		if roleCoordination(ms) != nil && coordinatedPodObservationChanged(oldPod, newPod) {
 			c.enqueueModelServing(ms)
 		}
 		klog.V(4).Infof("handleDefault: %s/%s", newPod.Namespace, newPod.Name)
 		c.addServingGroupAndRoleFromPod(ms, servingGroupName, newPod)
 	}
+}
+
+// coordinatedPodObservationChanged reports whether a non-ready Pod update
+// can change rollout accounting. Readiness gains and failures have their own handlers.
+func coordinatedPodObservationChanged(oldPod, newPod *corev1.Pod) bool {
+	return oldPod == nil ||
+		oldPod.UID != newPod.UID ||
+		oldPod.Status.Phase != newPod.Status.Phase ||
+		utils.IsPodRunningAndReady(oldPod) ||
+		!maps.Equal(oldPod.Labels, newPod.Labels) ||
+		!reflect.DeepEqual(metav1.GetControllerOfNoCopy(oldPod), metav1.GetControllerOfNoCopy(newPod)) ||
+		oldPod.Annotations[surgeAnnotation] != newPod.Annotations[surgeAnnotation] ||
+		oldPod.Annotations[workloadv1alpha1.InPlaceUpdateStateAnnotationKey] != newPod.Annotations[workloadv1alpha1.InPlaceUpdateStateAnnotationKey]
 }
 
 func (c *ModelServingController) addServingGroupAndRoleFromPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, pod *corev1.Pod) {
