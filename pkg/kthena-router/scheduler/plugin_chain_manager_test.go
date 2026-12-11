@@ -807,3 +807,29 @@ func TestGlobalPluginChainRejectsNegativeMaxWaitingRequests(t *testing.T) {
 		})
 	}
 }
+
+func TestGlobalPluginChainRejectsDuplicateEntries(t *testing.T) {
+	name := plugins.LeastRequestPluginName
+	for _, tc := range []struct {
+		name   string
+		config conf.SchedulerConfiguration
+	}{
+		{name: "score", config: conf.SchedulerConfiguration{
+			Plugins: conf.Plugins{Score: conf.Score{Enabled: []conf.PluginWithWeight{
+				{Name: name, Weight: 1}, {Name: name, Weight: 10},
+			}}},
+		}},
+		{name: "filter", config: conf.SchedulerConfiguration{
+			Plugins: conf.Plugins{Filter: conf.Filter{Enabled: []string{name, name}}},
+		}},
+		{name: "pluginConfig", config: conf.SchedulerConfiguration{
+			PluginConfig: []conf.PluginConfig{{Name: name}, {Name: name}},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := NewPluginChainManager(datastore.New(), &conf.RouterConfiguration{Scheduler: tc.config})
+			require.ErrorContains(t, err, "duplicate "+tc.name)
+			require.ErrorContains(t, err, name)
+		})
+	}
+}
