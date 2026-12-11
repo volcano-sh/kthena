@@ -21,6 +21,7 @@ import (
 	"os"
 
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	yaml "sigs.k8s.io/yaml/goyaml.v3"
 
@@ -143,32 +144,29 @@ func LoadSchedulerConfig(schedulerConfig *SchedulerConfiguration) (map[string]in
 	if schedulerConfig == nil {
 		return nil, nil, nil, fmt.Errorf("schedulerConfig is nil")
 	}
-	scorePluginMap, filterPlugins := unmarshalPlugins(schedulerConfig)
-	pluginsArgMap := unmarshalPluginsConfig(schedulerConfig)
+	scorePluginMap := make(map[string]int, len(schedulerConfig.Plugins.Score.Enabled))
+	for i, plugin := range schedulerConfig.Plugins.Score.Enabled {
+		if _, exists := scorePluginMap[plugin.Name]; exists {
+			return nil, nil, nil, fmt.Errorf("plugins.Score.enabled[%d]: duplicate score plugin %q", i, plugin.Name)
+		}
+		scorePluginMap[plugin.Name] = plugin.Weight
+	}
+
+	filterPlugins := schedulerConfig.Plugins.Filter.Enabled
+	seenFilters := sets.New[string]()
+	for i, name := range filterPlugins {
+		if seenFilters.Has(name) {
+			return nil, nil, nil, fmt.Errorf("plugins.Filter.enabled[%d]: duplicate filter plugin %q", i, name)
+		}
+		seenFilters.Insert(name)
+	}
+
+	pluginsArgMap := make(map[string]runtime.RawExtension, len(schedulerConfig.PluginConfig))
+	for i, plugin := range schedulerConfig.PluginConfig {
+		if _, exists := pluginsArgMap[plugin.Name]; exists {
+			return nil, nil, nil, fmt.Errorf("pluginConfig[%d]: duplicate pluginConfig entry for %q", i, plugin.Name)
+		}
+		pluginsArgMap[plugin.Name] = plugin.Args
+	}
 	return scorePluginMap, filterPlugins, pluginsArgMap, nil
-}
-
-func unmarshalPlugins(schedulerConfig *SchedulerConfiguration) (map[string]int, []string) {
-	var filterPlugins []string
-	scorePluginMap := make(map[string]int)
-	if len(schedulerConfig.Plugins.Score.Enabled) > 0 {
-		for _, plugin := range schedulerConfig.Plugins.Score.Enabled {
-			scorePluginMap[plugin.Name] = plugin.Weight
-		}
-	}
-	if len(schedulerConfig.Plugins.Filter.Enabled) > 0 {
-		filterPlugins = schedulerConfig.Plugins.Filter.Enabled
-	}
-	return scorePluginMap, filterPlugins
-}
-
-func unmarshalPluginsConfig(schedulerConfig *SchedulerConfiguration) map[string]runtime.RawExtension {
-	pluginsArgMap := make(map[string]runtime.RawExtension)
-
-	if len(schedulerConfig.PluginConfig) > 0 {
-		for _, pluginArg := range schedulerConfig.PluginConfig {
-			pluginsArgMap[pluginArg.Name] = pluginArg.Args
-		}
-	}
-	return pluginsArgMap
 }
