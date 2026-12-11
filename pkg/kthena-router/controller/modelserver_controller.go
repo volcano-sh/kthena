@@ -219,25 +219,38 @@ func (c *ModelServerController) syncModelServerHandler(key string) error {
 		return err
 	}
 
+	msName := utils.GetNamespaceName(ms)
+	previous := sets.New[types.NamespacedName]()
+	podInfos, err := c.store.GetPodsByModelServer(msName)
+	if err != nil {
+		// The lookup only fails when the model server is not in the store yet,
+		// so there are no previous pods to unbind.
+		klog.V(4).Infof("no previous pods for model server %s: %v", msName, err)
+	}
+	for _, podInfo := range podInfos {
+		if pod := podInfo.GetPod(); pod != nil {
+			previous.Insert(utils.GetNamespaceName(pod))
+		}
+	}
+
 	pods := make(sets.Set[types.NamespacedName], len(podList))
 	for _, pod := range podList {
-		if isPodReady(pod) {
+		if isPodReady(pod) || pod.DeletionTimestamp != nil {
 			pods.Insert(utils.GetNamespaceName(pod))
 		}
 	}
 
 	_ = c.store.AddOrUpdateModelServer(ms, pods)
 
-	// Bind every ready pod selected by this ModelServer. Pods that already have
+	// Bind every ready (or draining) pod selected by this ModelServer. Pods that already have
 	// an entry in the store get the binding appended so their runtime metrics and
 	// bindings to other ModelServers are preserved; brand-new pods are created
 	// with the binding. We check each pod against the store directly instead of
 	// re-reading GetPodsByModelServer, which would only echo back the pod set that
 	// AddOrUpdateModelServer just wrote and cannot distinguish existing pods from
 	// new ones.
-	msName := utils.GetNamespaceName(ms)
 	for _, pod := range podList {
-		if !isPodReady(pod) {
+		if !isPodReady(pod) && pod.DeletionTimestamp == nil {
 			continue
 		}
 
@@ -251,6 +264,14 @@ func (c *ModelServerController) syncModelServerHandler(key string) error {
 
 		if err := c.store.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{ms}); err != nil {
 			klog.Warningf("failed to add new pod %s to data store: %v", podName, err)
+		}
+	}
+
+	// Sync the pods that left this ModelServer, so that their binding and their
+	// PDGroup categorization are removed together.
+	for podName := range previous.Difference(pods) {
+		if err := c.syncPodHandler(podName.String()); err != nil {
+			klog.Warningf("failed to sync pod %s that left model server %s: %v", podName, msName, err)
 		}
 	}
 
@@ -312,6 +333,13 @@ func (c *ModelServerController) addOrUpdatePod(pod *corev1.Pod) error {
 	if len(servers) > 0 {
 		if err := c.store.AddOrUpdatePod(pod, servers); err != nil {
 			return fmt.Errorf("failed to add or update pod %s/%s in data store: %v", pod.Namespace, pod.Name, err)
+		}
+	} else {
+		podName := utils.GetNamespaceName(pod)
+		if c.store.GetPodInfo(podName) != nil {
+			if err := c.store.DeletePod(podName); err != nil {
+				return fmt.Errorf("failed to delete unselected pod %s/%s from data store: %v", pod.Namespace, pod.Name, err)
+			}
 		}
 	}
 
