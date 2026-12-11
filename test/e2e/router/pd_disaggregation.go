@@ -30,6 +30,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	networkingv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
@@ -38,6 +39,7 @@ import (
 	"github.com/volcano-sh/kthena/test/e2e/utils"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 )
 
@@ -49,15 +51,27 @@ const (
 
 	// pdPoolLabelKey groups the pods of several ModelServings under a single ModelServer.
 	pdPoolLabelKey = "e2e.kthena.io/pd-pool"
-	// pdAdvancedRequests is the number of requests sent per scenario. Scores are not evenly
-	// spread across idle decode pods (one pod is typically tried first for ~85% of requests),
-	// so this is large enough for every decode pod of the ModelServer to be tried first.
-	pdAdvancedRequests = 60
+	// pdBatchRequests is the number of requests sent per batch. The router uses the random
+	// scheduler in these tests, so each request tries a uniformly chosen decode pod first: a
+	// batch misses one of two PD groups with probability 2^-9, and never tries the faulty decode
+	// pod first (one of three decode pods) with probability (2/3)^10, about 1.7%.
+	pdBatchRequests = 10
+	// pdMaxBatches bounds the batches sent until every PD group, or the faulty decode pod, has
+	// been tried first. It keeps a spurious failure below a probability of 1e-8.
+	pdMaxBatches = 5
+	// pdLogWaitPeriod bounds how long router log lines take to become readable through the
+	// Kubernetes log endpoint.
+	pdLogWaitPeriod = 30 * time.Second
 	// pdInjectedFailureMessage is the body of the simulator's injected server_error (HTTP 503).
 	pdInjectedFailureMessage = "The server is overloaded or not ready yet."
 	// pdAllAttemptsFailedMessage is returned by the router when no prefill/decode pair succeeded
-	// and no decode upstream error is available to forward.
+	// and no upstream error response is available to forward.
 	pdAllAttemptsFailedMessage = "all prefill/decode attempts failed"
+	// pdUnreachablePrefillPort is a port the prefill simulator listens on instead of the
+	// ModelServer workload port, so that prefill requests fail to connect.
+	pdUnreachablePrefillPort = 8001
+	// pdSchedulerConfigDir is where the random scheduler config is mounted in the router.
+	pdSchedulerConfigDir = "/etc/kthena/e2e-scheduler"
 )
 
 var (
@@ -67,6 +81,26 @@ var (
 	pdFailureLogPattern = regexp.MustCompile(`proxy failed for prefill pod (\S+), decode pod (\S+):`)
 	// pdInjectedFailureArgs make the simulator fail every inference request with HTTP 503.
 	pdInjectedFailureArgs = []string{"--failure-injection-rate=100", "--failure-types=server_error"}
+	// pdDecodeFailures makes the decode simulator fail every request with HTTP 503.
+	pdDecodeFailures = func(role string, c *corev1.Container) {
+		if role == "decode" {
+			c.Args = append(c.Args, pdInjectedFailureArgs...)
+		}
+	}
+	// pdUnreachablePrefill makes the prefill simulator listen on a port other than the
+	// ModelServer workload port, so the router fails to connect without an upstream response.
+	pdUnreachablePrefill = func(role string, c *corev1.Container) {
+		if role != "prefill" {
+			return
+		}
+		for i, arg := range c.Args {
+			if strings.HasPrefix(arg, "--port=") {
+				c.Args[i] = fmt.Sprintf("--port=%d", pdUnreachablePrefillPort)
+			}
+		}
+		c.Ports = []corev1.ContainerPort{{ContainerPort: pdUnreachablePrefillPort}}
+		c.ReadinessProbe.HTTPGet.Port = intstr.FromInt32(pdUnreachablePrefillPort)
+	}
 )
 
 // pdPair is a prefill/decode pod pair reported by the router logs.
@@ -137,99 +171,146 @@ func TestModelRoutePrefillDecodeAdvancedShared(t *testing.T, testCtx *routercont
 		t.Skip("kthena namespace required for router deployment patch")
 	}
 
-	// The pair selection is only logged at V(4).
-	patchRouterContainer(t, testCtx, testNamespace, kthenaNamespace, "verbose logging", func(c *corev1.Container) {
-		c.Args = append(append([]string{}, c.Args...), routerVerboseLogFlag)
+	// The pair selection is only logged at V(4). The random scheduler makes every decode pod
+	// equally likely to be tried first, so that each PD group and the faulty decode pod are used.
+	schedulerConfig := createPDSchedulerConfig(t, testCtx, kthenaNamespace)
+	patchRouterContainer(t, testCtx, testNamespace, kthenaNamespace, "verbose logging and random scheduling", func(spec *corev1.PodSpec, c *corev1.Container) {
+		spec.Volumes = append(spec.Volumes, corev1.Volume{
+			Name: schedulerConfig,
+			VolumeSource: corev1.VolumeSource{
+				ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: schedulerConfig}},
+			},
+		})
+		c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: schedulerConfig, MountPath: pdSchedulerConfigDir, ReadOnly: true})
+		c.Args = append(append([]string{}, c.Args...), routerVerboseLogFlag,
+			"--router-config="+pdSchedulerConfigDir+"/"+utils.RouterConfigKey)
 	})
 	routerPods := utils.GetReadyRouterPods(t, testCtx.KubeClient, kthenaNamespace)
 	require.Len(t, routerPods, 1, "PD e2e expects a single kthena-router replica")
-	routerPod := routerPods[0]
+	logs := pdRouterLogs{testCtx: testCtx, namespace: kthenaNamespace, pod: routerPods[0].Name}
 
 	chatURL, _, closePF := utils.SetupRouterPortForwardAfterRestart(t, kthenaNamespace)
 	t.Cleanup(closePF)
 
 	suffix := utils.RandomString(5)
 	pool := "pd-adv-" + suffix
-	healthy := deployPDModelServing(t, testCtx, testNamespace, "pd-ok-"+suffix, pool, 2, nil, nil)
-	faultyDecode := deployPDModelServing(t, testCtx, testNamespace, "pd-bad-d-"+suffix, pool, 1, nil, pdInjectedFailureArgs)
-	faultyPrefill := deployPDModelServing(t, testCtx, testNamespace, "pd-bad-p-"+suffix, "", 1, pdInjectedFailureArgs, nil)
-	for _, name := range []string{healthy, faultyDecode, faultyPrefill} {
+	healthy := deployPDModelServing(t, testCtx, testNamespace, "pd-ok-"+suffix, pool, 2, nil)
+	faultyDecode := deployPDModelServing(t, testCtx, testNamespace, "pd-bad-d-"+suffix, pool, 1, pdDecodeFailures)
+	unreachablePrefill := deployPDModelServing(t, testCtx, testNamespace, "pd-bad-p-"+suffix, "", 1, pdUnreachablePrefill)
+	for _, name := range []string{healthy, faultyDecode, unreachablePrefill} {
 		utils.WaitForModelServingReady(t, context.Background(), testCtx.KthenaClient, testNamespace, name)
 	}
-	pods := listPDPods(t, testCtx, testNamespace, healthy, faultyDecode, faultyPrefill)
+	pods := listPDPods(t, testCtx, testNamespace, healthy, faultyDecode, unreachablePrefill)
 
 	t.Run("PairsStayWithinPDGroup", func(t *testing.T) {
 		modelName := deployPDRoute(t, testCtx, testNamespace, useGatewayAPI, kthenaNamespace, healthy,
 			map[string]string{workloadv1alpha1.ModelServingNameLabelKey: healthy})
+		healthyPods := pods.of(healthy)
+		warmup := time.Now()
 		waitForPDChatStatus(t, chatURL, modelName, http.StatusOK, "")
+		// The warmup pair is logged after its response, so wait for it before starting a batch.
+		logs.waitForPairs(t, warmup, pdSuccessLogPattern, healthyPods, 1)
 
-		since := metav1.Now()
-		for i := 0; i < pdAdvancedRequests; i++ {
-			sendPDChatExpectStatus(t, chatURL, modelName, i, http.StatusOK)
-		}
-
-		pairs := pdPairsFromLogs(t, testCtx, kthenaNamespace, routerPod, since, pdSuccessLogPattern, pods.of(healthy))
-		require.GreaterOrEqual(t, len(pairs), pdAdvancedRequests, "expected a served pair per request")
 		decodeGroups := map[string]int{}
-		for _, pair := range pairs {
-			pods.requireSameGroup(t, pair)
-			decodeGroups[pods.group(pair.decode)]++
+		sent := 0
+		for batch := 0; len(decodeGroups) < 2; batch++ {
+			require.Less(t, batch, pdMaxBatches, "expected both PD groups to serve requests, got %v after %d requests", decodeGroups, sent)
+			start := time.Now()
+			sendPDBatch(t, chatURL, modelName, sent, http.StatusOK)
+			sent += pdBatchRequests
+
+			pairs := logs.waitForPairs(t, start, pdSuccessLogPattern, healthyPods, pdBatchRequests)
+			require.Len(t, pairs, pdBatchRequests, "expected exactly one served pair per request")
+			for _, pair := range pairs {
+				pods.requireSameGroup(t, pair)
+				decodeGroups[pods.group(pair.decode)]++
+			}
 		}
 		t.Logf("Requests served per PD group: %v", decodeGroups)
-		require.Len(t, decodeGroups, 2, "expected both PD groups to serve requests, got %v", decodeGroups)
 	})
 
 	t.Run("RetriesAnotherPairWhenDecodeFails", func(t *testing.T) {
 		modelName := deployPDRoute(t, testCtx, testNamespace, useGatewayAPI, kthenaNamespace, pool,
 			map[string]string{pdPoolLabelKey: pool})
-		waitForPDChatStatus(t, chatURL, modelName, http.StatusOK, "")
-
-		since := metav1.Now()
-		for i := 0; i < pdAdvancedRequests; i++ {
-			sendPDChatExpectStatus(t, chatURL, modelName, i, http.StatusOK)
-		}
-
 		poolPods := pods.of(healthy, faultyDecode)
-		failed := pdPairsFromLogs(t, testCtx, kthenaNamespace, routerPod, since, pdFailureLogPattern, poolPods)
-		require.NotEmpty(t, failed, "expected the faulty decode pod to be tried at least once")
-		for _, pair := range failed {
-			require.Equal(t, faultyDecode, pods.servingOf(pair.decode), "only the faulty decode pod should fail: %+v", pair)
-			pods.requireSameGroup(t, pair)
+		warmup := time.Now()
+		waitForPDChatStatus(t, chatURL, modelName, http.StatusOK, "")
+		logs.waitForPairs(t, warmup, pdSuccessLogPattern, poolPods, 1)
+
+		failedAttempts := 0
+		sent := 0
+		for batch := 0; failedAttempts == 0; batch++ {
+			require.Less(t, batch, pdMaxBatches, "expected the faulty decode pod to be tried in %d requests", sent)
+			start := time.Now()
+			sendPDBatch(t, chatURL, modelName, sent, http.StatusOK)
+			sent += pdBatchRequests
+
+			served := logs.waitForPairs(t, start, pdSuccessLogPattern, poolPods, pdBatchRequests)
+			require.Len(t, served, pdBatchRequests, "expected exactly one served pair per request")
+			for _, pair := range served {
+				require.Equal(t, healthy, pods.servingOf(pair.decode), "the faulty decode pod must not serve requests: %+v", pair)
+				pods.requireSameGroup(t, pair)
+			}
+			// A failed attempt is logged before the request is retried, so it is readable once
+			// the pair that served the request is.
+			failed, err := logs.pairs(start, pdFailureLogPattern, poolPods)
+			require.NoError(t, err, "Failed to read kthena-router logs")
+			require.LessOrEqual(t, len(failed), pdBatchRequests, "expected at most one failed attempt per request")
+			for _, pair := range failed {
+				require.Equal(t, faultyDecode, pods.servingOf(pair.decode), "only the faulty decode pod should fail: %+v", pair)
+				pods.requireSameGroup(t, pair)
+			}
+			failedAttempts += len(failed)
 		}
-		served := pdPairsFromLogs(t, testCtx, kthenaNamespace, routerPod, since, pdSuccessLogPattern, poolPods)
-		t.Logf("Failed attempts on the faulty decode pod: %d, served requests: %d", len(failed), len(served))
-		require.GreaterOrEqual(t, len(served), pdAdvancedRequests, "expected a served pair per request")
-		for _, pair := range served {
-			require.Equal(t, healthy, pods.servingOf(pair.decode), "the faulty decode pod must not serve requests: %+v", pair)
-			pods.requireSameGroup(t, pair)
-		}
+		t.Logf("Failed attempts on the faulty decode pod: %d in %d requests", failedAttempts, sent)
 	})
 
 	t.Run("ForwardsDecodeErrorWhenAllPairsFail", func(t *testing.T) {
 		modelName := deployPDRoute(t, testCtx, testNamespace, useGatewayAPI, kthenaNamespace, faultyDecode,
 			map[string]string{workloadv1alpha1.ModelServingNameLabelKey: faultyDecode})
-		since := metav1.Now()
+		start := time.Now()
 		waitForPDChatStatus(t, chatURL, modelName, http.StatusServiceUnavailable, pdInjectedFailureMessage)
 
-		failed := pdPairsFromLogs(t, testCtx, kthenaNamespace, routerPod, since, pdFailureLogPattern, pods.of(faultyDecode))
-		require.NotEmpty(t, failed, "expected a failed attempt on the faulty decode pod")
+		for _, pair := range logs.waitForPairs(t, start, pdFailureLogPattern, pods.of(faultyDecode), 1) {
+			pods.requireSameGroup(t, pair)
+		}
 	})
 
-	t.Run("ReturnsErrorWhenAllPrefillsFail", func(t *testing.T) {
-		modelName := deployPDRoute(t, testCtx, testNamespace, useGatewayAPI, kthenaNamespace, faultyPrefill,
-			map[string]string{workloadv1alpha1.ModelServingNameLabelKey: faultyPrefill})
-		since := metav1.Now()
+	t.Run("ReturnsErrorWhenPrefillIsUnreachable", func(t *testing.T) {
+		modelName := deployPDRoute(t, testCtx, testNamespace, useGatewayAPI, kthenaNamespace, unreachablePrefill,
+			map[string]string{workloadv1alpha1.ModelServingNameLabelKey: unreachablePrefill})
+		start := time.Now()
 		waitForPDChatStatus(t, chatURL, modelName, http.StatusInternalServerError, pdAllAttemptsFailedMessage)
 
-		failed := pdPairsFromLogs(t, testCtx, kthenaNamespace, routerPod, since, pdFailureLogPattern, pods.of(faultyPrefill))
-		require.NotEmpty(t, failed, "expected a failed attempt on the faulty prefill pod")
+		for _, pair := range logs.waitForPairs(t, start, pdFailureLogPattern, pods.of(unreachablePrefill), 1) {
+			pods.requireSameGroup(t, pair)
+		}
 	})
 }
 
+// createPDSchedulerConfig creates a router config that only uses the random score plugin and
+// returns the ConfigMap name.
+func createPDSchedulerConfig(t *testing.T, testCtx *routercontext.RouterTestContext, kthenaNamespace string) string {
+	t.Helper()
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "pd-e2e-scheduler-" + utils.RandomString(5), Namespace: kthenaNamespace},
+		Data:       map[string]string{utils.RouterConfigKey: schedulerOnlyRandom},
+	}
+	_, err := testCtx.KubeClient.CoreV1().ConfigMaps(kthenaNamespace).Create(context.Background(), cm, metav1.CreateOptions{})
+	require.NoError(t, err, "Failed to create router scheduler ConfigMap")
+	// Registered before the router is patched, so it runs after the router is restored.
+	t.Cleanup(func() {
+		if err := testCtx.KubeClient.CoreV1().ConfigMaps(kthenaNamespace).Delete(context.Background(), cm.Name, metav1.DeleteOptions{}); err != nil {
+			t.Logf("Warning: Failed to delete ConfigMap %s/%s: %v", kthenaNamespace, cm.Name, err)
+		}
+	})
+	return cm.Name
+}
+
 // deployPDModelServing creates a single-node PD ModelServing with the given number of PD groups.
-// A non-empty pool label lets one ModelServer select several ModelServings; prefillArgs and
-// decodeArgs are appended to the simulator arguments of the corresponding role.
-func deployPDModelServing(t *testing.T, testCtx *routercontext.RouterTestContext, namespace, name, pool string, groups int32, prefillArgs, decodeArgs []string) string {
+// A non-empty pool label lets one ModelServer select several ModelServings; a non-nil mutate is
+// applied to the simulator container of each role.
+func deployPDModelServing(t *testing.T, testCtx *routercontext.RouterTestContext, namespace, name, pool string, groups int32, mutate func(role string, c *corev1.Container)) string {
 	t.Helper()
 	modelServing := utils.LoadYAMLFromFile[workloadv1alpha1.ModelServing](filepath.Join(routercontext.TestDataDir, modelServingVLLMPDDisaggregationFixture))
 	modelServing.Name = name
@@ -240,12 +321,9 @@ func deployPDModelServing(t *testing.T, testCtx *routercontext.RouterTestContext
 		if pool != "" {
 			role.EntryTemplate.Metadata.Labels[pdPoolLabelKey] = pool
 		}
-		extraArgs := decodeArgs
-		if role.Name == "prefill" {
-			extraArgs = prefillArgs
+		if mutate != nil {
+			mutate(role.Name, &role.EntryTemplate.Spec.Containers[0])
 		}
-		container := &role.EntryTemplate.Spec.Containers[0]
-		container.Args = append(container.Args, extraArgs...)
 	}
 
 	_, err := testCtx.KthenaClient.WorkloadV1alpha1().ModelServings(namespace).Create(context.Background(), modelServing, metav1.CreateOptions{})
@@ -337,16 +415,55 @@ func (p pdPods) requireSameGroup(t *testing.T, pair pdPair) {
 	require.Equal(t, p.group(pair.decode), p.group(pair.prefill), "prefill pod %s and decode pod %s are in different PD groups", pair.prefill, pair.decode)
 }
 
-// pdPairsFromLogs returns the prefill/decode pairs matched by pattern in the router logs since the
-// given time, keeping only pairs whose decode pod is in decodePods.
-func pdPairsFromLogs(t *testing.T, testCtx *routercontext.RouterTestContext, kthenaNamespace string, routerPod corev1.Pod, since metav1.Time, pattern *regexp.Regexp, decodePods map[string]bool) []pdPair {
-	t.Helper()
+// pdRouterLogs reads the prefill/decode pairs reported by a kthena-router pod.
+type pdRouterLogs struct {
+	testCtx   *routercontext.RouterTestContext
+	namespace string
+	// pod is the name of the router pod.
+	pod string
+}
+
+// pairs returns the prefill/decode pairs matched by pattern in the router log lines written after
+// start, keeping only pairs whose decode pod is in decodePods. PodLogOptions.SinceTime has second
+// granularity, so lines are filtered by their own timestamps instead.
+func (l pdRouterLogs) pairs(start time.Time, pattern *regexp.Regexp, decodePods map[string]bool) ([]pdPair, error) {
+	since := metav1.NewTime(start.Add(-time.Second))
+	raw, err := l.testCtx.KubeClient.CoreV1().Pods(l.namespace).GetLogs(l.pod, &corev1.PodLogOptions{
+		Container:  routerContainerName,
+		SinceTime:  &since,
+		Timestamps: true,
+	}).Do(context.Background()).Raw()
+	if err != nil {
+		return nil, err
+	}
 	var pairs []pdPair
-	for _, match := range pattern.FindAllStringSubmatch(routerPodLogs(t, testCtx, kthenaNamespace, routerPod, since), -1) {
-		if decodePods[match[2]] {
+	for _, line := range strings.Split(string(raw), "\n") {
+		timestamp, message, ok := strings.Cut(line, " ")
+		if !ok {
+			continue
+		}
+		written, err := time.Parse(time.RFC3339Nano, timestamp)
+		if err != nil || !written.After(start) {
+			continue
+		}
+		if match := pattern.FindStringSubmatch(message); match != nil && decodePods[match[2]] {
 			pairs = append(pairs, pdPair{prefill: match[1], decode: match[2]})
 		}
 	}
+	return pairs, nil
+}
+
+// waitForPairs waits until at least minPairs pairs written after start are readable, since
+// container logs are persisted asynchronously, and returns them.
+func (l pdRouterLogs) waitForPairs(t *testing.T, start time.Time, pattern *regexp.Regexp, decodePods map[string]bool, minPairs int) []pdPair {
+	t.Helper()
+	var pairs []pdPair
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		var err error
+		pairs, err = l.pairs(start, pattern, decodePods)
+		require.NoError(c, err, "Failed to read kthena-router logs")
+		assert.GreaterOrEqual(c, len(pairs), minPairs, "router log lines matching %q", pattern)
+	}, pdLogWaitPeriod, time.Second)
 	return pairs
 }
 
@@ -363,13 +480,15 @@ func waitForPDChatStatus(t *testing.T, chatURL, modelName string, status int, bo
 	t.Logf("Model %s returned HTTP %d: %s", modelName, last.status, last.body)
 }
 
-// sendPDChatExpectStatus sends one non-streaming request with a unique prompt, so that the
-// prefix cache does not pin all requests to the same pods.
-func sendPDChatExpectStatus(t *testing.T, chatURL, modelName string, i, status int) {
+// sendPDBatch sends pdBatchRequests non-streaming requests numbered from first, and requires each
+// to return status.
+func sendPDBatch(t *testing.T, chatURL, modelName string, first, status int) {
 	t.Helper()
-	resp, err := sendPDChat(chatURL, modelName, fmt.Sprintf("PD request %d %s", i, utils.RandomString(8)), false)
-	require.NoError(t, err, "Failed to send chat request %d", i)
-	require.Equal(t, status, resp.status, "unexpected response for request %d: %s", i, resp.body)
+	for i := first; i < first+pdBatchRequests; i++ {
+		resp, err := sendPDChat(chatURL, modelName, fmt.Sprintf("PD request %d %s", i, utils.RandomString(8)), false)
+		require.NoError(t, err, "Failed to send chat request %d", i)
+		require.Equal(t, status, resp.status, "unexpected response for request %d: %s", i, resp.body)
+	}
 }
 
 // sendPDChat sends a single chat request without retries.

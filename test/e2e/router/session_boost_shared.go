@@ -172,7 +172,7 @@ func TestSessionBoostShared(t *testing.T, testCtx *routercontext.RouterTestConte
 // extraEnv sets additional SESSION_BOOST_* options on top of the defaults.
 func enableRouterSessionBoost(t *testing.T, testCtx *routercontext.RouterTestContext, testNamespace, kthenaNamespace string, extraEnv ...corev1.EnvVar) {
 	t.Helper()
-	patchRouterContainer(t, testCtx, testNamespace, kthenaNamespace, "session boost", func(c *corev1.Container) {
+	patchRouterContainer(t, testCtx, testNamespace, kthenaNamespace, "session boost", func(_ *corev1.PodSpec, c *corev1.Container) {
 		env := make([]corev1.EnvVar, 0, len(c.Env)+2+len(extraEnv))
 		for _, e := range c.Env {
 			// Fairness scheduling is mutually exclusive with session boost.
@@ -190,27 +190,23 @@ func enableRouterSessionBoost(t *testing.T, testCtx *routercontext.RouterTestCon
 	})
 }
 
-// patchRouterContainer applies mutate to the kthena-router container, waits for the rollout and the
-// router webhook, and restores the original container env and args on cleanup. feature is only
+// patchRouterContainer applies mutate to the kthena-router pod spec and container, waits for the
+// rollout and the router webhook, and restores the original pod spec on cleanup. feature is only
 // used in log and failure messages.
-func patchRouterContainer(t *testing.T, testCtx *routercontext.RouterTestContext, testNamespace, kthenaNamespace, feature string, mutate func(c *corev1.Container)) {
+func patchRouterContainer(t *testing.T, testCtx *routercontext.RouterTestContext, testNamespace, kthenaNamespace, feature string, mutate func(spec *corev1.PodSpec, c *corev1.Container)) {
 	t.Helper()
 	ctx := context.Background()
 
 	deploy, err := testCtx.KubeClient.AppsV1().Deployments(kthenaNamespace).Get(ctx, utils.RouterDeploymentName, metav1.GetOptions{})
 	require.NoError(t, err, "Failed to get kthena-router deployment")
-	original := findContainer(deploy, routerContainerName)
-	require.NotNil(t, original, "kthena-router container not found")
-	original = original.DeepCopy()
+	require.NotNil(t, findContainer(deploy, routerContainerName), "kthena-router container not found")
+	original := deploy.Spec.Template.Spec.DeepCopy()
 
 	t.Cleanup(func() {
 		cleanupCtx := context.Background()
 		t.Logf("Restoring kthena-router deployment without %s...", feature)
 		err := utils.UpdateDeploymentAndWaitForRollout(cleanupCtx, testCtx.KubeClient, kthenaNamespace, utils.RouterDeploymentName, func(d *appsv1.Deployment) {
-			if c := findContainer(d, routerContainerName); c != nil {
-				c.Env = original.Env
-				c.Args = original.Args
-			}
+			d.Spec.Template.Spec = *original.DeepCopy()
 		}, utils.RouterRolloutTimeout)
 		if err != nil {
 			t.Logf("Warning: Failed to restore kthena-router deployment: %v", err)
@@ -228,7 +224,7 @@ func patchRouterContainer(t *testing.T, testCtx *routercontext.RouterTestContext
 	t.Logf("Enabling %s on kthena-router deployment...", feature)
 	err = utils.UpdateDeploymentAndWaitForRollout(ctx, testCtx.KubeClient, kthenaNamespace, utils.RouterDeploymentName, func(d *appsv1.Deployment) {
 		if c := findContainer(d, routerContainerName); c != nil {
-			mutate(c)
+			mutate(&d.Spec.Template.Spec, c)
 		}
 	}, utils.RouterRolloutTimeout)
 	require.NoError(t, err, "Failed to enable %s on kthena-router", feature)
