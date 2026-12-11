@@ -455,11 +455,7 @@ func (m *PluginChainManager) acquireCachedProfile(key types.NamespacedName) (*Pl
 }
 
 // buildGlobalPluginChain builds the global chain from the router scheduler
-// config, the legacy lenient path kept separate from the per-profile build:
-// unknown plugins are skipped, a random plugin conflicting with other score
-// plugins is removed, and only the least-latency and least-request plugin
-// arguments are validated. The default plugin set is used when routerConfig
-// is nil. The returned chain has no builtFrom, marking it as the global chain.
+// config; the default plugin set is used when routerConfig is nil.
 func buildGlobalPluginChain(store datastore.Store, routerConfig *conf.RouterConfiguration) (*PluginChain, error) {
 	scorePluginMap := map[string]int{
 		"least-request": 1,
@@ -500,10 +496,8 @@ func buildGlobalPluginChain(store datastore.Store, routerConfig *conf.RouterConf
 	}
 
 	for name, arg := range pluginsArgMap {
-		if name == plugins.LeastLatencyPluginName || name == plugins.LeastRequestPluginName {
-			if err := plugins.ValidatePluginArgsLenient(name, arg); err != nil {
-				return nil, fmt.Errorf("invalid %s plugin configuration: %w", name, err)
-			}
+		if err := plugins.ValidatePluginArgsLenient(name, arg); err != nil {
+			return nil, fmt.Errorf("invalid %s plugin configuration: %w", name, err)
 		}
 	}
 
