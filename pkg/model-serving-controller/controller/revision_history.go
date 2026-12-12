@@ -500,17 +500,27 @@ func (c *ModelServingController) compareRoleTemplate(
 		}
 		observed = live
 	}
-	history := c.revisionHistory(ctx, ms)
-	expectedHash, err := history.roleHash(desired.Name)
-	if err != nil {
-		return templateUnknown
-	}
-
 	revision := observed.Revision
 	if revision == "" {
 		revision = servingGroup.Revision
 	}
-	key := roleRevision{revision: revision, roleName: desired.Name}
+	return c.compareRoleRevision(ctx, ms, desired.Name, revision)
+}
+
+// compareRoleRevision compares a Role template recorded in a revision with the
+// desired template. Unlike compareRoleTemplate, it does not read the live Pod.
+func (c *ModelServingController) compareRoleRevision(
+	ctx context.Context,
+	ms *workloadv1alpha1.ModelServing,
+	roleName string,
+	revision string,
+) templateComparison {
+	history := c.revisionHistory(ctx, ms)
+	expectedHash, err := history.roleHash(roleName)
+	if err != nil {
+		return templateUnknown
+	}
+	key := roleRevision{revision: revision, roleName: roleName}
 	if comparison, ok := history.roleComparisons[key]; ok {
 		return comparison
 	}
@@ -519,16 +529,16 @@ func (c *ModelServingController) compareRoleTemplate(
 		return templateUnknown
 	}
 	for _, historical := range workload.Spec.Template.Roles {
-		if historical.Name != desired.Name {
+		if historical.Name != roleName {
 			continue
 		}
 		comparison := templateDifferent
-		historicalHash, err := utils.RoleRevisionHash(workload, desired.Name)
+		historicalHash, err := utils.RoleRevisionHash(workload, roleName)
 		if err != nil {
 			history.recordComparisonError(revision, err)
 			return templateUnknown
 		}
-		equal, err := utils.EqualRoleRevisions(historicalHash, expectedHash, workload, ms, desired.Name)
+		equal, err := utils.EqualRoleRevisions(historicalHash, expectedHash, workload, ms, roleName)
 		if err != nil {
 			history.recordComparisonError(revision, err)
 			return templateUnknown
@@ -540,8 +550,8 @@ func (c *ModelServingController) compareRoleTemplate(
 		return comparison
 	}
 
-	err = fmt.Errorf("Role %s is missing from ControllerRevision %s", desired.Name, revision)
-	history.recordComparisonError(fmt.Sprintf("revision %q Role %s", revision, desired.Name), err)
+	err = fmt.Errorf("Role %s is missing from ControllerRevision %s", roleName, revision)
+	history.recordComparisonError(fmt.Sprintf("revision %q Role %s", revision, roleName), err)
 	return templateUnknown
 }
 
