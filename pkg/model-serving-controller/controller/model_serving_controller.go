@@ -378,18 +378,15 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 	}
 	klog.V(4).Infof("updatePod: %s/%s, %v", newPod.Namespace, newPod.Name, newPod.Status.Phase)
 
+	oldPod, _ := oldObj.(*corev1.Pod)
+	oldSince, oldUnschedulable := utils.PodUnschedulableSince(oldPod)
 	if newPod.DeletionTimestamp != nil {
-		// If the pod is being deleted, we do not need to handle it.
-		// After deleted, following work will be done in deletePod.
-		// However, an unschedulable Pod stops counting toward UnschedulableReplicas
-		// as soon as it starts terminating, so enqueue a status refresh on that transition.
-		oldPod, _ := oldObj.(*corev1.Pod)
-		if oldPod != nil && !utils.IsPodTerminating(oldPod) {
-			if _, wasUnschedulable := utils.PodUnschedulableSince(oldPod); wasUnschedulable {
-				if ms, servingGroupName, err := c.getModelServingByChildResource(newPod); err == nil && !c.shouldSkipHandling(ms, servingGroupName, newPod) {
-					c.enqueueModelServing(ms)
-				}
-			}
+		// Terminating Pods stop counting toward UnschedulableReplicas before deletePod runs.
+		if !oldUnschedulable || utils.IsPodTerminating(oldPod) {
+			return
+		}
+		if ms, group, err := c.getModelServingByChildResource(newPod); err == nil && !c.shouldSkipHandling(ms, group, newPod) {
+			c.enqueueModelServing(ms)
 		}
 		return
 	}
@@ -419,66 +416,53 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 
 	// An unschedulable Pod changes nothing in the store, but status reports the
 	// ServingGroups the scheduler cannot place and since when.
-	oldPod, _ := oldObj.(*corev1.Pod)
-	oldSince, oldUnschedulable := utils.PodUnschedulableSince(oldPod)
 	newSince, newUnschedulable := utils.PodUnschedulableSince(newPod)
 	if oldUnschedulable != newUnschedulable || !oldSince.Equal(newSince) {
 		c.enqueueModelServing(ms)
 	}
 
-	inPlaceState := inplace.StateOf(newPod)
+	state := inplace.StateOf(newPod)
+	ready := utils.IsPodRunningAndReady(newPod)
+	// A Ready Pod can have historical restarts. During an in-place update,
+	// Ready can be stale, so an unexpected restart still takes precedence.
 	switch {
-	case inPlaceState.InProgress() && (utils.IsPodFailed(newPod) || inPlaceState.UnexpectedRestart(newPod)):
-		// A crash during an in-place update is not covered by the expected restarts and must be recovered.
+	case (state.InProgress() || !ready) && (utils.IsPodFailed(newPod) || state.UnexpectedRestart(newPod)):
 		klog.V(4).Infof("handleErrorPod: %s/%s", newPod.Namespace, newPod.Name)
-		err = c.handleErrorPod(ms, servingGroupName, newPod)
-		if err != nil {
+		if err := c.handleErrorPod(ms, servingGroupName, newPod); err != nil {
 			klog.Errorf("handle error pod %s/%s failed for ModelServing %s/%s: %v", newPod.Namespace, newPod.Name, ms.Namespace, ms.Name, err)
 		}
-	case inPlaceState.Updating(newPod):
+	case state.Updating(newPod):
 		c.handleInPlaceUpdatingPod(ms, servingGroupName, newPod)
-	case utils.IsPodRunningAndReady(newPod):
+	case ready:
 		klog.V(4).Infof("handleReadyPod: %s/%s", newPod.Namespace, newPod.Name)
-		if inPlaceState.InProgress() {
-			// Every patched container restarted: let the rollout finish the update.
-			defer c.enqueueModelServing(ms)
-		}
-		// The pod is available, that is, the state is running, and the container is ready
-		err = c.handleReadyPod(ms, servingGroupName, newPod)
-		if err != nil {
+		if err := c.handleReadyPod(ms, servingGroupName, newPod); err != nil {
 			klog.Errorf("handle running pod %s/%s failed for ModelServing %s/%s: %v", newPod.Namespace, newPod.Name, ms.Namespace, ms.Name, err)
 		}
-	case utils.IsPodFailed(newPod) || inPlaceState.UnexpectedRestart(newPod):
-		klog.V(4).Infof("handleErrorPod: %s/%s", newPod.Namespace, newPod.Name)
-		err = c.handleErrorPod(ms, servingGroupName, newPod)
-		if err != nil {
-			klog.Errorf("handle error pod %s/%s failed for ModelServing %s/%s: %v", newPod.Namespace, newPod.Name, ms.Namespace, ms.Name, err)
+		if state.InProgress() {
+			c.enqueueModelServing(ms)
 		}
 	default:
 		if roleCoordination(ms) != nil {
 			c.enqueueModelServing(ms)
 		}
-		klog.V(4).Infof("handleDefault: %s/%s", newPod.Namespace, newPod.Name)
-		c.addServingGroupAndRoleFromPod(ms, servingGroupName, newPod)
+		c.restorePodMembershipOnStartup(ms, servingGroupName, newPod)
 	}
 }
 
-func (c *ModelServingController) addServingGroupAndRoleFromPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, pod *corev1.Pod) {
+// Non-ready Pods also identify existing groups and Roles when rebuilding the store.
+func (c *ModelServingController) restorePodMembershipOnStartup(ms *workloadv1alpha1.ModelServing, servingGroupName string, pod *corev1.Pod) {
 	if c.initialSync.Load() {
 		return
 	}
 	roleName := utils.GetRoleName(pod)
 	roleTemplateHash := c.resolveRoleTemplateHash(ms, roleName, pod)
-	c.store.AddServingGroupAndRole(types.NamespacedName{
-		Namespace: ms.Namespace,
-		Name:      ms.Name,
-	}, servingGroupName, utils.ObjectRevision(pod), roleTemplateHash, roleName, utils.GetRoleID(pod))
+	c.store.AddServingGroupAndRole(utils.GetNamespaceName(ms), servingGroupName, utils.ObjectRevision(pod), roleTemplateHash, roleName, utils.GetRoleID(pod))
 }
 
 // handleInPlaceUpdatingPod keeps a Pod that is being updated in place out of the
 // Running set. Its containers restart on purpose, so it must not be recovered.
 func (c *ModelServingController) handleInPlaceUpdatingPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, pod *corev1.Pod) {
-	c.addServingGroupAndRoleFromPod(ms, servingGroupName, pod)
+	c.restorePodMembershipOnStartup(ms, servingGroupName, pod)
 	if err := c.markPodUnavailable(ms, servingGroupName, pod); err != nil {
 		klog.Warningf("mark in-place updating pod %s/%s unavailable: %v", pod.Namespace, pod.Name, err)
 	}
