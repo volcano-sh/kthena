@@ -731,6 +731,22 @@ func (s *countedTakeovers) Takeover(ctx context.Context) (int, error) {
 	return s.Store.Takeover(ctx)
 }
 
+func TestAQueuedBatchExpiresWhileEveryRunnerIsBusy(t *testing.T) {
+	mini, store := newTestStore(t)
+	files, _ := newTestFileStore(t)
+	busy := []string{queueBatch(t, store, files, "1", chat("a")), queueBatch(t, store, files, "2", chat("b"))}
+	startService(t, newWorkerService(store, files, &fakeModel{answer: hang}, "pod-a"))
+	running := func() bool {
+		return statusOf(t, store, busy[0]) == StatusInProgress && statusOf(t, store, busy[1]) == StatusInProgress
+	}
+	require.Eventually(t, running, eventually, time.Millisecond)
+	waiting := queueBatch(t, store, files, "3", chat("c"))
+	mini.HSet(store.jobKey(waiting), "expires_at", "1")
+
+	require.Eventually(t, func() bool { return statusOf(t, store, waiting) == StatusExpired }, eventually, 5*time.Millisecond, "no runner is free to reach it")
+	assert.True(t, running(), "both runners are still on their batches")
+}
+
 func TestNoTakeoverWhileTheStorageIsNotReady(t *testing.T) {
 	_, store := newTestStore(t)
 	files, _ := newTestFileStore(t)

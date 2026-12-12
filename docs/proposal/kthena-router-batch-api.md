@@ -442,7 +442,8 @@ a custom prefix must keep a hash tag, or they fail on Redis Cluster.
 fence: a random token the claimer generates, compared only for equality, so it is never
 issued twice even if Redis loses its last writes. Every later write checks the fence, so a
 partitioned owner that comes back to life cannot change anything. A batch that passed its
-deadline while queued is expired at claim instead of started.
+deadline while queued is expired at claim instead of started, or by the takeover scan when
+no worker is free to claim it.
 
 **Timers.** The lease lasts `leaseTTL` (30 seconds) and is renewed every third of that;
 an idle worker polls the queue every 3 seconds; takeover of expired leases runs every 30

@@ -48,9 +48,9 @@ later closes it again until a check passes.
    line not answered gets a `batch_cancelled` line in the error file. Then the files are published as
    above and the batch is `cancelled`.
 6. A batch has 24 hours from its creation, its `completion_window`. A queued batch that never ran is
-   `expired` without result files when a runner reaches it in the queue. A running batch learns it from its
-   next checkpoint and ends the way a cancel ends it, with a `batch_expired` line for every line not
-   answered; the batch is then `expired`.
+   `expired` without result files when a runner reaches it in the queue, or by the scan of step 8 when
+   every runner is busy. A running batch learns it from its next checkpoint and ends the way a cancel
+   ends it, with a `batch_expired` line for every line not answered; the batch is then `expired`.
 7. On shutdown a run stops, writes a last checkpoint and hands the batch back to the queue at its old
    place; the router waits up to 15 seconds for that. The next run, on any replica, skips the lines that
    the checkpoint marks done and adds segments of its own, so the counts never go back. A line is sent a
@@ -64,7 +64,8 @@ later closes it again until a check passes.
    queue at their old place and without their fence, so the old run can write nothing more. That is how a
    batch goes on after its pod died, after its run could not reach Redis for a whole lease and stopped,
    and after its run failed. A failed run saves its answers and then leaves the batch to this scan, so an
-   outage of a few seconds does not use up its attempts.
+   outage of a few seconds does not use up its attempts. The same scan expires the queued batches that
+   never ran and are past their window, the oldest 100 at a time.
 9. Every claim counts as an attempt. A hand-back at shutdown gives the attempt back, and a checkpoint
    with a new line done sets the count to zero. After 5 runs in a row without progress
    (`worker.maxAttempts`), the next run gives the batch up instead of sending lines: every line not

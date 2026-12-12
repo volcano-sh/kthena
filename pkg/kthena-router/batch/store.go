@@ -43,7 +43,7 @@ type Store interface {
 	Claim(ctx context.Context, holder, fence string, ttl time.Duration) (*Lease, error)
 	// Renew makes the lease of a running batch end ttl from now, or returns ErrNotOwner.
 	Renew(ctx context.Context, lease *Lease, ttl time.Duration) error
-	// Takeover requeues the batches whose lease ran out and returns how many.
+	// Takeover requeues and counts batches whose lease ran out, and expires queued ones past their window.
 	Takeover(ctx context.Context) (int, error)
 	// Checkpoint saves how far a run got and returns cancelled, expired, or "" for the run to go on.
 	Checkpoint(ctx context.Context, lease *Lease, checkpoint *Checkpoint) (Status, error)

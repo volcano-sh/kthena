@@ -18,6 +18,7 @@ package batch
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 
@@ -1239,4 +1240,51 @@ func TestTransitionFailsABatchWithItsErrors(t *testing.T) {
 	assert.Equal(t, []BatchError{{Code: "too_many_attempts", Message: "it kept failing"}}, job.Errors)
 	assert.False(t, mini.Exists(store.activeKey()), "a failed batch has no lease")
 	assert.False(t, mini.Exists(store.fileRefsKey(job.InputFileID)), "and lets go of its input")
+}
+
+func TestTakeoverExpiresQueuedBatchesPastTheirWindow(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	mini.SetTime(time.Unix(5000, 0))
+	// batch_1 ran and was handed back, so only a run may end it, with its result files.
+	queueJob(t, store, "batch_1", 1000)
+	lease, err := store.Claim(ctx, "pod-a", newFence(), testLease)
+	require.NoError(t, err)
+	require.NotNil(t, lease)
+	require.NoError(t, store.Release(ctx, lease))
+	for i, expires := range []string{"5000", "5000", "5001", "0"} {
+		id := "batch_" + strconv.Itoa(i+1)
+		if i > 0 {
+			queueJob(t, store, id, int64(1000+i))
+		}
+		mini.HSet(store.jobKey(id), "expires_at", expires)
+	}
+
+	taken, err := store.Takeover(ctx)
+	require.NoError(t, err)
+	assert.Zero(t, taken, "no lease ran out")
+
+	want := map[string]Status{
+		"batch_1": StatusInProgress,
+		"batch_2": StatusExpired,
+		// One second is left of its window.
+		"batch_3": StatusValidating,
+		// A batch without a window never expires.
+		"batch_4": StatusValidating,
+	}
+	for id, status := range want {
+		job, err := store.GetJob(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, status, job.Status, id)
+	}
+	expired, err := store.GetJob(ctx, "batch_2")
+	require.NoError(t, err)
+	assert.Equal(t, int64(5000), expired.ExpiredAt)
+	assert.Zero(t, expired.InProgressAt, "it never ran")
+	queued, err := mini.ZMembers(store.queueKey())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"batch_1", "batch_3", "batch_4"}, queued, "an expired batch leaves the queue")
+	held, err := mini.SMembers(store.fileRefsKey(expired.InputFileID))
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"batch_1", "batch_3", "batch_4"}, held, "and lets go of its input")
 }
