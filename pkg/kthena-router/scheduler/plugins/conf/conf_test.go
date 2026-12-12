@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -193,6 +194,26 @@ func TestParseRouterConfigRejectsInvalidClaimFields(t *testing.T) {
 			_, err := ParseRouterConfig(configPath)
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("ParseRouterConfig() error = %v, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestParseRouterConfigRejectsDuplicatePluginFields(t *testing.T) {
+	for _, tc := range []struct {
+		field string
+		entry string
+	}{
+		{field: "name", entry: "    - name: least-latency\n      name: least-request\n"},
+		{field: "args", entry: "    - name: least-request\n      args: {maxWaitingRequests: 10}\n      args: {maxWaitingRequests: 100}\n"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "routerConfiguration.yaml")
+			if err := os.WriteFile(path, []byte("scheduler:\n  pluginConfig:\n"+tc.entry), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ParseRouterConfig(path); err == nil || !strings.Contains(err.Error(), "duplicate plugin configuration field "+strconv.Quote(tc.field)) {
+				t.Fatalf("expected duplicate %q error, got %v", tc.field, err)
 			}
 		})
 	}
