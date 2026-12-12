@@ -32,7 +32,7 @@ import (
 var (
 	createJobScript     = mustLoadScript("create_job.lua")
 	claimJobScript      = mustLoadScript("claim_job.lua")
-	progressJobScript   = mustLoadScript("progress_job.lua")
+	checkpointJobScript = mustLoadScript("checkpoint_job.lua")
 	transitionJobScript = mustLoadScript("transition_job.lua")
 	releaseJobScript    = mustLoadScript("release_job.lua")
 	renewJobScript      = mustLoadScript("renew_job.lua")
@@ -46,6 +46,7 @@ const claimScan = 100
 func (s *RedisStore) jobKey(id string) string        { return s.prefix + "job:" + id }
 func (s *RedisStore) queueKey() string               { return s.prefix + "queue" }
 func (s *RedisStore) activeKey() string              { return s.prefix + "active" }
+func (s *RedisStore) checkpointKey(id string) string { return s.prefix + "ckpt:" + id }
 func (s *RedisStore) claimedKey(fence string) string { return s.prefix + "claimed:" + fence }
 
 func (s *RedisStore) batchIndexKey(tenant string) string { return s.prefix + "idx:batches:" + tenant }
@@ -82,9 +83,37 @@ func (s *RedisStore) Takeover(ctx context.Context) (int, error) {
 	return takeoverJobScript.Run(ctx, s.client, []string{s.activeKey(), s.queueKey()}, s.prefix).Int()
 }
 
-// Progress records the run's counts and returns the status to end the batch in now, or "" to go on.
-func (s *RedisStore) Progress(ctx context.Context, lease *Lease, total, completed, failed int64) (Status, error) {
-	res, err := progressJobScript.Run(ctx, s.client, []string{s.jobKey(lease.JobID)}, lease.Fence, total, completed, failed).Text()
+// GetCheckpoint reads the last checkpoint, which is empty for a batch that never saved one.
+func (s *RedisStore) GetCheckpoint(ctx context.Context, id string) (*Checkpoint, error) {
+	raw, err := s.client.HGetAll(ctx, s.checkpointKey(id)).Result()
+	if err != nil {
+		return nil, err
+	}
+	checkpoint := &Checkpoint{Total: parseInt(raw["total"]), Completed: parseInt(raw["completed"]), Failed: parseInt(raw["failed"])}
+	if len(raw) == 0 {
+		return checkpoint, nil
+	}
+	// A done line read wrongly would be answered twice or never.
+	if raw["v"] != recordVersion {
+		return nil, fmt.Errorf("batch: the checkpoint of %s has format %q, this replica reads %q", id, raw["v"], recordVersion)
+	}
+	if err := json.Unmarshal([]byte(raw["segments"]), &checkpoint.Segments); err != nil {
+		return nil, fmt.Errorf("batch: the checkpoint of %s cannot be read: %w", id, err)
+	}
+	if done := raw["done"]; done != "" {
+		checkpoint.Done = []byte(done)
+	}
+	return checkpoint, nil
+}
+
+// Checkpoint saves how far the run got and returns the status to end the batch in now, or "" to go on.
+func (s *RedisStore) Checkpoint(ctx context.Context, lease *Lease, checkpoint *Checkpoint) (Status, error) {
+	segments, err := json.Marshal(checkpoint.Segments)
+	if err != nil {
+		return "", err
+	}
+	keys := []string{s.jobKey(lease.JobID), s.checkpointKey(lease.JobID)}
+	res, err := checkpointJobScript.Run(ctx, s.client, keys, lease.Fence, checkpoint.Total, checkpoint.Completed, checkpoint.Failed, segments, checkpoint.Done, recordVersion).Text()
 	switch {
 	case err == nil && res == "CANCELLED":
 		return StatusCancelled, nil
@@ -104,13 +133,8 @@ func (s *RedisStore) Transition(ctx context.Context, lease *Lease, from, to Stat
 	if to.terminal() {
 		release = "1"
 	}
-	stamps := to.stampField()
-	// Completing from in_progress also stamps finalizing, which means the batch ran to its end.
-	if from == StatusInProgress && to == StatusCompleted {
-		stamps = StatusFinalizing.stampField() + "," + stamps
-	}
 	keys := []string{s.jobKey(lease.JobID), s.fileRefsKey(job.InputFileID), s.fileIndexKey(job.Tenant), s.activeKey()}
-	args := []any{lease.Fence, string(from), string(to), stamps, release, lease.JobID}
+	args := []any{lease.Fence, string(from), string(to), to.stampField(), release, lease.JobID}
 	for _, file := range results {
 		record := s.fileRecord(file)
 		keys = append(keys, s.fileKey(file.ID))

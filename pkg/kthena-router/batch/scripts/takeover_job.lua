@@ -6,7 +6,7 @@ local taken = 0
 for _, id in ipairs(redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now)) do
   local job = ARGV[1] .. 'job:' .. id
   local status = redis.call('HGET', job, 'status')
-  if status == 'in_progress' or status == 'cancelling' then
+  if status == 'in_progress' or status == 'cancelling' or status == 'finalizing' then
     -- Without its fence the old run can write nothing more.
     redis.call('HSET', job, 'holder', '', 'fence', '')
     -- The batch keeps its place in the queue.

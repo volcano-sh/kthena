@@ -7,7 +7,7 @@ if job[1] ~= ARGV[1] then
   end
   return 'NOT_OWNER'
 end
-if job[2] ~= 'validating' and job[2] ~= 'in_progress' and job[2] ~= 'cancelling' then
+if job[2] ~= 'validating' and job[2] ~= 'in_progress' and job[2] ~= 'cancelling' and job[2] ~= 'finalizing' then
   return 'STATUS_CHANGED'
 end
 redis.call('HSET', KEYS[1], 'holder', '', 'fence', '')

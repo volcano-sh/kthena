@@ -280,25 +280,75 @@ func TestARetriedClaimReturnsTheSameBatch(t *testing.T) {
 	assert.Equal(t, []string{"batch_2"}, members, "the retry did not take a second batch")
 }
 
-func TestProgressIsWrittenOnlyByTheOwner(t *testing.T) {
+func TestCheckpointIsWrittenOnlyByTheOwner(t *testing.T) {
 	_, store := newTestStore(t)
 	ctx := context.Background()
 	queueJob(t, store, "batch_1", 1000)
 	lease, err := store.Claim(ctx, "pod-a", newFence(), time.Minute)
 	require.NoError(t, err)
 
-	end, err := store.Progress(ctx, lease, 10, 4, 1)
+	end, err := store.Checkpoint(ctx, lease, &Checkpoint{Total: 10, Completed: 4, Failed: 1})
 	require.NoError(t, err)
 	assert.Empty(t, end, "a running batch goes on")
-	_, err = store.Progress(ctx, lease, 10, 4, 1)
+	_, err = store.Checkpoint(ctx, lease, &Checkpoint{Total: 10, Completed: 4, Failed: 1})
 	require.NoError(t, err, "a retry writes the same counts")
 	stale := &Lease{JobID: "batch_1", Holder: "pod-b", Fence: "0123"}
-	_, err = store.Progress(ctx, stale, 10, 9, 0)
+	_, err = store.Checkpoint(ctx, stale, &Checkpoint{Total: 10, Completed: 9, Failed: 0})
 	assert.ErrorIs(t, err, ErrNotOwner)
 
 	job, err := store.GetJob(ctx, "batch_1")
 	require.NoError(t, err)
 	assert.Equal(t, []int64{10, 4, 1}, []int64{job.Total, job.Completed, job.Failed})
+	saved, err := store.GetCheckpoint(ctx, "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, &Checkpoint{Total: 10, Completed: 4, Failed: 1}, saved, "the next run goes on from the owner's checkpoint")
+}
+
+func TestCheckpointKeepsWhatTheRunsDidForTheNextRun(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	lease := claimAt(t, mini, store, time.Unix(3000, 0))
+	saved := &Checkpoint{
+		Total: 20, Completed: 9, Failed: 2,
+		Segments: []Segment{{ID: "batch_1-out-aa", Bytes: 512}, {ID: "batch_1-err-aa", Failed: true, Bytes: 64}},
+		// Every byte value comes back as it went in.
+		Done: []byte{0xff, 0x00, 0x0a, 0x80},
+	}
+
+	end, err := store.Checkpoint(ctx, lease, saved)
+	require.NoError(t, err)
+	assert.Empty(t, end)
+	got, err := store.GetCheckpoint(ctx, "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, saved, got)
+	job, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, []int64{20, 9, 2}, []int64{job.Total, job.Completed, job.Failed}, "the client sees the same counts")
+}
+
+func TestABatchThatNeverSavedHasAnEmptyCheckpoint(t *testing.T) {
+	_, store := newTestStore(t)
+	got, err := store.GetCheckpoint(context.Background(), "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, &Checkpoint{}, got, "its run starts at the first line")
+}
+
+func TestACheckpointThatCannotBeReadIsNotGuessedAt(t *testing.T) {
+	cases := []struct {
+		name   string
+		fields []string
+	}{
+		{"another format", []string{"v", "2", "total", "1", "segments", "[]", "done", "x"}},
+		{"segments that are not JSON", []string{"v", recordVersion, "total", "1", "segments", "{"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mini, store := newTestStore(t)
+			mini.HSet(store.checkpointKey("batch_1"), tc.fields...)
+			_, err := store.GetCheckpoint(context.Background(), "batch_1")
+			assert.Error(t, err, "a line read as done by mistake would never be answered")
+		})
+	}
 }
 
 func TestALateProgressWriteKeepsTheFinalCounts(t *testing.T) {
@@ -309,7 +359,7 @@ func TestALateProgressWriteKeepsTheFinalCounts(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusCompleted, map[string]string{"total": "10", "completed": "9", "failed": "1"}, nil))
 
-	_, err = store.Progress(ctx, lease, 10, 4, 1)
+	_, err = store.Checkpoint(ctx, lease, &Checkpoint{Total: 10, Completed: 4, Failed: 1})
 	assert.ErrorIs(t, err, ErrStatusChanged, "counts sent while running that arrive after the end are refused")
 	job, err := store.GetJob(ctx, "batch_1")
 	require.NoError(t, err)
@@ -335,13 +385,18 @@ func TestTransitionMovesOnlyTheOwnersBatchOnward(t *testing.T) {
 	holders, err := mini.Members(store.fileRefsKey(job.InputFileID))
 	require.NoError(t, err)
 	assert.Equal(t, []string{"batch_1"}, holders, "the input is held until the batch ends")
+	finishing, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, []string{string(StatusFinalizing), lease.Fence}, []string{string(finishing.Status), finishing.Fence}, "its run still has it")
+	assert.True(t, mini.Exists(store.activeKey()), "a batch that is finishing keeps its lease")
+	mini.SetTime(time.Unix(5007, 0))
 	require.NoError(t, store.Transition(ctx, lease, StatusFinalizing, StatusCompleted, map[string]string{"output_file_id": "file-out", "completed": "3"}, nil))
 
 	got, err := store.GetJob(ctx, "batch_1")
 	require.NoError(t, err)
 	assert.Equal(t, StatusCompleted, got.Status)
 	assert.Equal(t, int64(5000), got.FinalizingAt)
-	assert.Equal(t, int64(5000), got.CompletedAt)
+	assert.Equal(t, int64(5007), got.CompletedAt)
 	assert.Equal(t, "file-out", got.OutputFileID)
 	assert.Equal(t, int64(3), got.Completed)
 	assert.False(t, mini.Exists(store.fileRefsKey(job.InputFileID)), "a finished batch lets go of its input")
@@ -403,7 +458,7 @@ func TestReleaseHandsTheBatchBackAtItsPlace(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, job.Holder)
 	assert.Empty(t, job.Fence)
-	_, err = store.Progress(ctx, lease, 1, 1, 0)
+	_, err = store.Checkpoint(ctx, lease, &Checkpoint{Total: 1, Completed: 1, Failed: 0})
 	assert.ErrorIs(t, err, ErrNotOwner, "the old run can no longer write")
 
 	next, err := store.Claim(ctx, "pod-b", newFence(), time.Minute)
@@ -413,16 +468,42 @@ func TestReleaseHandsTheBatchBackAtItsPlace(t *testing.T) {
 	assert.ErrorIs(t, store.Release(ctx, lease), ErrNotOwner, "the old run cannot hand back a batch it lost")
 }
 
-func TestReleaseLeavesAFinishingBatchAlone(t *testing.T) {
+func TestAFinishingBatchIsHandedBackAndClaimedAsItIs(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	queueJob(t, store, "batch_1", 1000)
+	first, err := store.Claim(ctx, "pod-a", newFence(), time.Minute)
+	require.NoError(t, err)
+	require.NoError(t, store.Transition(ctx, first, StatusInProgress, StatusFinalizing, nil, nil))
+	before, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+
+	require.NoError(t, store.Release(ctx, first))
+	place, err := mini.ZScore(store.queueKey(), "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, float64(1000), place, "the next run only has to build its result files")
+	fence := newFence()
+	lease, err := store.Claim(ctx, "pod-b", fence, time.Minute)
+	require.NoError(t, err)
+	require.NotNil(t, lease)
+	after, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, StatusFinalizing, after.Status)
+	assert.Equal(t, []string{"pod-b", fence}, []string{after.Holder, after.Fence})
+	assert.Equal(t, []int64{before.InProgressAt, before.FinalizingAt}, []int64{after.InProgressAt, after.FinalizingAt})
+}
+
+func TestABatchThatEndedIsNotHandedBack(t *testing.T) {
 	mini, store := newTestStore(t)
 	ctx := context.Background()
 	queueJob(t, store, "batch_1", 1000)
 	lease, err := store.Claim(ctx, "pod-a", newFence(), time.Minute)
 	require.NoError(t, err)
-	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusFinalizing, nil, nil))
+	// The last step landed, but its answer was lost, so the run does not know that the batch ended.
+	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusCompleted, nil, nil))
 
 	assert.ErrorIs(t, store.Release(ctx, lease), ErrStatusChanged)
-	assert.False(t, mini.Exists(store.queueKey()), "a batch past its lines is not run again")
+	assert.False(t, mini.Exists(store.queueKey()), "a batch that ended is not run again")
 }
 
 func jobIDsOf(jobs []*Job) []string {
@@ -545,6 +626,11 @@ func TestCancelJob(t *testing.T) {
 		}, StatusCompleted, func(t *testing.T, _ *miniredis.Miniredis, _ *RedisStore, job *Job) {
 			assert.Equal(t, []int64{0, 0}, []int64{job.CancellingAt, job.CancelledAt})
 		}},
+		{"every line done", func(t *testing.T, _ *miniredis.Miniredis, store *RedisStore) {
+			require.NoError(t, store.Transition(ctx, claim(t, store), StatusInProgress, StatusFinalizing, nil, nil))
+		}, StatusFinalizing, func(t *testing.T, _ *miniredis.Miniredis, _ *RedisStore, job *Job) {
+			assert.Equal(t, []int64{0, 0}, []int64{job.CancellingAt, job.CancelledAt}, "it is too late to cancel")
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -630,7 +716,7 @@ func TestReleaseHandsBackACancellingBatch(t *testing.T) {
 	assert.Empty(t, job.Fence)
 }
 
-func TestProgressTellsARunItWasCancelled(t *testing.T) {
+func TestCheckpointTellsARunItWasCancelled(t *testing.T) {
 	_, store := newTestStore(t)
 	ctx := context.Background()
 	queueJob(t, store, "batch_1", 1000)
@@ -639,14 +725,14 @@ func TestProgressTellsARunItWasCancelled(t *testing.T) {
 	_, err = store.CancelJob(ctx, "alice", "batch_1")
 	require.NoError(t, err)
 
-	end, err := store.Progress(ctx, lease, 10, 4, 1)
+	end, err := store.Checkpoint(ctx, lease, &Checkpoint{Total: 10, Completed: 4, Failed: 1})
 	require.NoError(t, err)
 	assert.Equal(t, StatusCancelled, end, "the run must end the batch cancelled")
 	job, err := store.GetJob(ctx, "batch_1")
 	require.NoError(t, err)
 	assert.Equal(t, []int64{10, 4, 1}, []int64{job.Total, job.Completed, job.Failed}, "the counts are still written")
 	stale := &Lease{JobID: "batch_1", Holder: "pod-b", Fence: "0123"}
-	_, err = store.Progress(ctx, stale, 10, 9, 0)
+	_, err = store.Checkpoint(ctx, stale, &Checkpoint{Total: 10, Completed: 9, Failed: 0})
 	assert.ErrorIs(t, err, ErrNotOwner)
 }
 
@@ -722,7 +808,7 @@ func TestClaimTakesABatchThatRanEvenPastItsWindow(t *testing.T) {
 	assert.Equal(t, StatusInProgress, statusOf(t, store, "batch_1"))
 }
 
-func TestProgressTellsARunItsWindowEnded(t *testing.T) {
+func TestCheckpointTellsARunItsWindowEnded(t *testing.T) {
 	mini, store := newTestStore(t)
 	ctx := context.Background()
 	queueJob(t, store, "batch_1", 1000)
@@ -732,12 +818,12 @@ func TestProgressTellsARunItsWindowEnded(t *testing.T) {
 	require.NoError(t, err)
 
 	mini.SetTime(time.Unix(job.ExpiresAt-1, 0))
-	end, err := store.Progress(ctx, lease, 10, 4, 1)
+	end, err := store.Checkpoint(ctx, lease, &Checkpoint{Total: 10, Completed: 4, Failed: 1})
 	require.NoError(t, err)
 	assert.Empty(t, end, "inside its window the run goes on")
 
 	mini.SetTime(time.Unix(job.ExpiresAt, 0))
-	end, err = store.Progress(ctx, lease, 10, 5, 1)
+	end, err = store.Checkpoint(ctx, lease, &Checkpoint{Total: 10, Completed: 5, Failed: 1})
 	require.NoError(t, err)
 	assert.Equal(t, StatusExpired, end)
 	stored, err := store.GetJob(ctx, "batch_1")
@@ -747,7 +833,7 @@ func TestProgressTellsARunItsWindowEnded(t *testing.T) {
 
 	_, err = store.CancelJob(ctx, "alice", "batch_1")
 	require.NoError(t, err)
-	end, err = store.Progress(ctx, lease, 10, 5, 1)
+	end, err = store.Checkpoint(ctx, lease, &Checkpoint{Total: 10, Completed: 5, Failed: 1})
 	require.NoError(t, err)
 	assert.Equal(t, StatusCancelled, end, "a cancel wins over the window")
 }
@@ -763,7 +849,9 @@ func TestTransitionStampsFinalizingOnlyWhenTheBatchCompletes(t *testing.T) {
 	require.NoError(t, store.Transition(ctx, expiring, StatusInProgress, StatusExpired, nil, nil))
 	completing, err := store.Claim(ctx, "pod-a", newFence(), time.Minute)
 	require.NoError(t, err)
-	require.NoError(t, store.Transition(ctx, completing, StatusInProgress, StatusCompleted, nil, nil))
+	require.NoError(t, store.Transition(ctx, completing, StatusInProgress, StatusFinalizing, nil, nil))
+	mini.SetTime(time.Unix(5007, 0))
+	require.NoError(t, store.Transition(ctx, completing, StatusFinalizing, StatusCompleted, nil, nil))
 
 	expired, err := store.GetJob(ctx, "batch_1")
 	require.NoError(t, err)
@@ -771,10 +859,10 @@ func TestTransitionStampsFinalizingOnlyWhenTheBatchCompletes(t *testing.T) {
 	assert.Zero(t, expired.FinalizingAt, "finalizing means the batch ran to its end")
 	completed, err := store.GetJob(ctx, "batch_2")
 	require.NoError(t, err)
-	assert.Equal(t, []int64{5000, 5000}, []int64{completed.FinalizingAt, completed.CompletedAt})
+	assert.Equal(t, []int64{5000, 5007}, []int64{completed.FinalizingAt, completed.CompletedAt})
 }
 
-func TestTransitionWillNotCompleteABatchPastItsWindow(t *testing.T) {
+func TestTransitionWillNotFinishABatchPastItsWindow(t *testing.T) {
 	mini, store := newTestStore(t)
 	ctx := context.Background()
 	queueJob(t, store, "batch_1", 1000)
@@ -785,16 +873,35 @@ func TestTransitionWillNotCompleteABatchPastItsWindow(t *testing.T) {
 	mini.SetTime(time.Unix(job.ExpiresAt, 0))
 	result := &File{ID: "file-out", Tenant: "alice", Filename: "batch_1_output.jsonl", Purpose: PurposeBatchOutput, Status: FileProcessed, Bytes: 42, CreatedAt: 3000, ExpiresAt: 4000}
 
-	assert.ErrorIs(t, store.Transition(ctx, lease, StatusInProgress, StatusCompleted, nil, []*File{result}), ErrExpired)
-	assert.False(t, mini.Exists(store.fileKey("file-out")), "a refused step records nothing")
+	assert.ErrorIs(t, store.Transition(ctx, lease, StatusInProgress, StatusFinalizing, nil, nil), ErrExpired)
 	unchanged, err := store.GetJob(ctx, "batch_1")
 	require.NoError(t, err)
 	assert.Equal(t, StatusInProgress, unchanged.Status)
-	assert.Zero(t, unchanged.CompletedAt)
+	assert.Zero(t, unchanged.FinalizingAt)
 	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusExpired, nil, []*File{result}), "the run can still end it expired")
 }
 
-func TestTransitionRetriedAfterTheWindowKeepsACompletionThatLanded(t *testing.T) {
+func TestTransitionCompletesABatchWhoseLinesWereDoneInTime(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	queueJob(t, store, "batch_1", 1000)
+	job, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+	lease, err := store.Claim(ctx, "pod-a", newFence(), time.Minute)
+	require.NoError(t, err)
+	mini.SetTime(time.Unix(job.ExpiresAt-1, 0))
+	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusFinalizing, nil, nil))
+
+	// Building the result files took the batch past its window.
+	mini.SetTime(time.Unix(job.ExpiresAt+60, 0))
+	require.NoError(t, store.Transition(ctx, lease, StatusFinalizing, StatusCompleted, nil, nil))
+	done, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, StatusCompleted, done.Status)
+	assert.Zero(t, done.ExpiredAt)
+}
+
+func TestTransitionRetriedAfterTheWindowKeepsAStepThatLanded(t *testing.T) {
 	mini, store := newTestStore(t)
 	ctx := context.Background()
 	queueJob(t, store, "batch_1", 1000)
@@ -803,15 +910,15 @@ func TestTransitionRetriedAfterTheWindowKeepsACompletionThatLanded(t *testing.T)
 	mini.SetTime(time.Unix(job.ExpiresAt-1, 0))
 	lease, err := store.Claim(ctx, "pod-a", newFence(), time.Minute)
 	require.NoError(t, err)
-	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusCompleted, nil, nil))
+	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusFinalizing, nil, nil))
 
 	// go-redis retries a script whose answer was lost, here after the window closed.
 	mini.SetTime(time.Unix(job.ExpiresAt+1, 0))
-	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusCompleted, nil, nil), "the retry of a step that landed answers OK")
+	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusFinalizing, nil, nil), "the retry of a step that landed answers OK")
 	done, err := store.GetJob(ctx, "batch_1")
 	require.NoError(t, err)
-	assert.Equal(t, StatusCompleted, done.Status)
-	assert.Equal(t, job.ExpiresAt-1, done.CompletedAt)
+	assert.Equal(t, StatusFinalizing, done.Status)
+	assert.Equal(t, job.ExpiresAt-1, done.FinalizingAt)
 	assert.Zero(t, done.ExpiredAt)
 }
 
@@ -900,16 +1007,32 @@ func TestRenewByARunThatLostTheBatch(t *testing.T) {
 	}
 }
 
-func TestRenewKeepsTheLeaseOfABatchThatIsBeingCancelled(t *testing.T) {
-	mini, store := newTestStore(t)
-	ctx := context.Background()
-	lease := claimAt(t, mini, store, time.Unix(3000, 0))
-	_, err := store.CancelJob(ctx, "alice", "batch_1")
-	require.NoError(t, err)
-	mini.SetTime(time.Unix(3020, 0))
+// ending puts a claimed batch into each status in which its run still has to end it.
+var ending = []struct {
+	status Status
+	move   func(t *testing.T, store *RedisStore, lease *Lease)
+}{
+	{StatusCancelling, func(t *testing.T, store *RedisStore, _ *Lease) {
+		_, err := store.CancelJob(context.Background(), "alice", "batch_1")
+		require.NoError(t, err)
+	}},
+	{StatusFinalizing, func(t *testing.T, store *RedisStore, lease *Lease) {
+		require.NoError(t, store.Transition(context.Background(), lease, StatusInProgress, StatusFinalizing, nil, nil))
+	}},
+}
 
-	require.NoError(t, store.Renew(ctx, lease, testLease), "the run still has to end the batch")
-	assert.Equal(t, float64(3_050_000), leaseEnd(t, mini, store, "batch_1"))
+func TestRenewKeepsTheLeaseOfABatchItsRunIsEnding(t *testing.T) {
+	for _, tc := range ending {
+		t.Run(string(tc.status), func(t *testing.T) {
+			mini, store := newTestStore(t)
+			lease := claimAt(t, mini, store, time.Unix(3000, 0))
+			tc.move(t, store, lease)
+			mini.SetTime(time.Unix(3020, 0))
+
+			require.NoError(t, store.Renew(context.Background(), lease, testLease), "the run still has to end the batch")
+			assert.Equal(t, float64(3_050_000), leaseEnd(t, mini, store, "batch_1"))
+		})
+	}
 }
 
 func TestRenewOfAFinishedBatchDoesNotBringItsLeaseBack(t *testing.T) {
@@ -945,7 +1068,7 @@ func TestTakeoverRequeuesABatchWhoseLeaseRanOut(t *testing.T) {
 	assert.Empty(t, job.Holder)
 	assert.Empty(t, job.Fence)
 	assert.ErrorIs(t, store.Renew(ctx, lease, testLease), ErrNotOwner, "the old run learns it at its next renew")
-	_, err = store.Progress(ctx, lease, 1, 1, 0)
+	_, err = store.Checkpoint(ctx, lease, &Checkpoint{Total: 1, Completed: 1, Failed: 0})
 	assert.ErrorIs(t, err, ErrNotOwner, "and can no longer write")
 }
 
@@ -964,20 +1087,22 @@ func TestTakeoverLeavesALiveLeaseAlone(t *testing.T) {
 	assert.Equal(t, "pod-a", job.Holder)
 }
 
-func TestTakeoverKeepsACancellingBatchCancelling(t *testing.T) {
-	mini, store := newTestStore(t)
-	ctx := context.Background()
-	claimAt(t, mini, store, time.Unix(3000, 0))
-	_, err := store.CancelJob(ctx, "alice", "batch_1")
-	require.NoError(t, err)
-	mini.SetTime(time.Unix(3031, 0))
+func TestTakeoverKeepsTheStatusOfABatchItsRunWasEnding(t *testing.T) {
+	for _, tc := range ending {
+		t.Run(string(tc.status), func(t *testing.T) {
+			mini, store := newTestStore(t)
+			ctx := context.Background()
+			tc.move(t, store, claimAt(t, mini, store, time.Unix(3000, 0)))
+			mini.SetTime(time.Unix(3031, 0))
 
-	taken, err := store.Takeover(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, 1, taken)
-	job, err := store.GetJob(ctx, "batch_1")
-	require.NoError(t, err)
-	assert.Equal(t, StatusCancelling, job.Status, "the next run ends it")
+			taken, err := store.Takeover(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, 1, taken)
+			job, err := store.GetJob(ctx, "batch_1")
+			require.NoError(t, err)
+			assert.Equal(t, tc.status, job.Status, "the next run ends it")
+		})
+	}
 }
 
 func TestTakeoverForgetsBatchesThatNoLongerRun(t *testing.T) {
@@ -1017,4 +1142,31 @@ func TestABatchThatIsHandedBackOrEndsHasNoLease(t *testing.T) {
 			assert.False(t, mini.Exists(store.activeKey()), "so a takeover never queues it a second time")
 		})
 	}
+}
+
+func TestALateCheckpointChangesNothing(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	lease := claimAt(t, mini, store, time.Unix(3000, 0))
+	older := &Checkpoint{Total: 10, Completed: 2, Segments: []Segment{{ID: "out", Bytes: 20}}, Done: []byte{0b0011}}
+	newer := &Checkpoint{Total: 10, Completed: 3, Failed: 1, Segments: []Segment{{ID: "out", Bytes: 30}}, Done: []byte{0b1111}}
+	_, err := store.Checkpoint(ctx, lease, newer)
+	require.NoError(t, err)
+
+	// The older one got stuck in the network, and arrives after the newer one.
+	end, err := store.Checkpoint(ctx, lease, older)
+	require.NoError(t, err)
+	assert.Empty(t, end)
+	saved, err := store.GetCheckpoint(ctx, "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, newer, saved, "the next run would ask for two lines again")
+	job, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, []int64{10, 3, 1}, []int64{job.Total, job.Completed, job.Failed})
+
+	_, err = store.CancelJob(ctx, "alice", "batch_1")
+	require.NoError(t, err)
+	end, err = store.Checkpoint(ctx, lease, older)
+	require.NoError(t, err)
+	assert.Equal(t, StatusCancelled, end, "the run learns of a cancel in any case")
 }

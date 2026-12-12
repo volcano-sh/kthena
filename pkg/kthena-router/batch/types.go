@@ -108,6 +108,25 @@ type Lease struct {
 	Fence  string
 }
 
+// Segment is a file one run appended results to, and how many of its bytes count.
+type Segment struct {
+	ID string `json:"id"`
+	// Failed marks a segment of error lines.
+	Failed bool  `json:"failed,omitempty"`
+	Bytes  int64 `json:"bytes"`
+}
+
+// Checkpoint is how far the runs of a batch got, which is where the next run goes on.
+type Checkpoint struct {
+	Total     int64
+	Completed int64
+	Failed    int64
+	// Segments are in the order their runs started them.
+	Segments []Segment
+	// Done has one bit per input line, the lowest bit of a byte first.
+	Done []byte
+}
+
 // Job is the stored record of one batch.
 type Job struct {
 	ID     string

@@ -45,8 +45,10 @@ type Store interface {
 	Renew(ctx context.Context, lease *Lease, ttl time.Duration) error
 	// Takeover requeues the batches whose lease ran out and returns how many.
 	Takeover(ctx context.Context) (int, error)
-	// Progress records a run's counts and returns cancelled, expired, or "" for the run to go on.
-	Progress(ctx context.Context, lease *Lease, total, completed, failed int64) (Status, error)
+	// Checkpoint saves how far a run got and returns cancelled, expired, or "" for the run to go on.
+	Checkpoint(ctx context.Context, lease *Lease, checkpoint *Checkpoint) (Status, error)
+	// GetCheckpoint returns the last checkpoint of a batch, empty when it has none.
+	GetCheckpoint(ctx context.Context, id string) (*Checkpoint, error)
 	// Transition moves the batch from one status to the next, sets fields and records the result files in the same step; a final status lets go of the input file.
 	Transition(ctx context.Context, lease *Lease, from, to Status, fields map[string]string, results []*File) error
 	// Release hands a running batch back to the queue at its original place.

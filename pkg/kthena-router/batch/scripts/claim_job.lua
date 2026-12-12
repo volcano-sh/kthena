@@ -18,7 +18,7 @@ for _ = 1, tonumber(ARGV[4]) do
   if status == 'validating' and expires > 0 and tonumber(now) >= expires then
     redis.call('HSET', job, 'status', 'expired', 'expired_at', now)
     redis.call('SREM', ARGV[1] .. 'fileref:' .. found[3], item[1])
-  elseif status == 'validating' or status == 'in_progress' or status == 'cancelling' then
+  elseif status == 'validating' or status == 'in_progress' or status == 'cancelling' or status == 'finalizing' then
     redis.call('HSET', job, 'holder', ARGV[2], 'fence', ARGV[3])
     if status == 'validating' then
       redis.call('HSET', job, 'status', 'in_progress', 'in_progress_at', now)

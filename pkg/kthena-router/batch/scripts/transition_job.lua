@@ -10,8 +10,8 @@ if status ~= ARGV[2] then
   return 'STATUS_CHANGED'
 end
 local now = redis.call('TIME')[1]
--- A batch completes only inside its window.
-if ARGV[3] == 'completed' then
+-- Every line of a batch must be done inside its window.
+if ARGV[3] == 'finalizing' then
   local expires = tonumber(redis.call('HGET', KEYS[1], 'expires_at')) or 0
   if expires > 0 and tonumber(now) >= expires then
     return 'EXPIRED'

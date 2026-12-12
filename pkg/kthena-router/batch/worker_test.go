@@ -159,7 +159,40 @@ func TestShutdownHandsTheRunningBatchBack(t *testing.T) {
 	assert.Equal(t, float64(job.CreatedAt), score, "at its original place")
 	entries, err := os.ReadDir(filepath.Join(root, tenantID("", "alice")))
 	require.NoError(t, err)
-	assert.Len(t, entries, 1, "only the input: a stopped run leaves no result and no temporary file")
+	assert.Len(t, entries, 3, "the input and the stopped run's two segments: no result and no temporary file")
+}
+
+func TestABatchStoppedByAShutdownGoesOnOnAnotherReplica(t *testing.T) {
+	_, store := newTestStore(t)
+	files, root := newTestFileStore(t)
+	// The first replica gets answers for a and b only, and is shut down while c and d are in flight.
+	first := &fakeModel{answer: func(ctx context.Context, request *Request) *Response {
+		if strings.Contains(string(request.Body), `"a"`) || strings.Contains(string(request.Body), `"b"`) {
+			return &Response{StatusCode: 200, Body: []byte(`{}`)}
+		}
+		return hang(ctx, request)
+	}}
+	id := queueBatch(t, store, files, "1", chat("a")+chat("b")+chat("c")+chat("d"))
+	stop, done := startService(t, newWorkerService(store, files, first, "pod-a"))
+	require.Eventually(t, func() bool { return segmentLines(root, id) == 2 }, eventually, time.Millisecond)
+	stop()
+	select {
+	case <-done:
+	case <-time.After(eventually):
+		t.Fatal("the worker did not stop")
+	}
+	stopped, err := store.GetJob(context.Background(), id)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{4, 2, 0}, []int64{stopped.Total, stopped.Completed, stopped.Failed}, "the counts do not go back to zero")
+
+	second := &fakeModel{}
+	startService(t, newWorkerService(store, files, second, "pod-b"))
+	require.Eventually(t, func() bool { return statusOf(t, store, id) == StatusCompleted }, eventually, 5*time.Millisecond)
+	job, err := store.GetJob(context.Background(), id)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{4, 4, 0}, []int64{job.Total, job.Completed, job.Failed}, "no line failed because of the shutdown")
+	assert.ElementsMatch(t, []any{"a", "b", "c", "d"}, customIDs(resultLinesOf(t, files, job.OutputFileID)))
+	assert.Equal(t, map[string]int{"c": 1, "d": 1}, second.prompts(), "the second replica asks only for what is left")
 }
 
 func TestTwoReplicasRunEachBatchOnce(t *testing.T) {
@@ -202,7 +235,7 @@ type lostBatch struct {
 	releases atomic.Int32
 }
 
-func (s *lostBatch) Progress(context.Context, *Lease, int64, int64, int64) (Status, error) {
+func (s *lostBatch) Checkpoint(context.Context, *Lease, *Checkpoint) (Status, error) {
 	return "", ErrNotOwner
 }
 
@@ -225,19 +258,19 @@ func TestAWorkerThatLostTheBatchDoesNotHandItBack(t *testing.T) {
 	assert.Zero(t, lost.releases.Load(), "a batch another replica owns is left to that replica")
 }
 
-// flakyVolume cannot start result files while broken is set.
+// flakyVolume cannot start a segment while broken is set.
 type flakyVolume struct {
 	FileStore
 	broken atomic.Bool
 	tries  atomic.Int32
 }
 
-func (v *flakyVolume) NewWriter(ctx context.Context, tenant, id string) (FileWriter, error) {
+func (v *flakyVolume) Append(ctx context.Context, tenant, id string) (AppendFile, error) {
 	if v.broken.Load() {
 		v.tries.Add(1)
 		return nil, errors.New("no space left on device")
 	}
-	return v.FileStore.NewWriter(ctx, tenant, id)
+	return v.FileStore.Append(ctx, tenant, id)
 }
 
 func TestAFailedRunLeavesItsBatchToTheTakeover(t *testing.T) {

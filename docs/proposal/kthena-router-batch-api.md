@@ -301,7 +301,7 @@ sequenceDiagram
    If the pod dies, the lease expires, and another replica claims the batch and resumes
    from the checkpoint.
 8. **Finalize.** When every line is done, the batch moves to `finalizing`. The valid part
-   of each segment is copied into result files named with the owner's fence and synced to
+   of each segment is copied into result files with new random IDs and synced to
    disk. One fenced step then records them and moves the batch to `completed`.
 9. **Clean up.** The same step releases the input file and schedules the segments, the
    line index and the checkpoint for removal a few minutes later.
@@ -512,7 +512,7 @@ What a new owner does depends on the status it finds:
 
 **Publishing results.** Two rules make it safe for an owner to die or stall at any point:
 
-- **Each owner publishes its own files.** Result files are named with the owner's fence,
+- **Each owner publishes its own files.** Every result file gets a new random ID,
   so two owners never write the same file. Two owners can build different bytes: if Redis
   loses the last checkpoint, the next owner re-runs some lines and the model may answer
   differently. Only one set is ever referenced, because the step that records the result

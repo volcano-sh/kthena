@@ -4,7 +4,7 @@ if redis.call('HGET', KEYS[1], 'fence') ~= ARGV[1] then
 end
 local status = redis.call('HGET', KEYS[1], 'status')
 -- A batch that ended gets no lease back.
-if status ~= 'in_progress' and status ~= 'cancelling' then
+if status ~= 'in_progress' and status ~= 'cancelling' and status ~= 'finalizing' then
   return 'STATUS_CHANGED'
 end
 local time = redis.call('TIME')
