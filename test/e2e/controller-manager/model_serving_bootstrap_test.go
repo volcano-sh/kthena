@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -430,6 +431,74 @@ func TestModelServingBootstrapPercentageSeedAndDynamicDisable(t *testing.T) {
 	assert.False(t, hasServerAddr, "Pod created after strategy removal must not have MX_SERVER_ADDRESS")
 
 	waitForActiveBootstrapPodsAndReleaseGates(t, ctx, kubeClient, labelSelector, 3)
+	utils.WaitForModelServingReady(t, ctx, kthenaClient, testNamespace, ms.Name)
+}
+
+// TestModelServingBootstrapSeedLosesReadiness verifies that a seed whose readiness probe starts
+// failing after it was Ready is not counted as a Ready source:
+//  1. The only seed ServingGroup becomes Ready.
+//  2. Its readiness probe fails while the container keeps running. Without role coordination this
+//     does not resync the ModelServing, so the stored Role status is still Running.
+//  3. Scaling spec.replicas 1 -> 3 keeps the new ServingGroups deferred.
+//  4. Once the probe passes again, the remaining ServingGroups are created.
+func TestModelServingBootstrapSeedLosesReadiness(t *testing.T) {
+	ctx, kthenaClient, kubeClient := setupControllerManagerE2ETest(t)
+
+	const readyFile = "/tmp/ready"
+	prefill := createEntryOnlyBootstrapRole("prefill", 1)
+	// The test changes readiness through the probe file, so the Pod needs no readiness gate.
+	prefill.EntryTemplate.Spec.ReadinessGates = nil
+	container := &prefill.EntryTemplate.Spec.Containers[0]
+	container.Command = []string{"sh", "-c", "touch " + readyFile + " && exec nginx -g 'daemon off;'"}
+	container.ReadinessProbe = &corev1.Probe{
+		ProbeHandler:     corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"cat", readyFile}}},
+		PeriodSeconds:    1,
+		FailureThreshold: 1,
+	}
+
+	ms := createBasicModelServing("test-bootstrap-seed-unready", 1, 0, prefill)
+	ms.Spec.BootstrapAccelerateStrategy = &workload.BootstrapAccelerateStrategy{
+		InitialSeedReplicas: ptr.To(intstr.FromInt32(1)),
+		ModelExpress: &workload.ModelExpressConfig{
+			EngineContainers: []string{"test-container"},
+			ReadyURL:         bootstrapE2EReadyURL,
+		},
+	}
+
+	labelSelector := createBootstrapModelServingWithCleanup(t, ctx, kthenaClient, kubeClient, ms)
+	seed := ms.Name + "-0-prefill-0-0"
+	execInSeed := func(command ...string) {
+		args := append([]string{"exec", "-n", testNamespace, seed, "-c", container.Name, "--"}, command...)
+		out, err := exec.CommandContext(ctx, "kubectl", args...).CombinedOutput()
+		require.NoError(t, err, "kubectl exec %v: %s", command, out)
+	}
+
+	// Phase 1: The only seed becomes Ready.
+	t.Log("Phase 1: Waiting for the seed ServingGroup to become Ready")
+	waitForRunningBootstrapPodsByName(t, ctx, kubeClient, labelSelector, []string{seed})
+	utils.WaitForModelServingReady(t, ctx, kthenaClient, testNamespace, ms.Name)
+
+	// Phase 2: The seed's readiness probe fails while the container keeps running.
+	t.Log("Phase 2: Making the seed readiness probe fail")
+	execInSeed("rm", "-f", readyFile)
+	require.Eventually(t, func() bool {
+		pod, err := kubeClient.CoreV1().Pods(testNamespace).Get(ctx, seed, metav1.GetOptions{})
+		return err == nil && pod.Status.Phase == corev1.PodRunning && !utils.IsPodReady(*pod)
+	}, time.Minute, time.Second, "Seed Pod %s should become NotReady", seed)
+
+	// Phase 3: Scale 1 -> 3; the NotReady seed must not release the new ServingGroups.
+	t.Log("Phase 3: Scaling spec.replicas 1 -> 3 while the only seed is NotReady")
+	updateModelServingWithRetry(t, ctx, kthenaClient, ms.Name, func(current *workload.ModelServing) {
+		current.Spec.Replicas = ptr.To(int32(3))
+	})
+	assertBootstrapHeldAtPodCount(t, ctx, kthenaClient, kubeClient, ms.Name, labelSelector, 1,
+		"New ServingGroups must stay deferred while the only seed is NotReady")
+
+	// Phase 4: The probe passes again; the remaining ServingGroups are created.
+	t.Log("Phase 4: Making the seed readiness probe pass again")
+	execInSeed("touch", readyFile)
+	waitForRunningBootstrapPodsByName(t, ctx, kubeClient, labelSelector,
+		[]string{seed, ms.Name + "-1-prefill-0-0", ms.Name + "-2-prefill-0-0"})
 	utils.WaitForModelServingReady(t, ctx, kthenaClient, testNamespace, ms.Name)
 }
 
