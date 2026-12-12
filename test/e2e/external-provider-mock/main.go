@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -50,11 +51,16 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("generate TLS certificate: %w", err)
 	}
+	jwks := os.Getenv("MOCK_JWKS")
+	if jwks != "" && !json.Valid([]byte(jwks)) {
+		return errors.New("MOCK_JWKS must be a JSON Web Key Set")
+	}
 	mock := newMockServer(mockConfig{
 		OpenAIKey:    envOrDefault("MOCK_OPENAI_KEY", defaultOpenAIKey),
 		AnthropicKey: envOrDefault("MOCK_ANTHROPIC_KEY", defaultAnthropicKey),
 		MaxCaptures:  256,
 		MaxDelay:     5 * time.Second,
+		JWKS:         jwks,
 	})
 
 	adminListener, err := net.Listen("tcp", fmt.Sprintf(":%d", adminPort))

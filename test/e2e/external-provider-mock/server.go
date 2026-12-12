@@ -35,6 +35,7 @@ const (
 	providerPort        = 8443
 	adminPort           = 8080
 	maxRequestBodyBytes = 1 << 20
+	jwksPath            = "/.well-known/jwks.json"
 )
 
 // mockConfig keeps credentials and test controls deterministic across local and CI runs.
@@ -43,6 +44,9 @@ type mockConfig struct {
 	AnthropicKey string
 	MaxCaptures  int
 	MaxDelay     time.Duration
+	// JWKS is the JSON Web Key Set served on the admin listener, so the Router can
+	// validate JWTs that the E2E process signs. Empty disables the endpoint.
+	JWKS string
 }
 
 // capturedRequest exposes request metadata without copying credential values into
@@ -187,7 +191,21 @@ func (s *mockServer) adminHandler() http.Handler {
 		_, _ = io.WriteString(w, "ok\n")
 	})
 	mux.HandleFunc("/__test/requests/", s.handleCaptureAdmin)
+	mux.HandleFunc(jwksPath, s.handleJWKS)
 	return mux
+}
+
+// handleJWKS serves the configured key set to the Router's JWKS fetcher.
+func (s *mockServer) handleJWKS(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if s.config.JWKS == "" {
+		http.NotFound(w, r)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.config.JWKS)
 }
 
 // handleOpenAIChat emits a usage-only terminal chunk so Router usage injection
