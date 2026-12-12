@@ -9,6 +9,14 @@ end
 if status ~= ARGV[2] then
   return 'STATUS_CHANGED'
 end
+local now = redis.call('TIME')[1]
+-- A batch completes only inside its window.
+if ARGV[3] == 'completed' then
+  local expires = tonumber(redis.call('HGET', KEYS[1], 'expires_at')) or 0
+  if expires > 0 and tonumber(now) >= expires then
+    return 'EXPIRED'
+  end
+end
 local at = 7
 for k = 4, #KEYS do
   -- ARGV[at] counts the index member and the record fields that follow it.
@@ -18,7 +26,6 @@ for k = 4, #KEYS do
   at = at + size + 1
 end
 local fields = {'status', ARGV[3]}
-local now = redis.call('TIME')[1]
 for stamp in string.gmatch(ARGV[4], '[^,]+') do
   fields[#fields + 1] = stamp
   fields[#fields + 1] = now

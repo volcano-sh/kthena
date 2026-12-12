@@ -1,9 +1,19 @@
--- Records the counts ARGV[2..4] on the job KEYS[1] for the run with fence ARGV[1] while it is in_progress; absolute values, so a retry changes nothing.
+-- Records counts ARGV[2..4] on job KEYS[1] for the run with fence ARGV[1].
 if redis.call('HGET', KEYS[1], 'fence') ~= ARGV[1] then
   return 'NOT_OWNER'
 end
-if redis.call('HGET', KEYS[1], 'status') ~= 'in_progress' then
+local status = redis.call('HGET', KEYS[1], 'status')
+if status ~= 'in_progress' and status ~= 'cancelling' then
   return 'STATUS_CHANGED'
 end
+-- Absolute values, so a retry changes nothing.
 redis.call('HSET', KEYS[1], 'total', ARGV[2], 'completed', ARGV[3], 'failed', ARGV[4])
+-- Answer CANCELLED or EXPIRED when the run must end the batch now.
+if status == 'cancelling' then
+  return 'CANCELLED'
+end
+local expires = tonumber(redis.call('HGET', KEYS[1], 'expires_at')) or 0
+if expires > 0 and tonumber(redis.call('TIME')[1]) >= expires then
+  return 'EXPIRED'
+end
 return 'OK'

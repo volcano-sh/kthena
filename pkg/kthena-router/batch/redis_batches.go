@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -33,6 +34,7 @@ var (
 	progressJobScript   = mustLoadScript("progress_job.lua")
 	transitionJobScript = mustLoadScript("transition_job.lua")
 	releaseJobScript    = mustLoadScript("release_job.lua")
+	cancelJobScript     = mustLoadScript("cancel_job.lua")
 )
 
 // claimScan bounds how many queue entries one claim reads past batches that cannot run.
@@ -41,6 +43,8 @@ const claimScan = 100
 func (s *RedisStore) jobKey(id string) string        { return s.prefix + "job:" + id }
 func (s *RedisStore) queueKey() string               { return s.prefix + "queue" }
 func (s *RedisStore) claimedKey(fence string) string { return s.prefix + "claimed:" + fence }
+
+func (s *RedisStore) batchIndexKey(tenant string) string { return s.prefix + "idx:batches:" + tenant }
 
 // newFence makes the random token of one claim, so a fence is never handed out twice.
 func newFence() string {
@@ -63,10 +67,16 @@ func (s *RedisStore) Claim(ctx context.Context, holder, fence string) (*Lease, e
 	return &Lease{JobID: id, Holder: holder, Fence: fence}, nil
 }
 
-// Progress records the counts of the run that holds lease.
-func (s *RedisStore) Progress(ctx context.Context, lease *Lease, total, completed, failed int64) error {
+// Progress records the run's counts and returns the status to end the batch in now, or "" to go on.
+func (s *RedisStore) Progress(ctx context.Context, lease *Lease, total, completed, failed int64) (Status, error) {
 	res, err := progressJobScript.Run(ctx, s.client, []string{s.jobKey(lease.JobID)}, lease.Fence, total, completed, failed).Text()
-	return fencedResult(res, err, lease.JobID)
+	switch {
+	case err == nil && res == "CANCELLED":
+		return StatusCancelled, nil
+	case err == nil && res == "EXPIRED":
+		return StatusExpired, nil
+	}
+	return "", fencedResult(res, err, lease.JobID)
 }
 
 // Transition moves the batch of lease from one status to the next and records its result files in the same step; a final status lets go of the input file.
@@ -80,8 +90,8 @@ func (s *RedisStore) Transition(ctx context.Context, lease *Lease, from, to Stat
 		release = "1"
 	}
 	stamps := to.stampField()
-	// A run that publishes straight from in_progress finalizes in the same step.
-	if from == StatusInProgress && to.terminal() {
+	// Completing from in_progress also stamps finalizing, which means the batch ran to its end.
+	if from == StatusInProgress && to == StatusCompleted {
 		stamps = StatusFinalizing.stampField() + "," + stamps
 	}
 	keys := []string{s.jobKey(lease.JobID), s.fileRefsKey(job.InputFileID), s.fileIndexKey(job.Tenant)}
@@ -109,6 +119,18 @@ func (s *RedisStore) Release(ctx context.Context, lease *Lease, last bool) error
 	return fencedResult(res, err, lease.JobID)
 }
 
+// CancelJob cancels a tenant's batch and returns its new status, and a retry changes nothing.
+func (s *RedisStore) CancelJob(ctx context.Context, tenant, id string) (Status, error) {
+	res, err := cancelJobScript.Run(ctx, s.client, []string{s.jobKey(id), s.queueKey()}, tenant, id, s.prefix).Text()
+	if err != nil {
+		return "", err
+	}
+	if res == "NOT_FOUND" {
+		return "", ErrNotFound
+	}
+	return Status(res), nil
+}
+
 // fencedResult turns the reply of a fenced script into an error.
 func fencedResult(res string, err error, id string) error {
 	if err != nil {
@@ -121,21 +143,24 @@ func fencedResult(res string, err error, id string) error {
 		return ErrNotOwner
 	case "STATUS_CHANGED":
 		return ErrStatusChanged
+	case "EXPIRED":
+		return ErrExpired
 	}
 	return fmt.Errorf("batch: unexpected reply %q for %s", res, id)
 }
 
-// CreateJob holds the input file, queues the batch and writes its record in one step; a retry of the same ID changes nothing.
+// CreateJob holds the input, then queues, indexes and records the batch in one retry-safe step.
 func (s *RedisStore) CreateJob(ctx context.Context, job *Job) error {
 	if job == nil || job.ID == "" {
 		return errors.New("batch: job id is required")
 	}
+	job.IndexedAt = s.indexTime(job.CreatedAt)
 	fields, err := job.toHash()
 	if err != nil {
 		return err
 	}
-	keys := []string{s.fileKey(job.InputFileID), s.fileRefsKey(job.InputFileID), s.jobKey(job.ID), s.queueKey()}
-	args := append([]any{job.Tenant, job.ID, job.CreatedAt}, fields...)
+	keys := []string{s.fileKey(job.InputFileID), s.fileRefsKey(job.InputFileID), s.jobKey(job.ID), s.queueKey(), s.batchIndexKey(job.Tenant)}
+	args := append([]any{job.Tenant, job.ID, job.CreatedAt, indexMember(job.IndexedAt, job.ID)}, fields...)
 	res, err := createJobScript.Run(ctx, s.client, keys, args...).Text()
 	if err != nil {
 		return err
@@ -163,6 +188,52 @@ func (s *RedisStore) GetJob(ctx context.Context, id string) (*Job, error) {
 	return jobFromHash(raw)
 }
 
+// ListJobs returns one page of a tenant's batches, newest first.
+func (s *RedisStore) ListJobs(ctx context.Context, tenant, after string, limit int) ([]*Job, bool, error) {
+	from := ""
+	if after != "" {
+		cursor, err := s.GetJob(ctx, after)
+		if err != nil {
+			return nil, false, err
+		}
+		if cursor.Tenant != tenant {
+			return nil, false, ErrNotFound
+		}
+		from = indexMember(cursor.IndexedAt, cursor.ID)
+	}
+	// Batches are never filtered, so only index entries without a record are passed over.
+	return readPage(ctx, s, s.batchIndexKey(tenant), from, limit, false, s.getJobs, func(*Job) bool { return true })
+}
+
+// getJobs reads the records of index members in one round trip, skipping any that are gone.
+func (s *RedisStore) getJobs(ctx context.Context, members []string) ([]*Job, error) {
+	if len(members) == 0 {
+		return nil, nil
+	}
+	pipe := s.client.Pipeline()
+	cmds := make([]*redis.MapStringStringCmd, 0, len(members))
+	for _, member := range members {
+		_, id, _ := strings.Cut(member, ":")
+		cmds = append(cmds, pipe.HGetAll(ctx, s.jobKey(id)))
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, err
+	}
+	jobs := make([]*Job, 0, len(cmds))
+	for _, cmd := range cmds {
+		raw := cmd.Val()
+		if len(raw) == 0 {
+			continue
+		}
+		job, err := jobFromHash(raw)
+		if err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, job)
+	}
+	return jobs, nil
+}
+
 func (j *Job) toHash() ([]any, error) {
 	metadata := ""
 	if len(j.Metadata) > 0 {
@@ -188,10 +259,14 @@ func (j *Job) toHash() ([]any, error) {
 		"completed", j.Completed,
 		"failed", j.Failed,
 		"created_at", j.CreatedAt,
+		"indexed_at", j.IndexedAt,
 		"expires_at", j.ExpiresAt,
 		"in_progress_at", j.InProgressAt,
 		"finalizing_at", j.FinalizingAt,
 		"completed_at", j.CompletedAt,
+		"cancelling_at", j.CancellingAt,
+		"cancelled_at", j.CancelledAt,
+		"expired_at", j.ExpiredAt,
 		"holder", j.Holder,
 		"fence", j.Fence,
 	}, nil
@@ -212,10 +287,14 @@ func jobFromHash(raw map[string]string) (*Job, error) {
 		Completed:        parseInt(raw["completed"]),
 		Failed:           parseInt(raw["failed"]),
 		CreatedAt:        parseInt(raw["created_at"]),
+		IndexedAt:        parseInt(raw["indexed_at"]),
 		ExpiresAt:        parseInt(raw["expires_at"]),
 		InProgressAt:     parseInt(raw["in_progress_at"]),
 		FinalizingAt:     parseInt(raw["finalizing_at"]),
 		CompletedAt:      parseInt(raw["completed_at"]),
+		CancellingAt:     parseInt(raw["cancelling_at"]),
+		CancelledAt:      parseInt(raw["cancelled_at"]),
+		ExpiredAt:        parseInt(raw["expired_at"]),
 		Holder:           raw["holder"],
 		Fence:            raw["fence"],
 	}

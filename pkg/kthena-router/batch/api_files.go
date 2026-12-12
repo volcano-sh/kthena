@@ -479,19 +479,11 @@ func (s *Service) discard(ctx context.Context, tenant, id string) {
 }
 
 func (s *Service) listFiles(c *gin.Context) {
-	query := FileQuery{Tenant: tenantOf(c), Purpose: c.Query("purpose"), After: c.Query("after"), Limit: defaultPageSize, Now: s.now().Unix()}
-	if raw := c.Query("limit"); raw != "" {
-		limit, err := strconv.Atoi(raw)
-		// A positive number too large for an int is just a large page.
-		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-") {
-			limit, err = maxPageSize, nil
-		}
-		if err != nil || limit < 1 {
-			fail(c, http.StatusBadRequest, errInvalidRequest, "limit", "limit must be a positive number")
-			return
-		}
-		query.Limit = min(limit, maxPageSize)
+	limit, ok := pageLimit(c)
+	if !ok {
+		return
 	}
+	query := FileQuery{Tenant: tenantOf(c), Purpose: c.Query("purpose"), After: c.Query("after"), Limit: limit, Now: s.now().Unix()}
 	switch c.Query("order") {
 	case "", "desc":
 	case "asc":
@@ -519,10 +511,33 @@ func (s *Service) listFiles(c *gin.Context) {
 	for _, file := range files {
 		data = append(data, fileObject(file))
 	}
-	out := gin.H{"object": "list", "data": data, "has_more": more, "first_id": nil, "last_id": nil}
-	if len(files) > 0 {
-		out["first_id"] = files[0].ID
-		out["last_id"] = files[len(files)-1].ID
+	c.JSON(http.StatusOK, listObject(data, more))
+}
+
+// pageLimit reads the limit of a list request, and answers 400 itself when it is not a positive number.
+func pageLimit(c *gin.Context) (int, bool) {
+	raw := c.Query("limit")
+	if raw == "" {
+		return defaultPageSize, true
 	}
-	c.JSON(http.StatusOK, out)
+	limit, err := strconv.Atoi(raw)
+	// A positive number too large for an int is just a large page.
+	if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-") {
+		limit, err = maxPageSize, nil
+	}
+	if err != nil || limit < 1 {
+		fail(c, http.StatusBadRequest, errInvalidRequest, "limit", "limit must be a positive number")
+		return 0, false
+	}
+	return min(limit, maxPageSize), true
+}
+
+// listObject is the OpenAI list around one page of objects.
+func listObject(data []gin.H, more bool) gin.H {
+	out := gin.H{"object": "list", "data": data, "has_more": more, "first_id": nil, "last_id": nil}
+	if len(data) > 0 {
+		out["first_id"] = data[0]["id"]
+		out["last_id"] = data[len(data)-1]["id"]
+	}
+	return out
 }

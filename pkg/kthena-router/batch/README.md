@@ -3,8 +3,8 @@
 This package is the OpenAI-compatible batch API of kthena-router. The design is in
 [the proposal](../../../docs/proposal/kthena-router-batch-api.md).
 
-So far a client can upload, list, read and delete files, create a batch, and read it back while every
-router replica runs it. Listing and cancelling batches come next.
+So far a client can upload, list, read and delete files, and create, list, read and cancel batches, which
+every router replica runs.
 
 ## How a request gets here
 
@@ -34,14 +34,24 @@ later closes it again until a check passes.
    It carries none of the client's headers either, so a ModelRoute rule that matches on headers does not match it.
 4. Answers go to a new output file and a new error file. When every line is answered, both files are
    made durable. Then one Redis step records them with purpose `batch_output` and moves the batch to
-   `completed`, so a client never lists result files of a batch that is not completed.
-5. On shutdown a run stops, throws its files away and hands the batch back to the queue at its old
+   `completed`, so a client never lists result files of a batch that has not ended.
+5. `POST /v1/batches/{id}/cancel` ends a queued batch that never ran at once: it is `cancelled`, without
+   result files. A batch that ran becomes `cancelling`. Its run learns that from the write of its counts,
+   which happens every 200 lines and every 5 seconds, so it stops within about 5 seconds: the lines in
+   flight are aborted, the answers it has stay, and every line not answered gets a `batch_cancelled` line
+   in the error file. Then the files are published as above and the batch is `cancelled`.
+6. A batch has 24 hours from its creation, its `completion_window`. A queued batch that never ran is
+   `expired` without result files when a runner reaches it in the queue. A running batch learns it from
+   the write of its counts and ends the way a cancel ends it, with a `batch_expired` line for every line
+   not answered; the batch is then `expired`.
+7. On shutdown a run stops, throws its files away and hands the batch back to the queue at its old
    place; the router waits up to 15 seconds for that. A run that fails hands its batch back last
    instead, so a batch that keeps failing does not hold up the others. The next run starts from the first line,
-   and the counts of the batch start again from zero.
+   and the counts of the batch start again from zero. A batch handed back while `cancelling`, or past its
+   window, is ended by the next run without sending a line.
 
-Not there yet: a batch whose pod dies stays `in_progress` until the takeover comes, a bad line becomes an
-error line instead of failing the whole batch, and the 24 hour window is recorded but not enforced. In
+Not there yet: a batch whose pod dies stays `in_progress` or `cancelling` until the takeover comes, and a bad line becomes
+an error line instead of failing the whole batch. In
 Gateway API mode creating a batch is refused: a line does not carry the Gateway listener its batch came
 in on, so it would skip the namespace check that requests through a Gateway get.
 
@@ -50,24 +60,24 @@ in on, so it would skip the namespace check that requests through a Gateway get.
 | File | What it does |
 | --- | --- |
 | `api_files.go` | HTTP handlers for `/v1/files`: upload, list, get, download and delete, and the routing between them. An upload that sends nothing for a minute is cut off with 408. |
-| `api_batches.go` | HTTP handlers for `/v1/batches`: create and get, with the OpenAI limits on the request and the OpenAI batch object. A create that sends nothing for a minute is cut off with 408, as an upload is. |
+| `api_batches.go` | HTTP handlers for `/v1/batches`: create, list, get and cancel, with the OpenAI limits on the request and the OpenAI batch object. A create that sends nothing for a minute is cut off with 408, as an upload is. |
 | `tenant.go` | Works out who owns a request from the verified token's issuer and subject. A verified token without a subject is refused, since all such tokens would share one owner. Without authentication every caller is `anonymous`. |
 | `errors.go` | Writes errors in the OpenAI error shape. |
 | `types.go` | The file and batch records, the batch statuses and the constants for purposes. |
 | `store.go` | `Store`, the interface for the records that router replicas share. |
 | `redis_store.go` | `RedisStore`, the Redis implementation of `Store`, for files and the volume. |
-| `redis_batches.go` | The batch part of `RedisStore`: create, read, claim, progress, the next status, and handing a batch back. |
+| `redis_batches.go` | The batch part of `RedisStore`: create, read, list, cancel, claim, progress, the next status, and handing a batch back. |
 | `scripts/` | Lua scripts for the Redis steps that must happen at once, one file each. Every one is safe to run twice, because go-redis retries a command whose answer was lost. |
 | `files.go` | `FileStore`, the interface for file bytes, and `FSStore`, which keeps them on a mounted volume. A file appears under its ID only once it is on disk. |
 | `ready.go` | The readiness gate: every request answers 503, and no batch is taken, while the volume does not work or is not the one the Redis records belong to. Also the volume ID, and `Start`. |
 | `worker.go` | The runners that take queued batches, run them, and hand them back when a run stops. |
-| `exec.go` | Runs one batch: counts the lines, sends them, writes the answers and publishes the result files. |
+| `exec.go` | Runs one batch: counts the lines, sends them, writes the answers and publishes the result files. A cancel ends it early: the lines in flight are aborted and every line not answered gets an error line. |
 | `dispatch.go` | Sends one line through the router's request handling inside the process, with its batch's identity in the Go context. |
 
 ## Where the data lives
 
 - Records are in Redis under the prefix `kthena:batch:{b}:`: files under `file:`, batches under `job:`, the
-  queue of waiting batches under `queue`. Each tenant has an index used for listing files.
+  queue of waiting batches under `queue`. Each tenant has an index for listing its files and one for its batches.
   The records cannot be rebuilt from the volume, so Redis must keep its data, with AOF and
   `maxmemory-policy noeviction` as the proposal says. A Redis that loses them lists no files, while
   the bytes stay on the volume until the cleanup.

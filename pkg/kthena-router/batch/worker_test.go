@@ -201,8 +201,8 @@ type lostBatch struct {
 	releases atomic.Int32
 }
 
-func (s *lostBatch) Progress(context.Context, *Lease, int64, int64, int64) error {
-	return ErrNotOwner
+func (s *lostBatch) Progress(context.Context, *Lease, int64, int64, int64) (Status, error) {
+	return "", ErrNotOwner
 }
 
 func (s *lostBatch) Release(ctx context.Context, lease *Lease, last bool) error {
@@ -436,4 +436,26 @@ func TestARunnerHandsBackALostClaimWhileTheStorageIsDown(t *testing.T) {
 			assert.Equal(t, tc.uses, used, "the fence is used by the claim and each try to settle it, never again")
 		})
 	}
+}
+
+func TestShutdownHandsBackACancellingBatchForTheNextRunnerToEnd(t *testing.T) {
+	_, store := newTestStore(t)
+	files, _ := newTestFileStore(t)
+	stuck := &fakeModel{answer: hang}
+	first := newWorkerService(store, files, stuck, "pod-a")
+	// This run never looks again, so the batch is still cancelling when the pod stops.
+	first.worker.exec.progressAfter = time.Hour
+	id := queueBatch(t, store, files, "1", chat("a")+chat("b"))
+	stop, done := startService(t, first)
+	require.Eventually(t, func() bool { return len(stuck.sent()) > 0 }, eventually, 5*time.Millisecond)
+	_, err := store.CancelJob(context.Background(), tenantID("", "alice"), id)
+	require.NoError(t, err)
+	stop()
+	<-done
+	assert.Equal(t, StatusCancelling, statusOf(t, store, id), "handed back, not left owned")
+
+	fresh := &fakeModel{}
+	startService(t, newWorkerService(store, files, fresh, "pod-b"))
+	require.Eventually(t, func() bool { return statusOf(t, store, id) == StatusCancelled }, eventually, 10*time.Millisecond, "the next runner ends it")
+	assert.Empty(t, fresh.sent(), "without sending a line")
 }
