@@ -677,11 +677,11 @@ func (c *ModelServingController) processNextWorkItem(ctx context.Context) bool {
 	return true
 }
 
-func (c *ModelServingController) syncModelServing(ctx context.Context, key string) (syncErr error) {
+func (c *ModelServingController) syncModelServing(ctx context.Context, key string) error {
 	klog.V(4).InfoS("Started syncing ModelServing", "key", key)
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
-		return fmt.Errorf("invalid resource key: %s", err)
+		return fmt.Errorf("invalid resource key: %w", err)
 	}
 
 	ms, err := c.modelServingLister.ModelServings(namespace).Get(name)
@@ -695,96 +695,62 @@ func (c *ModelServingController) syncModelServing(ctx context.Context, key strin
 
 	// Recover orphan cleanup independently of migration errors in surviving Roles.
 	orphanErr := c.cleanupOrphanServices(ctx, ms)
-	defer func() { syncErr = errors.Join(syncErr, orphanErr) }()
+	return errors.Join(c.reconcileModelServing(ctx, ms), orphanErr)
+}
+
+func (c *ModelServingController) reconcileModelServing(ctx context.Context, ms *workloadv1alpha1.ModelServing) error {
 	if err := c.finishPendingDeletions(ctx, ms); err != nil {
 		return err
 	}
-	ctx = c.withRevisionHistory(ctx, ms)
-	ctx = withCoordinatedRound(ctx, ms)
+
+	ctx = withCoordinatedRound(c.withRevisionHistory(ctx, ms), ms)
 	history := c.revisionHistory(ctx, ms)
 	revision, err := history.desiredRevision(ctx)
 	if err != nil {
-		// Revision persistence is required before creating or replacing Pods. An
-		// explicit replica decrease is safe without a new template, so retain that
-		// path and return the revision error to keep workqueue retries active.
+		// An explicit decrease is safe without a target template. Retry everything else.
 		return errors.Join(fmt.Errorf("resolve desired revision: %w", err), c.scaleDownOnRevisionError(ctx, ms))
 	}
-	if err := c.persistCoordinatedRoleRevision(ctx, ms, revision); err != nil {
-		return fmt.Errorf("failed to persist coordinated Role revision: %v", err)
-	}
-
-	// Explicit scale-down does not need the discarded groups' old templates.
-	if roleCoordination(ms) != nil {
-		groups, err := c.store.GetServingGroupByModelServing(utils.GetNamespaceName(ms))
-		if err != nil && !errors.Is(err, datastore.ErrServingGroupNotFound) {
-			return err
-		}
-		if len(groups) > modelServingReplicas(ms) {
-			if err := c.scaleDownServingGroups(ctx, ms, groups, modelServingReplicas(ms)); err != nil {
-				return err
-			}
-		}
-	}
-	if err := c.refreshCoordinatedAvailabilityInRound(ctx, ms); err != nil {
+	if err := c.prepareRoleCoordination(ctx, ms, revision); err != nil {
 		return err
 	}
-
-	// Run ModelServing-level sync plugins before ServingGroups and Roles are synced.
 	if err := c.runModelServingSyncPlugins(ctx, ms); err != nil {
 		return err
 	}
 
-	// Optional bootstrap acceleration gates whole ServingGroup creation on Ready
-	// sources observed now; admitted groups are tracked within this sync.
 	admitter, err := c.newBootstrapAdmitter(ctx, ms)
 	if err != nil {
-		return fmt.Errorf("failed to build bootstrap admitter: %v", err)
+		return fmt.Errorf("failed to build bootstrap admitter: %w", err)
 	}
 	ctx = bootstrap.WithAdmitter(ctx, admitter)
-
-	// 1. Sync the number of ServingGroups to match the expected replicas defined in spec.
 	if err := c.syncServingGroupReplicas(ctx, ms, revision); err != nil {
-		return fmt.Errorf("failed to sync ServingGroup replicas: %v", err)
+		return fmt.Errorf("failed to sync ServingGroup replicas: %w", err)
 	}
 
-	// Derive optional dependency and proportional limits from the current Role state.
-	rolloutPolicy, err := c.resolveRoleRolloutPolicy(ctx, ms, revision)
+	policy, err := c.resolveRoleRolloutPolicy(ctx, ms, revision)
 	if err != nil {
-		return fmt.Errorf("failed to resolve Role rollout policy: %v", err)
+		return fmt.Errorf("failed to resolve Role rollout policy: %w", err)
 	}
-
-	// 2. Sync the roles and their replicas within each ServingGroup, handling partitioned scaling and revisions.
-	roleSyncErr := c.syncRoleReplicas(ctx, ms, revision, rolloutPolicy)
-	if roleSyncErr != nil && !onlyRevisionErrors(roleSyncErr) {
+	// Missing history blocks only the affected units. Retry it after independent work.
+	roleSyncErr := c.syncRoleReplicas(ctx, ms, revision, policy)
+	if !onlyRevisionErrors(roleSyncErr) {
 		return fmt.Errorf("failed to sync role replicas: %w", roleSyncErr)
 	}
 	c.emitBootstrapEvents(ms, admitter)
 
-	// 3. Handle the rolling update process, deleting outdated ServingGroups/Roles to trigger updates.
-	if err := c.manageRollingUpdateWithPolicy(ctx, ms, revision, rolloutPolicy); err != nil {
-		return fmt.Errorf("failed to handle rollingUpdate: %v", err)
+	if err := c.manageRollingUpdateWithPolicy(ctx, ms, revision, policy); err != nil {
+		return fmt.Errorf("failed to handle rollingUpdate: %w", err)
 	}
 
-	// 4. Calculate and update the overall condition and replica status fields of the ModelServing.
-	// Steps 2 and 3 can finish the rollout (a Role turning Running, an in-place
-	// completion, or the last allowed deletion). Report the state after those
-	// actions, not the policy resolved before them, so the coordination
-	// condition does not stay stale while CurrentRevision advances.
-	statusCtx := ctx
+	// A rollout can finish in this round. Report its condition from the post-update state.
 	if roleCoordination(ms) != nil {
-		var err error
-		statusCtx, rolloutPolicy, err = c.refreshCoordinatedPolicy(ctx, ms, revision)
+		ctx, policy, err = c.refreshCoordinatedPolicy(ctx, ms, revision)
 		if err != nil {
 			return fmt.Errorf("failed to resolve Role rollout policy: %w", err)
 		}
 	}
-	if err := c.updateModelServingStatusInRound(statusCtx, ms, revision, rolloutPolicy); err != nil {
-		return fmt.Errorf("failed to update status of ms %s/%s: %v", namespace, name, err)
+	if err := c.updateModelServingStatusInRound(ctx, ms, revision, policy); err != nil {
+		return fmt.Errorf("failed to update status of ms %s/%s: %w", ms.Namespace, ms.Name, err)
 	}
-
-	// Unknown history never authorizes a rollout. Returning the cached errors
-	// after safe reconciliation makes the workqueue retry without blocking an
-	// explicit scale-down that already completed above.
 	return errors.Join(roleSyncErr, history.errors())
 }
 

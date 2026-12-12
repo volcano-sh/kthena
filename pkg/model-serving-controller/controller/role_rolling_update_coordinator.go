@@ -146,6 +146,27 @@ func (p *roleRolloutGroupPolicy) constrainRoleDeletion(
 	return eligible, maxScaleDown
 }
 
+func (c *ModelServingController) prepareRoleCoordination(ctx context.Context, ms *workloadv1alpha1.ModelServing, revision string) error {
+	if roleCoordination(ms) == nil {
+		return nil
+	}
+	if err := c.persistCoordinatedRoleRevision(ctx, ms, revision); err != nil {
+		return fmt.Errorf("failed to persist coordinated Role revision: %w", err)
+	}
+
+	// Shrink before checking availability: discarded groups need no historical templates.
+	groups, err := c.store.GetServingGroupByModelServing(utils.GetNamespaceName(ms))
+	if err != nil && !errors.Is(err, datastore.ErrServingGroupNotFound) {
+		return err
+	}
+	if desired := modelServingReplicas(ms); len(groups) > desired {
+		if err := c.scaleDownServingGroups(ctx, ms, groups, desired); err != nil {
+			return err
+		}
+	}
+	return c.refreshCoordinatedAvailabilityInRound(ctx, ms)
+}
+
 // refreshCoordinatedPolicy starts a fresh coordinated round, refreshes live
 // Role availability, and resolves the cross-Role rollout policy.
 func (c *ModelServingController) refreshCoordinatedPolicy(ctx context.Context, ms *workloadv1alpha1.ModelServing, revision string) (context.Context, *roleRolloutPolicy, error) {
