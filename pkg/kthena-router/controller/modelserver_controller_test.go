@@ -1271,3 +1271,232 @@ func TestModelServerController_TerminatingPodTracked(t *testing.T) {
 		return store.GetPodInfo(podName) == nil
 	}), "deleted pod must be removed from the store")
 }
+
+func TestModelServerController_RefreshesPodEngineWhenInferenceEngineChanges(t *testing.T) {
+	kubeClient := kubefake.NewSimpleClientset()
+	kthenaClient := kthenafake.NewSimpleClientset()
+
+	kubeInformerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
+	kthenaInformerFactory := informersv1alpha1.NewSharedInformerFactory(kthenaClient, 0)
+
+	store := newStoreWithMockBackend()
+	controller, err := NewModelServerController(
+		kthenaInformerFactory,
+		kubeInformerFactory,
+		store,
+		common.NewTransportRegistry(),
+	)
+	require.NoError(t, err)
+
+	modelServerIndexer := kthenaInformerFactory.Networking().
+		V1alpha1().ModelServers().Informer().GetIndexer()
+	podIndexer := kubeInformerFactory.Core().
+		V1().Pods().Informer().GetIndexer()
+
+	ms := &aiv1alpha1.ModelServer{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "engine-update-test",
+		},
+		Spec: aiv1alpha1.ModelServerSpec{
+			InferenceEngine: aiv1alpha1.VLLM,
+			WorkloadSelector: &aiv1alpha1.WorkloadSelector{
+				MatchLabels: map[string]string{"app": "engine-test"},
+			},
+			WorkloadPort: aiv1alpha1.WorkloadPort{Port: 8000},
+		},
+	}
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "engine-test-pod",
+			Labels:    map[string]string{"app": "engine-test"},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			PodIP: "10.0.0.1",
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+
+	require.NoError(t, modelServerIndexer.Add(ms.DeepCopy()))
+	require.NoError(t, podIndexer.Add(pod.DeepCopy()))
+
+	key := "default/engine-update-test"
+	require.NoError(t, controller.syncModelServerHandler(key))
+
+	podName := types.NamespacedName{
+		Namespace: "default",
+		Name:      "engine-test-pod",
+	}
+
+	podInfo := store.GetPodInfo(podName)
+	require.NotNil(t, podInfo)
+	assert.Equal(t, string(aiv1alpha1.VLLM), podInfo.GetEngine())
+
+	updatedMS := ms.DeepCopy()
+	updatedMS.Spec.InferenceEngine = aiv1alpha1.SGLang
+
+	require.NoError(t, modelServerIndexer.Update(updatedMS.DeepCopy()))
+	require.NoError(t, controller.syncModelServerHandler(key))
+
+	podInfo = store.GetPodInfo(podName)
+	require.NotNil(t, podInfo)
+	assert.Equal(t, string(aiv1alpha1.SGLang), podInfo.GetEngine())
+}
+
+func TestModelServerController_RefreshesSharedPodEngineAfterAllModelServersUpdate(t *testing.T) {
+	kubeClient := kubefake.NewSimpleClientset()
+	kthenaClient := kthenafake.NewSimpleClientset()
+
+	kubeInformerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
+	kthenaInformerFactory := informersv1alpha1.NewSharedInformerFactory(kthenaClient, 0)
+
+	store := newStoreWithMockBackend()
+	controller, err := NewModelServerController(
+		kthenaInformerFactory,
+		kubeInformerFactory,
+		store,
+		common.NewTransportRegistry(),
+	)
+	require.NoError(t, err)
+
+	modelServerIndexer := kthenaInformerFactory.Networking().
+		V1alpha1().ModelServers().Informer().GetIndexer()
+	podIndexer := kubeInformerFactory.Core().
+		V1().Pods().Informer().GetIndexer()
+
+	ms1 := &aiv1alpha1.ModelServer{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "shared-ms-1",
+		},
+		Spec: aiv1alpha1.ModelServerSpec{
+			InferenceEngine: aiv1alpha1.VLLM,
+			WorkloadSelector: &aiv1alpha1.WorkloadSelector{
+				MatchLabels: map[string]string{"app": "shared-engine-test"},
+			},
+			WorkloadPort: aiv1alpha1.WorkloadPort{Port: 8000},
+		},
+	}
+
+	ms2 := &aiv1alpha1.ModelServer{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "shared-ms-2",
+		},
+		Spec: aiv1alpha1.ModelServerSpec{
+			InferenceEngine: aiv1alpha1.VLLM,
+			WorkloadSelector: &aiv1alpha1.WorkloadSelector{
+				MatchLabels: map[string]string{"app": "shared-engine-test"},
+			},
+			WorkloadPort: aiv1alpha1.WorkloadPort{Port: 8000},
+		},
+	}
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "shared-engine-pod",
+			Labels:    map[string]string{"app": "shared-engine-test"},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+
+	require.NoError(t, modelServerIndexer.Add(ms1.DeepCopy()))
+	require.NoError(t, modelServerIndexer.Add(ms2.DeepCopy()))
+	require.NoError(t, podIndexer.Add(pod.DeepCopy()))
+
+	podName := utils.GetNamespaceName(pod)
+	ms1Name := utils.GetNamespaceName(ms1)
+	ms2Name := utils.GetNamespaceName(ms2)
+
+	require.NoError(t, controller.syncModelServerHandler("default/shared-ms-1"))
+	require.NoError(t, controller.syncModelServerHandler("default/shared-ms-2"))
+
+	podInfo := store.GetPodInfo(podName)
+	require.NotNil(t, podInfo)
+	require.True(t, podInfo.HasModelServer(ms1Name))
+	require.True(t, podInfo.HasModelServer(ms2Name))
+	assert.Equal(t, string(aiv1alpha1.VLLM), podInfo.GetEngine())
+
+	updatedMS1 := ms1.DeepCopy()
+	updatedMS1.Spec.InferenceEngine = aiv1alpha1.SGLang
+
+	require.NoError(t, modelServerIndexer.Update(updatedMS1.DeepCopy()))
+	require.NoError(t, controller.syncModelServerHandler("default/shared-ms-1"))
+
+	podInfo = store.GetPodInfo(podName)
+	require.NotNil(t, podInfo)
+	assert.Empty(t, podInfo.GetEngine())
+
+	updatedMS2 := ms2.DeepCopy()
+	updatedMS2.Spec.InferenceEngine = aiv1alpha1.SGLang
+
+	require.NoError(t, modelServerIndexer.Update(updatedMS2.DeepCopy()))
+	require.NoError(t, controller.syncModelServerHandler("default/shared-ms-2"))
+
+	storedMS1 := store.GetModelServer(ms1Name)
+	storedMS2 := store.GetModelServer(ms2Name)
+	require.NotNil(t, storedMS1)
+	require.NotNil(t, storedMS2)
+	assert.Equal(t, aiv1alpha1.SGLang, storedMS1.Spec.InferenceEngine)
+	assert.Equal(t, aiv1alpha1.SGLang, storedMS2.Spec.InferenceEngine)
+
+	podInfo = store.GetPodInfo(podName)
+	require.NotNil(t, podInfo)
+	assert.True(t, podInfo.HasModelServer(ms1Name))
+	assert.True(t, podInfo.HasModelServer(ms2Name))
+	assert.Equal(t, string(aiv1alpha1.SGLang), podInfo.GetEngine())
+
+	// Restore both ModelServers to vLLM before testing the reverse update order.
+	resetMS1 := updatedMS1.DeepCopy()
+	resetMS1.Spec.InferenceEngine = aiv1alpha1.VLLM
+
+	require.NoError(t, modelServerIndexer.Update(resetMS1.DeepCopy()))
+	require.NoError(t, controller.syncModelServerHandler("default/shared-ms-1"))
+
+	// The engines still conflict because shared-ms-2 declares SGLang.
+	podInfo = store.GetPodInfo(podName)
+	require.NotNil(t, podInfo)
+	assert.Empty(t, podInfo.GetEngine())
+
+	resetMS2 := updatedMS2.DeepCopy()
+	resetMS2.Spec.InferenceEngine = aiv1alpha1.VLLM
+
+	require.NoError(t, modelServerIndexer.Update(resetMS2.DeepCopy()))
+	require.NoError(t, controller.syncModelServerHandler("default/shared-ms-2"))
+
+	podInfo = store.GetPodInfo(podName)
+	require.NotNil(t, podInfo)
+	assert.Equal(t, string(aiv1alpha1.VLLM), podInfo.GetEngine())
+
+	// Update shared-ms-2 first to verify the reverse reconciliation order.
+	reverseUpdatedMS2 := resetMS2.DeepCopy()
+	reverseUpdatedMS2.Spec.InferenceEngine = aiv1alpha1.SGLang
+
+	require.NoError(t, modelServerIndexer.Update(reverseUpdatedMS2.DeepCopy()))
+	require.NoError(t, controller.syncModelServerHandler("default/shared-ms-2"))
+
+	podInfo = store.GetPodInfo(podName)
+	require.NotNil(t, podInfo)
+	assert.Empty(t, podInfo.GetEngine())
+
+	reverseUpdatedMS1 := resetMS1.DeepCopy()
+	reverseUpdatedMS1.Spec.InferenceEngine = aiv1alpha1.SGLang
+
+	require.NoError(t, modelServerIndexer.Update(reverseUpdatedMS1.DeepCopy()))
+	require.NoError(t, controller.syncModelServerHandler("default/shared-ms-1"))
+
+	podInfo = store.GetPodInfo(podName)
+	require.NotNil(t, podInfo)
+	assert.Equal(t, string(aiv1alpha1.SGLang), podInfo.GetEngine())
+}

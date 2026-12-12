@@ -33,6 +33,7 @@ import (
 
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -748,6 +749,70 @@ func TestStoreDeleteModelServer(t *testing.T) {
 	assert.False(t, podInfo.modelServer.Has(msName), "modelServer ref should be removed from podInfo")
 	_, podExists := s.pods.Load(podName)
 	assert.False(t, podExists, "pod should be deleted if no modelServer left")
+}
+
+func TestStoreDeleteModelServerRecalculatesPodEngine(t *testing.T) {
+	deletedMS := &aiv1alpha1.ModelServer{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "deleted-ms",
+		},
+		Spec: aiv1alpha1.ModelServerSpec{
+			InferenceEngine: aiv1alpha1.VLLM,
+		},
+	}
+
+	remainingMS := &aiv1alpha1.ModelServer{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "remaining-ms",
+		},
+		Spec: aiv1alpha1.ModelServerSpec{
+			InferenceEngine: aiv1alpha1.SGLang,
+		},
+	}
+
+	deletedName := utils.GetNamespaceName(deletedMS)
+	remainingName := utils.GetNamespaceName(remainingMS)
+	podName := types.NamespacedName{
+		Namespace: "default",
+		Name:      "pod1",
+	}
+
+	s := &store{
+		modelServer: sync.Map{},
+		pods:        sync.Map{},
+	}
+
+	for _, ms := range []*aiv1alpha1.ModelServer{deletedMS, remainingMS} {
+		modelServerObj := newModelServer(ms)
+		modelServerObj.addPod(podName)
+		s.modelServer.Store(utils.GetNamespaceName(ms), modelServerObj)
+	}
+
+	podInfo := &PodInfo{
+		Pod: &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "default",
+				Name:      "pod1",
+			},
+		},
+		engine:      "",
+		modelServer: sets.New[types.NamespacedName](deletedName, remainingName),
+		models:      sets.New[string](),
+	}
+
+	s.pods.Store(podName, podInfo)
+
+	require.NoError(t, s.DeleteModelServer(deletedName))
+
+	value, exists := s.pods.Load(podName)
+	require.True(t, exists, "pod should remain while another model server owns it")
+
+	updatedPodInfo := value.(*PodInfo)
+	assert.Equal(t, string(aiv1alpha1.SGLang), updatedPodInfo.GetEngine())
+	assert.True(t, updatedPodInfo.HasModelServer(remainingName))
+	assert.False(t, updatedPodInfo.HasModelServer(deletedName))
 }
 
 func TestStoreDeleteModelServerEmitsPodDeleteEvent(t *testing.T) {
@@ -3434,6 +3499,133 @@ func TestUpdatePodModelsReturnValue(t *testing.T) {
 	}
 }
 
+func TestUpdatePodMetricsDiscardsStaleGeneration(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+
+	sum := float64(10)
+	count := uint64(5)
+	newHistogram := &dto.Histogram{
+		SampleSum:   &sum,
+		SampleCount: &count,
+	}
+
+	inspector := &fakePodRuntimeInspector{
+		metricsFn: func(engine string, _ *corev1.Pod, _ uint32, _ map[string]*dto.Histogram) (map[string]float64, map[string]*dto.Histogram) {
+			assert.Equal(t, "vLLM", engine)
+			close(entered)
+			<-release
+
+			return map[string]float64{
+					utils.KVCacheUsage:      0.8,
+					utils.RequestWaitingNum: 9,
+					utils.RequestRunningNum: 6,
+					utils.TPOT:              0.5,
+					utils.TTFT:              1.5,
+				},
+				map[string]*dto.Histogram{
+					utils.TPOT: newHistogram,
+					utils.TTFT: newHistogram,
+				}
+		},
+	}
+
+	s := &store{podRuntimeInspector: inspector}
+
+	oldHistogram := &dto.Histogram{}
+	podInfo := &PodInfo{
+		Pod: &corev1.Pod{
+			Status: corev1.PodStatus{PodIP: "10.0.0.1"},
+		},
+		engine:             "vLLM",
+		GPUCacheUsage:      0.4,
+		RequestWaitingNum:  3,
+		RequestRunningNum:  2,
+		TPOT:               0.1,
+		TTFT:               0.2,
+		TimePerOutputToken: oldHistogram,
+		TimeToFirstToken:   oldHistogram,
+		histogramSeries:    map[string]*dto.Histogram{"old-series": oldHistogram},
+		models:             sets.New[string]("old-model"),
+	}
+
+	done := make(chan bool, 1)
+	go func() {
+		done <- s.updatePodMetrics(podInfo)
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("metrics scrape did not start")
+	}
+
+	// Change the engine while the old vLLM scrape is in flight.
+	podInfo.SetEngine("SGLang")
+	close(release)
+
+	assert.False(t, <-done, "stale metrics must be rejected")
+
+	assert.Equal(t, "SGLang", podInfo.GetEngine())
+	assert.Zero(t, podInfo.GetGPUCacheUsage())
+	assert.Zero(t, podInfo.GetRequestWaitingNum())
+	assert.Zero(t, podInfo.GetRequestRunningNum())
+	assert.Zero(t, podInfo.GetTPOT())
+	assert.Zero(t, podInfo.GetTTFT())
+
+	assert.Nil(t, podInfo.TimePerOutputToken)
+	assert.Nil(t, podInfo.TimeToFirstToken)
+	assert.Empty(t, podInfo.histogramSeries)
+	assert.Empty(t, podInfo.GetModels())
+}
+
+func TestUpdatePodModelsDiscardsStaleGeneration(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+
+	inspector := &fakePodRuntimeInspector{
+		modelsFn: func(engine string, _ *corev1.Pod, _ uint32) ([]string, error) {
+			assert.Equal(t, "vLLM", engine)
+			close(entered)
+			<-release
+
+			return []string{"old-engine-model"}, nil
+		},
+	}
+
+	s := &store{podRuntimeInspector: inspector}
+
+	podInfo := &PodInfo{
+		Pod: &corev1.Pod{
+			Status: corev1.PodStatus{PodIP: "10.0.0.1"},
+		},
+		engine: "vLLM",
+		models: sets.New[string]("previous-model"),
+	}
+
+	done := make(chan bool, 1)
+	go func() {
+		done <- s.updatePodModels(podInfo)
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("model scrape did not start")
+	}
+
+	// Change the engine while the old vLLM model query is in flight.
+	podInfo.SetEngine("SGLang")
+	close(release)
+
+	assert.False(t, <-done, "stale model results must be rejected")
+
+	assert.Equal(t, "SGLang", podInfo.GetEngine())
+	assert.Empty(t, podInfo.GetModels())
+}
+
 // newHeldSessionBoostQueue returns a session-boost queue holding one request.
 // The queue's dequeue loop is not started, so a recheck signal stays buffered
 // in recheckCh where the test can observe it.
@@ -3659,7 +3851,21 @@ func TestStorePodRemovalRechecksHeldRequests(t *testing.T) {
 				}
 			}
 			for ms, pods := range msPods {
-				s.modelServer.Store(ms, &modelServer{pods: pods})
+				modelServerObj := newModelServer(&aiv1alpha1.ModelServer{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: ms.Namespace,
+						Name:      ms.Name,
+					},
+					Spec: aiv1alpha1.ModelServerSpec{
+						InferenceEngine: aiv1alpha1.VLLM,
+					},
+				})
+
+				for podName := range pods {
+					modelServerObj.addPod(podName)
+				}
+
+				s.modelServer.Store(ms, modelServerObj)
 			}
 
 			// Wrap the store's real checker to count completed evaluations, which
