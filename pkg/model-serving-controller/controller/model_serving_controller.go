@@ -1089,95 +1089,115 @@ func (c *ModelServingController) syncRoleReplicas(ctx context.Context, ms *workl
 		if group.Status == datastore.ServingGroupDeleting {
 			continue
 		}
-		_, ordinal := utils.GetParentNameAndOrdinal(group.Name)
-		roles, revision := ms.Spec.Template.Roles, newRevision
-		if ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.Type != workloadv1alpha1.RoleRollingUpdate {
-			revision = group.Revision
-			roles, err = c.revisionHistory(ctx, ms).roles(ctx, revision)
-			if err != nil {
-				errs = append(errs, err)
-				// The cached history error is returned after safe reconciliation.
-				// This unit cannot prove readiness or authorize its own rollout,
-				// but must not block independent units with sufficient budget.
-				if group.Status == datastore.ServingGroupRunning {
-					errs = append(errs, c.store.UpdateServingGroupStatus(utils.GetNamespaceName(ms), group.Name, datastore.ServingGroupCreating))
-				}
-				// Keep the existing safe nested count-decrease path. Role surge is
-				// inactive in SG mode; do not reclaim whole-group surge on this error.
-				partition, _, partitionErr := c.getPartition(modelServingPartition(ms), modelServingReplicas(ms))
-				if partitionErr == nil && ordinal >= partition {
-					for _, role := range ms.Spec.Template.Roles {
-						instances, listErr := c.store.GetRoleList(utils.GetNamespaceName(ms), group.Name, role.Name)
-						if listErr == nil && len(instances) > roleReplicas(role) {
-							if err := c.scaleDownRoles(ctx, ms, group.Name, role, instances, roleReplicas(role)); err != nil {
-								errs = append(errs, err)
-							}
-						}
-					}
-				}
-				continue
-			}
-			present, presenceErr := c.unitHasPods(ctx, ms, group.Name, "")
-			if presenceErr != nil {
-				errs = append(errs, presenceErr)
-				continue
-			}
-			if !present {
-				partition, _, partitionErr := c.getPartition(modelServingPartition(ms), modelServingReplicas(ms))
-				if partitionErr != nil {
-					errs = append(errs, partitionErr)
-					continue
-				}
-				recreatedRevision := newRevision
-				if ordinal < partition {
-					recreatedRevision = ms.Status.CurrentRevision
-				}
-				if recreatedRevision != revision {
-					workload, historyErr := c.revisionHistory(ctx, ms).workload(ctx, recreatedRevision)
-					if historyErr != nil {
-						errs = append(errs, historyErr)
-						continue
-					}
-					if !bootstrap.AdmitterFrom(ctx).AdmitGroup(workload) {
-						klog.V(4).Infof("syncRoleReplicas: deferring ServingGroup %s until a p2p source is ready", group.Name)
-						continue
-					}
-					// The whole unit may select a different worker layout. Align
-					// its gang requirements before creating the replacement Pods.
-					if err := c.createOrUpdatePodGroupByServingGroup(ctx, workload, group.Name); err != nil {
-						errs = append(errs, err)
-						continue
-					}
-					// No live member (including terminating Pods) remains. Reset
-					// only the in-memory observation before creating the whole unit;
-					// partial CREATE success is then associated with its new history.
-					c.store.DeleteServingGroup(utils.GetNamespaceName(ms), group.Name)
-					c.store.AddServingGroup(utils.GetNamespaceName(ms), ordinal, recreatedRevision)
-					errs = append(errs, c.CreatePodsForServingGroup(ctx, workload, ordinal, recreatedRevision, workload.Spec.Template.Roles))
-					continue
-				}
-			}
-		}
-		for _, role := range roles {
-			if err := c.manageRoleReplicasPerGroup(ctx, ms, group.Name, role, ordinal, revision, rolloutPolicy.allowTargetStart(group.Name, role.Name), chain); err != nil {
-				errs = append(errs, err)
-			}
-		}
-		ready, readinessErr := c.checkServingGroupReadyWithContext(ctx, ms, group.Name)
-		if readinessErr != nil {
-			errs = append(errs, readinessErr)
-			continue
-		}
-		status := c.store.GetServingGroupStatus(utils.GetNamespaceName(ms), group.Name)
-		if status != datastore.ServingGroupDeleting {
-			if ready {
-				errs = append(errs, c.store.UpdateServingGroupStatus(utils.GetNamespaceName(ms), group.Name, datastore.ServingGroupRunning))
-			} else if status == datastore.ServingGroupRunning {
-				errs = append(errs, c.store.UpdateServingGroupStatus(utils.GetNamespaceName(ms), group.Name, datastore.ServingGroupCreating))
-			}
+		if err := c.syncRolesForGroup(ctx, ms, group, newRevision, rolloutPolicy, chain); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (c *ModelServingController) syncRolesForGroup(
+	ctx context.Context, ms *workloadv1alpha1.ModelServing, group datastore.ServingGroup,
+	target string, policy *roleRolloutPolicy, chain *plugins.Chain,
+) error {
+	_, ordinal := utils.GetParentNameAndOrdinal(group.Name)
+	roles, revision := ms.Spec.Template.Roles, target
+	if !isRoleRollingUpdate(ms) {
+		revision = group.Revision
+		var err error
+		roles, err = c.revisionHistory(ctx, ms).roles(ctx, revision)
+		if err != nil {
+			return errors.Join(err, c.shrinkGroupWithoutHistory(ctx, ms, group, ordinal))
+		}
+		// Only a completely absent group can switch templates during replica repair.
+		present, err := c.unitHasPods(ctx, ms, group.Name, "")
+		if err != nil {
+			return err
+		}
+		if !present {
+			partition, _, err := c.getPartition(modelServingPartition(ms), modelServingReplicas(ms))
+			if err != nil {
+				return err
+			}
+			if ordinal < partition {
+				target = ms.Status.CurrentRevision
+			}
+			if target != revision {
+				return c.recreateEmptyServingGroup(ctx, ms, group.Name, ordinal, target)
+			}
+		}
+	}
+
+	var errs []error
+	for _, role := range roles {
+		allowStart := policy.allowTargetStart(group.Name, role.Name)
+		if err := c.manageRoleReplicasPerGroup(ctx, ms, group.Name, role, ordinal, revision, allowStart, chain); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	ready, err := c.checkServingGroupReadyWithContext(ctx, ms, group.Name)
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	key := utils.GetNamespaceName(ms)
+	status := c.store.GetServingGroupStatus(key, group.Name)
+	if status == datastore.ServingGroupDeleting {
+		return errors.Join(errs...)
+	}
+	if ready {
+		errs = append(errs, c.store.UpdateServingGroupStatus(key, group.Name, datastore.ServingGroupRunning))
+	} else if status == datastore.ServingGroupRunning {
+		errs = append(errs, c.store.UpdateServingGroupStatus(key, group.Name, datastore.ServingGroupCreating))
+	}
+	return errors.Join(errs...)
+}
+
+// Without an applied template the group cannot prove readiness. Only explicit
+// Role count decreases outside the partition are safe in ServingGroup mode.
+func (c *ModelServingController) shrinkGroupWithoutHistory(ctx context.Context, ms *workloadv1alpha1.ModelServing, group datastore.ServingGroup, ordinal int) error {
+	key := utils.GetNamespaceName(ms)
+	var errs []error
+	if group.Status == datastore.ServingGroupRunning {
+		errs = append(errs, c.store.UpdateServingGroupStatus(key, group.Name, datastore.ServingGroupCreating))
+	}
+	partition, _, err := c.getPartition(modelServingPartition(ms), modelServingReplicas(ms))
+	if err != nil {
+		klog.Warningf("Cannot shrink ServingGroup %s without a valid partition: %v", group.Name, err)
+		return errors.Join(errs...)
+	}
+	if ordinal < partition {
+		return errors.Join(errs...)
+	}
+	for _, role := range ms.Spec.Template.Roles {
+		instances, err := c.store.GetRoleList(key, group.Name, role.Name)
+		if err != nil {
+			klog.Warningf("Cannot list Role %s in ServingGroup %s for scale-down: %v", role.Name, group.Name, err)
+			continue
+		}
+		if desired := roleReplicas(role); len(instances) > desired {
+			errs = append(errs, c.scaleDownRoles(ctx, ms, group.Name, role, instances, desired))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (c *ModelServingController) recreateEmptyServingGroup(ctx context.Context, ms *workloadv1alpha1.ModelServing, name string, ordinal int, revision string) error {
+	workload, err := c.revisionHistory(ctx, ms).workload(ctx, revision)
+	if err != nil {
+		return err
+	}
+	if !bootstrap.AdmitterFrom(ctx).AdmitGroup(workload) {
+		klog.V(4).Infof("Deferring ServingGroup %s until a p2p source is ready", name)
+		return nil
+	}
+	// Align gang requirements and record the new revision before any partial CREATE.
+	if err := c.createOrUpdatePodGroupByServingGroup(ctx, workload, name); err != nil {
+		return err
+	}
+	key := utils.GetNamespaceName(ms)
+	c.store.DeleteServingGroup(key, name)
+	c.store.AddServingGroup(key, ordinal, revision)
+	return c.CreatePodsForServingGroup(ctx, workload, ordinal, revision, workload.Spec.Template.Roles)
 }
 
 // scaleDownRoles handles Role scaling down with two-level priority-based selection:
