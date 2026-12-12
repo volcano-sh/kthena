@@ -809,86 +809,84 @@ func (c *ModelServingController) syncAll() {
 	c.initialSync.Store(true)
 }
 
-// syncServingGroupReplicas scales up or down whole ServingGroups to meet the top-level
-// `Spec.Replicas` count of the ModelServing resource.
-// Main processing steps:
-// 1. Retrieve the list of active ServingGroups for the current ModelServing from the data store.
-// 2. Compare the current count of ServingGroups with the expected replicas.
-// 3. If scaling up: sequentially initialize needed group states, create PodGroups, and scale up groups.
-// 4. If scaling down: sort the groups by priority/deletion-cost and delete the excess groups.
 func (c *ModelServingController) syncServingGroupReplicas(ctx context.Context, ms *workloadv1alpha1.ModelServing, newRevision string) error {
-	servingGroupList, err := c.store.GetServingGroupByModelServing(utils.GetNamespaceName(ms))
+	key := utils.GetNamespaceName(ms)
+	groups, err := c.store.GetServingGroupByModelServing(key)
 	if err != nil && !errors.Is(err, datastore.ErrServingGroupNotFound) {
-		return fmt.Errorf("cannot get servingGroup of modelServing: %s from map: %v", ms.GetName(), err)
+		return fmt.Errorf("cannot get ServingGroups of ModelServing %s: %w", key, err)
 	}
-	replicas := modelServingReplicas(ms)
-	expectedCount := replicas
-	isServingGroupRollingUpdate := ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.Type == workloadv1alpha1.ServingGroupRollingUpdate
-	if isServingGroupRollingUpdate {
-		maxSurge, err := utils.GetMaxSurge(ms)
-		if err != nil {
-			return fmt.Errorf("failed to calculate maxSurge: %v", err)
+	desired, err := c.reconcileServingGroupSurge(ctx, ms, groups, newRevision)
+	if err != nil {
+		return err
+	}
+	switch {
+	case len(groups) < desired:
+		klog.V(2).Infof("Scaling up ServingGroups for %s (%d -> %d)", key, len(groups), desired)
+		if err := c.scaleUpServingGroups(ctx, ms, groups, desired, newRevision); err != nil {
+			return fmt.Errorf("failed to scale up ServingGroups: %w", err)
 		}
-		partition, _, partitionErr := c.getPartition(modelServingPartition(ms), replicas)
-		if partitionErr != nil {
-			return fmt.Errorf("failed to calculate partition: %v", partitionErr)
-		}
-		if err := c.adoptServingGroupSurge(ctx, ms, servingGroupList); err != nil {
-			return fmt.Errorf("failed to adopt surge ServingGroups: %v", err)
-		}
-		surge, err := c.surgeServingGroups(ms, servingGroupList)
-		if err != nil {
-			return fmt.Errorf("failed to list surge ServingGroups: %v", err)
-		}
-		if maxSurge > 0 || surge.Len() > 0 {
-			if c.hasUpdateableOutdatedServingGroup(ctx, ms, servingGroupList, newRevision, partition) {
-				if !c.servingGroupsUpdateInPlace(ctx, ms, servingGroupList, newRevision, partition) {
-					expectedCount += maxSurge
-				}
-			} else {
-				expectedCount = expectedWithSurge(replicas, maxSurge, len(servingGroupList), surge.Len())
-			}
+	case len(groups) > desired:
+		klog.V(2).Infof("Scaling down ServingGroups for %s (%d -> %d)", key, len(groups), desired)
+		if err := c.scaleDownServingGroups(ctx, ms, groups, desired); err != nil {
+			return fmt.Errorf("failed to scale down ServingGroups: %w", err)
 		}
 	}
 
-	curReplicas := len(servingGroupList)
-	if curReplicas < expectedCount {
-		klog.V(2).Infof("manageServingGroupReplicas: scaling up modelServing=%s (%d -> %d)", utils.GetNamespaceName(ms), curReplicas, expectedCount)
-		if err := c.scaleUpServingGroups(ctx, ms, servingGroupList, expectedCount, newRevision); err != nil {
-			return fmt.Errorf("failed to scale up ServingGroups: %v", err)
-		}
-	} else if curReplicas > expectedCount {
-		klog.V(2).Infof("manageServingGroupReplicas: scaling down modelServing=%s (%d -> %d)", utils.GetNamespaceName(ms), curReplicas, expectedCount)
-		if err := c.scaleDownServingGroups(ctx, ms, servingGroupList, expectedCount); err != nil {
-			return fmt.Errorf("failed to scale down ServingGroups: %v", err)
-		}
-	}
-
-	// Note: in case the role is updated, we need to update pod groups as well.
-	// update pod group after scaling down, so that we do not need to update pod group for deleting serving groups
-	// Moreover, it is also possible to reconstruct accidentally deleted podGroups here.
-	servingGroupList, err = c.store.GetServingGroupByModelServing(utils.GetNamespaceName(ms))
+	// Re-read after scaling so PodGroup repair only touches surviving groups.
+	groups, err = c.store.GetServingGroupByModelServing(key)
 	if err != nil && !errors.Is(err, datastore.ErrServingGroupNotFound) {
-		return fmt.Errorf("cannot refresh ServingGroups of modelServing %s: %v", ms.GetName(), err)
+		return fmt.Errorf("cannot refresh ServingGroups of ModelServing %s: %w", key, err)
 	}
-	for _, servingGroup := range servingGroupList {
-		if servingGroup.Status != datastore.ServingGroupDeleting {
-			workload := ms
-			if c.podGroupManager.HasPodGroupCRD() && roleCoordination(ms) == nil {
-				workload, err = c.workloadForPodGroup(ctx, ms, servingGroup)
-				if err != nil {
-					// Do not overwrite the applied gang requirements with a target
-					// layout when history is unavailable. Reconcile returns this
-					// cached error after processing independent safe actions.
-					continue
-				}
+	for _, group := range groups {
+		if group.Status == datastore.ServingGroupDeleting {
+			continue
+		}
+		workload := ms
+		if c.podGroupManager.HasPodGroupCRD() && roleCoordination(ms) == nil {
+			workload, err = c.workloadForPodGroup(ctx, ms, group)
+			if err != nil {
+				// Preserve applied gang requirements until the cached history error clears.
+				continue
 			}
-			if err := c.createOrUpdatePodGroupByServingGroup(ctx, workload, servingGroup.Name); err != nil {
-				return fmt.Errorf("failed to update PodGroup for ServingGroup %s: %v", servingGroup.Name, err)
-			}
+		}
+		if err := c.createOrUpdatePodGroupByServingGroup(ctx, workload, group.Name); err != nil {
+			return fmt.Errorf("failed to update PodGroup for ServingGroup %s: %w", group.Name, err)
 		}
 	}
 	return nil
+}
+
+// reconcileServingGroupSurge adopts existing surge and returns the total group count to maintain.
+func (c *ModelServingController) reconcileServingGroupSurge(ctx context.Context, ms *workloadv1alpha1.ModelServing, groups []datastore.ServingGroup, revision string) (int, error) {
+	replicas := modelServingReplicas(ms)
+	if !servingGroupRollout(ms) {
+		return replicas, nil
+	}
+	maxSurge, err := utils.GetMaxSurge(ms)
+	if err != nil {
+		return 0, fmt.Errorf("failed to calculate maxSurge: %w", err)
+	}
+	partition, _, err := c.getPartition(modelServingPartition(ms), replicas)
+	if err != nil {
+		return 0, fmt.Errorf("failed to calculate partition: %w", err)
+	}
+	if err := c.adoptServingGroupSurge(ctx, ms, groups); err != nil {
+		return 0, fmt.Errorf("failed to adopt surge ServingGroups: %w", err)
+	}
+	surge, err := c.surgeServingGroups(ms, groups)
+	if err != nil {
+		return 0, fmt.Errorf("failed to list surge ServingGroups: %w", err)
+	}
+	if maxSurge <= 0 && surge.Len() == 0 {
+		return replicas, nil
+	}
+	if !c.hasUpdateableOutdatedServingGroup(ctx, ms, groups, revision, partition) {
+		return expectedWithSurge(replicas, maxSurge, len(groups), surge.Len()), nil
+	}
+	if c.servingGroupsUpdateInPlace(ctx, ms, groups, revision, partition) {
+		return replicas, nil
+	}
+	return replicas + maxSurge, nil
 }
 
 // hasUpdateableOutdatedServingGroup derives the temporary capacity requirement
@@ -925,8 +923,7 @@ func (c *ModelServingController) scaleDownOnRevisionError(ctx context.Context, m
 
 	var errs []error
 	expectedGroups := modelServingReplicas(ms)
-	isServingGroupRollingUpdate := ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.Type == workloadv1alpha1.ServingGroupRollingUpdate
-	if expectedGroups > 0 && isServingGroupRollingUpdate {
+	if expectedGroups > 0 && servingGroupRollout(ms) {
 		retainSurge := c.mayProvisionServingGroupSurge(ms)
 		if !retainSurge {
 			surge, surgeErr := c.surgeServingGroups(ms, groups)
@@ -992,7 +989,7 @@ func (c *ModelServingController) scaleDownOnRevisionError(ctx context.Context, m
 				continue
 			}
 			expected := roleReplicas(role)
-			if expected > 0 && !isServingGroupRollingUpdate {
+			if expected > 0 && !servingGroupRollout(ms) {
 				retainSurge := !c.roleUpdatesInPlace(ms, role.Name)
 				if !retainSurge {
 					surge, surgeErr := c.surgeRoles(ms, group.Name, role, instances)
