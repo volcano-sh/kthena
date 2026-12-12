@@ -81,6 +81,8 @@ func TestValidatePluginArgs(t *testing.T) {
 	}{
 		{name: LeastRequestPluginName, args: `{"maxWaitingRequests": 10}`, strict: true},
 		{name: LeastRequestPluginName, args: `{"maxWaitingRequests": -1}`, strict: true, wantErr: "must not be negative"},
+		{name: LeastRequestPluginName, args: `{"inflightRequestWeight": 10, "waitingRequestWeight": 0}`, strict: true},
+		{name: LeastRequestPluginName, args: `{"waitingRequestWeight": -1}`, strict: true, wantErr: "must not be negative"},
 		{name: LeastLatencyPluginName, args: `{"TTFTTPOTWeightFactor": 0.5}`, strict: true},
 		{name: LeastLatencyPluginName, args: `{"TTFTTPOTWeightFactor": 1.1}`, strict: true, wantErr: "must be a finite value"},
 		// Strict rejects unknown fields; lenient (global ConfigMap) ignores them.

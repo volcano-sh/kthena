@@ -16,7 +16,7 @@ Plugin Configuration (PluginConfig):
 
 | Plugin Name   | Parameters                                                                              | Description                                                                                                                                                                                               |
 | ------------- | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| least-request | maxWaitingRequests                                                                      | Sets the maximum number of waiting requests. Must not be negative; 0 or omitted uses the default of 10.                                                                                                                                                             |
+| least-request | maxWaitingRequests<br />inflightRequestWeight<br />waitingRequestWeight                 | Sets the maximum number of waiting requests (must not be negative; 0 or omitted uses the default of 10) and the two weights of the score formula (see below). |
 | least-latency | TTFTTPOTWeightFactor                                                                    | Sets the TTFT weight factor. Must be between `0.0` and `1.0`.                                                                                                                                             |
 | prefix-cache  | blockSizeToHash<br />maxBlocksToMatch<br />maxHashCacheSize<br />topKMatches            | Configures prefix cache parameters. See the [Prefix Cache Plugin](./prefix-cache) guide for their meaning and tuning.                                                                                     |
 | kvcache-aware | blockSizeToHash<br />maxBlocksToMatch<br />indexMode<br />runtimePort                   | Configures KV cache aware token-block matching parameters. Requires the Kthena Runtime sidecar; uses Redis (`indexMode: redis`, default) or an in-memory index streamed from the runtimes (`indexMode: memory`). |
@@ -28,6 +28,20 @@ Plugin Configuration (PluginConfig):
 - `1.0` prioritizes TTFT.
 
 The router exits with a configuration error when this value is outside the `0.0` to `1.0` range, or is non-finite.
+
+`inflightRequestWeight` and `waitingRequestWeight` are the two weights of the least-request score formula. A pod's load is:
+
+```text
+load = inflightRequestWeight × onFlight + waitingRequestWeight × max(onFlight - running, 0)
+```
+
+`onFlight` is the number of requests the router has sent to the pod that have not finished yet. `running` comes from the pod's last metrics scrape (`METRICS_SCRAPE_INTERVAL`), so `max(onFlight - running, 0)` counts the requests that the pod does not report as running yet. The pod with the lowest load gets the highest score. Scores are normalized against the highest load, so only the ratio between the two weights changes the scores.
+
+The defaults are `1` and `100`. A pod that has just received requests can look queued until the next scrape, while a busy pod whose last sample is already high does not. With a long scrape interval, the default ratio can keep sending requests to busy pods. A smaller `waitingRequestWeight` such as `1` reduces this, and `waitingRequestWeight: 0` scores on `onFlight` alone.
+
+`inflightRequestWeight` must not be negative; `0` or omitted uses `1`. `waitingRequestWeight` must not be negative; omitted uses `100`. The router exits with a configuration error for a negative or non-integer value.
+
+The two weights only tune this formula. If you need a different way to measure load, implement your own least-request style score plugin and register it in the scheduler.
 
 Filter Plugins (Filter):
 
