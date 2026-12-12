@@ -272,7 +272,7 @@ func TestCancelAQueuedBatch(t *testing.T) {
 func TestCancelABatchThatRan(t *testing.T) {
 	api := newTestAPI(t)
 	id := mustCreate(t, api, "alice", mustUpload(t, api, "alice", chatLine))["id"].(string)
-	lease, err := api.store.Claim(context.Background(), "pod-a", newFence())
+	lease, err := api.store.Claim(context.Background(), "pod-a", newFence(), time.Minute)
 	require.NoError(t, err)
 	require.NotNil(t, lease)
 
@@ -288,7 +288,7 @@ func TestCancelAFinishedBatchIsRefused(t *testing.T) {
 	api := newTestAPI(t)
 	ctx := context.Background()
 	id := mustCreate(t, api, "alice", mustUpload(t, api, "alice", chatLine))["id"].(string)
-	lease, err := api.store.Claim(ctx, "pod-a", newFence())
+	lease, err := api.store.Claim(ctx, "pod-a", newFence(), time.Minute)
 	require.NoError(t, err)
 	require.NoError(t, api.store.Transition(ctx, lease, StatusInProgress, StatusCompleted, nil, nil))
 
@@ -476,7 +476,7 @@ func TestGetShowsWhenABatchExpired(t *testing.T) {
 	created := mustCreate(t, api, "alice", mustUpload(t, api, "alice", chatLine))
 	expires := int64(created["expires_at"].(float64))
 	api.mini.SetTime(time.Unix(expires, 0))
-	lease, err := api.store.Claim(context.Background(), "pod-a", newFence())
+	lease, err := api.store.Claim(context.Background(), "pod-a", newFence(), time.Minute)
 	require.NoError(t, err)
 	assert.Nil(t, lease, "a batch past its window is not run")
 

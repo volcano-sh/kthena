@@ -88,7 +88,7 @@ func (f *runFixture) claimBatch(t *testing.T, input string) (*Job, *Lease) {
 	require.NoError(t, f.store.CreateFile(ctx, &File{ID: "file-input", Tenant: tenant, Purpose: PurposeBatch, Status: FileProcessed, Bytes: written, CreatedAt: 1000}))
 	job := newJob("batch_1", tenant, "file-input")
 	require.NoError(t, f.store.CreateJob(ctx, job))
-	lease, err := f.store.Claim(ctx, "pod-a", newFence())
+	lease, err := f.store.Claim(ctx, "pod-a", newFence(), time.Minute)
 	require.NoError(t, err)
 	require.NotNil(t, lease)
 	return job, lease
@@ -104,10 +104,16 @@ func (f *runFixture) job(t *testing.T) *Job {
 // resultLines reads a published result file as JSON objects.
 func (f *runFixture) resultLines(t *testing.T, id string) []map[string]any {
 	t.Helper()
+	return resultLinesOf(t, f.files, id)
+}
+
+// resultLinesOf reads one of alice's result files as JSON objects.
+func resultLinesOf(t *testing.T, files FileStore, id string) []map[string]any {
+	t.Helper()
 	if id == "" {
 		return nil
 	}
-	file, err := f.files.Open(context.Background(), tenantID("", "alice"), id)
+	file, err := files.Open(context.Background(), tenantID("", "alice"), id)
 	require.NoError(t, err)
 	defer file.Close()
 	var lines []map[string]any
@@ -499,7 +505,7 @@ func TestAPublishWhoseLastStepFailsCanBeHandedBack(t *testing.T) {
 			assert.Equal(t, StatusInProgress, f.job(t).Status)
 			assert.Empty(t, f.listedResults(t), "no result file of a batch that is not completed can be listed")
 			assert.Equal(t, tc.bytesLeft, f.storedBytes(t), tc.because)
-			assert.NoError(t, f.store.Release(context.Background(), lease, false), "the worker can hand it back")
+			assert.NoError(t, f.store.Release(context.Background(), lease), "the worker can hand it back")
 		})
 	}
 }
@@ -963,9 +969,9 @@ func TestARunPastItsWindowEndsExpired(t *testing.T) {
 // claimPastItsWindow hands the claimed batch back, moves Redis past its window and claims it again.
 func (f *runFixture) claimPastItsWindow(t *testing.T, job *Job, first *Lease) *Lease {
 	t.Helper()
-	require.NoError(t, f.store.Release(context.Background(), first, false))
+	require.NoError(t, f.store.Release(context.Background(), first))
 	f.mini.SetTime(time.Unix(job.ExpiresAt, 0))
-	lease, err := f.store.Claim(context.Background(), "pod-b", newFence())
+	lease, err := f.store.Claim(context.Background(), "pod-b", newFence(), time.Minute)
 	require.NoError(t, err)
 	require.NotNil(t, lease)
 	return lease

@@ -288,3 +288,47 @@ func TestASignedBatchBelongsToItsOwner(t *testing.T) {
 	assert.Equal(t, http.StatusOK, serve(handler, request(http.MethodGet, "/v1/files/"+output+"/content", alice)).Code)
 	assert.Equal(t, http.StatusNotFound, serve(handler, request(http.MethodGet, "/v1/files/"+output+"/content", bob)).Code, "the results belong to the owner")
 }
+
+func TestTheLeaseLengthComesFromTheEnvironment(t *testing.T) {
+	redisServer, _ := enableBatch(t)
+	t.Setenv("BATCH_LEASE_TTL", "2m")
+	t.Setenv("ACCESS_LOG_ENABLED", "false")
+	reached, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The router also asks the pod for its metrics.
+		if r.URL.Path != "/v1/chat/completions" {
+			return
+		}
+		once.Do(func() { close(reached) })
+		<-release
+	}))
+	t.Cleanup(backend.Close)
+	// The held line is let go before the server closes, which waits for it.
+	t.Cleanup(func() { close(release) })
+	r := NewRouter(routedStore(t, backend), testRouterConfig, common.NewTransportRegistry())
+	done := (&Server{}).startBatch(t.Context(), r)
+	require.NotNil(t, done)
+	t.Cleanup(func() { waitForBatch(done, 15*time.Second) })
+	handler := defaultListener(t, r)
+
+	uploaded := serve(handler, uploadRequest(t, batchLine("q1"), ""))
+	require.Equal(t, http.StatusOK, uploaded.Code, uploaded.Body.String())
+	input, _ := decodeBody(t, uploaded)["id"].(string)
+	create := httptest.NewRequest(http.MethodPost, "/v1/batches", bytes.NewBufferString(`{"input_file_id":"`+input+`","endpoint":"/v1/chat/completions","completion_window":"24h"}`))
+	create.Header.Set("Content-Type", "application/json")
+	created := serve(handler, create)
+	require.Equal(t, http.StatusOK, created.Code, created.Body.String())
+	id, _ := decodeBody(t, created)["id"].(string)
+	select {
+	case <-reached:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the worker never ran the batch")
+	}
+
+	end, err := redisServer.ZScore(batch.DefaultKeyPrefix+"active", id)
+	require.NoError(t, err, "a running batch has a lease")
+	left := time.Until(time.UnixMilli(int64(end)))
+	assert.Greater(t, left, 90*time.Second, "the lease is two minutes long, not the default 30 s")
+	assert.LessOrEqual(t, left, 2*time.Minute)
+}

@@ -67,6 +67,8 @@ type Config struct {
 	Dispatcher Dispatcher
 	// Holder names this replica on the batches it runs; empty picks a random name.
 	Holder string
+	// LeaseTTL is how long a batch waits for a silent replica before another takes it, 30 s if 0.
+	LeaseTTL time.Duration
 }
 
 // Service serves the OpenAI-compatible files and batches API, and runs batches when it has a dispatcher.
@@ -97,7 +99,11 @@ func NewService(store Store, files FileStore, config Config) *Service {
 		if holder == "" {
 			holder = newID("router-")
 		}
-		s.worker = &worker{store: store, exec: newExecutor(store, files, config.Dispatcher), gate: s.gate, holder: holder, runners: defaultRunners, poll: defaultPoll}
+		leaseTTL := config.LeaseTTL
+		if leaseTTL <= 0 {
+			leaseTTL = defaultLeaseTTL
+		}
+		s.worker = &worker{store: store, exec: newExecutor(store, files, config.Dispatcher), gate: s.gate, holder: holder, runners: defaultRunners, poll: defaultPoll, leaseTTL: leaseTTL, takeoverEvery: defaultTakeoverEvery}
 	}
 	return s
 }

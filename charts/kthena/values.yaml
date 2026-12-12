@@ -213,6 +213,9 @@ networking:
       limits:
         # -- Largest file one upload may have, in bytes.
         maxFileBytes: 209715200
+      worker:
+        # -- How long a batch waits to run again after its replica went silent or its run failed, `1s` or more.
+        leaseTTL: 30s
     # -- Tolerations for Kthena Router pods.
     tolerations: []
 

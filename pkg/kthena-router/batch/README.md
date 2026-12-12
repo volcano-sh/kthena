@@ -26,7 +26,8 @@ later closes it again until a check passes.
 1. `POST /v1/batches` checks the input file and holds it, writes the batch and queues it, all in one
    Redis step. The batch remembers who created it.
 2. Every replica runs a worker with two runners. While the storage is ready, a runner takes the oldest
-   queued batch and stamps it with a new random fence; every later write of that run checks the fence.
+   queued batch, stamps it with a new random fence and starts its lease; every later write of that run
+   checks the fence.
 3. The run counts the lines, then sends them in order, eight at a time, through an in-process copy of
    the router's request handling. The batch's owner travels in the Go context, never in a
    header, so a line is routed, rate limited and logged like a request from its owner. A line carries no session key,
@@ -45,13 +46,16 @@ later closes it again until a check passes.
    the write of its counts and ends the way a cancel ends it, with a `batch_expired` line for every line
    not answered; the batch is then `expired`.
 7. On shutdown a run stops, throws its files away and hands the batch back to the queue at its old
-   place; the router waits up to 15 seconds for that. A run that fails hands its batch back last
-   instead, so a batch that keeps failing does not hold up the others. The next run starts from the first line,
-   and the counts of the batch start again from zero. A batch handed back while `cancelling`, or past its
-   window, is ended by the next run without sending a line.
+   place; the router waits up to 15 seconds for that. The next run starts from the first line, and the
+   counts of the batch start again from zero. A batch handed back while `cancelling`, or past its window,
+   is ended by the next run without sending a line.
+8. The lease of a running batch lasts 30 seconds (`worker.leaseTTL`), and its run renews it every third
+   of that. Every 30 seconds each replica looks for batches whose lease ran out, and puts them back in the
+   queue at their old place and without their fence, so the old run can write nothing more. That is how a
+   batch goes on after its pod died, after its run could not reach Redis for a whole lease and stopped,
+   and after its run failed, so a batch that keeps failing does not hold up the others.
 
-Not there yet: a batch whose pod dies stays `in_progress` or `cancelling` until the takeover comes, and a bad line becomes
-an error line instead of failing the whole batch. In
+Not there yet: a bad line becomes an error line instead of failing the whole batch. In
 Gateway API mode creating a batch is refused: a line does not carry the Gateway listener its batch came
 in on, so it would skip the namespace check that requests through a Gateway get.
 
@@ -66,18 +70,19 @@ in on, so it would skip the namespace check that requests through a Gateway get.
 | `types.go` | The file and batch records, the batch statuses and the constants for purposes. |
 | `store.go` | `Store`, the interface for the records that router replicas share. |
 | `redis_store.go` | `RedisStore`, the Redis implementation of `Store`, for files and the volume. |
-| `redis_batches.go` | The batch part of `RedisStore`: create, read, list, cancel, claim, progress, the next status, and handing a batch back. |
+| `redis_batches.go` | The batch part of `RedisStore`: create, read, list, cancel, claim, renew, takeover, progress, the next status, and handing a batch back. |
 | `scripts/` | Lua scripts for the Redis steps that must happen at once, one file each. Every one is safe to run twice, because go-redis retries a command whose answer was lost. |
 | `files.go` | `FileStore`, the interface for file bytes, and `FSStore`, which keeps them on a mounted volume. A file appears under its ID only once it is on disk. |
 | `ready.go` | The readiness gate: every request answers 503, and no batch is taken, while the volume does not work or is not the one the Redis records belong to. Also the volume ID, and `Start`. |
-| `worker.go` | The runners that take queued batches, run them, and hand them back when a run stops. |
+| `worker.go` | The runners that take queued batches, run them, renew their leases, and hand them back on shutdown. Also the takeover of batches whose lease ran out. |
 | `exec.go` | Runs one batch: counts the lines, sends them, writes the answers and publishes the result files. A cancel ends it early: the lines in flight are aborted and every line not answered gets an error line. |
 | `dispatch.go` | Sends one line through the router's request handling inside the process, with its batch's identity in the Go context. |
 
 ## Where the data lives
 
 - Records are in Redis under the prefix `kthena:batch:{b}:`: files under `file:`, batches under `job:`, the
-  queue of waiting batches under `queue`. Each tenant has an index for listing its files and one for its batches.
+  queue of waiting batches under `queue`, and the running batches under `active`, each with the time its
+  lease ends. Each tenant has an index for listing its files and one for its batches.
   The records cannot be rebuilt from the volume, so Redis must keep its data, with AOF and
   `maxmemory-policy noeviction` as the proposal says. A Redis that loses them lists no files, while
   the bytes stay on the volume until the cleanup.

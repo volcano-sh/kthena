@@ -39,6 +39,7 @@ func newWorkerService(store Store, files FileStore, model Dispatcher, holder str
 	service.retryEvery = 5 * time.Millisecond
 	if service.worker != nil {
 		service.worker.poll = 5 * time.Millisecond
+		service.worker.takeoverEvery = 5 * time.Millisecond
 	}
 	return service
 }
@@ -101,9 +102,9 @@ type countedClaims struct {
 	claims atomic.Int32
 }
 
-func (s *countedClaims) Claim(ctx context.Context, holder, fence string) (*Lease, error) {
+func (s *countedClaims) Claim(ctx context.Context, holder, fence string, ttl time.Duration) (*Lease, error) {
 	s.claims.Add(1)
-	return s.Store.Claim(ctx, holder, fence)
+	return s.Store.Claim(ctx, holder, fence, ttl)
 }
 
 func TestWorkerWaitsUntilTheStorageIsReady(t *testing.T) {
@@ -205,9 +206,9 @@ func (s *lostBatch) Progress(context.Context, *Lease, int64, int64, int64) (Stat
 	return "", ErrNotOwner
 }
 
-func (s *lostBatch) Release(ctx context.Context, lease *Lease, last bool) error {
+func (s *lostBatch) Release(ctx context.Context, lease *Lease) error {
 	s.releases.Add(1)
-	return s.Store.Release(ctx, lease, last)
+	return s.Store.Release(ctx, lease)
 }
 
 func TestAWorkerThatLostTheBatchDoesNotHandItBack(t *testing.T) {
@@ -239,18 +240,38 @@ func (v *flakyVolume) NewWriter(ctx context.Context, tenant, id string) (FileWri
 	return v.FileStore.NewWriter(ctx, tenant, id)
 }
 
-func TestAFailedRunGoesBackToTheQueue(t *testing.T) {
-	_, store := newTestStore(t)
+func TestAFailedRunLeavesItsBatchToTheTakeover(t *testing.T) {
+	mini, store := newTestStore(t)
 	files, _ := newTestFileStore(t)
 	id := queueBatch(t, store, files, "1", chat("a"))
 	volume := &flakyVolume{FileStore: files}
 	volume.broken.Store(true)
 	startService(t, newWorkerService(store, volume, &fakeModel{}, "pod-a"))
 
-	require.Eventually(t, func() bool { return volume.tries.Load() >= 2 }, eventually, time.Millisecond, "the batch is tried again after it was handed back")
+	require.Eventually(t, func() bool { return volume.tries.Load() >= 1 }, eventually, time.Millisecond)
+	assert.Never(t, func() bool { return volume.tries.Load() > 1 }, 100*time.Millisecond, 5*time.Millisecond, "an outage of seconds must not use up the attempts")
 	assert.Equal(t, StatusInProgress, statusOf(t, store, id))
+
 	volume.broken.Store(false)
-	require.Eventually(t, func() bool { return statusOf(t, store, id) == StatusCompleted }, eventually, 5*time.Millisecond)
+	mini.SetTime(time.Now().Add(time.Minute))
+	require.Eventually(t, func() bool { return statusOf(t, store, id) == StatusCompleted }, eventually, 5*time.Millisecond, "the batch runs again once its lease is over")
+}
+
+func TestARunnerWaitsAfterAFailedRun(t *testing.T) {
+	_, store := newTestStore(t)
+	files, _ := newTestFileStore(t)
+	queueBatch(t, store, files, "1", chat("a"))
+	queueBatch(t, store, files, "2", chat("b"))
+	volume := &flakyVolume{FileStore: files}
+	volume.broken.Store(true)
+	service := newWorkerService(store, volume, &fakeModel{}, "pod-a")
+	service.worker.runners = 1
+	service.worker.poll = time.Hour
+	service.gate.ready.Store(true)
+	startService(t, service)
+
+	require.Eventually(t, func() bool { return volume.tries.Load() >= 1 }, eventually, time.Millisecond)
+	assert.Never(t, func() bool { return volume.tries.Load() > 1 }, 50*time.Millisecond, 5*time.Millisecond, "an outage must not fail every queued batch in a tight loop")
 }
 
 func TestABatchThatKeepsFailingDoesNotHoldUpTheQueue(t *testing.T) {
@@ -295,12 +316,12 @@ type lostClaimReply struct {
 	fences []string
 }
 
-func (s *lostClaimReply) Claim(ctx context.Context, holder, fence string) (*Lease, error) {
+func (s *lostClaimReply) Claim(ctx context.Context, holder, fence string, ttl time.Duration) (*Lease, error) {
 	s.mu.Lock()
 	s.fences = append(s.fences, fence)
 	first := len(s.fences) == 1
 	s.mu.Unlock()
-	lease, err := s.Store.Claim(ctx, holder, fence)
+	lease, err := s.Store.Claim(ctx, holder, fence, ttl)
 	if first {
 		return nil, errors.New("i/o timeout")
 	}
@@ -328,8 +349,8 @@ type shutdownOnLostClaim struct {
 	stop context.CancelFunc
 }
 
-func (s *shutdownOnLostClaim) Claim(ctx context.Context, holder, fence string) (*Lease, error) {
-	lease, err := s.lostClaimReply.Claim(ctx, holder, fence)
+func (s *shutdownOnLostClaim) Claim(ctx context.Context, holder, fence string, ttl time.Duration) (*Lease, error) {
+	lease, err := s.lostClaimReply.Claim(ctx, holder, fence, ttl)
 	if err != nil {
 		s.stop()
 	}
@@ -369,14 +390,14 @@ type volumeFailsOnLostClaim struct {
 	unanswered atomic.Int32
 }
 
-func (s *volumeFailsOnLostClaim) Claim(ctx context.Context, holder, fence string) (*Lease, error) {
+func (s *volumeFailsOnLostClaim) Claim(ctx context.Context, holder, fence string, ttl time.Duration) (*Lease, error) {
 	if s.down.Load() && s.unanswered.Add(-1) >= 0 {
 		s.mu.Lock()
 		s.fences = append(s.fences, fence)
 		s.mu.Unlock()
 		return nil, errors.New("i/o timeout")
 	}
-	lease, err := s.lostClaimReply.Claim(ctx, holder, fence)
+	lease, err := s.lostClaimReply.Claim(ctx, holder, fence, ttl)
 	if err != nil {
 		s.down.Store(true)
 		s.gate.ready.Store(false)
@@ -438,6 +459,28 @@ func TestARunnerHandsBackALostClaimWhileTheStorageIsDown(t *testing.T) {
 	}
 }
 
+func TestALostClaimThatAnotherReplicaTookOverIsSettled(t *testing.T) {
+	mini, store := newTestStore(t)
+	files, _ := newTestFileStore(t)
+	ctx := context.Background()
+	id := queueBatch(t, store, files, "1", chat("a"))
+	fence := newFence()
+	_, err := store.Claim(ctx, "pod-a", fence, time.Minute)
+	require.NoError(t, err)
+	mini.SetTime(time.Now().Add(2 * time.Minute))
+	_, err = store.Takeover(ctx)
+	require.NoError(t, err)
+	other, err := store.Claim(ctx, "pod-b", newFence(), time.Minute)
+	require.NoError(t, err)
+	require.NotNil(t, other)
+
+	worker := newWorkerService(store, files, &fakeModel{}, "pod-a").worker
+	assert.True(t, worker.settleClaim(ctx, fence), "nothing is left to hand back, so the runner does not ask again")
+	job, err := store.GetJob(ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, other.Fence, job.Fence, "the new owner keeps the batch")
+}
+
 func TestShutdownHandsBackACancellingBatchForTheNextRunnerToEnd(t *testing.T) {
 	_, store := newTestStore(t)
 	files, _ := newTestFileStore(t)
@@ -458,4 +501,201 @@ func TestShutdownHandsBackACancellingBatchForTheNextRunnerToEnd(t *testing.T) {
 	startService(t, newWorkerService(store, files, fresh, "pod-b"))
 	require.Eventually(t, func() bool { return statusOf(t, store, id) == StatusCancelled }, eventually, 10*time.Millisecond, "the next runner ends it")
 	assert.Empty(t, fresh.sent(), "without sending a line")
+}
+
+func TestAnotherReplicaFinishesTheBatchOfAReplicaThatDied(t *testing.T) {
+	mini, store := newTestStore(t)
+	files, _ := newTestFileStore(t)
+	model := &fakeModel{}
+	id := queueBatch(t, store, files, "1", chat("a")+chat("b")+chat("c"))
+	// pod-dead takes the batch and is never heard of again.
+	dead, err := store.Claim(context.Background(), "pod-dead", newFence(), time.Minute)
+	require.NoError(t, err)
+	require.NotNil(t, dead)
+	startService(t, newWorkerService(store, files, model, "pod-b"))
+	assert.Never(t, func() bool { return len(model.sent()) > 0 }, 50*time.Millisecond, 5*time.Millisecond, "a batch whose lease is alive stays with its run")
+
+	mini.SetTime(time.Now().Add(2 * time.Minute))
+	require.Eventually(t, func() bool { return statusOf(t, store, id) == StatusCompleted }, eventually, 5*time.Millisecond)
+	job, err := store.GetJob(context.Background(), id)
+	require.NoError(t, err)
+	assert.Equal(t, "pod-b", job.Holder)
+	assert.ElementsMatch(t, []any{"a", "b", "c"}, customIDs(resultLinesOf(t, files, job.OutputFileID)), "every line is answered once")
+	assert.ErrorIs(t, store.Release(context.Background(), dead), ErrNotOwner, "the dead replica can change nothing if it comes back")
+}
+
+func TestAWorkerRenewsTheLeaseWhileItsBatchRuns(t *testing.T) {
+	mini, store := newTestStore(t)
+	files, _ := newTestFileStore(t)
+	start := time.Now().Truncate(time.Second)
+	mini.SetTime(start)
+	release := make(chan struct{})
+	model := &fakeModel{answer: func(ctx context.Context, _ *Request) *Response {
+		select {
+		case <-release:
+			return &Response{StatusCode: 200, Body: []byte(`{}`)}
+		case <-ctx.Done():
+			return &Response{Err: ctx.Err()}
+		}
+	}}
+	id := queueBatch(t, store, files, "1", chat("a"))
+	service := newWorkerService(store, files, model, "pod-a")
+	// Long enough that a busy machine does not miss a renew, which would stop the run.
+	service.worker.leaseTTL = time.Second
+	startService(t, service)
+
+	// Redis's clock moves on by less than a lease, and only a renew moves the end of the lease with it.
+	for step := 1; step <= 5; step++ {
+		now := start.Add(time.Duration(step) * 500 * time.Millisecond)
+		mini.SetTime(now)
+		want := float64(now.Add(time.Second).UnixMilli())
+		require.Eventually(t, func() bool {
+			end, err := mini.ZScore(store.activeKey(), id)
+			return err == nil && end == want
+		}, eventually, 5*time.Millisecond, "the run renews its lease without being asked")
+	}
+	close(release)
+	require.Eventually(t, func() bool { return statusOf(t, store, id) == StatusCompleted }, eventually, 5*time.Millisecond)
+	assert.Len(t, model.sent(), 1, "the run outlived its first lease and was never stopped")
+}
+
+func TestARunRenewsItsLeaseAtOnce(t *testing.T) {
+	mini, store := newTestStore(t)
+	files, _ := newTestFileStore(t)
+	id := queueBatch(t, store, files, "1", chat("a"))
+	start := time.Now().Truncate(time.Second)
+	mini.SetTime(start)
+	lease, err := store.Claim(context.Background(), "pod-a", newFence(), time.Hour)
+	require.NoError(t, err)
+	// The answer was lost and asked for again, so most of the lease is gone when the run starts.
+	mini.SetTime(start.Add(50 * time.Minute))
+	worker := newWorkerService(store, files, &fakeModel{}, "pod-a").worker
+	worker.leaseTTL = time.Hour
+	ctx, stop := context.WithCancelCause(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		worker.keepLease(ctx, lease, stop)
+	}()
+	defer func() {
+		stop(nil)
+		<-done
+	}()
+
+	want := float64(start.Add(110 * time.Minute).UnixMilli())
+	require.Eventually(t, func() bool {
+		end, err := mini.ZScore(store.activeKey(), id)
+		return err == nil && end == want
+	}, eventually, time.Millisecond, "the run has the whole lease that it counts on")
+}
+
+// brokenRenew answers renews with err once broken is set, and counts the claims and the hand-backs.
+type brokenRenew struct {
+	countedClaims
+	err       error
+	broken    atomic.Bool
+	handBacks atomic.Int32
+}
+
+func (s *brokenRenew) Renew(ctx context.Context, lease *Lease, ttl time.Duration) error {
+	if s.broken.Load() {
+		return s.err
+	}
+	return s.Store.Renew(ctx, lease, ttl)
+}
+
+func (s *brokenRenew) Release(ctx context.Context, lease *Lease) error {
+	s.handBacks.Add(1)
+	return s.Store.Release(ctx, lease)
+}
+
+func TestARunStopsWhenItCannotRenewForAWholeLease(t *testing.T) {
+	_, store := newTestStore(t)
+	files, _ := newTestFileStore(t)
+	queueBatch(t, store, files, "1", chat("a"))
+	var stopped time.Time
+	model := &fakeModel{answer: func(ctx context.Context, _ *Request) *Response {
+		<-ctx.Done()
+		stopped = time.Now()
+		return &Response{Err: ctx.Err()}
+	}}
+	broken := &brokenRenew{countedClaims: countedClaims{Store: store}, err: errors.New("redis is out of reach")}
+	broken.broken.Store(true)
+	service := newWorkerService(broken, files, model, "pod-a")
+	service.worker.leaseTTL = 200 * time.Millisecond
+	service.worker.takeoverEvery = time.Hour
+	service.worker.runners = 1
+	service.gate.ready.Store(true)
+	start := time.Now()
+	startService(t, service)
+
+	// The only runner claims again once the run is over.
+	require.Eventually(t, func() bool { return broken.claims.Load() >= 2 }, eventually, time.Millisecond, "the line in flight is stopped")
+	assert.GreaterOrEqual(t, stopped.Sub(start), 200*time.Millisecond, "one failed renew is not enough, only a whole lease without one")
+	assert.Zero(t, broken.handBacks.Load(), "a run that cannot reach Redis cannot hand back either")
+	taken, err := store.Takeover(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 1, taken, "the takeover puts the batch back")
+}
+
+func TestARunStopsWhenItsRenewFindsAnotherOwner(t *testing.T) {
+	_, store := newTestStore(t)
+	files, _ := newTestFileStore(t)
+	queueBatch(t, store, files, "1", chat("a"))
+	stopped := make(chan struct{})
+	broken := &brokenRenew{countedClaims: countedClaims{Store: store}, err: ErrNotOwner}
+	model := &fakeModel{answer: func(ctx context.Context, _ *Request) *Response {
+		broken.broken.Store(true)
+		<-ctx.Done()
+		close(stopped)
+		return &Response{Err: ctx.Err()}
+	}}
+	service := newWorkerService(broken, files, model, "pod-a")
+	// Long enough that a busy machine does not run out of the lease before the next renew.
+	service.worker.leaseTTL = time.Second
+	// With no takeover, only the renew can tell the run that it lost the batch.
+	service.worker.takeoverEvery = time.Hour
+	stop, done := startService(t, service)
+
+	select {
+	case <-stopped:
+	case <-time.After(eventually):
+		t.Fatal("the line in flight was not stopped")
+	}
+	stop()
+	<-done
+	assert.Zero(t, broken.handBacks.Load(), "a batch another replica owns is left to that replica")
+}
+
+// countedTakeovers counts how often the worker looks for batches to take over.
+type countedTakeovers struct {
+	Store
+	takeovers atomic.Int32
+}
+
+func (s *countedTakeovers) Takeover(ctx context.Context) (int, error) {
+	s.takeovers.Add(1)
+	return s.Store.Takeover(ctx)
+}
+
+func TestNoTakeoverWhileTheStorageIsNotReady(t *testing.T) {
+	_, store := newTestStore(t)
+	files, _ := newTestFileStore(t)
+	counted := &countedTakeovers{Store: store}
+	service := newWorkerService(counted, files, &fakeModel{}, "pod-a")
+	var checks atomic.Int32
+	var mounted atomic.Bool
+	service.gate.check = func(ctx context.Context) error {
+		checks.Add(1)
+		if !mounted.Load() {
+			return errors.New("the volume is not mounted yet")
+		}
+		return service.checkStorage(ctx)
+	}
+	startService(t, service)
+
+	require.Eventually(t, func() bool { return checks.Load() >= 10 }, eventually, time.Millisecond)
+	assert.Zero(t, counted.takeovers.Load(), "a replica that could not run a batch does not requeue any")
+	mounted.Store(true)
+	require.Eventually(t, func() bool { return counted.takeovers.Load() > 0 }, eventually, time.Millisecond)
 }

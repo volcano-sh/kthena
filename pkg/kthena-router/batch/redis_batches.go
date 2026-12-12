@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -34,6 +35,8 @@ var (
 	progressJobScript   = mustLoadScript("progress_job.lua")
 	transitionJobScript = mustLoadScript("transition_job.lua")
 	releaseJobScript    = mustLoadScript("release_job.lua")
+	renewJobScript      = mustLoadScript("renew_job.lua")
+	takeoverJobScript   = mustLoadScript("takeover_job.lua")
 	cancelJobScript     = mustLoadScript("cancel_job.lua")
 )
 
@@ -42,6 +45,7 @@ const claimScan = 100
 
 func (s *RedisStore) jobKey(id string) string        { return s.prefix + "job:" + id }
 func (s *RedisStore) queueKey() string               { return s.prefix + "queue" }
+func (s *RedisStore) activeKey() string              { return s.prefix + "active" }
 func (s *RedisStore) claimedKey(fence string) string { return s.prefix + "claimed:" + fence }
 
 func (s *RedisStore) batchIndexKey(tenant string) string { return s.prefix + "idx:batches:" + tenant }
@@ -56,8 +60,8 @@ func newFence() string {
 }
 
 // Claim takes the oldest queued batch; a call with the same fence, also a retry, returns the batch that fence already took.
-func (s *RedisStore) Claim(ctx context.Context, holder, fence string) (*Lease, error) {
-	id, err := claimJobScript.Run(ctx, s.client, []string{s.queueKey(), s.claimedKey(fence)}, s.prefix, holder, fence, claimScan).Text()
+func (s *RedisStore) Claim(ctx context.Context, holder, fence string, ttl time.Duration) (*Lease, error) {
+	id, err := claimJobScript.Run(ctx, s.client, []string{s.queueKey(), s.claimedKey(fence), s.activeKey()}, s.prefix, holder, fence, claimScan, ttl.Milliseconds()).Text()
 	if errors.Is(err, redis.Nil) {
 		return nil, nil
 	}
@@ -65,6 +69,17 @@ func (s *RedisStore) Claim(ctx context.Context, holder, fence string) (*Lease, e
 		return nil, err
 	}
 	return &Lease{JobID: id, Holder: holder, Fence: fence}, nil
+}
+
+// Renew gives the run of lease another ttl before its batch can be taken over.
+func (s *RedisStore) Renew(ctx context.Context, lease *Lease, ttl time.Duration) error {
+	res, err := renewJobScript.Run(ctx, s.client, []string{s.jobKey(lease.JobID), s.activeKey()}, lease.Fence, lease.JobID, ttl.Milliseconds()).Text()
+	return fencedResult(res, err, lease.JobID)
+}
+
+// Takeover requeues the batches whose run stopped renewing, and a retry finds them queued.
+func (s *RedisStore) Takeover(ctx context.Context) (int, error) {
+	return takeoverJobScript.Run(ctx, s.client, []string{s.activeKey(), s.queueKey()}, s.prefix).Int()
 }
 
 // Progress records the run's counts and returns the status to end the batch in now, or "" to go on.
@@ -94,7 +109,7 @@ func (s *RedisStore) Transition(ctx context.Context, lease *Lease, from, to Stat
 	if from == StatusInProgress && to == StatusCompleted {
 		stamps = StatusFinalizing.stampField() + "," + stamps
 	}
-	keys := []string{s.jobKey(lease.JobID), s.fileRefsKey(job.InputFileID), s.fileIndexKey(job.Tenant)}
+	keys := []string{s.jobKey(lease.JobID), s.fileRefsKey(job.InputFileID), s.fileIndexKey(job.Tenant), s.activeKey()}
 	args := []any{lease.Fence, string(from), string(to), stamps, release, lease.JobID}
 	for _, file := range results {
 		record := s.fileRecord(file)
@@ -109,13 +124,9 @@ func (s *RedisStore) Transition(ctx context.Context, lease *Lease, from, to Stat
 	return fencedResult(res, err, lease.JobID)
 }
 
-// Release hands the running batch of lease back to the queue, at its original place or last.
-func (s *RedisStore) Release(ctx context.Context, lease *Lease, last bool) error {
-	place := "0"
-	if last {
-		place = "1"
-	}
-	res, err := releaseJobScript.Run(ctx, s.client, []string{s.jobKey(lease.JobID), s.queueKey()}, lease.Fence, lease.JobID, place).Text()
+// Release hands the running batch of lease back to the queue at its original place.
+func (s *RedisStore) Release(ctx context.Context, lease *Lease) error {
+	res, err := releaseJobScript.Run(ctx, s.client, []string{s.jobKey(lease.JobID), s.queueKey(), s.activeKey()}, lease.Fence, lease.JobID).Text()
 	return fencedResult(res, err, lease.JobID)
 }
 

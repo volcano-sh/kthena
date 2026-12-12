@@ -16,7 +16,10 @@ limitations under the License.
 
 package batch
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // Store keeps the batch records shared between router replicas.
 type Store interface {
@@ -37,13 +40,17 @@ type Store interface {
 	// ListJobs pages a tenant's batches, newest first, and answers ErrNotFound for others' cursors.
 	ListJobs(ctx context.Context, tenant, after string, limit int) ([]*Job, bool, error)
 	// Claim takes the oldest queued batch for holder under fence, or returns nil when none is waiting; a call with the same fence returns the same batch.
-	Claim(ctx context.Context, holder, fence string) (*Lease, error)
+	Claim(ctx context.Context, holder, fence string, ttl time.Duration) (*Lease, error)
+	// Renew makes the lease of a running batch end ttl from now, or returns ErrNotOwner.
+	Renew(ctx context.Context, lease *Lease, ttl time.Duration) error
+	// Takeover requeues the batches whose lease ran out and returns how many.
+	Takeover(ctx context.Context) (int, error)
 	// Progress records a run's counts and returns cancelled, expired, or "" for the run to go on.
 	Progress(ctx context.Context, lease *Lease, total, completed, failed int64) (Status, error)
 	// Transition moves the batch from one status to the next, sets fields and records the result files in the same step; a final status lets go of the input file.
 	Transition(ctx context.Context, lease *Lease, from, to Status, fields map[string]string, results []*File) error
-	// Release hands a running batch back to the queue, at its original place or, after a run that failed, last.
-	Release(ctx context.Context, lease *Lease, last bool) error
+	// Release hands a running batch back to the queue at its original place.
+	Release(ctx context.Context, lease *Lease) error
 	// CancelJob cancels a tenant's batch and returns its new status, or ErrNotFound for another's.
 	CancelJob(ctx context.Context, tenant, id string) (Status, error)
 }

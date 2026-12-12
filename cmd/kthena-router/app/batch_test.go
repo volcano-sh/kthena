@@ -54,6 +54,7 @@ func enableBatch(t *testing.T) (*miniredis.Miniredis, string) {
 	t.Setenv("BATCH_ENABLED", "true")
 	t.Setenv("BATCH_STORAGE_PATH", root)
 	t.Setenv("BATCH_MAX_FILE_BYTES", "")
+	t.Setenv("BATCH_LEASE_TTL", "")
 	t.Setenv("REDIS_HOST", redisServer.Host())
 	t.Setenv("REDIS_PORT", redisServer.Port())
 	t.Setenv("REDIS_PASSWORD", "")
@@ -170,8 +171,8 @@ func TestBatchOptionsFromEnv(t *testing.T) {
 		{name: "nothing set", want: batchOptions{storagePath: "/var/lib/kthena/batch"}},
 		{
 			name: "everything set",
-			env:  map[string]string{"BATCH_ENABLED": "true", "BATCH_STORAGE_PATH": "/data", "BATCH_MAX_FILE_BYTES": "1024"},
-			want: batchOptions{enabled: true, storagePath: "/data", maxFileBytes: 1024},
+			env:  map[string]string{"BATCH_ENABLED": "true", "BATCH_STORAGE_PATH": "/data", "BATCH_MAX_FILE_BYTES": "1024", "BATCH_LEASE_TTL": "45s"},
+			want: batchOptions{enabled: true, storagePath: "/data", maxFileBytes: 1024, leaseTTL: 45 * time.Second},
 		},
 		{
 			name: "a switch that is not a boolean leaves batch off",
@@ -188,10 +189,25 @@ func TestBatchOptionsFromEnv(t *testing.T) {
 			env:  map[string]string{"BATCH_ENABLED": "true", "BATCH_MAX_FILE_BYTES": "-1"},
 			want: batchOptions{enabled: true, storagePath: defaultBatchStoragePath},
 		},
+		{
+			name: "a lease that is not a duration keeps the default",
+			env:  map[string]string{"BATCH_ENABLED": "true", "BATCH_LEASE_TTL": "30"},
+			want: batchOptions{enabled: true, storagePath: defaultBatchStoragePath},
+		},
+		{
+			name: "a lease under a second keeps the default",
+			env:  map[string]string{"BATCH_ENABLED": "true", "BATCH_LEASE_TTL": "999ms"},
+			want: batchOptions{enabled: true, storagePath: defaultBatchStoragePath},
+		},
+		{
+			name: "a lease of one second is the shortest",
+			env:  map[string]string{"BATCH_ENABLED": "true", "BATCH_LEASE_TTL": "1s"},
+			want: batchOptions{enabled: true, storagePath: defaultBatchStoragePath, leaseTTL: time.Second},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			for _, key := range []string{"BATCH_ENABLED", "BATCH_STORAGE_PATH", "BATCH_MAX_FILE_BYTES"} {
+			for _, key := range []string{"BATCH_ENABLED", "BATCH_STORAGE_PATH", "BATCH_MAX_FILE_BYTES", "BATCH_LEASE_TTL"} {
 				t.Setenv(key, tt.env[key])
 			}
 			assert.Equal(t, tt.want, batchOptionsFromEnv())

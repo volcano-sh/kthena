@@ -285,7 +285,7 @@ sequenceDiagram
    records that the batch needs it, writes the job and queues it. The client gets a batch
    in `validating`.
 3. **Claim.** Every replica's worker polls the queue. A claim takes the oldest batch,
-   writes a lease with a TTL and stamps the job with the new owner and its fence. Exactly
+   records when its lease ends and stamps the job with the new owner and its fence. Exactly
    one replica wins.
 4. **Validate.** One pass over the input, holding one line at a time. It rejects bad
    lines, including a duplicate `custom_id`, and indexes the line offsets. A bad file
@@ -296,8 +296,8 @@ sequenceDiagram
 6. **Checkpoint.** After every 200 lines or 5 seconds, the owner records in Redis how much
    of each segment is valid, which lines are done, the counts and token usage. Every write
    checks the fence first.
-7. **Renew, or lose the batch.** The owner renews its lease on a timer, and each renew
-   also returns the batch's status, which is how a running batch learns it was cancelled.
+7. **Renew, or lose the batch.** The owner renews its lease on a timer. A running batch
+   learns that it was cancelled from its next checkpoint, which returns the batch's status.
    If the pod dies, the lease expires, and another replica claims the batch and resumes
    from the checkpoint.
 8. **Finalize.** When every line is done, the batch moves to `finalizing`. The valid part
@@ -431,8 +431,7 @@ a custom prefix must keep a hash tag, or they fail on Redis Cluster.
 | `job:<id>` | the batch object, plus owner, fence, attempts and per-status timestamps |
 | `file:<id>` | file record: tenant, filename, purpose, status, bytes, expiry |
 | `queue` | claimable batches, scored by enqueue time |
-| `active` | claimed batches, for takeover |
-| `lease:<id>` | the current owner and fence, with a TTL |
+| `active` | claimed batches, scored by when their lease ends, for takeover |
 | `ckpt:<id>` | resumable progress: valid bytes per segment, done lines, counts, usage |
 | `fileref:<id>` | batches still needing a file, so a delete keeps its bytes |
 | `idx:batches:<tenant>`, `idx:files:<tenant>` | a tenant's batches and files, for listing |
@@ -462,8 +461,8 @@ checkpoint with progress resets the count. A batch that reaches `maxAttempts` wi
 progress moves to `failed` with `too_many_attempts`: what was committed is published, and
 the remaining lines are written to the error file with `batch_failed`. This stops a batch
 that always fails, such as one that crashes its owner or meets a full volume, from retrying
-forever. A worker also waits one poll interval before claiming again after a run ends in
-an error.
+forever. A run that ends in an error leaves its batch to the takeover, so a short outage
+does not use up the attempts, and its worker waits one poll interval before claiming again.
 
 ##### What a Redis failure loses
 
