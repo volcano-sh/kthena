@@ -1049,7 +1049,7 @@ func TestPriorityRefresh_PreservesPriorityOffset(t *testing.T) {
 		}
 	})
 
-	t.Run("sanitizes invalid priority offsets during refresh", func(t *testing.T) {
+	t.Run("sanitizes invalid priority offsets and bounds +Inf during refresh", func(t *testing.T) {
 		tracker := newMockTokenTracker()
 		tracker.SetTokenCount("user-nan", "model-1", 4.0)
 		tracker.SetTokenCount("user-inf", "model-1", 6.0)
@@ -1073,14 +1073,71 @@ func TestPriorityRefresh_PreservesPriorityOffset(t *testing.T) {
 		pq.rebuildHeap()
 		pq.mu.Unlock()
 
-		for _, wantUser := range []string{"user-nan", "user-inf", "user-neg"} {
+		want := []struct {
+			userID   string
+			priority float64
+		}{
+			{userID: "user-nan", priority: 4.0},
+			{userID: "user-neg", priority: 8.0},
+			{userID: "user-inf", priority: MaxAuthenticatedFairnessPriority},
+		}
+		for _, exp := range want {
 			got, err := pq.popWhenAvailable(context.Background())
 			if err != nil {
 				t.Fatalf("popWhenAvailable failed: %v", err)
 			}
-			if got.UserID != wantUser {
-				t.Fatalf("expected %s, got %s", wantUser, got.UserID)
+			if got.UserID != exp.userID || got.Priority != exp.priority {
+				t.Fatalf("expected (%s, %v), got (%s, %v)", exp.userID, exp.priority, got.UserID, got.Priority)
 			}
+		}
+	})
+
+	t.Run("preserves overflowing priority offset across popWhenAvailable and rebuildHeap", func(t *testing.T) {
+		tracker := newMockTokenTracker()
+		tracker.SetTokenCount("user-overflow", "model-1", 10.0)
+		tracker.SetTokenCount("user-normal", "model-1", 100.0)
+
+		cfg := FairnessQueueConfig{
+			MaxConcurrent:             0,
+			MaxQPS:                    100,
+			MaxPriorityRefreshRetries: 1,
+			RebuildThreshold:          64,
+		}
+		pq := NewRequestPriorityQueueWithConfig(nil, cfg, tracker, nil)
+		defer pq.Close()
+
+		now := time.Now()
+		// Push overflowing request at stale low priority 5 so it sits at root until popWhenAvailable refreshes it,
+		// and verify its MaxAuthenticatedFairnessPriority offset keeps it ranked behind user-normal.
+		pq.PushRequest(&Request{
+			UserID:         "user-overflow",
+			ModelName:      "model-1",
+			Priority:       5.0,
+			PriorityOffset: math.Inf(1),
+			RequestTime:    now,
+		})
+		pq.PushRequest(&Request{
+			UserID:         "user-normal",
+			ModelName:      "model-1",
+			Priority:       100.0,
+			PriorityOffset: 0.0,
+			RequestTime:    now.Add(time.Second),
+		})
+
+		first, err := pq.popWhenAvailable(context.Background())
+		if err != nil {
+			t.Fatalf("first popWhenAvailable failed: %v", err)
+		}
+		if first.UserID != "user-normal" {
+			t.Fatalf("expected user-normal first when overflowing offset is bounded, got %s (pri=%v)", first.UserID, first.Priority)
+		}
+
+		second, err := pq.popWhenAvailable(context.Background())
+		if err != nil {
+			t.Fatalf("second popWhenAvailable failed: %v", err)
+		}
+		if second.UserID != "user-overflow" || second.Priority != MaxAuthenticatedFairnessPriority {
+			t.Fatalf("expected (user-overflow, %v), got (%s, %v)", MaxAuthenticatedFairnessPriority, second.UserID, second.Priority)
 		}
 	})
 }
@@ -1186,4 +1243,131 @@ func TestParseFairnessTokenWeights(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFairnessPerUserFIFO_PreservesTransitiveHeapOrdering(t *testing.T) {
+	t.Run("mixed-user cycle case keeps per-user FIFO order A1 before A2", func(t *testing.T) {
+		pq := NewRequestPriorityQueue(nil)
+		defer pq.Close()
+
+		now := time.Now()
+		// Previously non-transitive cycle: A1(100) -> B(50) -> A2(1) promoted A2 ahead of A1.
+		if err := pq.PushRequest(&Request{SessionID: "A1", UserID: "user-A", ModelName: "m1", Priority: 100, RequestTime: now}); err != nil {
+			t.Fatalf("push A1: %v", err)
+		}
+		if err := pq.PushRequest(&Request{SessionID: "B", UserID: "user-B", ModelName: "m1", Priority: 50, RequestTime: now.Add(time.Second)}); err != nil {
+			t.Fatalf("push B: %v", err)
+		}
+		if err := pq.PushRequest(&Request{SessionID: "A2", UserID: "user-A", ModelName: "m1", Priority: 1, RequestTime: now.Add(2 * time.Second)}); err != nil {
+			t.Fatalf("push A2: %v", err)
+		}
+
+		if pq.Len() != 3 {
+			t.Fatalf("expected total queue Len()=3, got %d", pq.Len())
+		}
+
+		for _, wantSession := range []string{"B", "A1", "A2"} {
+			got, err := pq.popWhenAvailable(context.Background())
+			if err != nil {
+				t.Fatalf("popWhenAvailable failed: %v", err)
+			}
+			if got.SessionID != wantSession {
+				t.Fatalf("expected %s, got %s (user=%s, pri=%v)", wantSession, got.SessionID, got.UserID, got.Priority)
+			}
+		}
+		if pq.Len() != 0 {
+			t.Fatalf("expected empty queue, got Len()=%d", pq.Len())
+		}
+	})
+
+	t.Run("cancelled head promotes next user request with refreshed priority", func(t *testing.T) {
+		tracker := newMockTokenTracker()
+		tracker.SetTokenCount("user-A", "m1", 10.0)
+		tracker.SetTokenCount("user-B", "m1", 25.0)
+
+		cfg := FairnessQueueConfig{
+			MaxConcurrent:             0,
+			MaxQPS:                    100,
+			MaxPriorityRefreshRetries: 2,
+			RebuildThreshold:          64,
+		}
+		pq := NewRequestPriorityQueueWithConfig(nil, cfg, tracker, nil)
+		defer pq.Close()
+
+		now := time.Now()
+		cancelCtx, cancelHead := context.WithCancel(context.Background())
+		pq.PushRequest(&Request{SessionID: "A1", UserID: "user-A", ModelName: "m1", Priority: 12.0, PriorityOffset: 2.0, RequestTime: now, CancelCh: cancelCtx.Done()})
+		pq.PushRequest(&Request{SessionID: "A2", UserID: "user-A", ModelName: "m1", Priority: 15.0, PriorityOffset: 25.0, RequestTime: now.Add(time.Second)})
+		pq.PushRequest(&Request{SessionID: "B1", UserID: "user-B", ModelName: "m1", Priority: 25.0, PriorityOffset: 0.0, RequestTime: now.Add(2 * time.Second)})
+
+		// Cancel A1 and raise user-A historical usage to 20 so promoted A2 refreshes to 20 + 25 = 45 > B1(25).
+		cancelHead()
+		tracker.SetTokenCount("user-A", "m1", 20.0)
+
+		first, err := pq.popWhenAvailable(context.Background())
+		if err != nil {
+			t.Fatalf("first pop failed: %v", err)
+		}
+		if first.SessionID != "B1" {
+			t.Fatalf("expected B1 before refreshed A2(45), got %s (pri=%v)", first.SessionID, first.Priority)
+		}
+
+		second, err := pq.popWhenAvailable(context.Background())
+		if err != nil {
+			t.Fatalf("second pop failed: %v", err)
+		}
+		if second.SessionID != "A2" || second.Priority != 45.0 {
+			t.Fatalf("expected (A2, 45.0), got (%s, %v)", second.SessionID, second.Priority)
+		}
+	})
+
+	t.Run("reverse arrival times across same user stay FIFO and Close cancels queued tails", func(t *testing.T) {
+		pq := NewRequestPriorityQueue(nil)
+
+		now := time.Now()
+		// Push A3 (t+2s, pri=10), B1 (t+1s, pri=50), A1 (t, pri=100), A2 (t+1s, pri=5).
+		pq.PushRequest(&Request{SessionID: "A3", UserID: "user-A", ModelName: "m1", Priority: 10, RequestTime: now.Add(2 * time.Second)})
+		pq.PushRequest(&Request{SessionID: "B1", UserID: "user-B", ModelName: "m1", Priority: 50, RequestTime: now.Add(time.Second)})
+		pq.PushRequest(&Request{SessionID: "A1", UserID: "user-A", ModelName: "m1", Priority: 100, RequestTime: now})
+		pq.PushRequest(&Request{SessionID: "A2", UserID: "user-A", ModelName: "m1", Priority: 5, RequestTime: now.Add(time.Second)})
+
+		for _, wantSession := range []string{"B1", "A1", "A2", "A3"} {
+			got, err := pq.popWhenAvailable(context.Background())
+			if err != nil {
+				t.Fatalf("popWhenAvailable failed: %v", err)
+			}
+			if got.SessionID != wantSession {
+				t.Fatalf("expected %s, got %s", wantSession, got.SessionID)
+			}
+		}
+
+		// Push multiple tail waiters for the same user and verify Close cancels all of them.
+		var cancels []context.Context
+		for i := 0; i < 4; i++ {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancels = append(cancels, ctx)
+			pq.PushRequest(&Request{
+				UserID:      "user-drain",
+				ModelName:   "m1",
+				Priority:    float64(10 - i),
+				RequestTime: now.Add(time.Duration(i) * time.Second),
+				CancelCh:    ctx.Done(),
+				Cancel:      cancel,
+			})
+		}
+		if pq.Len() != 4 {
+			t.Fatalf("expected Len()=4 before Close, got %d", pq.Len())
+		}
+		pq.Close()
+		if pq.Len() != 0 {
+			t.Fatalf("expected Len()=0 after Close, got %d", pq.Len())
+		}
+		for i, ctx := range cancels {
+			select {
+			case <-ctx.Done():
+			default:
+				t.Fatalf("request %d (head or tail) was not cancelled by Close", i)
+			}
+		}
+	})
 }

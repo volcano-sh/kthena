@@ -5899,9 +5899,10 @@ func TestRouter_ProxyToPDDisaggregated_ReturnsCancellationWhenLastPairFails(t *t
 
 func TestResolveRequestedOutputTokens(t *testing.T) {
 	tests := []struct {
-		name string
-		req  ModelRequest
-		want float64
+		name        string
+		req         ModelRequest
+		isResponses bool
+		want        float64
 	}{
 		{
 			name: "nil request returns zero",
@@ -5978,11 +5979,41 @@ func TestResolveRequestedOutputTokens(t *testing.T) {
 			req:  ModelRequest{"max_tokens": uint32(90)},
 			want: 90,
 		},
+		{
+			name:        "non-responses ignores max_output_tokens",
+			req:         ModelRequest{"max_output_tokens": float64(200)},
+			isResponses: false,
+			want:        0,
+		},
+		{
+			name:        "responses resolves max_output_tokens",
+			req:         ModelRequest{"max_output_tokens": float64(180)},
+			isResponses: true,
+			want:        180,
+		},
+		{
+			name:        "responses prefers max_output_tokens over max_completion_tokens and max_tokens",
+			req:         ModelRequest{"max_output_tokens": float64(80), "max_completion_tokens": float64(160), "max_tokens": float64(320)},
+			isResponses: true,
+			want:        80,
+		},
+		{
+			name:        "responses falls back from nil max_output_tokens",
+			req:         ModelRequest{"max_output_tokens": nil, "max_tokens": float64(320)},
+			isResponses: true,
+			want:        320,
+		},
+		{
+			name:        "responses invalid max_output_tokens yields zero without falling back",
+			req:         ModelRequest{"max_output_tokens": -25, "max_tokens": float64(320)},
+			isResponses: true,
+			want:        0,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, resolveRequestedOutputTokens(tt.req))
+			assert.Equal(t, tt.want, resolveRequestedOutputTokens(tt.req, tt.isResponses))
 		})
 	}
 
@@ -5990,12 +6021,12 @@ func TestResolveRequestedOutputTokens(t *testing.T) {
 		var req ModelRequest
 		err := json.Unmarshal([]byte(`{"model":"fair-model","max_completion_tokens":320,"max_tokens":640}`), &req)
 		require.NoError(t, err)
-		assert.Equal(t, float64(320), resolveRequestedOutputTokens(req))
+		assert.Equal(t, float64(320), resolveRequestedOutputTokens(req, false))
 
 		var nullFallback ModelRequest
 		err = json.Unmarshal([]byte(`{"model":"fair-model","max_completion_tokens":null,"max_tokens":640}`), &nullFallback)
 		require.NoError(t, err)
-		assert.Equal(t, float64(640), resolveRequestedOutputTokens(nullFallback))
+		assert.Equal(t, float64(640), resolveRequestedOutputTokens(nullFallback, false))
 	})
 }
 
@@ -6018,7 +6049,7 @@ func TestCalculateRequestPriority_WeightsAndHistory(t *testing.T) {
 		// Record 100 input + 50 output = 100*1 + 50*2 = 200 historical weighted tokens.
 		require.NoError(t, store.UpdateTokenCount("user-a", "fair-model", 100, 50))
 
-		got := router.calculateRequestPriority("user-a", "fair-model", 40, ModelRequest{"max_completion_tokens": 30})
+		got := router.calculateRequestPriority("user-a", "fair-model", 40, ModelRequest{"max_completion_tokens": 30}, false)
 		assert.Equal(t, 200.0, got.historicalUsage)
 		assert.Equal(t, 40.0, got.inputTokens)
 		assert.Equal(t, 30.0, got.requestedOutputTokens)
@@ -6037,7 +6068,7 @@ func TestCalculateRequestPriority_WeightsAndHistory(t *testing.T) {
 		// 20 input + 5 output -> weighted historical tokens = 20*0.5 + 5*4.0 = 30.0, requests = 1.
 		require.NoError(t, store.UpdateTokenCount("user-a", "fair-model", 20, 5))
 
-		got := router.calculateRequestPriority("user-a", "fair-model", 12, ModelRequest{"max_tokens": 10})
+		got := router.calculateRequestPriority("user-a", "fair-model", 12, ModelRequest{"max_tokens": 10}, false)
 		// historicalUsage = 30.0*1.0 + 1*10.0 = 40.0; estimatedRequestCost = 0.5*12 + 4.0*10 = 46.0.
 		assert.Equal(t, 40.0, got.historicalUsage)
 		assert.Equal(t, 46.0, got.estimatedRequestCost)
@@ -6050,7 +6081,7 @@ func TestCalculateRequestPriority_WeightsAndHistory(t *testing.T) {
 		router, _, backend := setupFairnessTestRouter(t, http.NotFoundHandler())
 		defer backend.Close()
 
-		got := router.calculateRequestPriority("user-a", "fair-model", 10, ModelRequest{"max_tokens": 20})
+		got := router.calculateRequestPriority("user-a", "fair-model", 10, ModelRequest{"max_tokens": 20}, false)
 		// Defaults 1.0*10 + 2.0*20 = 50.0.
 		assert.Equal(t, 50.0, got.estimatedRequestCost)
 		assert.Equal(t, 50.0, got.finalPriority)
@@ -6060,11 +6091,11 @@ func TestCalculateRequestPriority_WeightsAndHistory(t *testing.T) {
 		router, _, backend := setupFairnessTestRouter(t, http.NotFoundHandler())
 		defer backend.Close()
 
-		missingOut := router.calculateRequestPriority("user-a", "fair-model", 25, ModelRequest{})
+		missingOut := router.calculateRequestPriority("user-a", "fair-model", 25, ModelRequest{}, false)
 		assert.Equal(t, 25.0, missingOut.estimatedRequestCost)
 		assert.Equal(t, 25.0, missingOut.finalPriority)
 
-		zeroOut := router.calculateRequestPriority("user-a", "fair-model", 25, ModelRequest{"max_tokens": 0})
+		zeroOut := router.calculateRequestPriority("user-a", "fair-model", 25, ModelRequest{"max_tokens": 0}, false)
 		assert.Equal(t, 25.0, zeroOut.estimatedRequestCost)
 		assert.Equal(t, 25.0, zeroOut.finalPriority)
 	})
@@ -6074,10 +6105,24 @@ func TestCalculateRequestPriority_WeightsAndHistory(t *testing.T) {
 		defer backend.Close()
 
 		router.store = &failingTokenCountStore{Store: store, err: fmt.Errorf("tracker unavailable")}
-		got := router.calculateRequestPriority("user-a", "fair-model", 15, ModelRequest{"max_completion_tokens": 5})
+		got := router.calculateRequestPriority("user-a", "fair-model", 15, ModelRequest{"max_completion_tokens": 5}, false)
 		assert.Equal(t, 0.0, got.historicalUsage)
 		assert.Equal(t, 25.0, got.estimatedRequestCost) // 1.0*15 + 2.0*5
 		assert.Equal(t, 25.0, got.finalPriority)
+	})
+
+	t.Run("overflowing max_tokens saturates finitely below math.MaxFloat64", func(t *testing.T) {
+		router, store, backend := setupFairnessTestRouter(t, http.NotFoundHandler())
+		defer backend.Close()
+
+		require.NoError(t, store.UpdateTokenCount("user-overflow", "fair-model", 100, 0))
+		got := router.calculateRequestPriority("user-overflow", "fair-model", 10, ModelRequest{"max_tokens": 1e308}, false)
+		assert.False(t, math.IsInf(got.estimatedRequestCost, 0))
+		assert.False(t, math.IsInf(got.finalPriority, 0))
+		assert.Greater(t, got.estimatedRequestCost, 0.0)
+		assert.Equal(t, datastore.MaxAuthenticatedFairnessPriority, got.estimatedRequestCost)
+		assert.Equal(t, datastore.MaxAuthenticatedFairnessPriority, got.finalPriority)
+		assert.Less(t, got.finalPriority, math.MaxFloat64)
 	})
 }
 
@@ -6118,11 +6163,11 @@ func (b *syncLogBuffer) Reset() {
 	b.buf.Reset()
 }
 
-func runFairnessHandlerRequest(t *testing.T, router *Router, body string, userID string) *httptest.ResponseRecorder {
+func runFairnessHandlerRequestWithPath(t *testing.T, router *Router, rawURL string, body string, userID string) *httptest.ResponseRecorder {
 	t.Helper()
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
-	req, err := http.NewRequest(http.MethodPost, "http://router/v1/chat/completions", bytes.NewBufferString(body))
+	req, err := http.NewRequest(http.MethodPost, rawURL, bytes.NewBufferString(body))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Request-ID", "req-fairness-cost-test")
@@ -6132,6 +6177,11 @@ func runFairnessHandlerRequest(t *testing.T, router *Router, body string, userID
 	}
 	router.HandlerFunc()(c)
 	return w
+}
+
+func runFairnessHandlerRequest(t *testing.T, router *Router, body string, userID string) *httptest.ResponseRecorder {
+	t.Helper()
+	return runFairnessHandlerRequestWithPath(t, router, "http://router/v1/chat/completions", body, userID)
 }
 
 func TestRouter_HandlerFunc_FairnessRequestCostAndDebugLog(t *testing.T) {
@@ -6228,4 +6278,50 @@ func TestRouter_HandlerFunc_FairnessRequestCostAndDebugLog(t *testing.T) {
 		klog.Flush()
 		assert.NotContains(t, buf.String(), "calculated request priority:")
 	})
+}
+
+func TestRouter_HandlerFunc_FairnessResponsesAndOverflow(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	prevFairness := EnableFairnessScheduling
+	prevSessionBoost := EnableSessionBoost
+	EnableFairnessScheduling = true
+	EnableSessionBoost = false
+	defer func() {
+		EnableFairnessScheduling = prevFairness
+		EnableSessionBoost = prevSessionBoost
+	}()
+
+	router, store, backend := setupFairnessTestRouter(t, http.NotFoundHandler())
+	defer backend.Close()
+
+	spy := &capturingEnqueueStore{
+		Store: store,
+		err:   fmt.Errorf("stop after capture"),
+	}
+	router.store = spy
+
+	// /v1/responses requests should incorporate max_output_tokens into request-cost priority.
+	runFairnessHandlerRequestWithPath(t, router, "http://router/v1/responses", `{"model":"fair-model","input":"hello world prompt","max_output_tokens":10}`, "resp-small")
+	runFairnessHandlerRequestWithPath(t, router, "http://router/v1/responses", `{"model":"fair-model","input":"hello world prompt","max_output_tokens":200}`, "resp-large")
+	runFairnessHandlerRequestWithPath(t, router, "http://router/v1/responses", `{"model":"fair-model","input":"hello world prompt","max_output_tokens":-5}`, "resp-invalid")
+	// Overflowing max_tokens must saturate below math.MaxFloat64 instead of producing +Inf.
+	runFairnessHandlerRequest(t, router, `{"model":"fair-model","prompt":"hello world prompt","max_tokens":1e308}`, "user-overflow")
+	// Unauthenticated request stays strictly worse at math.MaxFloat64.
+	runFairnessHandlerRequest(t, router, `{"model":"fair-model","prompt":"hello world prompt","max_tokens":10}`, "")
+
+	require.Len(t, spy.captured, 5)
+	smallResp := spy.captured[0]
+	largeResp := spy.captured[1]
+	invalidResp := spy.captured[2]
+	overflowReq := spy.captured[3]
+	unauthReq := spy.captured[4]
+
+	assert.Less(t, smallResp.Priority, largeResp.Priority)
+	assert.Equal(t, 380.0, largeResp.PriorityOffset-smallResp.PriorityOffset, "200 vs 10 max_output_tokens at default weight 2.0 should add 380.0")
+	assert.Equal(t, 20.0, smallResp.PriorityOffset-invalidResp.PriorityOffset, "invalid max_output_tokens should fall back to input-only cost")
+	assert.Equal(t, datastore.MaxAuthenticatedFairnessPriority, overflowReq.Priority)
+	assert.Equal(t, datastore.MaxAuthenticatedFairnessPriority, overflowReq.PriorityOffset)
+	assert.Less(t, overflowReq.Priority, unauthReq.Priority)
+	assert.Equal(t, math.MaxFloat64, unauthReq.Priority)
 }

@@ -494,22 +494,26 @@ func parseNonNegativeFiniteTokenCount(raw interface{}) float64 {
 	}
 }
 
-// resolveRequestedOutputTokens resolves the output token budget in precedence order:
-// max_completion_tokens -> max_tokens -> 0.
-func resolveRequestedOutputTokens(req ModelRequest) float64 {
+// resolveRequestedOutputTokens resolves the output token budget.
+// For Responses API requests (isResponses == true): max_output_tokens -> max_completion_tokens -> max_tokens -> 0.
+// Otherwise: max_completion_tokens -> max_tokens -> 0.
+func resolveRequestedOutputTokens(req ModelRequest, isResponses bool) float64 {
 	if req == nil {
 		return 0
 	}
-	if raw, exists := req["max_completion_tokens"]; exists && raw != nil {
-		return parseNonNegativeFiniteTokenCount(raw)
+	fields := []string{"max_completion_tokens", "max_tokens"}
+	if isResponses {
+		fields = []string{"max_output_tokens", "max_completion_tokens", "max_tokens"}
 	}
-	if raw, exists := req["max_tokens"]; exists && raw != nil {
-		return parseNonNegativeFiniteTokenCount(raw)
+	for _, field := range fields {
+		if raw, exists := req[field]; exists && raw != nil {
+			return parseNonNegativeFiniteTokenCount(raw)
+		}
 	}
 	return 0
 }
 
-func (r *Router) calculateRequestPriority(userID, modelName string, inputTokens int, modelRequest ModelRequest) fairnessPriorityBreakdown {
+func (r *Router) calculateRequestPriority(userID, modelName string, inputTokens int, modelRequest ModelRequest, isResponses bool) fairnessPriorityBreakdown {
 	historicalUsage, err := datastore.CalculateFairnessPriority(r.store, userID, modelName, r.tokenWeight, r.requestNumWeight)
 	if err != nil {
 		klog.Warningf("failed to calculate fairness priority for user=%s model=%s: %v", userID, modelName, err)
@@ -517,9 +521,11 @@ func (r *Router) calculateRequestPriority(userID, modelName string, inputTokens 
 	}
 
 	effectiveInputTokens := validNonNegativeFinite(float64(inputTokens))
-	requestedOutputTokens := resolveRequestedOutputTokens(modelRequest)
-	estimatedRequestCost := r.inputTokenWeight*effectiveInputTokens + r.outputTokenWeight*requestedOutputTokens
-	finalPriority := historicalUsage + estimatedRequestCost
+	requestedOutputTokens := resolveRequestedOutputTokens(modelRequest, isResponses)
+	inputCost := datastore.MulBoundedPriority(r.inputTokenWeight, effectiveInputTokens)
+	outputCost := datastore.MulBoundedPriority(r.outputTokenWeight, requestedOutputTokens)
+	estimatedRequestCost := datastore.AddBoundedPriority(inputCost, outputCost)
+	finalPriority := datastore.AddBoundedPriority(historicalUsage, estimatedRequestCost)
 
 	return fairnessPriorityBreakdown{
 		historicalUsage:       historicalUsage,
@@ -2092,7 +2098,8 @@ func (r *Router) handleFairnessScheduling(c *gin.Context, modelRequest ModelRequ
 		// priority, so skip the token-tracker priority computation entirely.
 		pri = 0
 	} else if userId != "" {
-		breakdown := r.calculateRequestPriority(userId, modelName, inputTokens, modelRequest)
+		isResponses := c != nil && c.Request != nil && isResponsesRequest(c, c.Request)
+		breakdown := r.calculateRequestPriority(userId, modelName, inputTokens, modelRequest, isResponses)
 		pri = breakdown.finalPriority
 		priorityOffset = breakdown.estimatedRequestCost
 		klog.V(4).Infof(
