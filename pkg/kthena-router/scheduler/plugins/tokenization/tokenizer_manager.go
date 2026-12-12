@@ -75,7 +75,7 @@ type TokenizerManager struct {
 func NewTokenizerManager(config TokenizerManagerConfig) *TokenizerManager {
 	return &TokenizerManager{
 		config:            config,
-		client:            newRetryableHTTPClient(),
+		client:            newServiceTokenizerHTTPClient(),
 		serviceTokenizers: make(map[string]Tokenizer),
 	}
 }
