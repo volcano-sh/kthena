@@ -99,8 +99,16 @@ func (p *PluginConfig) UnmarshalYAML(value *yaml.Node) error {
 	}
 
 	p.Args = runtime.RawExtension{}
+	seen := sets.New[string]()
 	for i := 0; i < len(value.Content); i += 2 {
 		key := value.Content[i]
+		if key.Value != "name" && key.Value != "args" {
+			continue
+		}
+		if seen.Has(key.Value) {
+			return fmt.Errorf("line %d: duplicate plugin configuration field %q", key.Line, key.Value)
+		}
+		seen.Insert(key.Value)
 		field := value.Content[i+1]
 		switch key.Value {
 		case "name":
