@@ -51,6 +51,7 @@ type modelServingRevisionPatch struct {
 type modelServingRevisionSpec struct {
 	SchedulerName string                        `json:"schedulerName"`
 	Plugins       []workloadv1alpha1.PluginSpec `json:"plugins"`
+	Runtime       *workloadv1alpha1.RuntimeSpec `json:"runtime,omitempty"`
 	Template      modelServingRevisionTemplate  `json:"template"`
 }
 
@@ -68,6 +69,7 @@ type modelServingRevisionRole struct {
 type modelServingRoleRevisionProjection struct {
 	SchedulerName string                        `json:"schedulerName"`
 	Plugins       []workloadv1alpha1.PluginSpec `json:"plugins"`
+	Runtime       *workloadv1alpha1.RuntimeSpec `json:"runtime,omitempty"`
 	Role          modelServingRevisionRole      `json:"role"`
 }
 
@@ -137,6 +139,7 @@ func buildRoleRevisionDataFromPatch(patch *modelServingRevisionPatch, roleName s
 		projection := modelServingRoleRevisionProjection{
 			SchedulerName: patch.Spec.SchedulerName,
 			Plugins:       plugins,
+			Runtime:       patch.Spec.Runtime,
 			Role:          role,
 		}
 		data, err := json.Marshal(projection)
@@ -215,11 +218,31 @@ func buildRevisionPatch(ms *workloadv1alpha1.ModelServing) (*modelServingRevisio
 		Spec: modelServingRevisionSpec{
 			SchedulerName: normalized.Spec.SchedulerName,
 			Plugins:       plugins,
+			Runtime:       normalizeRuntimeForRevision(normalized.Spec.Runtime),
 			Template: modelServingRevisionTemplate{
 				Roles: roles,
 			},
 		},
 	}, nil
+}
+
+// normalizeRuntimeForRevision returns the runtime config that affects rendered
+// Pods, filling defaults so unset fields do not bump the revision.
+func normalizeRuntimeForRevision(in *workloadv1alpha1.RuntimeSpec) *workloadv1alpha1.RuntimeSpec {
+	if in == nil || !in.Enabled {
+		return nil
+	}
+	out := in.DeepCopy()
+	if out.Port == 0 {
+		out.Port = defaultRuntimePort
+	}
+	if out.SyncMode == "" {
+		out.SyncMode = workloadv1alpha1.RuntimeSyncModeMemory
+	}
+	if out.MetricsPath == "" {
+		out.MetricsPath = defaultMetricsPath
+	}
+	return out
 }
 
 // CanonicalPlugins returns a copy of the complete ordered plugin configuration
@@ -380,6 +403,7 @@ func ApplyRevision(ms *workloadv1alpha1.ModelServing, cr *appsv1.ControllerRevis
 	result := ms.DeepCopy()
 	result.Spec.SchedulerName = patch.Spec.SchedulerName
 	result.Spec.Plugins = patch.Spec.Plugins
+	result.Spec.Runtime = patch.Spec.Runtime.DeepCopy()
 	result.Spec.Template.Roles = make([]workloadv1alpha1.Role, 0, len(targetRoles))
 	used := make(map[string]struct{}, len(targetRoles))
 	for i := range ms.Spec.Template.Roles {
