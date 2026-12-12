@@ -35,6 +35,7 @@ type TokenizeInput struct {
 	Type                TokenizeInputType
 	Text                string
 	Messages            []common.Message
+	Tools               []interface{}
 	AddSpecialTokens    bool
 	ReturnTokenStrings  bool
 	AddGenerationPrompt bool
