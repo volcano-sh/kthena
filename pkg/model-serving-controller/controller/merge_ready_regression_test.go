@@ -125,6 +125,39 @@ func TestCoordinatedStableReconcileReadsDoNotGrowPerInstance(t *testing.T) {
 	}
 }
 
+func TestCoordinatedReadyPodEventReadsDoNotGrowPerInstance(t *testing.T) {
+	for _, replicas := range []int32{1, 10, 50} {
+		t.Run(fmt.Sprintf("instances-%d", 2*replicas), func(t *testing.T) {
+			ms := mergeReadyModelServing("ready-event-reads", 1, replicas)
+			c := newRevisionTestController(t, ms)
+			key, revision, group := utils.GetNamespaceName(ms), utils.ModelServingRevision(ms), ms.Name+"-0"
+			c.store.AddServingGroup(key, 0, revision)
+			var pods []*corev1.Pod
+			for _, role := range ms.Spec.Template.Roles {
+				for i := 0; i < int(replicas); i++ {
+					pods = append(pods, addMergeReadyInstance(t, c, ms, group, role, i, revision, revision, utils.CalRoleTemplateHash(role))...)
+				}
+			}
+			client := c.kubeClientSet.(*kubefake.Clientset)
+			client.ClearActions()
+			require.NoError(t, c.handleReadyPod(ms, group, pods[len(pods)-1]))
+			actions := client.Actions()
+			reads := map[string]int{}
+			for _, action := range actions {
+				if action.GetVerb() == "get" || action.GetVerb() == "list" {
+					reads[action.GetVerb()+" "+action.GetResource().Resource]++
+				}
+			}
+			t.Logf("Ready event, %d instances: %v", 2*replicas, reads)
+			require.LessOrEqual(t, reads["list pods"], 1)
+			require.LessOrEqual(t, reads["get pods"], 1)
+			require.LessOrEqual(t, reads["get controllerrevisions"], 4)
+			requireNoMergeReadyPodMutations(t, actions)
+			require.Equal(t, datastore.ServingGroupRunning, c.store.GetServingGroupStatus(key, group))
+		})
+	}
+}
+
 func TestCoordinatedMissingHistoryDoesNotBlockExplicitScaleToZero(t *testing.T) {
 	for _, retain := range []bool{false, true} {
 		t.Run(fmt.Sprintf("retain-group-%t", retain), func(t *testing.T) {
