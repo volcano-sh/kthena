@@ -28,6 +28,8 @@ import (
 	aiv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/datastore"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/utils"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 func staticModelServer(endpoints ...aiv1alpha1.Endpoint) *aiv1alpha1.ModelServer {
@@ -113,4 +115,35 @@ func TestSyncStaticEndpointsIsolatesModelServers(t *testing.T) {
 	assert.Nil(t, store.GetPodInfo(types.NamespacedName{Namespace: "default", Name: "ms:vllm-0"}))
 	assert.Equal(t, []string{"ms-2:vllm-0"}, podNames(t, store, utils.GetNamespaceName(second)))
 	assert.NotNil(t, store.GetPodInfo(types.NamespacedName{Namespace: "default", Name: "ms-2:vllm-0"}))
+}
+
+func TestSyncStaticEndpointsPreservesSharedPod(t *testing.T) {
+	store := newStoreWithMockBackend()
+
+	first := staticModelServer()
+	second := staticModelServer()
+	second.Name = "ms-2"
+
+	sharedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "shared-pod",
+		},
+	}
+
+	sharedPodName := utils.GetNamespaceName(sharedPod)
+	firstName := utils.GetNamespaceName(first)
+	secondName := utils.GetNamespaceName(second)
+
+	require.NoError(t, store.AddOrUpdateModelServer(first, sets.New(sharedPodName)))
+	require.NoError(t, store.AddOrUpdateModelServer(second, sets.New(sharedPodName)))
+	require.NoError(t, store.AddOrUpdatePod(sharedPod, []*aiv1alpha1.ModelServer{first, second}))
+
+	updatedFirst := staticModelServer(
+		aiv1alpha1.Endpoint{Name: "vllm-0", Address: "10.0.0.1"},
+	)
+	require.NoError(t, SyncStaticEndpoints(store, updatedFirst))
+	assert.Equal(t, []string{"shared-pod"}, podNames(t, store, secondName))
+	require.NotNil(t, store.GetPodInfo(sharedPodName))
+	assert.Equal(t, []string{"ms:vllm-0"}, podNames(t, store, firstName))
 }

@@ -68,9 +68,9 @@ func SyncStaticEndpoints(store datastore.Store, ms *aiv1alpha1.ModelServer) erro
 		if podInfo == nil {
 			continue
 		}
-		// Keep instances that are still referenced by another ModelServer; only
-		// that ModelServer's own sync may remove them.
-		if podInfo.GetModelServers().Len() > 1 {
+		// AddOrUpdateModelServer has already removed this ModelServer's
+		// association. Keep the Pod if another ModelServer still references it.
+		if podInfo.GetModelServers().Len() > 0 {
 			continue
 		}
 		if err := store.DeletePod(podName); err != nil {
