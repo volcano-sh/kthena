@@ -370,7 +370,8 @@ type QueueStat struct {
 type PodInfo struct {
 	Pod *corev1.Pod
 	// Name of AI inference engine
-	engine string
+	engine           string
+	engineGeneration uint64
 	// TODO: add metrics here
 	GPUCacheUsage     float64 // GPU KV-cache usage.
 	RequestWaitingNum float64 // Number of requests waiting to be processed.
@@ -1106,6 +1107,8 @@ func (s *store) DeleteModelServer(ms types.NamespacedName) error {
 					EventType: EventDelete,
 					Pod:       podName,
 				})
+			} else {
+				podInfo.SetEngine(s.resolvePodInferenceEngine(podInfo))
 			}
 		} else {
 			klog.Warningf("pod %s not found", podName)
@@ -1464,16 +1467,66 @@ func (s *store) GetPrefillPodsForDecodeGroup(modelServerName types.NamespacedNam
 	return prefillPods, nil
 }
 
+func resolveInferenceEngine(modelServers []*aiv1alpha1.ModelServer) string {
+	var engine string
+	hasEngine := false
+
+	for _, ms := range modelServers {
+		if ms == nil {
+			continue
+		}
+
+		currentEngine := string(ms.Spec.InferenceEngine)
+		if !hasEngine {
+			engine = currentEngine
+			hasEngine = true
+			continue
+		}
+
+		if engine != currentEngine {
+			return ""
+		}
+	}
+
+	return engine
+}
+
+func (s *store) resolvePodInferenceEngine(podInfo *PodInfo) string {
+	podName := podInfo.GetPodNamespacedName()
+	if podName.Name == "" {
+		return ""
+	}
+
+	modelServers := make([]*aiv1alpha1.ModelServer, 0)
+
+	for msName := range podInfo.GetModelServers() {
+		value, ok := s.modelServer.Load(msName)
+		if !ok {
+			continue
+		}
+
+		ms, selectsPod := value.(*modelServer).getModelServerForPod(podName)
+		if !selectsPod {
+			continue
+		}
+
+		modelServers = append(modelServers, ms)
+	}
+
+	return resolveInferenceEngine(modelServers)
+}
+
 func (s *store) AddOrUpdatePod(pod *corev1.Pod, modelServers []*aiv1alpha1.ModelServer) error {
 	podName := utils.GetNamespaceName(pod)
 
 	newModelServers := sets.New[types.NamespacedName]()
-	var engine string
 	for _, ms := range modelServers {
+		if ms == nil {
+			continue
+		}
+
 		modelServerName := utils.GetNamespaceName(ms)
 		newModelServers.Insert(modelServerName)
-		// NOTE: even if a pod belongs to multiple model servers, the backend should be the same
-		engine = string(ms.Spec.InferenceEngine)
 		if value, ok := s.modelServer.Load(modelServerName); ok {
 			ms := value.(*modelServer)
 			ms.addPod(podName)
@@ -1482,6 +1535,7 @@ func (s *store) AddOrUpdatePod(pod *corev1.Pod, modelServers []*aiv1alpha1.Model
 			ms.categorizePodForPDGroup(podName, pod.Labels)
 		}
 	}
+	engine := resolveInferenceEngine(modelServers)
 
 	if value, ok := s.pods.Load(podName); ok {
 		// Update existing pod in place — preserve runtime metrics and models.
@@ -1546,10 +1600,6 @@ func (s *store) AppendModelServerToPod(pod *corev1.Pod, modelServers []*aiv1alph
 		// Only add if not already present
 		if !podInfo.HasModelServer(modelServerName) {
 			podInfo.AddModelServer(modelServerName)
-			// NOTE: even if a pod belongs to multiple model servers, the backend should be the same
-			if podInfo.GetEngine() == "" {
-				podInfo.SetEngine(string(ms.Spec.InferenceEngine))
-			}
 
 			// Update modelServer object to include this pod
 			if value, ok := s.modelServer.Load(modelServerName); ok {
@@ -1565,7 +1615,7 @@ func (s *store) AppendModelServerToPod(pod *corev1.Pod, modelServers []*aiv1alph
 			}
 		}
 	}
-
+	podInfo.SetEngine(s.resolvePodInferenceEngine(podInfo))
 	return nil
 }
 
@@ -2148,56 +2198,62 @@ func selectFromWeightedSlice(weights []uint32) (int, error) {
 }
 
 func (s *store) updatePodMetrics(pod *PodInfo) bool {
-	engine := pod.GetEngine()
+	engine, generation, podObj, previousHistogram := pod.runtimeSnapshot()
 	if engine == "" {
 		klog.V(2).Info("failed to find backend in pod")
 		return false
 	}
-	podObj := pod.GetPod()
 	if podObj == nil {
 		klog.V(2).Info("failed to find pod")
 		return false
 	}
-
 	if podObj.Status.PodIP == "" {
 		return false
 	}
+
 	port := s.getPodWorkloadPort(pod)
-	previousHistogram := getPreviousHistogram(pod)
-	gaugeMetrics, histogramMetrics := s.getPodRuntimeInspector().GetPodMetrics(engine, podObj, port, previousHistogram)
-	if gaugeMetrics != nil {
-		updateGaugeMetricsInfo(pod, gaugeMetrics)
-	}
-	if histogramMetrics != nil {
-		updateHistogramMetrics(pod, histogramMetrics)
-	}
-	return gaugeMetrics != nil
+	gaugeMetrics, histogramMetrics := s.getPodRuntimeInspector().GetPodMetrics(
+		engine,
+		podObj,
+		port,
+		previousHistogram,
+	)
+
+	return pod.updateMetricsIfGeneration(
+		engine,
+		generation,
+		gaugeMetrics,
+		histogramMetrics,
+	)
 }
 
 func (s *store) updatePodModels(podInfo *PodInfo) bool {
-	engine := podInfo.GetEngine()
+	engine, generation, podObj, _ := podInfo.runtimeSnapshot()
 	if engine == "" {
 		klog.V(2).Info("failed to find backend in pod")
 		return false
 	}
-	podObj := podInfo.GetPod()
 	if podObj == nil {
 		klog.V(2).Info("failed to find pod")
 		return false
 	}
-
 	if podObj.Status.PodIP == "" {
 		return false
 	}
+
 	port := s.getPodWorkloadPort(podInfo)
 	models, err := s.getPodRuntimeInspector().GetPodModels(engine, podObj, port)
 	if err != nil {
-		klog.V(4).Infof("failed to get models of pod %s/%s: %v", podObj.GetNamespace(), podObj.GetName(), err)
+		klog.V(4).Infof(
+			"failed to get models of pod %s/%s: %v",
+			podObj.GetNamespace(),
+			podObj.GetName(),
+			err,
+		)
 		return false
 	}
 
-	podInfo.UpdateModels(models)
-	return true
+	return podInfo.updateModelsIfGeneration(engine, generation, models)
 }
 
 func (s *store) getPodWorkloadPort(podInfo *PodInfo) uint32 {
@@ -2223,13 +2279,20 @@ func getPreviousHistogram(podinfo *PodInfo) map[string]*dto.Histogram {
 	podinfo.mutex.RLock()
 	defer podinfo.mutex.RUnlock()
 
+	return getPreviousHistogramLocked(podinfo)
+}
+
+// getPreviousHistogramLocked requires podinfo.mutex to be held for reading or writing.
+func getPreviousHistogramLocked(podinfo *PodInfo) map[string]*dto.Histogram {
 	previousHistogram := make(map[string]*dto.Histogram)
+
 	if podinfo.TimePerOutputToken != nil {
 		previousHistogram[utils.TPOT] = podinfo.TimePerOutputToken
 	}
 	if podinfo.TimeToFirstToken != nil {
 		previousHistogram[utils.TTFT] = podinfo.TimeToFirstToken
 	}
+
 	maps.Copy(previousHistogram, podinfo.histogramSeries)
 	return previousHistogram
 }
@@ -2238,6 +2301,10 @@ func updateGaugeMetricsInfo(podinfo *PodInfo, metricsInfo map[string]float64) {
 	podinfo.mutex.Lock()
 	defer podinfo.mutex.Unlock()
 
+	updateGaugeMetricsInfoLocked(podinfo, metricsInfo)
+}
+
+func updateGaugeMetricsInfoLocked(podinfo *PodInfo, metricsInfo map[string]float64) {
 	for _, name := range metricsName {
 		if updateFunc, exist := gaugeUpdateFuncs[name]; exist {
 			updateFunc(podinfo, metricsInfo[name])
@@ -2251,6 +2318,10 @@ func updateHistogramMetrics(podinfo *PodInfo, histogramMetrics map[string]*dto.H
 	podinfo.mutex.Lock()
 	defer podinfo.mutex.Unlock()
 
+	updateHistogramMetricsLocked(podinfo, histogramMetrics)
+}
+
+func updateHistogramMetricsLocked(podinfo *PodInfo, histogramMetrics map[string]*dto.Histogram) {
 	for _, name := range histogramMetricsName {
 		if updateFunc, exist := histogramUpdateFuncs[name]; exist {
 			updateFunc(podinfo, histogramMetrics[name])
@@ -2329,12 +2400,36 @@ func (p *PodInfo) GetPodNamespacedName() types.NamespacedName {
 	return types.NamespacedName{Namespace: p.Pod.Namespace, Name: p.Pod.Name}
 }
 
-// UpdatePod replaces pod metadata tracked by PodInfo while preserving runtime metrics and models.
+// updateEngineLocked invalidates runtime state when the inference engine changes.
+// The caller must hold p.mutex.
+func (p *PodInfo) updateEngineLocked(engine string) {
+	if p.engine == engine {
+		return
+	}
+
+	p.engine = engine
+	p.engineGeneration++
+
+	p.GPUCacheUsage = 0
+	p.RequestWaitingNum = 0
+	p.RequestRunningNum = 0
+
+	p.TPOT = 0
+	p.TTFT = 0
+	p.TimePerOutputToken = nil
+	p.TimeToFirstToken = nil
+	p.histogramSeries = nil
+
+	p.models = sets.New[string]()
+}
+
+// UpdatePod replaces pod metadata tracked by PodInfo. Runtime metrics and models
+// are preserved when the inference engine is unchanged and invalidated when it changes.
 func (p *PodInfo) UpdatePod(pod *corev1.Pod, engine string, modelServers sets.Set[types.NamespacedName]) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 	p.Pod = pod
-	p.engine = engine
+	p.updateEngineLocked(engine)
 	p.modelServer = modelServers
 }
 
@@ -2448,6 +2543,18 @@ func (p *PodInfo) GetModelServersList() []types.NamespacedName {
 	return p.modelServer.UnsortedList()
 }
 
+func (p *PodInfo) runtimeSnapshot() (
+	engine string,
+	generation uint64,
+	pod *corev1.Pod,
+	previousHistogram map[string]*dto.Histogram,
+) {
+	p.mutex.RLock()
+	defer p.mutex.RUnlock()
+
+	return p.engine, p.engineGeneration, p.Pod, getPreviousHistogramLocked(p)
+}
+
 // GetEngine returns the inference engine name
 func (p *PodInfo) GetEngine() string {
 	p.mutex.RLock()
@@ -2459,7 +2566,43 @@ func (p *PodInfo) GetEngine() string {
 func (p *PodInfo) SetEngine(engine string) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
-	p.engine = engine
+	p.updateEngineLocked(engine)
+}
+
+func (p *PodInfo) updateMetricsIfGeneration(
+	engine string,
+	generation uint64,
+	gaugeMetrics map[string]float64,
+	histogramMetrics map[string]*dto.Histogram,
+) bool {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+
+	if p.engine != engine || p.engineGeneration != generation {
+		return false
+	}
+
+	if gaugeMetrics != nil {
+		updateGaugeMetricsInfoLocked(p, gaugeMetrics)
+	}
+
+	if histogramMetrics != nil {
+		updateHistogramMetricsLocked(p, histogramMetrics)
+	}
+
+	return gaugeMetrics != nil
+}
+
+func (p *PodInfo) updateModelsIfGeneration(engine string, generation uint64, models []string) bool {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+
+	if p.engine != engine || p.engineGeneration != generation {
+		return false
+	}
+
+	p.models = sets.New[string](models...)
+	return true
 }
 
 // GetGPUCacheUsage returns the GPU cache usage
