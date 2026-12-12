@@ -811,7 +811,7 @@ func (c *ModelServingController) resolveRoleRolloutPolicy(
 		if !cached {
 			oldRoleByName, err = c.roleSpecsFromRevisionInRound(ctx, ms, baselineRevision)
 			if err != nil {
-				return nil, fmt.Errorf("failed to resolve Role specs from ControllerRevision %s for ServingGroup %s: %w", servingGroup.Revision, servingGroup.Name, err)
+				return nil, fmt.Errorf("failed to resolve Role specs from ControllerRevision %s for ServingGroup %s: %w", baselineRevision, servingGroup.Name, err)
 			}
 			oldRolesByRevision[baselineRevision] = oldRoleByName
 		}
