@@ -17,6 +17,7 @@ limitations under the License.
 package tokenizer
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -218,4 +219,57 @@ func TestServerReadyzWaitsForSync(t *testing.T) {
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+}
+
+// TestServerProxyCancelsOnClientDisconnect verifies the renderer call is bound
+// to the caller's request: when the client gives up, the upstream request is
+// cancelled instead of running until ProxyTimeout.
+func TestServerProxyCancelsOnClientDisconnect(t *testing.T) {
+	upstreamCancelled := make(chan struct{})
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Drain the body like a real renderer; the server only notices a
+		// dropped connection once the body has been consumed.
+		_, _ = io.ReadAll(r.Body)
+		select {
+		case <-r.Context().Done():
+			close(upstreamCancelled)
+		case <-time.After(10 * time.Second):
+		}
+	}))
+	defer backend.Close()
+
+	frontend := httptest.NewServer(newTestServer(t, backend).Handler())
+	defer frontend.Close()
+
+	client := &http.Client{Timeout: 200 * time.Millisecond}
+	_, err := client.Post(frontend.URL+"/tokenize", "application/json",
+		strings.NewReader(`{"model": "served", "prompt": "hello"}`))
+	require.Error(t, err)
+
+	select {
+	case <-upstreamCancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("renderer request was not cancelled after the client gave up")
+	}
+}
+
+// A request whose caller has already gone away must not be reported as a
+// renderer failure: no 502 is written. Renderer timeouts still return 502
+// (see TestServerReportsBackendFailure).
+func TestServerProxyDoesNotReportClientCancellation(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		<-r.Context().Done()
+	}))
+	defer backend.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodPost, "/tokenize",
+		strings.NewReader(`{"model": "served", "prompt": "hello"}`)).WithContext(ctx)
+	rec := httptest.NewRecorder()
+	newTestServer(t, backend).Handler().ServeHTTP(rec, req)
+
+	assert.NotEqual(t, http.StatusBadGateway, rec.Code)
+	assert.Empty(t, rec.Body.String(), "no error response is written for a cancelled caller")
 }
