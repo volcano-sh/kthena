@@ -11,7 +11,7 @@ Fairness scheduling and [Session Boost](./session-boost) are **mutually exclusiv
 When fairness scheduling is enabled, the router does the following for each request:
 
 1. Extracts the user identity for the request.
-2. Calculates a priority from the user's recent usage for that model.
+2. Calculates an enqueue priority from the user's recent usage for that model plus the estimated cost of the current request.
 3. Enqueues the request into a per-model priority queue.
 4. Dequeues requests when the queue policy allows them to proceed.
 5. Records token usage after the request completes so future requests reflect recent consumption.
@@ -28,25 +28,33 @@ Fairness is enforced **per model**. Heavy usage on one model does not currently 
 
 The fairness scheduler tracks recent usage in a sliding window per `(user, model)` pair.
 
-First, the token tracker builds weighted historical usage:
+First, the token tracker builds weighted historical usage and historical priority:
 
 $$
 weighted\_tokens = input\_tokens \times inputTokenWeight + output\_tokens \times outputTokenWeight
 $$
 
-Then the queue priority is calculated as:
-
 $$
-priority = tokenWeight \times weighted\_tokens + requestNumWeight \times requestCount
+historicalUsage = tokenWeight \times weighted\_tokens + requestNumWeight \times requestCount
 $$
 
-Lower priority values are served first.
+At enqueue time, the router adds an estimate for the current request's token cost (reusing `inputTokenWeight` and `outputTokenWeight`):
+
+$$
+estimatedRequestCost = inputTokenWeight \times request\_input\_tokens + outputTokenWeight \times requestedOutputTokens
+$$
+
+$$
+priority = historicalUsage + estimatedRequestCost
+$$
+
+Lower priority values are served first. `requestedOutputTokens` is taken from `max_completion_tokens` falling back to `max_tokens` (or `max_output_tokens` first for `/v1/responses`), defaulting to `0` (input-only estimate) when omitted or invalid.
 
 In practice this means:
 
-- Users with lower recent token usage move ahead of heavier users.
-- You can optionally include request count in the score for workloads with many small requests.
-- Input/output token cost and queue priority weighting are configured separately.
+- Users with lower recent usage move ahead of heavier users, while smaller requests take priority over much larger ones at equal recent usage.
+- Current request cost still applies even when `FAIRNESS_PRIORITY_TOKEN_WEIGHT=0`, because `FAIRNESS_INPUT_TOKEN_WEIGHT` and `FAIRNESS_OUTPUT_TOKEN_WEIGHT` weight `estimatedRequestCost` independently of historical token weighting.
+- You can optionally include request count in the historical score for workloads with many small requests.
 
 ## Queue Behavior
 
@@ -125,8 +133,8 @@ env:
 | ------------------------------ | ----------------------------------------------------- | -------------------- | ---------------------------------------------------------------------------------------------------------------- |
 | `ENABLE_FAIRNESS_SCHEDULING`   | Enables fairness scheduling in the router             | `false`              | Global feature switch. Mutually exclusive with `ENABLE_SESSION_BOOST`                                            |
 | `FAIRNESS_WINDOW_SIZE`         | Sliding window used to track recent usage             | runtime default `5m` | The Helm chart default sets this to `1h` when fairness is enabled                                                |
-| `FAIRNESS_INPUT_TOKEN_WEIGHT`  | Weight applied to input tokens when recording usage   | `1.0`                | Used by the token tracker                                                                                        |
-| `FAIRNESS_OUTPUT_TOKEN_WEIGHT` | Weight applied to output tokens when recording usage  | `2.0`                | Used by the token tracker                                                                                        |
+| `FAIRNESS_INPUT_TOKEN_WEIGHT`  | Weight applied to input tokens when recording usage and estimating request cost   | `1.0`                | Used by both the token tracker and enqueue-time request-cost estimation                                          |
+| `FAIRNESS_OUTPUT_TOKEN_WEIGHT` | Weight applied to output tokens when recording usage and estimating request cost  | `2.0`                | Used by both the token tracker and enqueue-time request-cost estimation                                          |
 | `FAIRNESS_QUEUE_TIMEOUT`       | Maximum time a request may wait in the fairness queue | `60s`                | Waiting longer returns a timeout (504) to the client. Applies only to the user-fairness queue, not session boost |
 
 ### Queue Policy Settings

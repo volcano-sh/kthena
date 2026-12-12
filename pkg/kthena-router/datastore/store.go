@@ -106,6 +106,27 @@ const (
 	onFlightSyncInterval = 50 * time.Millisecond
 )
 
+func parseTokenWeightEnv(envKey string, defaultValue float64) float64 {
+	raw := os.Getenv(envKey)
+	if raw == "" {
+		return defaultValue
+	}
+	w, err := strconv.ParseFloat(raw, 64)
+	if err != nil || !isValidTokenWeight(w) {
+		klog.Warningf("Invalid %s: %q, using default", envKey, raw)
+		return defaultValue
+	}
+	return w
+}
+
+// ParseFairnessTokenWeights returns the configured FAIRNESS_INPUT_TOKEN_WEIGHT and
+// FAIRNESS_OUTPUT_TOKEN_WEIGHT values, falling back to the tracker defaults when unset or invalid.
+func ParseFairnessTokenWeights() (float64, float64) {
+	inputWeight := parseTokenWeightEnv("FAIRNESS_INPUT_TOKEN_WEIGHT", defaultInputTokenWeight)
+	outputWeight := parseTokenWeightEnv("FAIRNESS_OUTPUT_TOKEN_WEIGHT", defaultOutputTokenWeight)
+	return inputWeight, outputWeight
+}
+
 // createTokenTracker creates a token tracker with configuration from environment variables
 func createTokenTracker() TokenTracker {
 	var opts []TokenTrackerOption
@@ -119,32 +140,8 @@ func createTokenTracker() TokenTracker {
 		}
 	}
 
-	// Parse token weights from environment
-	inputWeightStr := os.Getenv("FAIRNESS_INPUT_TOKEN_WEIGHT")
-	outputWeightStr := os.Getenv("FAIRNESS_OUTPUT_TOKEN_WEIGHT")
-
-	if inputWeightStr != "" || outputWeightStr != "" {
-		inputWeight := defaultInputTokenWeight
-		outputWeight := defaultOutputTokenWeight
-
-		if inputWeightStr != "" {
-			if w, err := strconv.ParseFloat(inputWeightStr, 64); err == nil && isValidTokenWeight(w) {
-				inputWeight = w
-			} else {
-				klog.Warningf("Invalid FAIRNESS_INPUT_TOKEN_WEIGHT: %q, using default", inputWeightStr)
-			}
-		}
-
-		if outputWeightStr != "" {
-			if w, err := strconv.ParseFloat(outputWeightStr, 64); err == nil && isValidTokenWeight(w) {
-				outputWeight = w
-			} else {
-				klog.Warningf("Invalid FAIRNESS_OUTPUT_TOKEN_WEIGHT: %q, using default", outputWeightStr)
-			}
-		}
-
-		opts = append(opts, WithTokenWeights(inputWeight, outputWeight))
-	}
+	inputWeight, outputWeight := ParseFairnessTokenWeights()
+	opts = append(opts, WithTokenWeights(inputWeight, outputWeight))
 
 	return NewInMemorySlidingWindowTokenTracker(opts...)
 }

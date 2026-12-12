@@ -190,9 +190,11 @@ type Router struct {
 	transportRegistry *common.TransportRegistry
 
 	// Priority queue configuration
-	queueTimeout     time.Duration
-	tokenWeight      float64 // Weight for token-based priority in the fairness strategy (default 1.0)
-	requestNumWeight float64 // Weight for request-count-based priority in the fairness strategy (default 0.0)
+	queueTimeout      time.Duration
+	tokenWeight       float64 // Weight for token-based priority in the fairness strategy (default 1.0)
+	requestNumWeight  float64 // Weight for request-count-based priority in the fairness strategy (default 0.0)
+	inputTokenWeight  float64 // Weight for current-request input tokens in fairness priority (default 1.0)
+	outputTokenWeight float64 // Weight for current-request requested output tokens in fairness priority (default 2.0)
 
 	// Session-boost queue-wait timeout. A request that waits in the session-boost
 	// queue longer than sessionBoostTimeout is rejected with HTTP 504 instead of
@@ -303,6 +305,8 @@ func NewRouter(store datastore.Store, routerConfigPath string, transportRegistry
 	claimFields := newClaimFieldExtractor(routerConfig.AccessLog, accessLogConfig.Enabled, authenticator.IsEnabled(),
 		metricsInstance.RecordAccessLogClaimMissing)
 
+	inputTokenWeight, outputTokenWeight := datastore.ParseFairnessTokenWeights()
+
 	return &Router{
 		store:             store,
 		scheduler:         scheduler.NewScheduler(store),
@@ -317,6 +321,8 @@ func NewRouter(store datastore.Store, routerConfigPath string, transportRegistry
 		queueTimeout:      parseQueueTimeout(),
 		tokenWeight:       parseEnvFloat("FAIRNESS_PRIORITY_TOKEN_WEIGHT", 1.0),
 		requestNumWeight:  parseEnvFloat("FAIRNESS_PRIORITY_REQUEST_NUM_WEIGHT", 0.0),
+		inputTokenWeight:  inputTokenWeight,
+		outputTokenWeight: outputTokenWeight,
 
 		sessionBoostTimeout: parseSessionBoostTimeout(),
 		sessionStickyStore:  sessionStickyStore,
@@ -436,13 +442,98 @@ func parseEnvFloat(key string, fallback float64) float64 {
 	return fallback
 }
 
-func (r *Router) calculateRequestPriority(userID, modelName string) float64 {
-	priority, err := datastore.CalculateFairnessPriority(r.store, userID, modelName, r.tokenWeight, r.requestNumWeight)
-	if err != nil {
-		klog.Warningf("failed to calculate fairness priority for user=%s model=%s: %v", userID, modelName, err)
+type fairnessPriorityBreakdown struct {
+	historicalUsage       float64
+	inputTokens           float64
+	requestedOutputTokens float64
+	estimatedRequestCost  float64
+	finalPriority         float64
+}
+
+func validNonNegativeFinite(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
 		return 0
 	}
-	return priority
+	return v
+}
+
+func parseNonNegativeFiniteTokenCount(raw interface{}) float64 {
+	switch v := raw.(type) {
+	case float64:
+		return validNonNegativeFinite(v)
+	case float32:
+		return validNonNegativeFinite(float64(v))
+	case int:
+		return validNonNegativeFinite(float64(v))
+	case int8:
+		return validNonNegativeFinite(float64(v))
+	case int16:
+		return validNonNegativeFinite(float64(v))
+	case int32:
+		return validNonNegativeFinite(float64(v))
+	case int64:
+		return validNonNegativeFinite(float64(v))
+	case uint:
+		return validNonNegativeFinite(float64(v))
+	case uint8:
+		return validNonNegativeFinite(float64(v))
+	case uint16:
+		return validNonNegativeFinite(float64(v))
+	case uint32:
+		return validNonNegativeFinite(float64(v))
+	case uint64:
+		return validNonNegativeFinite(float64(v))
+	case json.Number:
+		f, err := v.Float64()
+		if err != nil {
+			return 0
+		}
+		return validNonNegativeFinite(f)
+	default:
+		return 0
+	}
+}
+
+// resolveRequestedOutputTokens resolves the output token budget.
+// For Responses API requests (isResponses == true): max_output_tokens -> max_completion_tokens -> max_tokens -> 0.
+// Otherwise: max_completion_tokens -> max_tokens -> 0.
+func resolveRequestedOutputTokens(req ModelRequest, isResponses bool) float64 {
+	if req == nil {
+		return 0
+	}
+	fields := []string{"max_completion_tokens", "max_tokens"}
+	if isResponses {
+		fields = []string{"max_output_tokens", "max_completion_tokens", "max_tokens"}
+	}
+	for _, field := range fields {
+		if raw, exists := req[field]; exists && raw != nil {
+			return parseNonNegativeFiniteTokenCount(raw)
+		}
+	}
+	return 0
+}
+
+func (r *Router) calculateRequestPriority(userID, modelName string, inputTokens int, modelRequest ModelRequest, isResponses bool) fairnessPriorityBreakdown {
+	historicalUsage, err := datastore.CalculateFairnessPriority(r.store, userID, modelName, r.tokenWeight, r.requestNumWeight)
+	if err != nil {
+		klog.Warningf("failed to calculate fairness priority for user=%s model=%s: %v", userID, modelName, err)
+		historicalUsage = 0
+	}
+
+	effectiveInputTokens := validNonNegativeFinite(float64(inputTokens))
+	requestedOutputTokens := resolveRequestedOutputTokens(modelRequest, isResponses)
+	inputCost := datastore.MulBoundedPriority(r.inputTokenWeight, effectiveInputTokens)
+	outputCost := datastore.MulBoundedPriority(r.outputTokenWeight, requestedOutputTokens)
+	estimatedRequestCost := datastore.AddBoundedPriority(inputCost, outputCost)
+	finalPriority := datastore.AddBoundedPriority(historicalUsage, estimatedRequestCost)
+
+	return fairnessPriorityBreakdown{
+		historicalUsage:       historicalUsage,
+		inputTokens:           effectiveInputTokens,
+		requestedOutputTokens: requestedOutputTokens,
+		estimatedRequestCost:  estimatedRequestCost,
+		finalPriority:         finalPriority,
+	}
 }
 
 // APIExtension serves OpenAI endpoints that are not model requests, such as the batch API.
@@ -612,7 +703,7 @@ func (r *Router) HandlerFunc() gin.HandlerFunc {
 			return
 		}
 
-		if err := r.handleFairnessScheduling(c, modelRequest, requestID, modelName); err != nil {
+		if err := r.handleFairnessScheduling(c, modelRequest, requestID, modelName, inputTokens); err != nil {
 			var requestCancellation *requestContextCancellationError
 			if errors.As(err, &requestCancellation) {
 				return
@@ -1947,7 +2038,7 @@ func (r *Router) proxyToPDDisaggregated(
 // The caller (HandlerFunc) validates that modelName has a registered
 // ModelRoute before invoking this function, so Enqueue can never be reached
 // for an unregistered model name.
-func (r *Router) handleFairnessScheduling(c *gin.Context, modelRequest ModelRequest, requestID string, modelName string) error {
+func (r *Router) handleFairnessScheduling(c *gin.Context, modelRequest ModelRequest, requestID string, modelName string, inputTokens int) error {
 	// Extract session ID from HTTP header for multi-turn conversation tracking.
 	sessionHeader := r.store.GetSessionIDHeader()
 	var sessionID string
@@ -2001,12 +2092,28 @@ func (r *Router) handleFairnessScheduling(c *gin.Context, modelRequest ModelRequ
 	defer cancel()
 
 	var pri float64
+	var priorityOffset float64
 	if EnableSessionBoost {
 		// In session-boost mode the queue orders by session boost, not per-user
 		// priority, so skip the token-tracker priority computation entirely.
 		pri = 0
 	} else if userId != "" {
-		pri = r.calculateRequestPriority(userId, modelName)
+		isResponses := c != nil && c.Request != nil && isResponsesRequest(c, c.Request)
+		breakdown := r.calculateRequestPriority(userId, modelName, inputTokens, modelRequest, isResponses)
+		pri = breakdown.finalPriority
+		priorityOffset = breakdown.estimatedRequestCost
+		klog.V(4).Infof(
+			"%s calculated request priority: requestID=%s userID=%s model=%s historicalUsage=%.4f inputTokens=%.0f requestedOutputTokens=%.0f estimatedRequestCost=%.4f finalPriority=%.4f",
+			logPrefix,
+			requestID,
+			userId,
+			modelName,
+			breakdown.historicalUsage,
+			breakdown.inputTokens,
+			breakdown.requestedOutputTokens,
+			breakdown.estimatedRequestCost,
+			breakdown.finalPriority,
+		)
 	} else {
 		// Assign lowest priority to unauthenticated requests so they don't
 		// starve authenticated users (lower value = higher priority).
@@ -2014,14 +2121,15 @@ func (r *Router) handleFairnessScheduling(c *gin.Context, modelRequest ModelRequ
 	}
 	var queueClosed atomic.Bool
 	queueReq := &datastore.Request{
-		UserID:      userId,
-		ModelName:   modelName,
-		SessionID:   sessionID,
-		Priority:    pri,
-		RequestTime: time.Now(),
-		NotifyChan:  make(chan struct{}),
-		CancelCh:    reqCtx.Done(),
-		Cancel:      func() { queueClosed.Store(true); cancel() },
+		UserID:         userId,
+		ModelName:      modelName,
+		SessionID:      sessionID,
+		Priority:       pri,
+		PriorityOffset: priorityOffset,
+		RequestTime:    time.Now(),
+		NotifyChan:     make(chan struct{}),
+		CancelCh:       reqCtx.Done(),
+		Cancel:         func() { queueClosed.Store(true); cancel() },
 	}
 
 	if err := r.store.Enqueue(queueReq); err != nil {
