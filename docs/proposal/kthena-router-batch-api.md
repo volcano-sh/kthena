@@ -285,7 +285,7 @@ sequenceDiagram
    records that the batch needs it, writes the job and queues it. The client gets a batch
    in `validating`.
 3. **Claim.** Every replica's worker polls the queue. A claim takes the oldest batch,
-   writes a lease with a TTL and stamps the job with the new owner and its fence. Exactly
+   records when its lease ends and stamps the job with the new owner and its fence. Exactly
    one replica wins.
 4. **Validate.** One pass over the input, holding one line at a time. It rejects bad
    lines, including a duplicate `custom_id`, and indexes the line offsets. A bad file
@@ -296,12 +296,12 @@ sequenceDiagram
 6. **Checkpoint.** After every 200 lines or 5 seconds, the owner records in Redis how much
    of each segment is valid, which lines are done, the counts and token usage. Every write
    checks the fence first.
-7. **Renew, or lose the batch.** The owner renews its lease on a timer, and each renew
-   also returns the batch's status, which is how a running batch learns it was cancelled.
+7. **Renew, or lose the batch.** The owner renews its lease on a timer. A running batch
+   learns that it was cancelled from its next checkpoint, which returns the batch's status.
    If the pod dies, the lease expires, and another replica claims the batch and resumes
    from the checkpoint.
 8. **Finalize.** When every line is done, the batch moves to `finalizing`. The valid part
-   of each segment is copied into result files named with the owner's fence and synced to
+   of each segment is copied into result files with new random IDs and synced to
    disk. One fenced step then records them and moves the batch to `completed`.
 9. **Clean up.** The same step releases the input file and schedules the segments, the
    line index and the checkpoint for removal a few minutes later.
@@ -431,8 +431,7 @@ a custom prefix must keep a hash tag, or they fail on Redis Cluster.
 | `job:<id>` | the batch object, plus owner, fence, attempts and per-status timestamps |
 | `file:<id>` | file record: tenant, filename, purpose, status, bytes, expiry |
 | `queue` | claimable batches, scored by enqueue time |
-| `active` | claimed batches, for takeover |
-| `lease:<id>` | the current owner and fence, with a TTL |
+| `active` | claimed batches, scored by when their lease ends, for takeover |
 | `ckpt:<id>` | resumable progress: valid bytes per segment, done lines, counts, usage |
 | `fileref:<id>` | batches still needing a file, so a delete keeps its bytes |
 | `idx:batches:<tenant>`, `idx:files:<tenant>` | a tenant's batches and files, for listing |
@@ -443,7 +442,8 @@ a custom prefix must keep a hash tag, or they fail on Redis Cluster.
 fence: a random token the claimer generates, compared only for equality, so it is never
 issued twice even if Redis loses its last writes. Every later write checks the fence, so a
 partitioned owner that comes back to life cannot change anything. A batch that passed its
-deadline while queued is expired at claim instead of started.
+deadline while queued is expired at claim instead of started, or by the takeover scan when
+no worker is free to claim it.
 
 **Timers.** The lease lasts `leaseTTL` (30 seconds) and is renewed every third of that;
 an idle worker polls the queue every 3 seconds; takeover of expired leases runs every 30
@@ -462,8 +462,8 @@ checkpoint with progress resets the count. A batch that reaches `maxAttempts` wi
 progress moves to `failed` with `too_many_attempts`: what was committed is published, and
 the remaining lines are written to the error file with `batch_failed`. This stops a batch
 that always fails, such as one that crashes its owner or meets a full volume, from retrying
-forever. A worker also waits one poll interval before claiming again after a run ends in
-an error.
+forever. A run that ends in an error leaves its batch to the takeover, so a short outage
+does not use up the attempts, and its worker waits one poll interval before claiming again.
 
 ##### What a Redis failure loses
 
@@ -513,7 +513,7 @@ What a new owner does depends on the status it finds:
 
 **Publishing results.** Two rules make it safe for an owner to die or stall at any point:
 
-- **Each owner publishes its own files.** Result files are named with the owner's fence,
+- **Each owner publishes its own files.** Every result file gets a new random ID,
   so two owners never write the same file. Two owners can build different bytes: if Redis
   loses the last checkpoint, the next owner re-runs some lines and the model may answer
   differently. Only one set is ever referenced, because the step that records the result
@@ -687,8 +687,8 @@ about 100 GiB in theory, and one bad batch should not fill a volume other tenant
   concurrent uploads and claims cannot pass the limit together: an upload over it gets a
   413, and a batch over it goes back to the queue. Removing a file returns its bytes.
 - A full volume is an error like any other: the run fails, the attempt counts, and
-  `maxAttempts` ends it. If the volume cannot take even the error lines, the batch still
-  moves to `failed`, with the reason in its `errors` list.
+  `maxAttempts` ends it. If the volume cannot take even the error lines, as many runs try
+  again before the batch moves to `failed`, with the reason in its `errors` list.
 
 #### Flow control
 

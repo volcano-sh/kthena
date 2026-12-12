@@ -148,6 +148,12 @@ spec:
               value: {{ .storage.mountPath | quote }}
             - name: BATCH_MAX_FILE_BYTES
               value: {{ int64 .limits.maxFileBytes | quote }}
+            {{- with .worker }}
+            - name: BATCH_LEASE_TTL
+              value: {{ .leaseTTL | quote }}
+            - name: BATCH_MAX_ATTEMPTS
+              value: {{ .maxAttempts | quote }}
+            {{- end }}
             {{- end }}
             {{- end }}
           resources: {{- toYaml .Values.kthenaRouter.resource | nindent 12 }}

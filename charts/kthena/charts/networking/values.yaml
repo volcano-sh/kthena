@@ -51,7 +51,7 @@ kthenaRouter:
   # -- Drain timeout for kthena-router graceful shutdown.
   # -- This should be less than terminationGracePeriodSeconds.
   drainTimeout: 5m
-  # batch configures the OpenAI-compatible batch API; files and batches work, but batches not yet in Gateway API mode, and listing and cancelling batches come next
+  # batch configures the OpenAI-compatible batch API (batches not yet in Gateway API mode)
   batch:
     # enabled turns the batch API on; it needs the Redis from the redis-config ConfigMap
     enabled: false
@@ -66,6 +66,11 @@ kthenaRouter:
     limits:
       # maxFileBytes caps one uploaded file (default: 200 MB)
       maxFileBytes: 209715200
+    worker:
+      # leaseTTL is how long a batch waits to run again after its replica went silent or its run failed
+      leaseTTL: 30s
+      # maxAttempts is how many runs in a row may make no progress before a batch fails
+      maxAttempts: 5
   # fairness configuration for request scheduling
   fairness:
     # enabled controls whether fairness scheduling is active

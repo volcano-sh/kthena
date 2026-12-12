@@ -199,6 +199,142 @@ func TestGetBatchIsOnlyForItsOwner(t *testing.T) {
 	}
 }
 
+func TestListBatches(t *testing.T) {
+	api := newTestAPI(t)
+	// Redis checks the input's expiry on its own clock, so this clock starts now, one second per call.
+	clock := time.Now()
+	api.service.now = func() time.Time { clock = clock.Add(time.Second); return clock }
+	var ids []string
+	for i := 0; i < 3; i++ {
+		ids = append(ids, mustCreate(t, api, "alice", mustUpload(t, api, "alice", chatLine))["id"].(string))
+	}
+	list := func(tenant, query string) *httptest.ResponseRecorder {
+		return api.call(t, tenant, httptest.NewRequest(http.MethodGet, batchesPath+query, nil))
+	}
+	listed := func(rec *httptest.ResponseRecorder) []string {
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var got []string
+		for _, item := range decode(t, rec)["data"].([]any) {
+			got = append(got, item.(map[string]any)["id"].(string))
+		}
+		return got
+	}
+
+	newestFirst := []string{ids[2], ids[1], ids[0]}
+	assert.Equal(t, newestFirst, listed(list("alice", "")))
+	assert.Equal(t, newestFirst, listed(list("alice", "?order=asc")), "a batch list has no order")
+	assert.Equal(t, newestFirst, listed(list("alice", "?limit=10000")), "a limit above the page size is clamped, not refused")
+	assert.Equal(t, newestFirst, listed(list("alice", "?limit=99999999999999999999")), "also one too large for an int")
+
+	body := decode(t, list("alice", "?limit=2"))
+	assert.Equal(t, "list", body["object"])
+	assert.Equal(t, true, body["has_more"])
+	assert.Equal(t, ids[2], body["first_id"])
+	assert.Equal(t, ids[1], body["last_id"])
+	first := body["data"].([]any)[0].(map[string]any)
+	assert.Equal(t, "batch", first["object"], "each item is a whole batch object")
+	assert.Equal(t, "validating", first["status"])
+	assert.Equal(t, []string{ids[0]}, listed(list("alice", "?limit=2&after="+ids[1])))
+
+	for query, param := range map[string]string{"?limit=0": "limit", "?limit=x": "limit", "?after=batch_unknown": "after"} {
+		rec := list("alice", query)
+		assert.Equal(t, http.StatusBadRequest, rec.Code, query)
+		assert.Equal(t, param, errorOf(t, rec)["param"], query)
+	}
+
+	body = decode(t, list("bob", ""))
+	assert.Empty(t, body["data"])
+	assert.Nil(t, body["first_id"])
+	assert.Nil(t, body["last_id"])
+	assert.Equal(t, false, body["has_more"])
+}
+
+func cancelRequest(id string) *http.Request {
+	return httptest.NewRequest(http.MethodPost, batchesPath+"/"+id+"/cancel", nil)
+}
+
+func TestCancelAQueuedBatch(t *testing.T) {
+	api := newTestAPI(t)
+	input := mustUpload(t, api, "alice", chatLine)
+	id := mustCreate(t, api, "alice", input)["id"].(string)
+
+	for _, try := range []string{"cancel", "a retried cancel"} {
+		rec := api.call(t, "alice", cancelRequest(id))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		body := decode(t, rec)
+		assert.Equal(t, "cancelled", body["status"], try)
+		assert.NotNil(t, body["cancelling_at"], try)
+		assert.NotNil(t, body["cancelled_at"], try)
+	}
+	assert.False(t, api.mini.Exists(api.store.fileRefsKey(input)), "the input is no longer held")
+}
+
+func TestCancelABatchThatRan(t *testing.T) {
+	api := newTestAPI(t)
+	id := mustCreate(t, api, "alice", mustUpload(t, api, "alice", chatLine))["id"].(string)
+	lease, err := api.store.Claim(context.Background(), "pod-a", newFence(), time.Minute)
+	require.NoError(t, err)
+	require.NotNil(t, lease)
+
+	rec := api.call(t, "alice", cancelRequest(id))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	body := decode(t, rec)
+	assert.Equal(t, "cancelling", body["status"])
+	assert.NotNil(t, body["cancelling_at"])
+	assert.Nil(t, body["cancelled_at"], "its run ends it")
+}
+
+func TestCancelIsRefusedOnceEveryLineIsDone(t *testing.T) {
+	// A finalizing batch has every line answered, so it completes.
+	for _, status := range []Status{StatusFinalizing, StatusCompleted, StatusFailed} {
+		t.Run(string(status), func(t *testing.T) {
+			api := newTestAPI(t)
+			ctx := context.Background()
+			id := mustCreate(t, api, "alice", mustUpload(t, api, "alice", chatLine))["id"].(string)
+			lease, err := api.store.Claim(ctx, "pod-a", newFence(), time.Minute)
+			require.NoError(t, err)
+			require.NoError(t, api.store.Transition(ctx, lease, StatusInProgress, status, nil, nil))
+
+			rec := api.call(t, "alice", cancelRequest(id))
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			body := errorOf(t, rec)
+			assert.Equal(t, errInvalidRequest, body["type"])
+			assert.Equal(t, "cannot cancel a batch that is "+string(status), body["message"])
+			job, err := api.store.GetJob(ctx, id)
+			require.NoError(t, err)
+			assert.Equal(t, status, job.Status)
+		})
+	}
+}
+
+func TestCancelBatchIsOnlyForItsOwner(t *testing.T) {
+	api := newTestAPI(t)
+	id := mustCreate(t, api, "alice", mustUpload(t, api, "alice", chatLine))["id"].(string)
+	for _, who := range [][2]string{{"bob", id}, {"alice", "batch_none"}} {
+		rec := api.call(t, who[0], cancelRequest(who[1]))
+		require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+		assert.Equal(t, "id", errorOf(t, rec)["param"])
+	}
+	rec := api.call(t, "alice", httptest.NewRequest(http.MethodGet, batchesPath+"/"+id, nil))
+	assert.Equal(t, "validating", decode(t, rec)["status"], "another tenant cannot cancel it")
+}
+
+func TestCancelNeedsItsExactRoute(t *testing.T) {
+	api := newTestAPI(t)
+	id := mustCreate(t, api, "alice", mustUpload(t, api, "alice", chatLine))["id"].(string)
+	for _, req := range []*http.Request{
+		httptest.NewRequest(http.MethodPost, batchesPath+"/"+id+"/stop", nil),
+		httptest.NewRequest(http.MethodPost, batchesPath+"/"+id+"/cancel/now", nil),
+		httptest.NewRequest(http.MethodGet, batchesPath+"/"+id+"/cancel", nil),
+		httptest.NewRequest(http.MethodPut, batchesPath+"/"+id+"/cancel", nil),
+	} {
+		rec := api.call(t, "alice", req)
+		assert.Equal(t, http.StatusNotFound, rec.Code, "%s %s", req.Method, req.URL.Path)
+	}
+	rec := api.call(t, "alice", httptest.NewRequest(http.MethodGet, batchesPath+"/"+id, nil))
+	assert.Equal(t, "validating", decode(t, rec)["status"], "only POST .../cancel cancels")
+}
+
 // failingJobs answers every batch call with an outage, while files keep working.
 type failingJobs struct{ Store }
 
@@ -210,6 +346,14 @@ func (failingJobs) GetJob(context.Context, string) (*Job, error) {
 	return nil, errors.New("i/o timeout")
 }
 
+func (failingJobs) ListJobs(context.Context, string, string, int) ([]*Job, bool, error) {
+	return nil, false, errors.New("i/o timeout")
+}
+
+func (failingJobs) CancelJob(context.Context, string, string) (Status, error) {
+	return "", errors.New("i/o timeout")
+}
+
 func TestBatchesAnswer503WhenTheStoreIsDown(t *testing.T) {
 	api := newTestAPI(t)
 	input := mustUpload(t, api, "alice", chatLine)
@@ -217,6 +361,8 @@ func TestBatchesAnswer503WhenTheStoreIsDown(t *testing.T) {
 	for name, req := range map[string]*http.Request{
 		"create": createRequest(createBody(input)),
 		"get":    httptest.NewRequest(http.MethodGet, batchesPath+"/batch_1", nil),
+		"list":   httptest.NewRequest(http.MethodGet, batchesPath, nil),
+		"cancel": cancelRequest("batch_1"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			rec := api.call(t, "alice", req)
@@ -247,6 +393,7 @@ func TestUnknownBatchRoutesAre404(t *testing.T) {
 		httptest.NewRequest(http.MethodPost, batchesPath+"/batch_1", nil),
 		httptest.NewRequest(http.MethodGet, batchesPath+"/batch_1/results", nil),
 		httptest.NewRequest(http.MethodPut, batchesPath, nil),
+		httptest.NewRequest(http.MethodDelete, batchesPath, nil),
 	} {
 		rec := api.call(t, "alice", req)
 		assert.Equal(t, http.StatusNotFound, rec.Code, "%s %s", req.Method, req.URL.Path)
@@ -330,4 +477,39 @@ func TestACreateWhoseAnswerWasLostStillAnswersTheBatch(t *testing.T) {
 	members, err := api.mini.ZMembers(api.store.queueKey())
 	require.NoError(t, err)
 	assert.Equal(t, []string{decode(t, rec)["id"].(string)}, members)
+}
+
+func TestGetShowsWhenABatchExpired(t *testing.T) {
+	api := newTestAPI(t)
+	created := mustCreate(t, api, "alice", mustUpload(t, api, "alice", chatLine))
+	expires := int64(created["expires_at"].(float64))
+	api.mini.SetTime(time.Unix(expires, 0))
+	lease, err := api.store.Claim(context.Background(), "pod-a", newFence(), time.Minute)
+	require.NoError(t, err)
+	assert.Nil(t, lease, "a batch past its window is not run")
+
+	body := decode(t, api.call(t, "alice", httptest.NewRequest(http.MethodGet, batchesPath+"/"+created["id"].(string), nil)))
+	assert.Equal(t, "expired", body["status"])
+	assert.Equal(t, float64(expires), body["expired_at"])
+	assert.Nil(t, body["in_progress_at"])
+	assert.Nil(t, body["output_file_id"])
+}
+
+func TestAFailedBatchShowsWhyItFailed(t *testing.T) {
+	api := newTestAPI(t)
+	ctx := context.Background()
+	id := mustCreate(t, api, "alice", mustUpload(t, api, "alice", chatLine))["id"].(string)
+	lease, err := api.store.Claim(ctx, "pod-a", newFence(), time.Minute)
+	require.NoError(t, err)
+	require.NotNil(t, lease)
+	errs := `[{"code":"too_many_attempts","message":"it kept failing","param":null,"line":null}]`
+	require.NoError(t, api.store.Transition(ctx, lease, StatusInProgress, StatusFailed, map[string]string{"errors": errs}, nil))
+
+	rec := api.call(t, "alice", httptest.NewRequest(http.MethodGet, batchesPath+"/"+id, nil))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	got := decode(t, rec)
+	assert.Equal(t, "failed", got["status"])
+	assert.NotNil(t, got["failed_at"])
+	want := map[string]any{"object": "list", "data": []any{map[string]any{"code": "too_many_attempts", "message": "it kept failing", "param": nil, "line": nil}}}
+	assert.Equal(t, want, got["errors"], "the errors list has the OpenAI shape")
 }

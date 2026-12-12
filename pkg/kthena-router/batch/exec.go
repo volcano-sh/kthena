@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -44,11 +45,16 @@ func boms(first bool) int {
 
 const (
 	defaultConcurrency  = 8
+	defaultMaxAttempts  = 5
 	defaultMaxLineBytes = int64(1 << 20)
-	progressEvery       = 200
-	progressAfter       = 5 * time.Second
-	// publishTimeout bounds publishing, which runs on after shutdown starts and must end inside the router's wait.
+	// defaultMaxRequests is OpenAI's limit, and keeps checkpoints small, as they have a bit per line.
+	defaultMaxRequests = int64(50000)
+	progressEvery      = 200
+	progressAfter      = 5 * time.Second
+	// publishTimeout lets publishing go on after a stop, and must fit in the router's shutdown wait.
 	publishTimeout = 10 * time.Second
+	// saveTimeout bounds the last checkpoint of a run, which is written after shutdown starts too.
+	saveTimeout = 5 * time.Second
 	// resultExpiration is how long result files live, the OpenAI default for batch files.
 	resultExpiration = 30 * 24 * time.Hour
 )
@@ -86,35 +92,120 @@ type executor struct {
 	newID         func(prefix string) string
 	concurrency   int
 	maxLine       int64
+	maxRequests   int64
 	progressEvery int
+	progressAfter time.Duration
+	publishWait   time.Duration
+	// maxAttempts is how many runs in a row may make no progress before the batch fails.
+	maxAttempts int64
 }
 
 func newExecutor(store Store, files FileStore, dispatcher Dispatcher) *executor {
-	return &executor{store: store, files: files, dispatcher: dispatcher, now: time.Now, newID: newID, concurrency: defaultConcurrency, maxLine: defaultMaxLineBytes, progressEvery: progressEvery}
+	return &executor{store: store, files: files, dispatcher: dispatcher, now: time.Now, newID: newID, concurrency: defaultConcurrency, maxLine: defaultMaxLineBytes, maxRequests: defaultMaxRequests, progressEvery: progressEvery, progressAfter: progressAfter, publishWait: publishTimeout, maxAttempts: defaultMaxAttempts}
 }
 
-// run answers every line of the batch and publishes the result files; a run that stops early publishes nothing.
+// run runs the batch, or gives it up when too many runs in a row made no progress.
 func (e *executor) run(ctx context.Context, lease *Lease) error {
 	job, err := e.store.GetJob(ctx, lease.JobID)
 	if err != nil {
 		return err
 	}
+	// The runs that give a batch up can fail too, and after as many of them it ends without result files.
+	if job.Attempts > 2*e.maxAttempts {
+		klog.Errorf("batch: %s ends without result files, as %d runs in a row failed", job.ID, job.Attempts-1)
+		return e.fail(ctx, lease, job, e.tooManyAttempts())
+	}
+	return e.attempt(ctx, lease, job, job.Attempts > e.maxAttempts)
+}
+
+// fail ends the batch without result files, and errs tells the client why.
+func (e *executor) fail(ctx context.Context, lease *Lease, job *Job, errs string) error {
+	to := StatusFailed
+	// A batch that is being cancelled can only end cancelled.
+	if job.Status == StatusCancelling {
+		to = StatusCancelled
+	}
+	return e.store.Transition(ctx, lease, job.Status, to, map[string]string{"errors": errs}, nil)
+}
+
+// tooManyAttempts is the errors list of a batch that was given up.
+func (e *executor) tooManyAttempts() string {
+	return errorList("too_many_attempts", fmt.Sprintf("The batch reached its attempt limit of %d without progress.", e.maxAttempts))
+}
+
+// errorList is the errors field of a batch that failed for one reason.
+func errorList(code, message string) string {
+	list, _ := json.Marshal([]BatchError{{Code: code, Message: message}})
+	return string(list)
+}
+
+// attempt answers the lines that no earlier run answered and publishes the result files.
+func (e *executor) attempt(ctx context.Context, lease *Lease, job *Job, stuck bool) error {
+	saved, err := e.store.GetCheckpoint(ctx, job.ID)
+	if err != nil {
+		return err
+	}
+	// A batch found finalizing has every line done, so only its result files are left to build.
+	if job.Status == StatusFinalizing {
+		return e.publish(ctx, lease, job, job.Total, &results{segments: saved.Segments, completed: saved.Completed, failed: saved.Failed}, "")
+	}
 	total, err := e.count(ctx, job)
 	if err != nil {
 		return err
 	}
-	if err := e.store.Progress(ctx, lease, total, 0, 0); err != nil {
-		return err
+	if total > e.maxRequests {
+		return e.fail(ctx, lease, job, errorList("too_many_requests", fmt.Sprintf("The input file has %d requests, and a batch can have at most %d.", total, e.maxRequests)))
 	}
-	out, err := e.newResults(ctx, job)
+	done := newLineSet(total)
+	copy(done, saved.Done)
+	// The segments start before any line is sent, so no answer is paid for that cannot be kept.
+	out, err := e.newResults(ctx, job, lease, saved)
 	if err != nil {
 		return err
 	}
-	defer out.abort()
-	if err := e.answer(ctx, lease, job, total, out); err != nil {
+	// The segments stay on the volume for the next run and for the result files.
+	defer out.close()
+	end, err := e.save(ctx, lease, total, out, done)
+	if err != nil {
 		return err
 	}
-	return e.publish(ctx, lease, job, total, out)
+	// A stuck batch with lines left sends nothing more: what it has is published and the batch fails.
+	if stuck && end == "" && out.completed+out.failed < total {
+		end = StatusFailed
+	}
+	if end == "" {
+		end, err = e.answer(ctx, lease, job, total, out, done)
+		// A run that stopped or failed saves its answers too, so the next run does not ask for them again.
+		saving, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
+		_, saveErr := e.save(saving, lease, total, out, done)
+		cancel()
+		if err != nil {
+			return err
+		}
+		// Without this checkpoint a later run could not tell that every line is done.
+		if saveErr != nil {
+			return saveErr
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	// After a cancel, the end of the window or a failure, each line not answered gets an error line.
+	if end != "" {
+		if err := e.writeUnfinished(ctx, job, end, out, done); err != nil {
+			return err
+		}
+	}
+	return e.publish(ctx, lease, job, total, out, end)
+}
+
+// save makes the answers so far durable, records them, and returns how the batch must end, if it must.
+func (e *executor) save(ctx context.Context, lease *Lease, total int64, out *results, done lineSet) (Status, error) {
+	// A node that dies must not leave Redis naming a line done whose answer never reached the volume.
+	if err := out.sync(); err != nil {
+		return "", err
+	}
+	return e.store.Checkpoint(ctx, lease, out.checkpoint(total, done))
 }
 
 // count reads the input once, so the batch shows its total before the first line is sent.
@@ -139,61 +230,90 @@ func (e *executor) count(ctx context.Context, job *Job) (int64, error) {
 	}
 }
 
-// answer sends the lines with at most concurrency in flight, and writes each answer as it arrives.
-func (e *executor) answer(ctx context.Context, lease *Lease, job *Job, total int64, out *results) error {
+// answer sends the lines, concurrency at a time, until all are answered or the batch ends early.
+func (e *executor) answer(ctx context.Context, lease *Lease, job *Job, total int64, out *results, done lineSet) (Status, error) {
 	input, err := e.files.Open(ctx, job.Tenant, job.InputFileID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer input.Close()
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	answered := make(chan lineResult, e.concurrency)
 	readErr := make(chan error, 1)
-	go e.send(runCtx, job, newLineReader(input, e.maxLine), answered, readErr)
+	// The sender gets its own copy of the done lines, as this loop marks more of them.
+	go e.send(runCtx, job, newLineReader(input, e.maxLine), append(lineSet(nil), done...), answered, readErr)
 
+	// A timer also writes a checkpoint, so a cancel or the window's end reaches a run with slow lines.
+	ticker := time.NewTicker(e.progressAfter)
+	defer ticker.Stop()
 	var failure error
-	since, last := 0, e.now()
-	for result := range answered {
-		// After a stop the remaining answers are dropped: nothing of this run is published.
-		if failure != nil || runCtx.Err() != nil {
+	var end Status
+	since := 0
+	for answered != nil {
+		select {
+		case result, ok := <-answered:
+			if !ok {
+				answered = nil
+				continue
+			}
+			// A stopped run publishes nothing, and an aborted line gets its error line later.
+			if failure != nil || ctx.Err() != nil || result.aborted {
+				continue
+			}
+			if failure = out.write(result); failure != nil {
+				stop()
+				continue
+			}
+			done.add(result.index)
+			since++
+			if since < e.progressEvery {
+				continue
+			}
+		case <-ticker.C:
+		}
+		if end != "" || failure != nil || ctx.Err() != nil {
 			continue
 		}
-		if failure = out.write(result); failure != nil {
+		since = 0
+		// Bytes that could not be synced are not safe, so the run does not go on over them.
+		if failure = out.sync(); failure != nil {
 			stop()
 			continue
 		}
-		since++
-		if since >= e.progressEvery || e.now().Sub(last) >= progressAfter {
-			if err := e.store.Progress(ctx, lease, total, out.completed, out.failed); errors.Is(err, ErrNotOwner) {
-				failure = err
-				stop()
-				continue
-			} else if err != nil {
-				// The counts are only for the client to watch; publishing writes the final ones.
-				klog.Errorf("batch: cannot update the counts of %s: %v", job.ID, err)
-			}
-			since, last = 0, e.now()
+		next, err := e.store.Checkpoint(ctx, lease, out.checkpoint(total, done))
+		switch {
+		case errors.Is(err, ErrNotOwner):
+			failure = err
+			stop()
+		case err != nil:
+			// Only logged: the next checkpoint saves these answers too.
+			klog.Errorf("batch: cannot save a checkpoint of %s: %v", job.ID, err)
+		case next != "":
+			// Lines in flight are aborted, and every unanswered line gets its error line once sending stops.
+			end = next
+			stop()
 		}
 	}
 	if failure != nil {
-		return failure
+		return "", failure
 	}
-	if err := <-readErr; err != nil {
-		return err
+	// After an early end or a stop the reader stops on purpose.
+	if err := <-readErr; err != nil && end == "" && ctx.Err() == nil {
+		return "", err
 	}
-	return ctx.Err()
+	return end, nil
 }
 
 // send reads the lines and answers each in its own goroutine, closing answered once every one has reported.
-func (e *executor) send(ctx context.Context, job *Job, lines *lineReader, answered chan<- lineResult, readErr chan<- error) {
+func (e *executor) send(ctx context.Context, job *Job, lines *lineReader, skip lineSet, answered chan<- lineResult, readErr chan<- error) {
 	var sending sync.WaitGroup
 	defer func() {
 		sending.Wait()
 		close(answered)
 	}()
 	slots := make(chan struct{}, e.concurrency)
-	for {
+	for index := int64(0); ; index++ {
 		line, tooLong, err := lines.next()
 		if errors.Is(err, io.EOF) {
 			readErr <- nil
@@ -203,9 +323,19 @@ func (e *executor) send(ctx context.Context, job *Job, lines *lineReader, answer
 			readErr <- err
 			return
 		}
+		// A line that an earlier run answered is not sent again.
+		if skip.has(index) && ctx.Err() == nil {
+			continue
+		}
 		select {
 		case slots <- struct{}{}:
 		case <-ctx.Done():
+			readErr <- ctx.Err()
+			return
+		}
+		// A slot freed by an aborted line can race the stop, which wins, so no line goes out after it.
+		if ctx.Err() != nil {
+			<-slots
 			readErr <- ctx.Err()
 			return
 		}
@@ -213,15 +343,87 @@ func (e *executor) send(ctx context.Context, job *Job, lines *lineReader, answer
 		go func() {
 			defer sending.Done()
 			defer func() { <-slots }()
-			answered <- e.line(ctx, job, line, tooLong)
+			result := e.line(ctx, job, line, tooLong)
+			result.index = index
+			answered <- result
 		}()
 	}
 }
 
-// lineResult is one line of the output or the error file.
+// unfinished is the error of a line that the early end of its batch kept from finishing.
+var unfinished = map[Status]lineError{
+	StatusCancelled: {Code: "batch_cancelled", Message: "This request could not be executed before the batch was cancelled."},
+	StatusExpired:   {Code: "batch_expired", Message: "This request could not be executed before the completion window expired."},
+	StatusFailed:    {Code: "batch_failed", Message: "This request could not be executed because the batch failed."},
+}
+
+// writeUnfinished reads the input again and writes an error line for every line the run did not finish.
+func (e *executor) writeUnfinished(ctx context.Context, job *Job, end Status, out *results, done lineSet) error {
+	input, err := e.files.Open(ctx, job.Tenant, job.InputFileID)
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	reason := unfinished[end]
+	lines := newLineReader(input, e.maxLine)
+	for index := int64(0); ; index++ {
+		if index%1000 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		raw, tooLong, err := lines.next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if done.has(index) {
+			continue
+		}
+		result := resultLine{ID: e.newID("batch_req_"), Error: &reason}
+		if !tooLong {
+			result.CustomID = orNull(customIDOf(raw))
+		}
+		if err := out.write(encodeResult(result, true)); err != nil {
+			return err
+		}
+	}
+}
+
+// customIDOf reads only a line's custom_id, so even a line never sent is named when possible.
+func customIDOf(raw []byte) string {
+	var line struct {
+		CustomID string `json:"custom_id"`
+	}
+	if json.Unmarshal(raw, &line) != nil {
+		return ""
+	}
+	return line.CustomID
+}
+
+// lineSet marks the lines of the input that are finished, one bit per line, as a checkpoint stores it.
+type lineSet []byte
+
+func newLineSet(lines int64) lineSet {
+	return make(lineSet, (lines+7)/8)
+}
+
+func (s lineSet) add(line int64) {
+	if line < int64(len(s))*8 {
+		s[line/8] |= 1 << (line % 8)
+	}
+}
+
+func (s lineSet) has(line int64) bool {
+	return line < int64(len(s))*8 && s[line/8]&(1<<(line%8)) != 0
+}
+
+// lineResult is one line of the output or the error file, or a line the run stopped before it finished.
 type lineResult struct {
-	record []byte
-	failed bool
+	record  []byte
+	failed  bool
+	index   int64
+	aborted bool
 }
 
 // resultLine is the OpenAI shape of one result line.
@@ -257,6 +459,10 @@ func (e *executor) line(ctx context.Context, job *Job, raw []byte, tooLong bool)
 		return encodeResult(result, true)
 	}
 	response := e.dispatcher.Dispatch(ctx, &Request{JobID: job.ID, RequestID: result.ID, Endpoint: job.Endpoint, Subject: job.Subject, Body: body})
+	// A request the run stopped did not finish, so it gets its error line after the stop.
+	if ctx.Err() != nil && (response == nil || response.Err != nil) {
+		return lineResult{aborted: true}
+	}
 	switch {
 	case response == nil:
 		result.Error = &lineError{Code: "request_failed", Message: "the request got no answer"}
@@ -382,35 +588,42 @@ func (l *lineReader) next() ([]byte, bool, error) {
 	}
 }
 
-// results are the output and error files of one run, under IDs no other run uses.
+// results are the segments of a batch, with the two that this run appends to at the end.
 type results struct {
-	output, errors    FileWriter
-	outputID, errorID string
+	segments          []Segment
+	output, errors    AppendFile
 	completed, failed int64
-	published         bool
+	// unsynced is the error of the first sync that failed.
+	unsynced error
 }
 
-func (e *executor) newResults(ctx context.Context, job *Job) (*results, error) {
-	out := &results{outputID: e.newID("file-"), errorID: e.newID("file-")}
+// newResults starts this run's two segments after the ones in the checkpoint.
+func (e *executor) newResults(ctx context.Context, job *Job, lease *Lease, saved *Checkpoint) (*results, error) {
+	out := &results{segments: saved.Segments, completed: saved.Completed, failed: saved.Failed}
+	// The fence in the name keeps every run to its own segments.
+	outputID, errorID := job.ID+"-out-"+lease.Fence, job.ID+"-err-"+lease.Fence
 	var err error
-	if out.output, err = e.files.NewWriter(ctx, job.Tenant, out.outputID); err != nil {
+	if out.output, err = e.files.Append(ctx, job.Tenant, outputID); err != nil {
 		return nil, err
 	}
-	if out.errors, err = e.files.NewWriter(ctx, job.Tenant, out.errorID); err != nil {
-		out.output.Abort()
+	if out.errors, err = e.files.Append(ctx, job.Tenant, errorID); err != nil {
+		_ = out.output.Close()
 		return nil, err
 	}
+	out.segments = append(out.segments, Segment{ID: outputID}, Segment{ID: errorID, Failed: true})
 	return out, nil
 }
 
 func (r *results) write(result lineResult) error {
-	target := r.output
+	file, segment := r.output, &r.segments[len(r.segments)-2]
 	if result.failed {
-		target = r.errors
+		file, segment = r.errors, &r.segments[len(r.segments)-1]
 	}
-	if _, err := target.Write(result.record); err != nil {
+	if _, err := file.Write(result.record); err != nil {
 		return err
 	}
+	// Only whole lines are counted, so what a failed write left behind is never read.
+	segment.Bytes += int64(len(result.record))
 	if result.failed {
 		r.failed++
 	} else {
@@ -419,63 +632,150 @@ func (r *results) write(result lineResult) error {
 	return nil
 }
 
-// abort throws away both files unless they were published.
-func (r *results) abort() {
-	if !r.published {
-		r.output.Abort()
-		r.errors.Abort()
+// sync makes what this run wrote durable, and keeps failing once it failed.
+func (r *results) sync() error {
+	// A disk reports lost bytes once, so a later sync that works would hide them.
+	if r.unsynced == nil {
+		r.unsynced = errors.Join(r.output.Sync(), r.errors.Sync())
 	}
+	return r.unsynced
 }
 
-// resultPart is one result file of a run on its way to being published.
-type resultPart struct {
-	lines  int64
-	writer FileWriter
-	id     string
-	field  string
-	suffix string
+func (r *results) close() {
+	_ = r.output.Close()
+	_ = r.errors.Close()
 }
 
-// publish makes the result files durable, then records them and completes the batch in one fenced step, so a client lists only the files of a completed batch.
-func (e *executor) publish(ctx context.Context, lease *Lease, job *Job, total int64, out *results) error {
-	// The answers are paid for, so a shutdown that starts now does not throw them away.
-	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), publishTimeout)
-	defer cancel()
-	fields := map[string]string{"total": strconv.FormatInt(total, 10), "completed": strconv.FormatInt(out.completed, 10), "failed": strconv.FormatInt(out.failed, 10)}
-	var parts []resultPart
-	for _, part := range []resultPart{
-		{lines: out.completed, writer: out.output, id: out.outputID, field: "output_file_id", suffix: "output"},
-		{lines: out.failed, writer: out.errors, id: out.errorID, field: "error_file_id", suffix: "error"},
-	} {
-		if part.lines == 0 {
-			part.writer.Abort()
+// checkpoint is everything the next run needs to go on after this one.
+func (r *results) checkpoint(total int64, done lineSet) *Checkpoint {
+	return &Checkpoint{Total: total, Completed: r.completed, Failed: r.failed, Segments: r.segments, Done: done}
+}
+
+// stoppable ends a long copy when ctx ends.
+type stoppable struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (s stoppable) Read(p []byte) (int, error) {
+	if err := s.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return s.r.Read(p)
+}
+
+// build copies the counted bytes of one kind of segment into a new result file, if there are any.
+func (e *executor) build(ctx context.Context, job *Job, segments []Segment, failed bool, suffix string) (*File, error) {
+	var size int64
+	for _, segment := range segments {
+		if segment.Failed == failed {
+			size += segment.Bytes
+		}
+	}
+	if size == 0 {
+		return nil, nil
+	}
+	id := e.newID("file-")
+	writer, err := e.files.NewWriter(ctx, job.Tenant, id)
+	if err != nil {
+		return nil, err
+	}
+	for _, segment := range segments {
+		if segment.Failed != failed || segment.Bytes == 0 {
 			continue
 		}
-		parts = append(parts, part)
+		if err := e.copySegment(ctx, writer, job.Tenant, segment); err != nil {
+			writer.Abort()
+			return nil, err
+		}
 	}
-	records := make([]*File, 0, len(parts))
-	for i, part := range parts {
-		size, err := part.writer.Commit()
-		if err != nil {
-			e.remove(finish, job, parts[:i])
+	if _, err := writer.Commit(); err != nil {
+		return nil, err
+	}
+	now := e.now()
+	return &File{ID: id, Tenant: job.Tenant, Filename: job.ID + "_" + suffix + ".jsonl", Purpose: PurposeBatchOutput, Status: FileProcessed, Bytes: size, CreatedAt: now.Unix(), ExpiresAt: now.Add(resultExpiration).Unix()}, nil
+}
+
+// copySegment copies the bytes of a segment that its checkpoint counts.
+func (e *executor) copySegment(ctx context.Context, w io.Writer, tenant string, segment Segment) error {
+	file, err := e.files.Open(ctx, tenant, segment.ID)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	// Bytes after the count were written after the last checkpoint and belong to no done line.
+	if _, err := io.CopyN(w, stoppable{ctx: ctx, r: file}, segment.Bytes); err != nil {
+		return fmt.Errorf("batch: segment %s does not hold the %d bytes of its checkpoint: %w", segment.ID, segment.Bytes, err)
+	}
+	return nil
+}
+
+// publish builds the result files and lists them in the fenced step that ends the batch.
+func (e *executor) publish(ctx context.Context, lease *Lease, job *Job, total int64, out *results, end Status) error {
+	// The answers are paid for, so a run told to stop now still has publishWait to publish them.
+	finish, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	defer context.AfterFunc(ctx, func() { time.AfterFunc(e.publishWait, cancel) })()
+	// Half a result is never published as a whole one.
+	if end == "" && out.completed+out.failed != total {
+		return fmt.Errorf("batch: %s has %d of its %d lines done and cannot complete", job.ID, out.completed+out.failed, total)
+	}
+	// With every line done the batch is finalizing, and the next run of it would only build the files.
+	if end == "" {
+		err := e.store.Transition(finish, lease, StatusInProgress, StatusFinalizing, nil, nil)
+		switch {
+		case errors.Is(err, ErrExpired):
+			// Past its window the batch ends expired, with the same answers.
+			end = StatusExpired
+		case errors.Is(err, ErrStatusChanged):
+			// A cancel came while the last lines were answered.
+			end = StatusCancelled
+		case err != nil:
 			return err
 		}
-		now := e.now()
-		records = append(records, &File{ID: part.id, Tenant: job.Tenant, Filename: job.ID + "_" + part.suffix + ".jsonl", Purpose: PurposeBatchOutput, Status: FileProcessed, Bytes: size, CreatedAt: now.Unix(), ExpiresAt: now.Add(resultExpiration).Unix()})
-		fields[part.field] = part.id
 	}
-	out.published = true
-	err := e.store.Transition(finish, lease, StatusInProgress, StatusCompleted, fields, records)
+	fields := map[string]string{"total": strconv.FormatInt(total, 10), "completed": strconv.FormatInt(out.completed, 10), "failed": strconv.FormatInt(out.failed, 10)}
+	var records []*File
+	for _, part := range []struct {
+		failed        bool
+		field, suffix string
+	}{{false, "output_file_id", "output"}, {true, "error_file_id", "error"}} {
+		record, err := e.build(finish, job, out.segments, part.failed, part.suffix)
+		if err != nil {
+			e.remove(finish, job, records)
+			return err
+		}
+		if record != nil {
+			records = append(records, record)
+			fields[part.field] = record.ID
+		}
+	}
+	from, to := StatusFinalizing, StatusCompleted
+	switch end {
+	case StatusCancelled:
+		from, to = StatusCancelling, StatusCancelled
+	case StatusExpired:
+		from, to = StatusInProgress, StatusExpired
+	case StatusFailed:
+		from, to = StatusInProgress, StatusFailed
+		fields["errors"] = e.tooManyAttempts()
+	}
+	err := e.store.Transition(finish, lease, from, to, fields, records)
+	// A cancel that came while the batch was ending another way ends it cancelled, with the same files.
+	if errors.Is(err, ErrStatusChanged) && from == StatusInProgress {
+		to = StatusCancelled
+		err = e.store.Transition(finish, lease, StatusCancelling, to, fields, records)
+	}
 	if err == nil {
 		return nil
 	}
 	// A refused step never lands, so no record can ever point at these bytes.
 	if errors.Is(err, ErrNotOwner) || errors.Is(err, ErrStatusChanged) {
-		e.remove(finish, job, parts)
+		e.remove(finish, job, records)
 		return err
 	}
 	// The step may have landed with only its answer lost; a batch finished under this fence is published.
-	if current, getErr := e.store.GetJob(finish, job.ID); getErr == nil && current.Status == StatusCompleted && current.Fence == lease.Fence {
+	if current, getErr := e.store.GetJob(finish, job.ID); getErr == nil && current.Status == to && current.Fence == lease.Fence {
 		return nil
 	}
 	// The step may still land and point at these bytes, so they stay for the cleanup; without records no client lists them.
@@ -484,10 +784,10 @@ func (e *executor) publish(ctx context.Context, lease *Lease, job *Job, total in
 }
 
 // remove deletes the bytes of result files that no record points at.
-func (e *executor) remove(ctx context.Context, job *Job, parts []resultPart) {
-	for _, part := range parts {
-		if err := e.files.Remove(ctx, job.Tenant, part.id); err != nil && !errors.Is(err, ErrNotFound) {
-			klog.Errorf("batch: removing the result bytes of %s: %v", part.id, err)
+func (e *executor) remove(ctx context.Context, job *Job, files []*File) {
+	for _, file := range files {
+		if err := e.files.Remove(ctx, job.Tenant, file.ID); err != nil && !errors.Is(err, ErrNotFound) {
+			klog.Errorf("batch: removing the result bytes of %s: %v", file.ID, err)
 		}
 	}
 }

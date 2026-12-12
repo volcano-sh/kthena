@@ -368,3 +368,50 @@ func TestWriterRejectsUnsafeNames(t *testing.T) {
 		assert.Error(t, err, "%v", name)
 	}
 }
+
+func TestAppendShowsEveryWriteAtOnce(t *testing.T) {
+	store, _ := newTestFileStore(t)
+	ctx := context.Background()
+	// The modes must not depend on the umask the router happens to run with.
+	previous := syscall.Umask(0o077)
+	t.Cleanup(func() { syscall.Umask(previous) })
+
+	segment, err := store.Append(ctx, "alice", "batch_1-out-f00d")
+	require.NoError(t, err)
+	_, err = io.WriteString(segment, "line 1\n")
+	require.NoError(t, err)
+	assert.Equal(t, "line 1\n", readAll(t, store, "alice", "batch_1-out-f00d"), "a run that takes over reads what is there")
+	_, err = io.WriteString(segment, "line 2\n")
+	require.NoError(t, err)
+	require.NoError(t, segment.Sync())
+	require.NoError(t, segment.Close())
+	assert.Equal(t, "line 1\nline 2\n", readAll(t, store, "alice", "batch_1-out-f00d"), "the bytes stay when the writer is gone")
+
+	path, err := store.path("alice", "batch_1-out-f00d")
+	require.NoError(t, err)
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(fileMode), info.Mode().Perm())
+	dir, err := os.Stat(filepath.Dir(path))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(dirMode), dir.Mode().Perm())
+}
+
+func TestAppendNeverWritesIntoAFileThatIsThere(t *testing.T) {
+	store, _ := newTestFileStore(t)
+	ctx := context.Background()
+	_, err := store.Create(ctx, "alice", "file-1", strings.NewReader("an upload"), 0)
+	require.NoError(t, err)
+
+	_, err = store.Append(ctx, "alice", "file-1")
+	require.Error(t, err)
+	assert.Equal(t, "an upload", readAll(t, store, "alice", "file-1"))
+}
+
+func TestAppendRejectsUnsafeNames(t *testing.T) {
+	store, _ := newTestFileStore(t)
+	for _, name := range [][2]string{{"../alice", "file-1"}, {"alice", "../file-1"}, {"", "file-1"}} {
+		_, err := store.Append(context.Background(), name[0], name[1])
+		assert.Error(t, err, "%v", name)
+	}
+}

@@ -199,7 +199,7 @@ networking:
     # -- Drain timeout for kthena-router graceful shutdown.
     # -- This should be less than terminationGracePeriodSeconds.
     drainTimeout: 5m
-    # batch configures the OpenAI-compatible batch API; files and batches work, but batches not yet in Gateway API mode, and listing and cancelling batches come next.
+    # batch configures the OpenAI-compatible batch API (batches not yet in Gateway API mode).
     batch:
       # -- Enable the batch API. It needs the Redis from the `redis-config` ConfigMap.
       enabled: false
@@ -213,6 +213,11 @@ networking:
       limits:
         # -- Largest file one upload may have, in bytes.
         maxFileBytes: 209715200
+      worker:
+        # -- How long a batch waits to run again after its replica went silent or its run failed, `1s` or more.
+        leaseTTL: 30s
+        # -- How many runs in a row may make no progress before a batch fails, `1` or more.
+        maxAttempts: 5
     # -- Tolerations for Kthena Router pods.
     tolerations: []
 

@@ -55,11 +55,16 @@ type createBatchRequest struct {
 func (s *Service) serveBatches(c *gin.Context) {
 	method := c.Request.Method
 	rest := strings.Trim(strings.TrimPrefix(c.Request.URL.Path, batchesPath), "/")
+	id, action, nested := strings.Cut(rest, "/")
 	switch {
 	case rest == "" && method == http.MethodPost:
 		s.createBatch(c)
-	case rest != "" && !strings.Contains(rest, "/") && method == http.MethodGet:
-		s.getBatch(c, rest)
+	case rest == "" && method == http.MethodGet:
+		s.listBatches(c)
+	case rest != "" && !nested && method == http.MethodGet:
+		s.getBatch(c, id)
+	case nested && action == "cancel" && method == http.MethodPost:
+		s.cancelBatch(c, id)
 	default:
 		fail(c, http.StatusNotFound, errInvalidRequest, "", "unknown route "+method+" "+c.Request.URL.Path)
 	}
@@ -189,6 +194,46 @@ func (s *Service) getBatch(c *gin.Context, id string) {
 	c.JSON(http.StatusOK, batchObject(job))
 }
 
+// cancelBatch cancels the caller's batch: at once if it never ran, within seconds if it is running.
+func (s *Service) cancelBatch(c *gin.Context, id string) {
+	status, err := s.store.CancelJob(c.Request.Context(), tenantOf(c), id)
+	if errors.Is(err, ErrNotFound) {
+		fail(c, http.StatusNotFound, errInvalidRequest, "id", "no such batch: "+id)
+		return
+	}
+	if err != nil {
+		unavailable(c, "cannot cancel the batch", err)
+		return
+	}
+	if status != StatusCancelling && status != StatusCancelled {
+		fail(c, http.StatusBadRequest, errInvalidRequest, "", "cannot cancel a batch that is "+string(status))
+		return
+	}
+	s.getBatch(c, id)
+}
+
+// listBatches answers one page of the caller's batches, newest first (OpenAI's list has no set order).
+func (s *Service) listBatches(c *gin.Context) {
+	limit, ok := pageLimit(c)
+	if !ok {
+		return
+	}
+	jobs, more, err := s.store.ListJobs(c.Request.Context(), tenantOf(c), c.Query("after"), limit)
+	if errors.Is(err, ErrNotFound) {
+		fail(c, http.StatusBadRequest, errInvalidRequest, "after", "unknown cursor")
+		return
+	}
+	if err != nil {
+		unavailable(c, "cannot list batches right now", err)
+		return
+	}
+	data := make([]gin.H, 0, len(jobs))
+	for _, job := range jobs {
+		data = append(data, batchObject(job))
+	}
+	c.JSON(http.StatusOK, listObject(data, more))
+}
+
 // batchObject is the OpenAI batch object; a field that is not set yet is null rather than missing.
 func batchObject(job *Job) gin.H {
 	out := gin.H{
@@ -207,16 +252,19 @@ func batchObject(job *Job) gin.H {
 		"expires_at":        orNull(job.ExpiresAt),
 		"finalizing_at":     orNull(job.FinalizingAt),
 		"completed_at":      orNull(job.CompletedAt),
-		"failed_at":         nil,
-		"expired_at":        nil,
-		"cancelling_at":     nil,
-		"cancelled_at":      nil,
+		"failed_at":         orNull(job.FailedAt),
+		"expired_at":        orNull(job.ExpiredAt),
+		"cancelling_at":     orNull(job.CancellingAt),
+		"cancelled_at":      orNull(job.CancelledAt),
 		"request_counts":    gin.H{"total": job.Total, "completed": job.Completed, "failed": job.Failed},
 		"usage":             nil,
 		"metadata":          nil,
 	}
 	if len(job.Metadata) > 0 {
 		out["metadata"] = job.Metadata
+	}
+	if len(job.Errors) > 0 {
+		out["errors"] = gin.H{"object": "list", "data": job.Errors}
 	}
 	return out
 }

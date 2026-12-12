@@ -86,7 +86,7 @@ func (s Status) terminal() bool {
 // stampField is the batch object field that records when the batch entered this status.
 func (s Status) stampField() string {
 	switch s {
-	case StatusInProgress, StatusFinalizing, StatusCompleted:
+	case StatusInProgress, StatusFinalizing, StatusCompleted, StatusFailed, StatusExpired, StatusCancelling, StatusCancelled:
 		return string(s) + "_at"
 	}
 	return ""
@@ -95,14 +95,44 @@ func (s Status) stampField() string {
 // ErrNotOwner means another run owns the batch now, so this run must not change it.
 var ErrNotOwner = errors.New("batch: this run no longer owns the batch")
 
+// BatchError is one entry of the errors list of a batch, in the OpenAI shape.
+type BatchError struct {
+	Code    string  `json:"code"`
+	Message string  `json:"message"`
+	Param   *string `json:"param"`
+	Line    *int64  `json:"line"`
+}
+
 // ErrStatusChanged means the batch is not in the status this run expected.
 var ErrStatusChanged = errors.New("batch: the batch status changed")
+
+// ErrExpired means the batch's window is over, so it cannot complete.
+var ErrExpired = errors.New("batch: the batch's completion window is over")
 
 // Lease is one run's claim on a batch; every claim gets a new random fence.
 type Lease struct {
 	JobID  string
 	Holder string
 	Fence  string
+}
+
+// Segment is a file one run appended results to, and how many of its bytes count.
+type Segment struct {
+	ID string `json:"id"`
+	// Failed marks a segment of error lines.
+	Failed bool  `json:"failed,omitempty"`
+	Bytes  int64 `json:"bytes"`
+}
+
+// Checkpoint is how far the runs of a batch got, which is where the next run goes on.
+type Checkpoint struct {
+	Total     int64
+	Completed int64
+	Failed    int64
+	// Segments are in the order their runs started them.
+	Segments []Segment
+	// Done has one bit per input line, the lowest bit of a byte first.
+	Done []byte
 }
 
 // Job is the stored record of one batch.
@@ -126,6 +156,16 @@ type Job struct {
 	InProgressAt     int64
 	FinalizingAt     int64
 	CompletedAt      int64
+	CancellingAt     int64
+	CancelledAt      int64
+	ExpiredAt        int64
+	FailedAt         int64
+	// Errors says why a failed batch failed.
+	Errors []BatchError
+	// Attempts counts the runs since the batch last made progress.
+	Attempts int64
+	// IndexedAt is the write time in microseconds that orders the listing.
+	IndexedAt int64
 	// Holder and Fence name the run that owns the batch; every write of that run checks the fence.
 	Holder string
 	Fence  string

@@ -28,6 +28,8 @@ A Helm chart for deploying Kthena
 | networking.kthenaRouter.batch.storage.claimName | string | `""` | Existing PersistentVolumeClaim shared by every router replica. Required when batch is enabled; ReadWriteMany when `replicas` is more than one. With one replica on a ReadWriteOnce claim, set `strategy.type` to `Recreate`, or a rollout can wait for the volume forever. |
 | networking.kthenaRouter.batch.storage.fsGroup | int | `65532` | fsGroup that lets the router user write to the volume; `0` leaves it unset. |
 | networking.kthenaRouter.batch.storage.mountPath | string | `"/var/lib/kthena/batch"` | Path where the claim is mounted in the router container. |
+| networking.kthenaRouter.batch.worker.leaseTTL | string | `"30s"` | How long a batch waits to run again after its replica went silent or its run failed, `1s` or more. |
+| networking.kthenaRouter.batch.worker.maxAttempts | int | `5` | How many runs in a row may make no progress before a batch fails, `1` or more. |
 | networking.kthenaRouter.debugPort | int | `15000` | Debug server port for Kthena Router (localhost only). |
 | networking.kthenaRouter.drainTimeout | string | `"5m"` | This should be less than terminationGracePeriodSeconds. |
 | networking.kthenaRouter.enabled | bool | `true` | Enable Kthena Router. |
