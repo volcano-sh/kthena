@@ -18,6 +18,7 @@ package cmd
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -35,6 +36,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
+	"sigs.k8s.io/yaml"
+	yamlv3 "sigs.k8s.io/yaml/goyaml.v3"
 )
 
 var (
@@ -145,15 +148,16 @@ func loadTemplateValues(namespaceSet bool) (map[string]interface{}, error) {
 
 	// Load from values file if specified
 	if valuesFile != "" {
-		file, err := os.Open(valuesFile)
+		data, err := os.ReadFile(valuesFile)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read values file: %v", err)
 		}
 
-		defer file.Close()
-
-		if err := decodeTemplateValues(file, &values); err != nil {
+		if err := decodeTemplateValues(data, &values); err != nil {
 			return nil, fmt.Errorf("failed to parse values file: %w", err)
+		}
+		if values == nil {
+			values = make(map[string]interface{})
 		}
 	}
 
@@ -174,27 +178,21 @@ func loadTemplateValues(namespaceSet bool) (map[string]interface{}, error) {
 	return values, nil
 }
 
-// decodeTemplateValues reads one values mapping, allowing empty documents.
-func decodeTemplateValues(file io.Reader, values *map[string]interface{}) error {
-	decoder := utilyaml.NewYAMLToJSONDecoder(file)
-	found := false
+// decodeTemplateValues checks the stream before using the existing Helm values conversion.
+func decodeTemplateValues(data []byte, values *map[string]interface{}) error {
+	decoder := yamlv3.NewDecoder(bytes.NewReader(data))
 	for document := 1; ; document++ {
-		var next map[string]interface{}
-		err := decoder.Decode(&next)
+		var node yamlv3.Node
+		err := decoder.Decode(&node)
 		if errors.Is(err, io.EOF) {
-			return nil
+			return yaml.Unmarshal(data, values)
 		}
 		if err != nil {
 			return fmt.Errorf("document %d: %w", document, err)
 		}
-		if next == nil {
-			continue
+		if document > 1 && node.Content[0].ShortTag() != "!!null" {
+			return fmt.Errorf("document %d: values file must contain a single YAML mapping", document)
 		}
-		if found {
-			return fmt.Errorf("document %d: values file must contain at most one mapping", document)
-		}
-		*values = next
-		found = true
 	}
 }
 

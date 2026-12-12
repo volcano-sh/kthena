@@ -226,15 +226,16 @@ func TestDecodeTemplateValues(t *testing.T) {
 	}{
 		{name: "empty"},
 		{name: "single mapping", input: "namespace: staging", wantNamespace: "staging"},
+		{name: "inline document", input: "--- {namespace: staging}", wantNamespace: "staging"},
 		{name: "document marker after header", input: "# values\n---\nnamespace: staging\n", wantNamespace: "staging"},
 		{name: "empty trailing document", input: "namespace: staging\n---\n# end\n", wantNamespace: "staging"},
-		{name: "extra mapping", input: "name: demo\n---\nnamespace: staging\n", wantErr: "values file must contain at most one mapping"},
+		{name: "extra mapping", input: "name: demo\n---\nnamespace: staging\n", wantErr: "values file must contain a single YAML mapping"},
 		{name: "malformed extra document", input: "name: demo\n---\nnamespace: [\n", wantErr: "document 2"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			values := make(map[string]interface{})
-			err := decodeTemplateValues(strings.NewReader(tt.input), &values)
+			err := decodeTemplateValues([]byte(tt.input), &values)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("expected error containing %q, got %v", tt.wantErr, err)
