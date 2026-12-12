@@ -35,7 +35,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
-	"sigs.k8s.io/yaml"
 )
 
 var (
@@ -146,13 +145,15 @@ func loadTemplateValues(namespaceSet bool) (map[string]interface{}, error) {
 
 	// Load from values file if specified
 	if valuesFile != "" {
-		data, err := os.ReadFile(valuesFile)
+		file, err := os.Open(valuesFile)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read values file: %v", err)
 		}
 
-		if err := yaml.Unmarshal(data, &values); err != nil {
-			return nil, fmt.Errorf("failed to parse values file: %v", err)
+		defer file.Close()
+
+		if err := decodeTemplateValues(file, &values); err != nil {
+			return nil, fmt.Errorf("failed to parse values file: %w", err)
 		}
 	}
 
@@ -171,6 +172,30 @@ func loadTemplateValues(namespaceSet bool) (map[string]interface{}, error) {
 	}
 
 	return values, nil
+}
+
+// decodeTemplateValues reads one values mapping, allowing empty documents.
+func decodeTemplateValues(file io.Reader, values *map[string]interface{}) error {
+	decoder := utilyaml.NewYAMLToJSONDecoder(file)
+	found := false
+	for document := 1; ; document++ {
+		var next map[string]interface{}
+		err := decoder.Decode(&next)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("document %d: %w", document, err)
+		}
+		if next == nil {
+			continue
+		}
+		if found {
+			return fmt.Errorf("document %d: values file must contain at most one mapping", document)
+		}
+		*values = next
+		found = true
+	}
 }
 
 func renderTemplate(templateName string, values map[string]interface{}) (string, error) {
