@@ -79,8 +79,11 @@ const (
 
 // fairnessEnv holds what the fairness scheduling subtests share.
 type fairnessEnv struct {
-	// key signs the JWTs that identify users; the router trusts its public key.
-	key        jwk.Key
+	// key signs the JWTs that identify users; the router trusts its public key. When nil,
+	// the router runs without authentication and requests carry no user.
+	key jwk.Key
+	// model is the model requests are sent to and metrics are filtered by.
+	model      string
 	routerPod  corev1.Pod
 	chatURL    string
 	metricsURL string
@@ -121,16 +124,11 @@ func TestFairnessScheduling(t *testing.T) {
 	jwksURL := deployFairnessJWKS(t, key)
 	deployFairnessBackend(t)
 	routerConfig := createFairnessRouterConfig(t, "fairness-router-config-"+suffix, jwksURL)
-	enableRouterFairness(t, routerConfig)
-
-	// Fairness state is per router replica, so log and metric assertions require a single replica.
-	routerPods := utils.GetReadyRouterPods(t, testCtx.KubeClient, kthenaNamespace)
-	require.Len(t, routerPods, 1, "fairness e2e expects a single kthena-router replica")
-	chatURL, metricsURL, closePF := utils.SetupRouterPortForwardAfterRestart(t, kthenaNamespace)
-	t.Cleanup(closePF)
-
-	env := &fairnessEnv{key: key, routerPod: routerPods[0], chatURL: chatURL, metricsURL: metricsURL}
-	env.waitForModelReady(t)
+	env := startFairnessRouter(t, key, routerConfig,
+		corev1.EnvVar{Name: "FAIRNESS_MAX_CONCURRENT", Value: fmt.Sprint(fairnessMaxConcurrent)},
+		corev1.EnvVar{Name: "FAIRNESS_QUEUE_TIMEOUT", Value: fairnessQueueTimeout.String()},
+	)
+	chatURL, metricsURL := env.chatURL, env.metricsURL
 
 	t.Run("RejectsUnauthenticatedRequests", func(t *testing.T) {
 		otherKey := newFairnessSigningKey(t)
@@ -238,44 +236,11 @@ func TestFairnessScheduling(t *testing.T) {
 			env.chat(t, heavyUser, fmt.Sprintf("fairness-warmup-%d-%s", i, suffix), heavyMessages, heavyMaxTokens)
 		}
 
-		since := metav1.Now()
-		blocker := env.startBlocker(t, 4*time.Second)
-		// While waiting for a free slot, the dispatcher already holds the next request it
-		// dequeued. Hand it a filler request so that the measured requests below all wait
-		// in the priority queue together.
-		filler := env.dequeuedCount(t)
-		results := make(chan chatResult, 4)
-		var wg sync.WaitGroup
-		requestIDs := map[string]string{}
-		send := func(name, user string) {
-			requestIDs[name] = "fairness-order-" + name + "-" + suffix
-			env.chatAsyncWithID(t, &wg, results, name, user, requestIDs[name], shortFairnessMessages(), utils.DefaultChatMaxTokens)
-		}
-		send("filler", "fairness-filler-"+suffix)
-		env.waitForDequeuedCount(t, filler+1)
-		send("heavy-1", heavyUser)
-		env.waitForQueueSize(t, 1)
-		send("heavy-2", heavyUser)
-		env.waitForQueueSize(t, 2)
-		send("light", lightUser)
-		env.waitForQueueSize(t, 3)
-
-		wg.Wait()
-		close(results)
-		requireBlockerOK(t, blocker)
-		for r := range results {
-			require.NoError(t, r.err, "request %s failed", r.name)
-			require.Equal(t, http.StatusOK, r.status, "request %s: %s", r.name, r.body)
-		}
-
-		// With a single slot every request is admitted only after the previous one has
-		// released it, so the order of the "request dequeued" logs is the admission order.
-		logs := routerPodLogs(t, testCtx, kthenaNamespace, env.routerPod, since)
-		dequeuedAt := func(name string) int {
-			idx := strings.Index(logs, fmt.Sprintf("request dequeued: reqID=%s ", requestIDs[name]))
-			require.GreaterOrEqual(t, idx, 0, "request %s (reqID=%s) was not dequeued", name, requestIDs[name])
-			return idx
-		}
+		dequeuedAt := env.admissionOrder(t, []queuedRequest{
+			{name: "heavy-1", user: heavyUser},
+			{name: "heavy-2", user: heavyUser},
+			{name: "light", user: lightUser},
+		})
 		require.Less(t, dequeuedAt("light"), dequeuedAt("heavy-1"), "the user with less recent usage should be served first")
 		require.Less(t, dequeuedAt("heavy-1"), dequeuedAt("heavy-2"), "requests of the same user should be served in arrival order")
 		env.waitForQueueIdle(t)
@@ -410,20 +375,26 @@ func deployFairnessBackend(t *testing.T) {
 		}
 	})
 
+	createFairnessModelRoute(t, fairnessMockName, fairnessModel)
+	utils.WaitForDeploymentReady(t, ctx, testCtx.KubeClient, testNamespace, fairnessMockName, 1, 2*time.Minute)
+}
+
+// createFairnessModelRoute routes model to the fairness mock. The router rewrites the model
+// name to the one the mock serves, while the fairness queue and token usage stay keyed by model.
+func createFairnessModelRoute(t *testing.T, name, model string) {
+	t.Helper()
 	modelRoute := utils.LoadYAMLFromFile[networkingv1alpha1.ModelRoute](filepath.Join(routercontext.TestDataDir, "ModelRouteSimple.yaml"))
 	modelRoute.Namespace = testNamespace
-	modelRoute.Name = fairnessMockName
-	modelRoute.Spec.ModelName = fairnessModel
+	modelRoute.Name = name
+	modelRoute.Spec.ModelName = model
 	modelRoute.Spec.Rules[0].TargetModels[0].ModelServerName = fairnessMockName
-	_, err = testCtx.KthenaClient.NetworkingV1alpha1().ModelRoutes(testNamespace).Create(ctx, modelRoute, metav1.CreateOptions{})
-	require.NoError(t, err, "Failed to create fairness ModelRoute")
+	_, err := testCtx.KthenaClient.NetworkingV1alpha1().ModelRoutes(testNamespace).Create(context.Background(), modelRoute, metav1.CreateOptions{})
+	require.NoError(t, err, "Failed to create ModelRoute %s", name)
 	t.Cleanup(func() {
-		if err := testCtx.KthenaClient.NetworkingV1alpha1().ModelRoutes(testNamespace).Delete(context.Background(), fairnessMockName, metav1.DeleteOptions{}); err != nil {
-			t.Logf("Warning: Failed to delete ModelRoute %s/%s: %v", testNamespace, fairnessMockName, err)
+		if err := testCtx.KthenaClient.NetworkingV1alpha1().ModelRoutes(testNamespace).Delete(context.Background(), name, metav1.DeleteOptions{}); err != nil {
+			t.Logf("Warning: Failed to delete ModelRoute %s/%s: %v", testNamespace, name, err)
 		}
 	})
-
-	utils.WaitForDeploymentReady(t, ctx, testCtx.KubeClient, testNamespace, fairnessMockName, 1, 2*time.Minute)
 }
 
 // createFairnessRouterConfig copies the installed router configuration into a new ConfigMap
@@ -459,10 +430,29 @@ func createFairnessRouterConfig(t *testing.T, name, jwksURL string) string {
 	return name
 }
 
-// enableRouterFairness switches kthena-router to the routerConfig ConfigMap, enables fairness
-// scheduling with a single slot and a short queue-wait timeout, raises the log verbosity so
-// dequeue decisions are logged, and restores the original pod spec on cleanup.
-func enableRouterFairness(t *testing.T, routerConfig string) {
+// startFairnessRouter enables fairness scheduling on kthena-router with the given router
+// configuration and fairness environment variables, and waits until it serves fairnessModel.
+// key must be nil when routerConfig is empty, since the installed configuration has no
+// authentication.
+func startFairnessRouter(t *testing.T, key jwk.Key, routerConfig string, fairnessEnvVars ...corev1.EnvVar) *fairnessEnv {
+	t.Helper()
+	enableRouterFairness(t, routerConfig, fairnessEnvVars...)
+
+	// Fairness state is per router replica, so log and metric assertions require a single replica.
+	routerPods := utils.GetReadyRouterPods(t, testCtx.KubeClient, kthenaNamespace)
+	require.Len(t, routerPods, 1, "fairness e2e expects a single kthena-router replica")
+	chatURL, metricsURL, closePF := utils.SetupRouterPortForwardAfterRestart(t, kthenaNamespace)
+	t.Cleanup(closePF)
+
+	env := &fairnessEnv{key: key, model: fairnessModel, routerPod: routerPods[0], chatURL: chatURL, metricsURL: metricsURL}
+	env.waitForModelReady(t)
+	return env
+}
+
+// enableRouterFairness enables fairness scheduling on kthena-router with fairnessEnvVars,
+// switches it to the routerConfig ConfigMap when set, raises the log verbosity so dequeue
+// decisions are logged, and restores the original pod spec on cleanup.
+func enableRouterFairness(t *testing.T, routerConfig string, fairnessEnvVars ...corev1.EnvVar) {
 	t.Helper()
 	ctx := context.Background()
 
@@ -493,7 +483,7 @@ func enableRouterFairness(t *testing.T, routerConfig string) {
 	err = utils.UpdateDeploymentAndWaitForRollout(ctx, testCtx.KubeClient, kthenaNamespace, utils.RouterDeploymentName, func(d *appsv1.Deployment) {
 		spec := &d.Spec.Template.Spec
 		for i := range spec.Volumes {
-			if spec.Volumes[i].Name == routerConfigVolume && spec.Volumes[i].ConfigMap != nil {
+			if routerConfig != "" && spec.Volumes[i].Name == routerConfigVolume && spec.Volumes[i].ConfigMap != nil {
 				spec.Volumes[i].ConfigMap.Name = routerConfig
 			}
 		}
@@ -501,7 +491,7 @@ func enableRouterFairness(t *testing.T, routerConfig string) {
 		if c == nil {
 			return
 		}
-		env := make([]corev1.EnvVar, 0, len(c.Env)+3)
+		env := make([]corev1.EnvVar, 0, len(c.Env)+len(fairnessEnvVars)+1)
 		for _, e := range c.Env {
 			// Session boost is mutually exclusive with fairness scheduling.
 			if e.Name == "ENABLE_FAIRNESS_SCHEDULING" || e.Name == "ENABLE_SESSION_BOOST" ||
@@ -510,11 +500,8 @@ func enableRouterFairness(t *testing.T, routerConfig string) {
 			}
 			env = append(env, e)
 		}
-		c.Env = append(env,
-			corev1.EnvVar{Name: "ENABLE_FAIRNESS_SCHEDULING", Value: "true"},
-			corev1.EnvVar{Name: "FAIRNESS_MAX_CONCURRENT", Value: fmt.Sprint(fairnessMaxConcurrent)},
-			corev1.EnvVar{Name: "FAIRNESS_QUEUE_TIMEOUT", Value: fairnessQueueTimeout.String()},
-		)
+		env = append(env, corev1.EnvVar{Name: "ENABLE_FAIRNESS_SCHEDULING", Value: "true"})
+		c.Env = append(env, fairnessEnvVars...)
 		c.Args = append(c.Args, sessionBoostLogVerbosity)
 	}, utils.RouterRolloutTimeout)
 	require.NoError(t, err, "Failed to enable fairness scheduling on kthena-router")
@@ -538,31 +525,34 @@ func echoFairnessRequest(d time.Duration) ([]utils.ChatMessage, int) {
 // userHeaders authenticates a request as user. requestID is sent as X-Request-ID when set.
 func (e *fairnessEnv) userHeaders(t *testing.T, user, requestID string) map[string]string {
 	t.Helper()
-	headers := bearer(signFairnessToken(t, e.key, user, fairnessAudience, time.Hour))
+	headers := map[string]string{}
+	if e.key != nil {
+		headers = bearer(signFairnessToken(t, e.key, user, fairnessAudience, time.Hour))
+	}
 	if requestID != "" {
 		headers["X-Request-ID"] = requestID
 	}
 	return headers
 }
 
-// waitForModelReady waits until the router serves authenticated requests for fairnessModel.
+// waitForModelReady waits until the router serves requests for e.model.
 func (e *fairnessEnv) waitForModelReady(t *testing.T) {
 	t.Helper()
 	headers := e.userHeaders(t, "fairness-probe", "")
 	require.Eventually(t, func() bool {
-		status, body, err := doSessionBoostChat(e.chatURL, fairnessModel, shortFairnessMessages(), utils.DefaultChatMaxTokens, headers, 10*time.Second)
+		status, body, err := doSessionBoostChat(e.chatURL, e.model, shortFairnessMessages(), utils.DefaultChatMaxTokens, headers, 10*time.Second)
 		if err != nil || status != http.StatusOK {
-			t.Logf("waiting for %s: status=%d err=%v body=%s", fairnessModel, status, err, body)
+			t.Logf("waiting for %s: status=%d err=%v body=%s", e.model, status, err, body)
 			return false
 		}
 		return true
-	}, 2*time.Minute, 2*time.Second, "router did not serve authenticated requests for %s", fairnessModel)
+	}, 2*time.Minute, 2*time.Second, "router did not serve requests for %s", e.model)
 }
 
 // chat sends a single authenticated chat request without retries and requires it to succeed.
 func (e *fairnessEnv) chat(t *testing.T, user, requestID string, messages []utils.ChatMessage, maxTokens int) {
 	t.Helper()
-	status, body, err := doSessionBoostChat(e.chatURL, fairnessModel, messages, maxTokens, e.userHeaders(t, user, requestID), 30*time.Second)
+	status, body, err := doSessionBoostChat(e.chatURL, e.model, messages, maxTokens, e.userHeaders(t, user, requestID), 30*time.Second)
 	require.NoError(t, err, "Failed to send chat request")
 	require.Equal(t, http.StatusOK, status, "unexpected chat response: %s", body)
 }
@@ -584,9 +574,58 @@ func (e *fairnessEnv) chatAsyncWithHeaders(wg *sync.WaitGroup, results chan<- ch
 	go func() {
 		defer wg.Done()
 		start := time.Now()
-		status, body, err := doSessionBoostChat(e.chatURL, fairnessModel, messages, maxTokens, headers, 30*time.Second)
+		status, body, err := doSessionBoostChat(e.chatURL, e.model, messages, maxTokens, headers, 30*time.Second)
 		results <- chatResult{name: name, status: status, body: body, err: err, duration: time.Since(start)}
 	}()
+}
+
+// queuedRequest is a short request that admissionOrder queues on behalf of user.
+type queuedRequest struct {
+	name string
+	user string
+}
+
+// admissionOrder makes the requests wait in the fairness queue together, in the given
+// arrival order, while a blocker holds the only slot, requires all of them to succeed, and
+// returns a function that reports when a request was admitted, comparable between requests.
+func (e *fairnessEnv) admissionOrder(t *testing.T, requests []queuedRequest) func(name string) int {
+	t.Helper()
+	suffix := utils.RandomString(6)
+	since := metav1.Now()
+	// Keep the blocker short enough that the last request is admitted within
+	// FAIRNESS_QUEUE_TIMEOUT of the basic test.
+	blocker := e.startBlocker(t, time.Duration(len(requests)+1)*time.Second)
+	// While waiting for a free slot, the dispatcher already holds the next request it
+	// dequeued. Hand it a filler request so that the measured requests all wait in the
+	// priority queue together.
+	dequeued := e.dequeuedCount(t)
+	results := make(chan chatResult, len(requests)+1)
+	var wg sync.WaitGroup
+	e.chatAsync(t, &wg, results, "filler", "fairness-filler-"+suffix, shortFairnessMessages(), utils.DefaultChatMaxTokens)
+	e.waitForDequeuedCount(t, dequeued+1)
+	requestIDs := map[string]string{}
+	for i, r := range requests {
+		requestIDs[r.name] = "fairness-order-" + r.name + "-" + suffix
+		e.chatAsyncWithID(t, &wg, results, r.name, r.user, requestIDs[r.name], shortFairnessMessages(), utils.DefaultChatMaxTokens)
+		e.waitForQueueSize(t, float64(i+1))
+	}
+
+	wg.Wait()
+	close(results)
+	requireBlockerOK(t, blocker)
+	for r := range results {
+		require.NoError(t, r.err, "request %s failed", r.name)
+		require.Equal(t, http.StatusOK, r.status, "request %s: %s", r.name, r.body)
+	}
+
+	// With a single slot every request is admitted only after the previous one has
+	// released it, so the order of the "request dequeued" logs is the admission order.
+	logs := routerPodLogs(t, testCtx, kthenaNamespace, e.routerPod, since)
+	return func(name string) int {
+		idx := strings.Index(logs, fmt.Sprintf("request dequeued: reqID=%s ", requestIDs[name]))
+		require.GreaterOrEqual(t, idx, 0, "request %s (reqID=%s) was not dequeued", name, requestIDs[name])
+		return idx
+	}
 }
 
 // startBlocker sends a request that occupies the only fairness slot for about d and waits
@@ -598,7 +637,7 @@ func (e *fairnessEnv) startBlocker(t *testing.T, d time.Duration) <-chan chatRes
 	result := make(chan chatResult, 1)
 	go func() {
 		start := time.Now()
-		status, body, err := doSessionBoostChat(e.chatURL, fairnessModel, messages, maxTokens, headers, d+30*time.Second)
+		status, body, err := doSessionBoostChat(e.chatURL, e.model, messages, maxTokens, headers, d+30*time.Second)
 		result <- chatResult{name: "blocker", status: status, body: body, err: err, duration: time.Since(start)}
 	}()
 	require.Eventually(t, func() bool {
@@ -646,13 +685,13 @@ func (e *fairnessEnv) scrape(t *testing.T) map[string]*dto.MetricFamily {
 }
 
 func (e *fairnessEnv) gauge(m map[string]*dto.MetricFamily, name string) float64 {
-	return utils.GetGaugeValue(m, name, map[string]string{"model": fairnessModel})
+	return utils.GetGaugeValue(m, name, map[string]string{"model": e.model})
 }
 
 func (e *fairnessEnv) counter(m map[string]*dto.MetricFamily, name string) float64 {
-	return utils.GetCounterValue(m, name, map[string]string{"model": fairnessModel})
+	return utils.GetCounterValue(m, name, map[string]string{"model": e.model})
 }
 
 func (e *fairnessEnv) histogramCount(m map[string]*dto.MetricFamily, name string) uint64 {
-	return utils.GetHistogramCount(m, name, map[string]string{"model": fairnessModel})
+	return utils.GetHistogramCount(m, name, map[string]string{"model": e.model})
 }
