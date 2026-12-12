@@ -17,6 +17,7 @@ from enum import Enum
 
 from prometheus_client import Metric
 from kthena.runtime.metric import MetricOperator, RenameMetric
+from kthena.runtime.tensorrtllm_metrics import NUM_REQUESTS_WAITING as TRTLLM_NUM_REQUESTS_WAITING
 
 
 class EngineType(Enum):
@@ -84,7 +85,14 @@ STANDARD_RULES: Dict[str, List[MetricOperator]] = {
             StandardMetricNames.E2E_REQUEST_LATENCY_SECONDS,
         ),
     ],
-    EngineType.TENSORRTLLM.value: [],
+    EngineType.TENSORRTLLM.value: [
+        # Running requests and KV cache usage have no kthena standard name.
+        # Those gauges stay under the names the router parser already uses.
+        RenameMetric(
+            TRTLLM_NUM_REQUESTS_WAITING,
+            StandardMetricNames.NUM_REQUESTS_WAITING,
+        ),
+    ],
 }
 
 
