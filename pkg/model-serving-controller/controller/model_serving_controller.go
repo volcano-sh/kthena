@@ -2293,6 +2293,13 @@ func recoveryDisabled(ms *workloadv1alpha1.ModelServing) bool {
 }
 
 func (c *ModelServingController) handleErrorPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, errPod *corev1.Pod) error {
+	// During the initial sync, record the failed Pod's ServingGroup and Role so the same Pod is not created again.
+	// Skip Pods without both Role labels: the identity check accepts a missing Role ID, which would add an extra Pod.
+	if !c.initialSync.Load() && utils.GetRoleName(errPod) != "" && utils.GetRoleID(errPod) != "" {
+		klog.V(4).Infof("Record ServingGroup %s and Role %s/%s of failed pod %s/%s during initial sync",
+			servingGroupName, utils.GetRoleName(errPod), utils.GetRoleID(errPod), errPod.Namespace, errPod.Name)
+		c.addServingGroupAndRoleFromPod(ms, servingGroupName, errPod)
+	}
 	// Recovery disabled: leave the pod to the kubelet (do not delete it), but mark it unavailable.
 	if recoveryDisabled(ms) {
 		if err := c.markPodUnavailable(ms, servingGroupName, errPod); err != nil {
