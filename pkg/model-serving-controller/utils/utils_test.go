@@ -663,3 +663,81 @@ func TestPodUnschedulableSince(t *testing.T) {
 		})
 	}
 }
+
+func TestGenerateEntryPod_RoleReadyReadinessGate(t *testing.T) {
+	ms := &workloadv1alpha1.ModelServing{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-ms", Namespace: "default"},
+	}
+
+	tests := []struct {
+		name           string
+		workerReplicas int32
+		templateGates  []corev1.PodReadinessGate
+		wantEntryGates []corev1.PodReadinessGate
+	}{
+		{
+			name:           "single-pod role does not inject role-ready gate",
+			workerReplicas: 0,
+			wantEntryGates: nil,
+		},
+		{
+			name:           "multi-pod role injects role-ready gate on entry pod",
+			workerReplicas: 2,
+			wantEntryGates: []corev1.PodReadinessGate{
+				{ConditionType: workloadv1alpha1.RoleReadyConditionType},
+			},
+		},
+		{
+			name:           "multi-pod role preserves user-defined readiness gates",
+			workerReplicas: 1,
+			templateGates: []corev1.PodReadinessGate{
+				{ConditionType: "custom.example.io/ready"},
+			},
+			wantEntryGates: []corev1.PodReadinessGate{
+				{ConditionType: "custom.example.io/ready"},
+				{ConditionType: workloadv1alpha1.RoleReadyConditionType},
+			},
+		},
+		{
+			name:           "does not duplicate role-ready gate when already configured",
+			workerReplicas: 1,
+			templateGates: []corev1.PodReadinessGate{
+				{ConditionType: workloadv1alpha1.RoleReadyConditionType},
+			},
+			wantEntryGates: []corev1.PodReadinessGate{
+				{ConditionType: workloadv1alpha1.RoleReadyConditionType},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			workerTemplate := &workloadv1alpha1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					ReadinessGates: append([]corev1.PodReadinessGate(nil), tt.templateGates...),
+				},
+			}
+			role := workloadv1alpha1.Role{
+				Name:           "prefill",
+				WorkerReplicas: tt.workerReplicas,
+				EntryTemplate: workloadv1alpha1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						ReadinessGates: append([]corev1.PodReadinessGate(nil), tt.templateGates...),
+					},
+				},
+				WorkerTemplate: workerTemplate,
+			}
+
+			entry := GenerateEntryPod(role, ms, "test-ms-0", "prefill-0", "rev-1", "hash-1")
+			assert.True(t, IsEntryPod(entry))
+			assert.Equal(t, tt.wantEntryGates, entry.Spec.ReadinessGates)
+			assert.Equal(t, tt.workerReplicas > 0, HasReadinessGate(entry, workloadv1alpha1.RoleReadyConditionType))
+
+			if tt.workerReplicas > 0 {
+				worker := GenerateWorkerPod(role, ms, "test-ms-0", "prefill-0", 1, "rev-1", "hash-1")
+				assert.False(t, IsEntryPod(worker))
+				assert.Equal(t, tt.templateGates, worker.Spec.ReadinessGates)
+			}
+		})
+	}
+}

@@ -79,6 +79,9 @@ func seedAppliedRole(t *testing.T, c *ModelServingController, ms *workloadv1alph
 		}
 		pod.UID = types.UID("original-" + pod.Name)
 		pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}
+		if utils.HasReadinessGate(pod, workloadv1alpha1.RoleReadyConditionType) {
+			pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{Type: workloadv1alpha1.RoleReadyConditionType, Status: corev1.ConditionTrue})
+		}
 		_, err = c.kubeClientSet.CoreV1().Pods(ms.Namespace).Create(context.Background(), pod, metav1.CreateOptions{})
 		require.NoError(t, err)
 		require.NoError(t, c.podsInformer.GetIndexer().Add(pod))

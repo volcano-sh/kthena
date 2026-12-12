@@ -121,6 +121,10 @@ type ModelServingController struct {
 	// modelExpressServerAddress is injected as MX_SERVER_ADDRESS into engine
 	// containers of ModelServings that enable bootstrapAccelerateStrategy.
 	modelExpressServerAddress string
+
+	// readinessGateQueue holds the keys of entry Pods whose role-ready condition needs to be
+	// synced. An event of a worker Pod adds the key of the entry Pod in the same Role instance.
+	readinessGateQueue workqueue.TypedRateLimitingInterface[string]
 }
 
 // Option customizes a ModelServingController.
@@ -201,6 +205,10 @@ func NewModelServingController(kubeClientSet kubernetes.Interface, modelServingC
 		store:           store,
 		pluginsRegistry: plugins.DefaultRegistry,
 		recorder:        recorder,
+		readinessGateQueue: workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.DefaultTypedControllerRateLimiter[string](),
+			workqueue.TypedRateLimitingQueueConfig[string]{Name: "EntryReadinessGates"},
+		),
 	}
 	for _, option := range options {
 		option(c)
@@ -376,6 +384,10 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 	}
 	klog.V(4).Infof("updatePod: %s/%s, %v", newPod.Namespace, newPod.Name, newPod.Status.Phase)
 
+	if oldPod, _ := oldObj.(*corev1.Pod); shouldSyncReadinessGateOnPodUpdate(oldPod, newPod) {
+		c.enqueueEntryReadinessGate(newPod)
+	}
+
 	if newPod.DeletionTimestamp != nil {
 		// If the pod is being deleted, we do not need to handle it.
 		// After deleted, following work will be done in deletePod.
@@ -497,6 +509,10 @@ func (c *ModelServingController) deletePod(obj interface{}) {
 			klog.Errorf("failed to parse Pod from tombstone %#v", tombstone.Obj)
 			return
 		}
+	}
+
+	if !utils.IsEntryPod(pod) {
+		c.enqueueEntryReadinessGate(pod)
 	}
 
 	ms, servingGroupName, roleName, roleID := c.getModelServingAndResourceDetails(pod)
@@ -806,6 +822,7 @@ func (c *ModelServingController) syncModelServing(ctx context.Context, key strin
 func (c *ModelServingController) Run(ctx context.Context, workers int) {
 	defer utilruntime.HandleCrash()
 	defer c.workqueue.ShutDown()
+	defer c.readinessGateQueue.ShutDown()
 
 	// start informers
 	go c.podsInformer.RunWithContext(ctx)
@@ -832,6 +849,7 @@ func (c *ModelServingController) Run(ctx context.Context, workers int) {
 	klog.Info("start modelServing controller")
 	for i := 0; i < workers; i++ {
 		go c.worker(ctx)
+		go c.readinessGateWorker(ctx)
 	}
 	<-ctx.Done()
 	klog.Info("shut down modelServing controller")
