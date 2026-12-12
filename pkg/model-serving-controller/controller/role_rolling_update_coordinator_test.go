@@ -1089,3 +1089,13 @@ func TestResolveRoleRolloutStateKeepsTerminatingStartAfterRestart(t *testing.T) 
 	require.NoError(t, err)
 	require.Zero(t, policy.roles["a"].remainingDeletions)
 }
+
+func TestResolveRoleRolloutPolicyReportsMissingBaselineRevision(t *testing.T) {
+	ms := mergeReadyModelServing("missing-baseline", 1, 1)
+	ms.Status.CurrentRevision = "completed-revision"
+	c := newRevisionTestController(t, ms)
+	c.store.AddServingGroup(utils.GetNamespaceName(ms), 0, "older-group-revision")
+
+	_, err := c.resolveRoleRolloutPolicy(context.Background(), ms, utils.ModelServingRevision(ms))
+	require.ErrorContains(t, err, "ControllerRevision completed-revision for ServingGroup missing-baseline-0")
+}
