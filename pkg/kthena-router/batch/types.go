@@ -95,6 +95,14 @@ func (s Status) stampField() string {
 // ErrNotOwner means another run owns the batch now, so this run must not change it.
 var ErrNotOwner = errors.New("batch: this run no longer owns the batch")
 
+// BatchError is one entry of the errors list of a batch, in the OpenAI shape.
+type BatchError struct {
+	Code    string  `json:"code"`
+	Message string  `json:"message"`
+	Param   *string `json:"param"`
+	Line    *int64  `json:"line"`
+}
+
 // ErrStatusChanged means the batch is not in the status this run expected.
 var ErrStatusChanged = errors.New("batch: the batch status changed")
 
@@ -151,6 +159,11 @@ type Job struct {
 	CancellingAt     int64
 	CancelledAt      int64
 	ExpiredAt        int64
+	FailedAt         int64
+	// Errors says why a failed batch failed.
+	Errors []BatchError
+	// Attempts counts the runs since the batch last made progress.
+	Attempts int64
 	// IndexedAt is the write time in microseconds that orders the listing.
 	IndexedAt int64
 	// Holder and Fence name the run that owns the batch; every write of that run checks the fence.

@@ -69,6 +69,8 @@ kthenaRouter:
     worker:
       # leaseTTL is how long a batch waits to run again after its replica went silent or its run failed
       leaseTTL: 30s
+      # maxAttempts is how many runs in a row may make no progress before a batch fails
+      maxAttempts: 5
   # fairness configuration for request scheduling
   fairness:
     # enabled controls whether fairness scheduling is active

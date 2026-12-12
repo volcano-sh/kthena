@@ -330,8 +330,15 @@ func jobFromHash(raw map[string]string) (*Job, error) {
 		CancellingAt:     parseInt(raw["cancelling_at"]),
 		CancelledAt:      parseInt(raw["cancelled_at"]),
 		ExpiredAt:        parseInt(raw["expired_at"]),
+		FailedAt:         parseInt(raw["failed_at"]),
+		Attempts:         parseInt(raw["attempts"]),
 		Holder:           raw["holder"],
 		Fence:            raw["fence"],
+	}
+	if value := raw["errors"]; value != "" {
+		if err := json.Unmarshal([]byte(value), &job.Errors); err != nil {
+			return nil, fmt.Errorf("batch: the errors of %s cannot be read: %w", job.ID, err)
+		}
 	}
 	if value := raw["metadata"]; value != "" {
 		if err := json.Unmarshal([]byte(value), &job.Metadata); err != nil {

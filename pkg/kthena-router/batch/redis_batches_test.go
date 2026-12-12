@@ -1144,6 +1144,58 @@ func TestABatchThatIsHandedBackOrEndsHasNoLease(t *testing.T) {
 	}
 }
 
+func attemptsOf(t *testing.T, store *RedisStore) int64 {
+	t.Helper()
+	job, err := store.GetJob(context.Background(), "batch_1")
+	require.NoError(t, err)
+	return job.Attempts
+}
+
+func TestEveryClaimCountsAnAttempt(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	claimAt(t, mini, store, time.Unix(3000, 0))
+	assert.Equal(t, int64(1), attemptsOf(t, store))
+
+	mini.SetTime(time.Unix(4000, 0))
+	taken, err := store.Takeover(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, taken)
+	lease, err := store.Claim(ctx, "pod-b", newFence(), testLease)
+	require.NoError(t, err)
+	require.NotNil(t, lease)
+	assert.Equal(t, int64(2), attemptsOf(t, store), "a run that failed, or whose replica died, keeps its attempt")
+
+	require.NoError(t, store.Release(ctx, lease))
+	require.NoError(t, store.Release(ctx, lease), "a retry finds the batch queued")
+	assert.Equal(t, int64(1), attemptsOf(t, store), "a shutdown is not the batch's fault, so its attempt is given back, once")
+}
+
+func TestACheckpointWithProgressStartsTheAttemptsAgain(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	lease := claimAt(t, mini, store, time.Unix(3000, 0))
+	steps := []struct {
+		counts Checkpoint
+		want   int64
+		why    string
+	}{
+		{Checkpoint{Total: 10}, 4, "a checkpoint without a new line is no progress"},
+		{Checkpoint{Total: 10, Failed: 1}, 0, "a line that failed is progress too"},
+		{Checkpoint{Total: 10, Failed: 1}, 4, "the same counts again are no progress"},
+		{Checkpoint{Total: 10, Completed: 1, Failed: 1}, 0, "an answered line is progress"},
+	}
+	for _, step := range steps {
+		mini.HSet(store.jobKey("batch_1"), "attempts", "4")
+		_, err := store.Checkpoint(ctx, lease, &step.counts)
+		require.NoError(t, err)
+		assert.Equal(t, step.want, attemptsOf(t, store), step.why)
+	}
+
+	require.NoError(t, store.Release(ctx, lease))
+	assert.Equal(t, int64(0), attemptsOf(t, store), "the attempt of this run was taken off already")
+}
+
 func TestALateCheckpointChangesNothing(t *testing.T) {
 	mini, store := newTestStore(t)
 	ctx := context.Background()
@@ -1152,6 +1204,7 @@ func TestALateCheckpointChangesNothing(t *testing.T) {
 	newer := &Checkpoint{Total: 10, Completed: 3, Failed: 1, Segments: []Segment{{ID: "out", Bytes: 30}}, Done: []byte{0b1111}}
 	_, err := store.Checkpoint(ctx, lease, newer)
 	require.NoError(t, err)
+	mini.HSet(store.jobKey("batch_1"), "attempts", "4")
 
 	// The older one got stuck in the network, and arrives after the newer one.
 	end, err := store.Checkpoint(ctx, lease, older)
@@ -1162,11 +1215,28 @@ func TestALateCheckpointChangesNothing(t *testing.T) {
 	assert.Equal(t, newer, saved, "the next run would ask for two lines again")
 	job, err := store.GetJob(ctx, "batch_1")
 	require.NoError(t, err)
-	assert.Equal(t, []int64{10, 3, 1}, []int64{job.Total, job.Completed, job.Failed})
+	assert.Equal(t, []int64{10, 3, 1, 4}, []int64{job.Total, job.Completed, job.Failed, job.Attempts})
 
 	_, err = store.CancelJob(ctx, "alice", "batch_1")
 	require.NoError(t, err)
 	end, err = store.Checkpoint(ctx, lease, older)
 	require.NoError(t, err)
 	assert.Equal(t, StatusCancelled, end, "the run learns of a cancel in any case")
+}
+
+func TestTransitionFailsABatchWithItsErrors(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	lease := claimAt(t, mini, store, time.Unix(3000, 0))
+	mini.SetTime(time.Unix(3005, 0))
+	errs := `[{"code":"too_many_attempts","message":"it kept failing"}]`
+	require.NoError(t, store.Transition(ctx, lease, StatusInProgress, StatusFailed, map[string]string{"errors": errs}, nil))
+
+	job, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, StatusFailed, job.Status)
+	assert.Equal(t, int64(3005), job.FailedAt)
+	assert.Equal(t, []BatchError{{Code: "too_many_attempts", Message: "it kept failing"}}, job.Errors)
+	assert.False(t, mini.Exists(store.activeKey()), "a failed batch has no lease")
+	assert.False(t, mini.Exists(store.fileRefsKey(job.InputFileID)), "and lets go of its input")
 }

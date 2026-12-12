@@ -45,6 +45,7 @@ func boms(first bool) int {
 
 const (
 	defaultConcurrency  = 8
+	defaultMaxAttempts  = 5
 	defaultMaxLineBytes = int64(1 << 20)
 	progressEvery       = 200
 	progressAfter       = 5 * time.Second
@@ -92,18 +93,51 @@ type executor struct {
 	progressEvery int
 	progressAfter time.Duration
 	publishWait   time.Duration
+	// maxAttempts is how many runs in a row may make no progress before the batch fails.
+	maxAttempts int64
 }
 
 func newExecutor(store Store, files FileStore, dispatcher Dispatcher) *executor {
-	return &executor{store: store, files: files, dispatcher: dispatcher, now: time.Now, newID: newID, concurrency: defaultConcurrency, maxLine: defaultMaxLineBytes, progressEvery: progressEvery, progressAfter: progressAfter, publishWait: publishTimeout}
+	return &executor{store: store, files: files, dispatcher: dispatcher, now: time.Now, newID: newID, concurrency: defaultConcurrency, maxLine: defaultMaxLineBytes, progressEvery: progressEvery, progressAfter: progressAfter, publishWait: publishTimeout, maxAttempts: defaultMaxAttempts}
 }
 
-// run answers the lines that no earlier run of the batch answered, and publishes the result files.
+// run runs the batch, or gives it up when too many runs in a row made no progress.
 func (e *executor) run(ctx context.Context, lease *Lease) error {
 	job, err := e.store.GetJob(ctx, lease.JobID)
 	if err != nil {
 		return err
 	}
+	// The runs that give a batch up can fail too, and after as many of them it ends without result files.
+	if job.Attempts > 2*e.maxAttempts {
+		klog.Errorf("batch: %s ends without result files, as %d runs in a row failed", job.ID, job.Attempts-1)
+		return e.fail(ctx, lease, job, e.tooManyAttempts())
+	}
+	return e.attempt(ctx, lease, job, job.Attempts > e.maxAttempts)
+}
+
+// fail ends the batch without result files, and errs tells the client why.
+func (e *executor) fail(ctx context.Context, lease *Lease, job *Job, errs string) error {
+	to := StatusFailed
+	// A batch that is being cancelled can only end cancelled.
+	if job.Status == StatusCancelling {
+		to = StatusCancelled
+	}
+	return e.store.Transition(ctx, lease, job.Status, to, map[string]string{"errors": errs}, nil)
+}
+
+// tooManyAttempts is the errors list of a batch that was given up.
+func (e *executor) tooManyAttempts() string {
+	return errorList("too_many_attempts", fmt.Sprintf("The batch reached its attempt limit of %d without progress.", e.maxAttempts))
+}
+
+// errorList is the errors field of a batch that failed for one reason.
+func errorList(code, message string) string {
+	list, _ := json.Marshal([]BatchError{{Code: code, Message: message}})
+	return string(list)
+}
+
+// attempt answers the lines that no earlier run answered and publishes the result files.
+func (e *executor) attempt(ctx context.Context, lease *Lease, job *Job, stuck bool) error {
 	saved, err := e.store.GetCheckpoint(ctx, job.ID)
 	if err != nil {
 		return err
@@ -129,6 +163,10 @@ func (e *executor) run(ctx context.Context, lease *Lease) error {
 	if err != nil {
 		return err
 	}
+	// A stuck batch with lines left sends nothing more: what it has is published and the batch fails.
+	if stuck && end == "" && out.completed+out.failed < total {
+		end = StatusFailed
+	}
 	if end == "" {
 		end, err = e.answer(ctx, lease, job, total, out, done)
 		// A run that stopped or failed saves its answers too, so the next run does not ask for them again.
@@ -146,7 +184,7 @@ func (e *executor) run(ctx context.Context, lease *Lease) error {
 			return ctx.Err()
 		}
 	}
-	// After a cancel or the end of the window, each line not answered gets an error line.
+	// After a cancel, the end of the window or a failure, each line not answered gets an error line.
 	if end != "" {
 		if err := e.writeUnfinished(ctx, job, end, out, done); err != nil {
 			return err
@@ -306,10 +344,11 @@ func (e *executor) send(ctx context.Context, job *Job, lines *lineReader, skip l
 	}
 }
 
-// unfinished is the error of a line that a cancel or the end of the window kept from finishing.
+// unfinished is the error of a line that the early end of its batch kept from finishing.
 var unfinished = map[Status]lineError{
 	StatusCancelled: {Code: "batch_cancelled", Message: "This request could not be executed before the batch was cancelled."},
 	StatusExpired:   {Code: "batch_expired", Message: "This request could not be executed before the completion window expired."},
+	StatusFailed:    {Code: "batch_failed", Message: "This request could not be executed because the batch failed."},
 }
 
 // writeUnfinished reads the input again and writes an error line for every line the run did not finish.
@@ -711,9 +750,12 @@ func (e *executor) publish(ctx context.Context, lease *Lease, job *Job, total in
 		from, to = StatusCancelling, StatusCancelled
 	case StatusExpired:
 		from, to = StatusInProgress, StatusExpired
+	case StatusFailed:
+		from, to = StatusInProgress, StatusFailed
+		fields["errors"] = e.tooManyAttempts()
 	}
 	err := e.store.Transition(finish, lease, from, to, fields, records)
-	// A cancel that came while the run was ending an expired batch ends it cancelled, with the same files.
+	// A cancel that came while the batch was ending another way ends it cancelled, with the same files.
 	if errors.Is(err, ErrStatusChanged) && from == StatusInProgress {
 		to = StatusCancelled
 		err = e.store.Transition(finish, lease, StatusCancelling, to, fields, records)

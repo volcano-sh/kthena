@@ -63,8 +63,15 @@ later closes it again until a check passes.
    of that. Every 30 seconds each replica looks for batches whose lease ran out, and puts them back in the
    queue at their old place and without their fence, so the old run can write nothing more. That is how a
    batch goes on after its pod died, after its run could not reach Redis for a whole lease and stopped,
-   and after its run failed. A failed run saves its answers and then leaves the batch to this scan, so a
-   batch that keeps failing does not hold up the others.
+   and after its run failed. A failed run saves its answers and then leaves the batch to this scan, so an
+   outage of a few seconds does not use up its attempts.
+9. Every claim counts as an attempt. A hand-back at shutdown gives the attempt back, and a checkpoint
+   with a new line done sets the count to zero. After 5 runs in a row without progress
+   (`worker.maxAttempts`), the next run gives the batch up instead of sending lines: every line not
+   answered gets a `batch_failed` line, the files are published as above, and the batch is `failed` with
+   `too_many_attempts` in its `errors`. If 5 runs cannot do that either, for example on a full volume,
+   the batch ends without result files. A batch whose lines are all done is completed instead, and one
+   found `cancelling` ends `cancelled`.
 
 Not there yet: a bad line becomes an error line instead of failing the whole batch. In
 Gateway API mode creating a batch is refused: a line does not carry the Gateway listener its batch came

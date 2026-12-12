@@ -48,6 +48,8 @@ type batchOptions struct {
 	maxFileBytes int64
 	// leaseTTL is 0 when unset, which leaves the lease length to the batch package.
 	leaseTTL time.Duration
+	// maxAttempts is 0 when unset, which leaves the attempt limit to the batch package.
+	maxAttempts int
 }
 
 func batchOptionsFromEnv() batchOptions {
@@ -79,6 +81,14 @@ func batchOptionsFromEnv() batchOptions {
 			options.leaseTTL = ttl
 		}
 	}
+	if value := os.Getenv("BATCH_MAX_ATTEMPTS"); value != "" {
+		attempts, err := strconv.Atoi(value)
+		if err != nil || attempts < 1 {
+			klog.Warningf("Invalid BATCH_MAX_ATTEMPTS %q, using the default", value)
+		} else {
+			options.maxAttempts = attempts
+		}
+	}
 	return options
 }
 
@@ -98,6 +108,7 @@ func (s *Server) startBatch(ctx context.Context, r *router.Router) <-chan struct
 		Dispatcher:     batch.NewHandlerDispatcher(newBatchPipeline(r)),
 		Holder:         os.Getenv("POD_NAME"),
 		LeaseTTL:       options.leaseTTL,
+		MaxAttempts:    options.maxAttempts,
 	})
 	// The worker's lines read the extension through HandlerFunc, so it is in place before the worker starts.
 	r.SetAPIExtension(service)

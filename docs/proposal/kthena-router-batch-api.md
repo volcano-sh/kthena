@@ -686,8 +686,8 @@ about 100 GiB in theory, and one bad batch should not fill a volume other tenant
   concurrent uploads and claims cannot pass the limit together: an upload over it gets a
   413, and a batch over it goes back to the queue. Removing a file returns its bytes.
 - A full volume is an error like any other: the run fails, the attempt counts, and
-  `maxAttempts` ends it. If the volume cannot take even the error lines, the batch still
-  moves to `failed`, with the reason in its `errors` list.
+  `maxAttempts` ends it. If the volume cannot take even the error lines, as many runs try
+  again before the batch moves to `failed`, with the reason in its `errors` list.
 
 #### Flow control
 

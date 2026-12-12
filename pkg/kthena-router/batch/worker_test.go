@@ -273,6 +273,26 @@ func (v *flakyVolume) Append(ctx context.Context, tenant, id string) (AppendFile
 	return v.FileStore.Append(ctx, tenant, id)
 }
 
+func TestABatchWhoseRunsKeepFailingIsGivenUp(t *testing.T) {
+	_, store := newTestStore(t)
+	files, _ := newTestFileStore(t)
+	id := queueBatch(t, store, files, "1", chat("a"))
+	volume := &flakyVolume{FileStore: files}
+	volume.broken.Store(true)
+	service := NewService(store, volume, Config{Dispatcher: &fakeModel{}, Holder: "pod-a", MaxAttempts: 2, LeaseTTL: 100 * time.Millisecond})
+	service.retryEvery = 5 * time.Millisecond
+	service.worker.poll = 5 * time.Millisecond
+	service.worker.takeoverEvery = 5 * time.Millisecond
+	startService(t, service)
+
+	require.Eventually(t, func() bool { return statusOf(t, store, id) == StatusFailed }, eventually, 5*time.Millisecond)
+	job, err := store.GetJob(context.Background(), id)
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, job.Attempts, int64(5), "two runs try, and two more try to publish what there is")
+	require.Len(t, job.Errors, 1)
+	assert.Equal(t, "The batch reached its attempt limit of 2 without progress.", job.Errors[0].Message)
+}
+
 func TestAFailedRunLeavesItsBatchToTheTakeover(t *testing.T) {
 	mini, store := newTestStore(t)
 	files, _ := newTestFileStore(t)

@@ -51,7 +51,7 @@ type Store interface {
 	GetCheckpoint(ctx context.Context, id string) (*Checkpoint, error)
 	// Transition moves the batch from one status to the next, sets fields and records the result files in the same step; a final status lets go of the input file.
 	Transition(ctx context.Context, lease *Lease, from, to Status, fields map[string]string, results []*File) error
-	// Release hands a running batch back to the queue at its original place.
+	// Release hands a running batch back to the queue at its original place, and gives back its attempt.
 	Release(ctx context.Context, lease *Lease) error
 	// CancelJob cancels a tenant's batch and returns its new status, or ErrNotFound for another's.
 	CancelJob(ctx context.Context, tenant, id string) (Status, error)

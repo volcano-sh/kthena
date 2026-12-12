@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -460,9 +461,10 @@ func TestAShutdownWhilePublishingStillFinishesTheBatch(t *testing.T) {
 // stepStore counts transitions and can fail the final one, after running it or with failFinal instead of running it.
 type stepStore struct {
 	Store
-	steps        atomic.Int32
-	failFinal    error
-	landThenFail bool
+	steps          atomic.Int32
+	failFinalizing error
+	failFinal      error
+	landThenFail   bool
 }
 
 func (s *stepStore) Transition(ctx context.Context, lease *Lease, from, to Status, fields map[string]string, results []*File) error {
@@ -473,6 +475,9 @@ func (s *stepStore) Transition(ctx context.Context, lease *Lease, from, to Statu
 	}
 	if to == StatusCompleted && s.failFinal != nil {
 		return s.failFinal
+	}
+	if to == StatusFinalizing && s.failFinalizing != nil {
+		return s.failFinalizing
 	}
 	return s.Store.Transition(ctx, lease, from, to, fields, results)
 }
@@ -1560,4 +1565,167 @@ func TestAStopEndsACopyThatTakesTooLong(t *testing.T) {
 	require.NoError(t, err)
 	assert.Less(t, drip.read.Load(), checkpoint.Segments[0].Bytes, "the copy stopped before the end of the segment")
 	assert.Equal(t, StatusFinalizing, f.job(t).Status)
+}
+
+const failedMessage = "This request could not be executed because the batch failed."
+
+// tooOften marks the batch as claimed once more than a batch may be without progress.
+func (f *runFixture) tooOften() {
+	f.attempts(6)
+}
+
+// attempts sets how many runs in a row claimed the batch without progress, this one included.
+func (f *runFixture) attempts(n int) {
+	f.mini.HSet(f.store.jobKey("batch_1"), "attempts", strconv.Itoa(n))
+}
+
+func TestABatchRunTooOftenWithoutProgressFails(t *testing.T) {
+	f := newRunFixture(t)
+	f.exec.concurrency = 1
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	f.model.answer = f.stopAt("q3", 2, stop)
+	_, first := f.claimBatch(t, chat("q1")+chat("q2")+chat("q3")+chat("q4"))
+	require.ErrorIs(t, f.exec.run(ctx, first), context.Canceled)
+	sent := len(f.model.sent())
+	lease := f.nextRun(t, first)
+	f.tooOften()
+
+	f.model.answer = nil
+	require.NoError(t, f.exec.run(context.Background(), lease))
+	assert.Len(t, f.model.sent(), sent, "no line is sent for a batch that is given up")
+	failed := f.job(t)
+	assert.Equal(t, StatusFailed, failed.Status)
+	assert.NotZero(t, failed.FailedAt)
+	assert.Equal(t, []BatchError{{Code: "too_many_attempts", Message: "The batch reached its attempt limit of 5 without progress."}}, failed.Errors)
+	assert.Equal(t, []int64{4, 2, 2}, []int64{failed.Total, failed.Completed, failed.Failed})
+	assert.ElementsMatch(t, []any{"q1", "q2"}, customIDs(f.resultLines(t, failed.OutputFileID)), "what was answered is published")
+	unfinished := f.resultLines(t, failed.ErrorFileID)
+	assert.Equal(t, []any{"q3", "q4"}, customIDs(unfinished))
+	assertUnfinished(t, unfinished, "batch_failed", failedMessage)
+}
+
+func TestABatchWithEveryLineDoneCompletesEvenAfterTooManyAttempts(t *testing.T) {
+	f := newRunFixture(t)
+	// The run saved every answer, and its replica died before the batch was finalizing.
+	f.exec.store = &stepStore{Store: f.store, failFinalizing: errors.New("i/o timeout")}
+	_, first := f.claimBatch(t, chat("a")+chat("b"))
+	require.Error(t, f.exec.run(context.Background(), first))
+	require.Equal(t, StatusInProgress, f.job(t).Status)
+	lease := f.nextRun(t, first)
+	f.tooOften()
+
+	f.exec.store = f.store
+	require.NoError(t, f.exec.run(context.Background(), lease))
+	done := f.job(t)
+	assert.Equal(t, StatusCompleted, done.Status, "there is no line left that could have failed the batch")
+	assert.Empty(t, done.Errors)
+	assert.Len(t, f.resultLines(t, done.OutputFileID), 2)
+	assert.Len(t, f.model.sent(), 2)
+}
+
+func TestABatchWhoseGiveUpFailsKeepsItsAnswers(t *testing.T) {
+	f := newRunFixture(t)
+	f.exec.concurrency = 1
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	f.model.answer = f.stopAt("q2", 1, stop)
+	_, first := f.claimBatch(t, chat("q1")+chat("q2"))
+	require.ErrorIs(t, f.exec.run(ctx, first), context.Canceled)
+	lease := f.nextRun(t, first)
+	f.model.answer = nil
+
+	// Every run that gives the batch up may fail too, the last of them included.
+	f.attempts(10)
+	f.exec.files = brokenVolume{FileStore: f.files}
+	require.Error(t, f.exec.run(context.Background(), lease))
+	assert.Equal(t, StatusInProgress, f.job(t).Status, "an answer that was paid for is not thrown away at the first error")
+	f.exec.files = f.files
+	require.NoError(t, f.exec.run(context.Background(), lease))
+	failed := f.job(t)
+	assert.Equal(t, StatusFailed, failed.Status)
+	assert.Equal(t, []any{"q1"}, customIDs(f.resultLines(t, failed.OutputFileID)))
+}
+
+func TestABatchAtItsLastAttemptStillRuns(t *testing.T) {
+	f := newRunFixture(t)
+	_, lease := f.claimBatch(t, chat("a"))
+	f.mini.HSet(f.store.jobKey("batch_1"), "attempts", "5")
+	require.NoError(t, f.exec.run(context.Background(), lease))
+	assert.Equal(t, StatusCompleted, f.job(t).Status, "five runs may try before the batch is given up")
+}
+
+func TestABatchFoundFinishingCompletesEvenAfterTooManyAttempts(t *testing.T) {
+	f := newRunFixture(t)
+	f.exec.store = &stepStore{Store: f.store, failFinal: errors.New("i/o timeout")}
+	_, first := f.claimBatch(t, chat("a"))
+	require.Error(t, f.exec.run(context.Background(), first))
+	lease := f.nextRun(t, first)
+	f.tooOften()
+
+	f.exec.store = f.store
+	require.NoError(t, f.exec.run(context.Background(), lease))
+	done := f.job(t)
+	assert.Equal(t, StatusCompleted, done.Status, "every line is answered, so the batch is not thrown away")
+	assert.Empty(t, done.Errors)
+}
+
+func TestABatchGivenUpOnAVolumeThatTakesNothingEndsWithoutFiles(t *testing.T) {
+	cases := []struct {
+		name string
+		// reach brings the batch to the status it is found in, and returns its lease.
+		reach func(t *testing.T, f *runFixture) *Lease
+		want  Status
+	}{
+		{"running", func(t *testing.T, f *runFixture) *Lease {
+			_, lease := f.claimBatch(t, chat("a")+chat("b"))
+			return lease
+		}, StatusFailed},
+		{"cancelling", func(t *testing.T, f *runFixture) *Lease {
+			job, lease := f.claimBatch(t, chat("a")+chat("b"))
+			f.cancel(t, job)
+			return lease
+		}, StatusCancelled},
+		{"finalizing", func(t *testing.T, f *runFixture) *Lease {
+			f.exec.store = &stepStore{Store: f.store, failFinal: errors.New("i/o timeout")}
+			_, first := f.claimBatch(t, chat("a")+chat("b"))
+			require.Error(t, f.exec.run(context.Background(), first))
+			f.exec.store = f.store
+			return f.nextRun(t, first)
+		}, StatusFailed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRunFixture(t)
+			lease := tc.reach(t, f)
+			sent := len(f.model.sent())
+			// Five runs tried to go on, and five more to publish what there is.
+			f.attempts(11)
+			f.exec.files = brokenVolume{FileStore: f.files}
+
+			require.NoError(t, f.exec.run(context.Background(), lease))
+			ended := f.job(t)
+			assert.Equal(t, tc.want, ended.Status)
+			require.Len(t, ended.Errors, 1, "the batch says why it has no result files")
+			assert.Equal(t, "too_many_attempts", ended.Errors[0].Code)
+			assert.Empty(t, ended.OutputFileID+ended.ErrorFileID)
+			assert.Empty(t, f.listedResults(t))
+			assert.Len(t, f.model.sent(), sent, "no line is sent")
+		})
+	}
+}
+
+func TestABatchBeingCancelledIsNotFailedForItsAttempts(t *testing.T) {
+	f := newRunFixture(t)
+	job, lease := f.claimBatch(t, chat("a")+chat("b"))
+	f.cancel(t, job)
+	f.tooOften()
+
+	require.NoError(t, f.exec.run(context.Background(), lease))
+	ended := f.job(t)
+	assert.Equal(t, StatusCancelled, ended.Status, "the cancel that was asked for can still be done")
+	assert.Empty(t, ended.Errors)
+	unfinished := f.resultLines(t, ended.ErrorFileID)
+	assert.Equal(t, []any{"a", "b"}, customIDs(unfinished))
+	assertUnfinished(t, unfinished, "batch_cancelled", cancelledMessage)
 }

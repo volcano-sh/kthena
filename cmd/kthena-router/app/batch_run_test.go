@@ -332,3 +332,29 @@ func TestTheLeaseLengthComesFromTheEnvironment(t *testing.T) {
 	assert.Greater(t, left, 90*time.Second, "the lease is two minutes long, not the default 30 s")
 	assert.LessOrEqual(t, left, 2*time.Minute)
 }
+
+func TestTheAttemptLimitComesFromTheEnvironment(t *testing.T) {
+	redisServer, _ := enableBatch(t)
+	t.Setenv("BATCH_MAX_ATTEMPTS", "1")
+	r := newBatchRouter(t, testRouterConfig)
+	handler := defaultListener(t, r)
+	uploaded := serve(handler, uploadRequest(t, batchLine("q1"), ""))
+	require.Equal(t, http.StatusOK, uploaded.Code, uploaded.Body.String())
+	input, _ := decodeBody(t, uploaded)["id"].(string)
+	create := httptest.NewRequest(http.MethodPost, "/v1/batches", bytes.NewBufferString(`{"input_file_id":"`+input+`","endpoint":"/v1/chat/completions","completion_window":"24h"}`))
+	create.Header.Set("Content-Type", "application/json")
+	created := serve(handler, create)
+	require.Equal(t, http.StatusOK, created.Code, created.Body.String())
+	id, _ := decodeBody(t, created)["id"].(string)
+	// One run failed to go on with the batch, and one to give it up.
+	redisServer.HSet(batch.DefaultKeyPrefix+"job:"+id, "attempts", "2")
+
+	var got map[string]any
+	require.Eventually(t, func() bool {
+		got = decodeBody(t, serve(handler, request(http.MethodGet, "/v1/batches/"+id, "")))
+		return got["status"] == "failed"
+	}, 15*time.Second, 50*time.Millisecond, "the third claim ends the batch")
+	assert.NotNil(t, got["failed_at"])
+	want := map[string]any{"code": "too_many_attempts", "message": "The batch reached its attempt limit of 1 without progress.", "param": nil, "line": nil}
+	assert.Equal(t, map[string]any{"object": "list", "data": []any{want}}, got["errors"])
+}

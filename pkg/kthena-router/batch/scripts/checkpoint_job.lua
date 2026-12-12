@@ -9,6 +9,10 @@ end
 local done = tonumber(ARGV[3]) + tonumber(ARGV[4])
 local saved = redis.call('HMGET', KEYS[2], 'completed', 'failed')
 local before = (tonumber(saved[1]) or 0) + (tonumber(saved[2]) or 0)
+-- A batch with a new line done is not stuck, so its attempts start again.
+if done > before then
+  redis.call('HSET', KEYS[1], 'attempts', 0)
+end
 -- A checkpoint that got stuck in the network can arrive after a newer one, and then changes nothing.
 if done >= before then
   -- Absolute values, so a retry changes nothing.

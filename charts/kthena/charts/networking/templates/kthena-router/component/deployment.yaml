@@ -151,6 +151,8 @@ spec:
             {{- with .worker }}
             - name: BATCH_LEASE_TTL
               value: {{ .leaseTTL | quote }}
+            - name: BATCH_MAX_ATTEMPTS
+              value: {{ .maxAttempts | quote }}
             {{- end }}
             {{- end }}
             {{- end }}
