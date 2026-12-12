@@ -117,6 +117,7 @@ func TestSyncStaticEndpointsIsolatesModelServers(t *testing.T) {
 	assert.NotNil(t, store.GetPodInfo(types.NamespacedName{Namespace: "default", Name: "ms-2:vllm-0"}))
 }
 
+// TestSyncStaticEndpointsPreservesSharedPod verifies shared Pod ownership
 func TestSyncStaticEndpointsPreservesSharedPod(t *testing.T) {
 	store := newStoreWithMockBackend()
 
