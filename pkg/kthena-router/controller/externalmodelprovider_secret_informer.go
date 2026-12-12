@@ -30,7 +30,8 @@ import (
 // No other informer should be created from this factory because its selector is
 // specific to credential Secrets. The selector limits normal cache contents; it
 // is not an authorization boundary because Kubernetes RBAC is not label-aware.
-func NewExternalModelProviderSecretInformerFactory(kubeClient kubernetes.Interface) informers.SharedInformerFactory {
+// An empty namespace watches Secrets in all namespaces.
+func NewExternalModelProviderSecretInformerFactory(kubeClient kubernetes.Interface, namespace string) informers.SharedInformerFactory {
 	selector := labels.Set{
 		networkingv1alpha1.ExternalModelProviderSecretLabelKey: networkingv1alpha1.ExternalModelProviderSecretLabelValue,
 	}.AsSelector().String()
@@ -38,6 +39,7 @@ func NewExternalModelProviderSecretInformerFactory(kubeClient kubernetes.Interfa
 	return informers.NewSharedInformerFactoryWithOptions(
 		kubeClient,
 		0,
+		informers.WithNamespace(namespace),
 		informers.WithTweakListOptions(func(options *metav1.ListOptions) {
 			options.LabelSelector = selector
 		}),

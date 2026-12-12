@@ -130,11 +130,15 @@ func (s *Server) Run(ctx context.Context) {
 
 	// must be run before the controller, because it will register callbacks
 	r := NewRouter(store, s.RouterConfigFile, transportRegistry)
+	watchScope := r.WatchScope()
+	if err := validateWatchScope(watchScope, s.ConfigSource, s.EnableGatewayAPI); err != nil {
+		klog.Fatalf("Invalid router configuration: %v", err)
+	}
 	// start the configured resource source
 	if s.ConfigSource == ConfigSourceFile {
 		s.controllers = s.startFileSource(store, transportRegistry, ctx.Done())
 	} else {
-		s.controllers = startControllers(store, ctx.Done(), s.EnableGatewayAPI, s.Port, s.EnableGatewayAPIInferenceExtension, s.KubeAPIQPS, s.KubeAPIBurst, transportRegistry)
+		s.controllers = startControllers(store, ctx.Done(), s.EnableGatewayAPI, s.Port, s.EnableGatewayAPIInferenceExtension, s.KubeAPIQPS, s.KubeAPIBurst, transportRegistry, watchScope)
 	}
 
 	// Start store's periodic update loop after controllers have synced

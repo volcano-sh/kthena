@@ -209,6 +209,10 @@ type Router struct {
 	// claimFields reads accessLog.claimFields from the validated JWT; nil when
 	// no claim field is configured or none could be logged.
 	claimFields *accesslog.ClaimFieldExtractor
+
+	// watchScope limits the objects the router controllers watch; nil
+	// watches the whole cluster.
+	watchScope *conf.WatchScopeConfig
 }
 
 // ActiveRequestCount returns the number of requests currently being handled by the router.
@@ -323,7 +327,14 @@ func NewRouter(store datastore.Store, routerConfigPath string, transportRegistry
 
 		includeUpstreamUsage: routerConfig.AccessLog.IncludeUpstreamUsage,
 		claimFields:          claimFields,
+		watchScope:           routerConfig.WatchScope,
 	}
+}
+
+// WatchScope returns the watchScope section of the router configuration, or
+// nil when it is not configured.
+func (r *Router) WatchScope() *conf.WatchScopeConfig {
+	return r.watchScope
 }
 
 // inactiveAccessLogOptions explains each configured accessLog option that

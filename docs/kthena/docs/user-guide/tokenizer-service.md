@@ -120,7 +120,8 @@ Service environment variables (advanced, set via `extraEnv`):
 | ---------------------------------- | ---------- | ------------------------------------------------------------------------------ |
 | `MODEL_TOKENIZERS`                 | `{}`       | JSON object mapping served model names to tokenizer sources (set via `models`) |
 | `MAX_TOKENIZERS`                   | `8`        | Cap on concurrently running renderers                                          |
-| `WATCH_NAMESPACE`                  | `""` (all) | Restrict the ModelServer watch to one namespace                                |
+| `WATCH_NAMESPACE`                  | `""` (all) | Restrict the ModelServer watch to one namespace. Set from the router [watch scope](./router-watch-scope.md) |
+| `WATCH_LABEL_SELECTOR`             | `""` (all) | Restrict the ModelServer watch to ModelServers matching a label selector, e.g. `team=a`. Set from the router [watch scope](./router-watch-scope.md) |
 | `VLLM_RENDER_EXTRA_ARGS`           | —          | Extra arguments appended to every renderer command, e.g. `--trust-remote-code` |
 | `RENDERER_STARTUP_TIMEOUT_SECONDS` | `600`      | Max time for a renderer to become healthy (includes tokenizer download)        |
 | `RENDERER_MAX_RESTARTS`            | `3`        | Consecutive restarts allowed for a crashed renderer                            |

@@ -56,7 +56,7 @@ func TestExternalModelProviderSecretInformerFactoryFiltersSecrets(t *testing.T) 
 		Data:       map[string][]byte{"private-key": []byte("must-not-be-cached")},
 	}
 	kubeClient := kubefake.NewSimpleClientset(labeledSecret, unlabeledSecret)
-	secretInformerFactory := NewExternalModelProviderSecretInformerFactory(kubeClient)
+	secretInformerFactory := NewExternalModelProviderSecretInformerFactory(kubeClient, metav1.NamespaceAll)
 	secretInformer := secretInformerFactory.Core().V1().Secrets()
 	secretInformerSynced := secretInformer.Informer().HasSynced
 
@@ -238,7 +238,7 @@ func TestExternalModelProviderController_StatusForCredentials(t *testing.T) {
 	kthenaClient := kthenafake.NewSimpleClientset()
 	kubeClient := kubefake.NewSimpleClientset()
 	kthenaInformerFactory := informersv1alpha1.NewSharedInformerFactory(kthenaClient, 0)
-	secretInformerFactory := NewExternalModelProviderSecretInformerFactory(kubeClient)
+	secretInformerFactory := NewExternalModelProviderSecretInformerFactory(kubeClient, metav1.NamespaceAll)
 	store := datastore.New()
 
 	controller, err := NewExternalModelProviderController(kthenaClient, kthenaInformerFactory, secretInformerFactory, store)

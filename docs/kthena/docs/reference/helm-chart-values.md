@@ -69,6 +69,8 @@ A Helm chart for deploying Kthena
 | networking.kthenaRouter.tokenizerService.resources | object | `{"limits":{"cpu":"2","memory":"4Gi"},"requests":{"cpu":"500m","memory":"1Gi"}}` | Resources for the tokenizer container. |
 | networking.kthenaRouter.tokenizerService.standalone.replicas | int | `1` | Number of tokenizer service replicas in standalone mode. |
 | networking.kthenaRouter.tolerations | list | `[]` | Tolerations for Kthena Router pods. |
+| networking.kthenaRouter.watchScope.labelSelector.matchLabels | object | `{}` | Labels a ModelRoute, ModelServer or ExternalModelProvider must carry to be watched by the router.<br/> Pods are not filtered by these labels. Empty watches all of them. |
+| networking.kthenaRouter.watchScope.namespace | string | `""` | Namespace whose ModelRoutes, ModelServers, ExternalModelProviders, credential Secrets and Pods the router watches.<br/> Empty watches all namespaces. |
 | networking.kthenaRouter.webhook.enabled | bool | `true` | Enable webhook for Kthena Router. |
 | networking.kthenaRouter.webhook.port | int | `8443` | Container port for Kthena Router webhook. |
 | networking.kthenaRouter.webhook.servicePort | int | `443` | Service port for Kthena Router webhook. |

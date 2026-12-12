@@ -92,6 +92,24 @@ When installing with Helm, set `networking.kthenaRouter.accessLog.includeUpstrea
 and `networking.kthenaRouter.accessLog.claimFields` instead of editing the
 ConfigMap by hand.
 
+### Watch Scope Configuration
+
+The `watchScope` section limits the ModelRoutes, ModelServers and
+ExternalModelProviders the router watches to one namespace, to objects with a
+set of labels, or to both, so that the router serves only a subset of models.
+
+```yaml
+watchScope:
+  namespace: team-a
+  labelSelector:
+    matchLabels:
+      kthena.io/router: team-a
+```
+
+When installing with Helm, set `networking.kthenaRouter.watchScope` instead.
+See [Router Watch Scope](./router-watch-scope.md) for the semantics and
+limitations.
+
 <!-- Add routing rules here -->
 
 ## Examples
