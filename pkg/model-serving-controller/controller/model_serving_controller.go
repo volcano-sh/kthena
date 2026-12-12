@@ -2227,9 +2227,13 @@ func (c *ModelServingController) handleReadyPod(ms *workloadv1alpha1.ModelServin
 		Name:      ms.Name,
 	}, servingGroupName, newPod.Name, utils.ObjectRevision(newPod), roleTemplateHash, roleName, roleID)
 
+	// Read the Pods once for this event. Without a round, every coordinated
+	// readiness check below lists them again.
+	readCtx := withCoordinatedRound(c.withRevisionHistory(context.Background(), ms), ms)
+
 	// Check and update role status to Running when all pods in the role are ready
 	roleBecameRunning := false
-	roleReady, err := c.checkRoleReady(ms, servingGroupName, roleName, roleID)
+	roleReady, err := c.checkRoleReadyInRound(readCtx, ms, servingGroupName, roleName, roleID)
 	if err != nil {
 		klog.Warningf("failed to check role %s/%s readiness, skipping role status update: %v", roleName, roleID, err)
 	} else if roleReady {
@@ -2252,7 +2256,7 @@ func (c *ModelServingController) handleReadyPod(ms *workloadv1alpha1.ModelServin
 		}
 	}
 
-	ready, err := c.checkServingGroupReady(ms, servingGroupName)
+	ready, err := c.checkServingGroupReadyWithContext(readCtx, ms, servingGroupName)
 	if err != nil {
 		return errors.Join(revisionErr, fmt.Errorf("failed to check ServingGroup status: %w", err))
 	}
