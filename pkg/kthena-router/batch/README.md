@@ -28,10 +28,10 @@ later closes it again until a check passes.
 2. Every replica runs a worker with two runners. While the storage is ready, a runner takes the oldest
    queued batch, stamps it with a new random fence and starts its lease; every later write of that run
    checks the fence.
-3. The run reads the batch's checkpoint and counts the lines. The lines that are not done yet are sent in
-   order, eight at a time, through an in-process copy of the router's request handling. The batch's owner
-   travels in the Go context, never in a header, so a line is routed, rate limited and logged like a request
-   from its owner.
+3. The run reads the batch's checkpoint and counts the lines. A batch with more than 50,000 lines fails,
+   with `too_many_requests` in its `errors`. The lines that are not done yet are sent in order, eight at a
+   time, through an in-process copy of the router's request handling. The batch's owner travels in the Go
+   context, never in a header, so a line is routed, rate limited and logged like a request from its owner.
    A line carries no session key, so session stickiness does not apply to it, and it counts in the router's
    request metrics like any request. It carries none of the client's headers either, so a ModelRoute rule
    that matches on headers does not match it.

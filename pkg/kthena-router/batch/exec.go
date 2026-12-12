@@ -47,8 +47,10 @@ const (
 	defaultConcurrency  = 8
 	defaultMaxAttempts  = 5
 	defaultMaxLineBytes = int64(1 << 20)
-	progressEvery       = 200
-	progressAfter       = 5 * time.Second
+	// defaultMaxRequests is OpenAI's limit, and keeps checkpoints small, as they have a bit per line.
+	defaultMaxRequests = int64(50000)
+	progressEvery      = 200
+	progressAfter      = 5 * time.Second
 	// publishTimeout lets publishing go on after a stop, and must fit in the router's shutdown wait.
 	publishTimeout = 10 * time.Second
 	// saveTimeout bounds the last checkpoint of a run, which is written after shutdown starts too.
@@ -90,6 +92,7 @@ type executor struct {
 	newID         func(prefix string) string
 	concurrency   int
 	maxLine       int64
+	maxRequests   int64
 	progressEvery int
 	progressAfter time.Duration
 	publishWait   time.Duration
@@ -98,7 +101,7 @@ type executor struct {
 }
 
 func newExecutor(store Store, files FileStore, dispatcher Dispatcher) *executor {
-	return &executor{store: store, files: files, dispatcher: dispatcher, now: time.Now, newID: newID, concurrency: defaultConcurrency, maxLine: defaultMaxLineBytes, progressEvery: progressEvery, progressAfter: progressAfter, publishWait: publishTimeout, maxAttempts: defaultMaxAttempts}
+	return &executor{store: store, files: files, dispatcher: dispatcher, now: time.Now, newID: newID, concurrency: defaultConcurrency, maxLine: defaultMaxLineBytes, maxRequests: defaultMaxRequests, progressEvery: progressEvery, progressAfter: progressAfter, publishWait: publishTimeout, maxAttempts: defaultMaxAttempts}
 }
 
 // run runs the batch, or gives it up when too many runs in a row made no progress.
@@ -149,6 +152,9 @@ func (e *executor) attempt(ctx context.Context, lease *Lease, job *Job, stuck bo
 	total, err := e.count(ctx, job)
 	if err != nil {
 		return err
+	}
+	if total > e.maxRequests {
+		return e.fail(ctx, lease, job, errorList("too_many_requests", fmt.Sprintf("The input file has %d requests, and a batch can have at most %d.", total, e.maxRequests)))
 	}
 	done := newLineSet(total)
 	copy(done, saved.Done)

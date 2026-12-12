@@ -1715,6 +1715,28 @@ func TestABatchGivenUpOnAVolumeThatTakesNothingEndsWithoutFiles(t *testing.T) {
 	}
 }
 
+func TestABatchWithTooManyRequestsFails(t *testing.T) {
+	assert.Equal(t, int64(50000), newExecutor(nil, nil, nil).maxRequests, "as many as OpenAI takes")
+	f := newRunFixture(t)
+	f.exec.maxRequests = 2
+	_, lease := f.claimBatch(t, chat("a")+chat("b")+chat("c"))
+	require.NoError(t, f.exec.run(context.Background(), lease))
+	assert.Empty(t, f.model.sent(), "no line is paid for")
+	failed := f.job(t)
+	assert.Equal(t, StatusFailed, failed.Status)
+	assert.Equal(t, []BatchError{{Code: "too_many_requests", Message: "The input file has 3 requests, and a batch can have at most 2."}}, failed.Errors)
+	assert.Empty(t, failed.OutputFileID+failed.ErrorFileID)
+	assert.False(t, f.mini.Exists(f.store.checkpointKey("batch_1")), "a checkpoint of so many lines would be too big")
+}
+
+func TestABatchWithAsManyRequestsAsAllowedRuns(t *testing.T) {
+	f := newRunFixture(t)
+	f.exec.maxRequests = 2
+	_, lease := f.claimBatch(t, chat("a")+chat("b"))
+	require.NoError(t, f.exec.run(context.Background(), lease))
+	assert.Equal(t, StatusCompleted, f.job(t).Status)
+}
+
 func TestABatchBeingCancelledIsNotFailedForItsAttempts(t *testing.T) {
 	f := newRunFixture(t)
 	job, lease := f.claimBatch(t, chat("a")+chat("b"))
