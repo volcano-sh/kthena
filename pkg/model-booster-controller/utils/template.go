@@ -17,6 +17,7 @@ limitations under the License.
 package utils
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -87,7 +88,9 @@ func ConvertVLLMArgsFromJson(config *apiextensionsv1.JSON) ([]string, error) {
 		return []string{}, nil
 	}
 	var configMap map[string]interface{}
-	if err := json.Unmarshal(config.Raw, &configMap); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(config.Raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&configMap); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
 	}
 	keys := make([]string, 0, len(configMap))

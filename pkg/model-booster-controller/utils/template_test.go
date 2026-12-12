@@ -191,6 +191,22 @@ func TestConvertVLLMArgsFromJson(t *testing.T) {
 			expected: []string{"--max-model-len", "4096"},
 		},
 		{
+			// verifies that integers of 1e6 or more are not rendered in scientific notation
+			name: "LargeIntegerArg",
+			input: &apiextensionsv1.JSON{
+				Raw: []byte(`{"max-model-len": 1048576}`),
+			},
+			expected: []string{"--max-model-len", "1048576"},
+		},
+		{
+			// verifies that a fractional number keeps its decimal form
+			name: "FloatArg",
+			input: &apiextensionsv1.JSON{
+				Raw: []byte(`{"gpu-memory-utilization": 0.9}`),
+			},
+			expected: []string{"--gpu-memory-utilization", "0.9"},
+		},
+		{
 			// verifies that invalid JSON returns an error
 			name:    "InvalidJSON",
 			input:   &apiextensionsv1.JSON{Raw: []byte(`invalid`)},
