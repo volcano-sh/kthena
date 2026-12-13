@@ -19,12 +19,14 @@ package router
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
+	networkingv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler/plugins"
 	plugincontext "github.com/volcano-sh/kthena/test/e2e/router/router-plugins/context"
 	"github.com/volcano-sh/kthena/test/e2e/utils"
@@ -339,6 +341,124 @@ func TestSchedulerPluginLeastRequest(t *testing.T) {
 
 	waitForSchedulerPluginInMetrics(t, metricsURL, plugins.LeastRequestPluginName, "score")
 	waitForSchedulerPluginInMetrics(t, metricsURL, plugins.LeastRequestPluginName, "filter")
+}
+
+// TestSchedulerPluginLeastRequestOnFlightAcrossRouters runs two router replicas
+// on one Redis. Each publishes the requests it has in flight under its own key,
+// and the counts of a replica that is killed while requests are in flight
+// leave Redis once they expire, instead of staying there (issue #2160).
+func TestSchedulerPluginLeastRequestOnFlightAcrossRouters(t *testing.T) {
+	ctx := context.Background()
+	kube := testCtx.KubeClient
+
+	redisCleanup := ensureRedis(t, kube, kthenaNamespace)
+	t.Cleanup(redisCleanup)
+	scaleCleanup := scaleRouterDeployment(t, kube, kthenaNamespace, 2)
+	t.Cleanup(scaleCleanup)
+	// The rollout restarts both replicas, so that they start with REDIS_HOST
+	// from the redis-config ConfigMap that ensureRedis created. Routers publish
+	// their on-flight counts whatever the scheduler plugins are.
+	preRollout := utils.SessionStickyPreRolloutRouterPodNames(t, kube, kthenaNamespace)
+	_, _, restoreCfg := utils.ApplySchedulerConfig(t, kube, testCtx.KthenaClient, kthenaNamespace, testNamespace, schedulerOnlyRandom, plugincontext.ModelServerName, plugincontext.ModelName)
+	t.Cleanup(restoreCfg)
+	routerPods := utils.SessionStickyWaitRouterReplicasAfterRollout(t, kube, kthenaNamespace, preRollout, 2, 2, utils.RouterRolloutTimeout)
+	require.Len(t, routerPods, 2, "need two router replicas")
+
+	modelServer := utils.CreateModelServerFromFile(t, ctx, testCtx.KthenaClient, plugincontext.TestDataDir, testNamespace, "ModelServer-plugins-onflight.yaml")
+	route := utils.LoadYAMLFromFile[networkingv1alpha1.ModelRoute](filepath.Join(plugincontext.TestDataDir, "ModelRoute-plugins.yaml"))
+	route.Namespace = testNamespace
+	route.Name = modelServer.Name
+	route.Spec.Rules[0].TargetModels[0].ModelServerName = modelServer.Name
+	_, err := testCtx.KthenaClient.NetworkingV1alpha1().ModelRoutes(testNamespace).Create(ctx, route, metav1.CreateOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = testCtx.KthenaClient.NetworkingV1alpha1().ModelRoutes(testNamespace).Delete(context.Background(), route.Name, metav1.DeleteOptions{})
+	})
+	model := route.Spec.ModelName
+	redisClient := setupKVCacheRedisClient(t, kthenaNamespace)
+
+	chatURLs := make([]string, len(routerPods))
+	for i, pod := range routerPods {
+		localPort := utils.AllocateLocalPort(t)
+		pf, err := utils.SetupPortForwardToPod(kthenaNamespace, pod.Name, localPort, "8080")
+		require.NoError(t, err, "failed to port-forward router pod %s", pod.Name)
+		t.Cleanup(pf.Close)
+		chatURLs[i] = fmt.Sprintf("http://127.0.0.1:%s/v1/chat/completions", localPort)
+		utils.WaitForChatModelReady(t, chatURLs[i], model, []utils.ChatMessage{utils.NewChatMessage("user", "hi")}, 2*time.Minute)
+	}
+
+	// Each replica publishes the streams it has in flight under its own ID.
+	const killedStreams, liveStreams = 4, 2
+	killedLoad := startOnFlightStreams(t, chatURLs[0], model, killedStreams)
+	t.Cleanup(killedLoad.stop)
+	liveLoad := startOnFlightStreams(t, chatURLs[1], model, liveStreams)
+	t.Cleanup(liveLoad.stop)
+	var killedID, liveID string
+	require.Eventually(t, func() bool {
+		ids, err := redisClient.ZRange(ctx, onFlightRoutersKey, 0, -1).Result()
+		if err != nil {
+			return false
+		}
+		var ok bool
+		if killedID, ok = onFlightRouterID(ids, routerPods[0].Name); !ok {
+			return false
+		}
+		if liveID, ok = onFlightRouterID(ids, routerPods[1].Name); !ok {
+			return false
+		}
+		killedTotal, err := onFlightRouterTotal(ctx, redisClient, killedID)
+		if err != nil {
+			return false
+		}
+		liveTotal, err := onFlightRouterTotal(ctx, redisClient, liveID)
+		return err == nil && killedTotal == killedStreams && liveTotal == liveStreams
+	}, time.Minute, 100*time.Millisecond, "each router should publish its own in-flight streams")
+	t.Logf("router %s publishes as %s, router %s as %s", routerPods[0].Name, killedID, routerPods[1].Name, liveID)
+
+	// Kill the first replica right after one of its streams started, so that
+	// the stream is still in flight when the replica dies and the replica
+	// cannot drain and withdraw its counts first.
+	require.Eventually(t, func() bool { return killedLoad.sinceLastStart() < 500*time.Millisecond },
+		time.Minute, 10*time.Millisecond, "a stream of the first router should start")
+	gracePeriod := int64(0)
+	require.NoError(t, kube.CoreV1().Pods(kthenaNamespace).Delete(ctx, routerPods[0].Name, metav1.DeleteOptions{GracePeriodSeconds: &gracePeriod}))
+	killedAt := time.Now()
+
+	killedKey := onFlightRouterKeyPrefix + killedID
+	sawStaleCounts := false
+	require.Eventually(t, func() bool {
+		total, err := onFlightRouterTotal(ctx, redisClient, killedID)
+		if err != nil {
+			return false
+		}
+		if total == 0 {
+			// The hash is gone.
+			return true
+		}
+		// A live router refreshes the expiry every 100ms. Counts whose expiry
+		// has run down by a second are those of a router that died with
+		// requests in flight.
+		if ttl, err := redisClient.PTTL(ctx, killedKey).Result(); err == nil && ttl > 0 && ttl < onFlightTTL-time.Second {
+			sawStaleCounts = true
+		}
+		return false
+	}, 30*time.Second, 50*time.Millisecond, "the killed router's counts should leave Redis")
+	t.Logf("the killed router's counts left Redis %v after its pod was deleted", time.Since(killedAt).Round(100*time.Millisecond))
+	require.True(t, sawStaleCounts, "the killed router's counts should stay until they expire, as after a crash")
+	killedLoad.stop()
+
+	// The other replica keeps publishing its own streams.
+	require.Eventually(t, func() bool {
+		total, err := onFlightRouterTotal(ctx, redisClient, liveID)
+		return err == nil && total == liveStreams
+	}, 10*time.Second, 100*time.Millisecond, "the live router should keep publishing its streams")
+
+	// Once its requests finish, the live replica clears its counts at once.
+	liveLoad.stop()
+	require.Eventually(t, func() bool {
+		n, err := redisClient.Exists(ctx, onFlightRouterKeyPrefix+liveID).Result()
+		return err == nil && n == 0
+	}, 10*time.Second, 100*time.Millisecond, "the live router should clear its counts once its requests finished")
 }
 
 // TestSchedulerPluginGPUCacheUsage verifies gpu-usage prefers replicas with lower KV cache
