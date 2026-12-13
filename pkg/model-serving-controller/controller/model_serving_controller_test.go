@@ -7283,6 +7283,60 @@ func TestUpdateModelServingWithNilGangPolicy(t *testing.T) {
 	}
 }
 
+func TestUpdateModelServingEnqueuesOnQueueChange(t *testing.T) {
+	queueKey := schedulingv1beta1.QueueNameAnnotationKey
+	tests := []struct {
+		name         string
+		oldAnno      map[string]string
+		newAnno      map[string]string
+		wantEnqueued bool
+	}{
+		{
+			name:    "nothing changed",
+			oldAnno: map[string]string{queueKey: "queue-a"},
+			newAnno: map[string]string{queueKey: "queue-a"},
+		},
+		{
+			name:    "other annotation changed",
+			oldAnno: map[string]string{queueKey: "queue-a"},
+			newAnno: map[string]string{queueKey: "queue-a", "team": "infra"},
+		},
+		{
+			name:         "queue added",
+			newAnno:      map[string]string{queueKey: "queue-a"},
+			wantEnqueued: true,
+		},
+		{
+			name:         "queue changed",
+			oldAnno:      map[string]string{queueKey: "queue-a"},
+			newAnno:      map[string]string{queueKey: "queue-b"},
+			wantEnqueued: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, err := NewModelServingController(kubefake.NewSimpleClientset(), kthenafake.NewSimpleClientset(), volcanofake.NewSimpleClientset(), apiextfake.NewSimpleClientset())
+			require.NoError(t, err)
+
+			oldMS := &workloadv1alpha1.ModelServing{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-ms", Namespace: "default", Annotations: tt.oldAnno},
+				Spec:       workloadv1alpha1.ModelServingSpec{SchedulerName: "volcano", Replicas: ptr.To[int32](1)},
+			}
+			newMS := oldMS.DeepCopy()
+			newMS.Annotations = tt.newAnno
+
+			controller.updateModelServing(oldMS, newMS)
+
+			if tt.wantEnqueued {
+				assert.Equal(t, 1, controller.workqueue.Len())
+			} else {
+				assert.Equal(t, 0, controller.workqueue.Len())
+			}
+		})
+	}
+}
+
 func TestDeleteRoleAbsentRecordDoesNotAuthorizeDeletion(t *testing.T) {
 	client := kubefake.NewSimpleClientset()
 	controller, err := NewModelServingController(client, kthenafake.NewSimpleClientset(), volcanofake.NewSimpleClientset(), apiextfake.NewSimpleClientset())
