@@ -101,8 +101,8 @@ const (
 	// maxConcurrentPodScrapes caps goroutines spawned per metrics scrape cycle.
 	maxConcurrentPodScrapes = 100
 	// onFlightSyncInterval caps Redis read traffic from SyncOnFlightCounts.
-	// At most one HMGET is issued per interval regardless of request rate;
-	// all other callers use the local atomic values maintained by Incr/Decr.
+	// At most one read of the other routers' counts is issued per interval
+	// regardless of request rate; all other callers use the values held locally.
 	onFlightSyncInterval = 50 * time.Millisecond
 )
 
@@ -215,12 +215,13 @@ func WithPodRuntimeInspector(inspector PodRuntimeInspector) Option {
 	}
 }
 
-// WithRedisOnFlightCounter configures the store to maintain globally visible
-// in-flight request counts via Redis, enabling accurate scheduling across
-// multiple router replicas.
+// WithRedisOnFlightCounter configures the store to share its in-flight request
+// counts with the other router replicas through Redis, and to add theirs to its
+// own when scheduling.
 func WithRedisOnFlightCounter(counter OnFlightCounter) Option {
 	return func(s *store) {
 		s.onFlightCounter = counter
+		s.onFlightSyncRequests = make(chan struct{}, 1)
 	}
 }
 
@@ -292,19 +293,23 @@ type Store interface {
 	// GetPodInfo returns the pod info for a given pod name (for testing)
 	GetPodInfo(podName types.NamespacedName) *PodInfo
 
-	// SyncOnFlightCounts fetches the current on-flight counts for all tracked
-	// pods from Redis in a single round-trip and updates their local counters.
-	// Call this immediately before scheduling so scores reflect cross-router
-	// traffic. Reads are rate-limited to at most one Redis HMGET per
-	// onFlightSyncInterval; all other callers use the local atomic values that
-	// Incr/Decr keep up to date. No-op when no Redis counter is configured.
+	// SyncOnFlightCounts asks for the on-flight counts that the other router
+	// replicas published to Redis to be read in the background and added to
+	// this router's own counts. It does not wait for Redis. Call this before
+	// scheduling so scores keep reflecting cross-router traffic. Reads are
+	// rate-limited to at most one Redis read per onFlightSyncInterval; scoring
+	// uses the values computed last, which Incr/Decr keep up to date. No-op
+	// when no Redis counter is configured.
 	SyncOnFlightCounts()
 
-	// IncrPodOnFlightRequests atomically increments the in-flight request counter for
-	// the given pod. Must be called just before dispatching a request to the pod.
+	// IncrPodOnFlightRequests counts one more request of this router in flight to
+	// the given pod. It updates only this router's in-memory count, without
+	// calling Redis; the other routers see it with the next publish. Must be
+	// called just before dispatching a request to the pod.
 	IncrPodOnFlightRequests(podName types.NamespacedName)
-	// DecrPodOnFlightRequests atomically decrements the in-flight request counter for
-	// the given pod. Must be called once the response is received (or the request fails).
+	// DecrPodOnFlightRequests counts one request of this router to the given pod
+	// as finished. Like IncrPodOnFlightRequests, it does not call Redis. Must be
+	// called once the response is received (or the request fails).
 	DecrPodOnFlightRequests(podName types.NamespacedName)
 
 	// GetTokenCount returns the token count for a user and model
@@ -383,10 +388,11 @@ type PodInfo struct {
 	// histogramSeries keeps the per-series histograms of the last query, keyed by the engine's series key.
 	histogramSeries map[string]*dto.Histogram
 
-	// onFlightRequestNum tracks requests actively in-flight from the router to this pod.
-	// Updated atomically with zero delay — not subject to the ~1 s engine-metrics poll lag.
-	// When a Redis-backed OnFlightCounter is configured on the store this field is also
-	// kept in sync with the global Redis counter so it reflects cross-router traffic.
+	// onFlightRequestNum is the number of requests in flight to this pod, as
+	// the store last computed it: the requests this router sent, updated with
+	// zero delay (not subject to the ~1 s engine-metrics poll lag), plus, when a
+	// Redis-backed OnFlightCounter is configured, the requests the other router
+	// replicas sent, as last read from Redis.
 	onFlightRequestNum atomic.Int64
 
 	mutex sync.RWMutex // Protects concurrent access to Pod, engine, metrics, models and modelServer fields
@@ -440,15 +446,32 @@ type store struct {
 	pods                   sync.Map // map[types.NamespacedName]*PodInfo
 	secrets                sync.Map // map[types.NamespacedName]*corev1.Secret
 
-	// onFlightCounter is optional. When non-nil (Redis-backed), in-flight request
-	// counts are shared across all router replicas via Redis. When nil, only the
-	// local per-PodInfo atomic counter is used (suitable for single-router setups).
+	// onFlightCounter is optional. When non-nil (Redis-backed), this router
+	// publishes its in-flight request counts for the other router replicas and
+	// adds theirs to its own. When nil, only this router's counts are used
+	// (suitable for single-router setups).
 	onFlightCounter OnFlightCounter
 	// lastOnFlightSync is the Unix nanosecond timestamp of the last sync attempt.
 	// Updated before the Redis call (not after) to prevent concurrent goroutines
 	// from all hitting Redis within the same window. Gates SyncOnFlightCounts to
-	// at most one Redis HMGET per onFlightSyncInterval.
+	// at most one Redis read per onFlightSyncInterval.
 	lastOnFlightSync atomic.Int64
+	// onFlightSyncRequests carries the requests of SyncOnFlightCounts to
+	// refreshOnFlightCounts. It holds at most one pending request.
+	onFlightSyncRequests chan struct{}
+	// onFlightMu guards the fields below. Every write of a PodInfo's
+	// onFlightRequestNum holds it, so the last write always holds the current sum.
+	onFlightMu sync.Mutex
+	// localOnFlight holds, per pod, the requests this router sent that have not
+	// finished. Only pods with such requests have an entry. It is kept apart
+	// from PodInfo, so that the count survives the pod leaving and re-entering
+	// the store, for example while it is NotReady for a moment.
+	localOnFlight map[types.NamespacedName]int64
+	// remoteOnFlight holds, per pod, the requests the other routers sent that
+	// have not finished, as last read from Redis.
+	remoteOnFlight map[types.NamespacedName]int64
+	// remoteOnFlightAt is when remoteOnFlight was last read from Redis.
+	remoteOnFlightAt time.Time
 
 	routeMutex sync.RWMutex
 	// Model routing fields
@@ -662,6 +685,10 @@ func parseMetricsScrapeInterval() time.Duration {
 
 func (s *store) Run(ctx context.Context) {
 	s.rootCtx = ctx
+	if s.onFlightCounter != nil {
+		go s.publishOnFlightCounts(ctx)
+		go s.refreshOnFlightCounts(ctx)
+	}
 	go func() {
 		ticker := time.NewTicker(s.metricsScrapeInterval)
 		defer ticker.Stop()
@@ -700,12 +727,47 @@ func (s *store) Run(ctx context.Context) {
 	}()
 }
 
-// SyncOnFlightCounts fetches current on-flight counts for all tracked pods from
-// Redis in one HMGET and updates their local atomic counters. Reads are
-// rate-limited by onFlightSyncInterval: at most one goroutine per interval
-// actually hits Redis (via a CAS on lastOnFlightSync); all other callers return
-// immediately and use the local values maintained by IncrPodOnFlightRequests /
-// DecrPodOnFlightRequests.
+// publishOnFlightCounts publishes this router's on-flight counts to Redis every
+// onFlightPublishInterval until ctx is done. A failed publish is corrected by
+// the next one.
+func (s *store) publishOnFlightCounts(ctx context.Context) {
+	ticker := time.NewTicker(onFlightPublishInterval)
+	defer ticker.Stop()
+	failing := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		err := s.publishOnFlightCountsOnce(ctx)
+		switch {
+		case err != nil && !failing:
+			failing = true
+			klog.Warningf("Failed to publish on-flight counts to Redis, other routers stop counting them once they expire: %v", err)
+		case err == nil && failing:
+			failing = false
+			klog.Infof("Publishing on-flight counts to Redis again")
+		}
+	}
+}
+
+func (s *store) publishOnFlightCountsOnce(ctx context.Context) error {
+	s.onFlightMu.Lock()
+	counts := maps.Clone(s.localOnFlight)
+	s.onFlightMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(ctx, onFlightRedisTimeout)
+	defer cancel()
+	return s.onFlightCounter.Publish(ctx, counts)
+}
+
+// SyncOnFlightCounts asks for the on-flight counts that the other routers
+// published to Redis to be read again, and returns without waiting for Redis:
+// the read runs in refreshOnFlightCounts, and the caller uses the counts
+// computed last. Requests are rate-limited by onFlightSyncInterval: at most
+// one goroutine per interval wins the CAS on lastOnFlightSync; all other
+// callers return immediately.
 func (s *store) SyncOnFlightCounts() {
 	if s.onFlightCounter == nil {
 		return
@@ -723,30 +785,77 @@ func (s *store) SyncOnFlightCounts() {
 	if !s.lastOnFlightSync.CompareAndSwap(lastSync, now) {
 		return
 	}
+	select {
+	case s.onFlightSyncRequests <- struct{}{}:
+	default:
+		// A read is already pending.
+	}
+}
 
+// refreshOnFlightCounts reads the other routers' on-flight counts each time
+// SyncOnFlightCounts asks for it, until ctx is done. Running the read here
+// keeps scheduling from waiting for Redis.
+func (s *store) refreshOnFlightCounts(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.onFlightSyncRequests:
+		}
+		s.refreshOnFlightCountsOnce(ctx)
+	}
+}
+
+// refreshOnFlightCountsOnce reads, for the pods in the store, the on-flight
+// counts that the other routers published to Redis, and sets each pod's count
+// to the sum of theirs and this router's.
+func (s *store) refreshOnFlightCountsOnce(ctx context.Context) {
 	var podNames []types.NamespacedName
-	s.pods.Range(func(k, v any) bool {
-		if nn, ok := k.(types.NamespacedName); ok {
-			podNames = append(podNames, nn)
+	s.pods.Range(func(k, _ any) bool {
+		if podName, ok := k.(types.NamespacedName); ok {
+			podNames = append(podNames, podName)
 		}
 		return true
 	})
-	if len(podNames) == 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(ctx, onFlightRedisTimeout)
 	defer cancel()
-	counts, err := s.onFlightCounter.BatchGet(ctx, podNames)
+	remote, err := s.onFlightCounter.FetchOthers(ctx, podNames)
+
+	s.onFlightMu.Lock()
+	defer s.onFlightMu.Unlock()
 	if err != nil {
-		klog.V(4).Infof("SyncOnFlightCounts: Redis batch get failed: %v", err)
-		return
-	}
-	for podName, count := range counts {
-		if value, ok := s.pods.Load(podName); ok {
-			value.(*PodInfo).SetOnFlightRequestNum(count)
+		klog.V(4).Infof("Failed to read the other routers' on-flight counts from Redis: %v", err)
+		if time.Since(s.remoteOnFlightAt) < onFlightTTL {
+			// Keep the counts read last; they are recent enough.
+			return
 		}
+		// The counts read last are older than the counts in Redis live, so
+		// some may be of routers that are gone. Stop counting them.
+		remote = nil
+	} else {
+		s.remoteOnFlightAt = time.Now()
 	}
+	s.remoteOnFlight = remote
+	s.pods.Range(func(k, v any) bool {
+		podName, ok := k.(types.NamespacedName)
+		if !ok {
+			return true
+		}
+		if podInfo, ok := v.(*PodInfo); ok {
+			podInfo.SetOnFlightRequestNum(s.localOnFlight[podName] + s.remoteOnFlight[podName])
+		}
+		return true
+	})
 }
+
+// refreshPodOnFlightRequests sets the on-flight count of a PodInfo that has
+// just been added to the store, which may already have requests in flight.
+func (s *store) refreshPodOnFlightRequests(podName types.NamespacedName, podInfo *PodInfo) {
+	s.onFlightMu.Lock()
+	defer s.onFlightMu.Unlock()
+	podInfo.SetOnFlightRequestNum(s.localOnFlight[podName] + s.remoteOnFlight[podName])
+}
+
 func (s *store) GetTokenCount(userID, model string) (float64, error) {
 	return s.tokenTracker.GetTokenCount(userID, model)
 }
@@ -963,49 +1072,40 @@ func (s *store) GetPodInfo(podName types.NamespacedName) *PodInfo {
 	return nil
 }
 
-// IncrPodOnFlightRequests increments the in-flight counter for the given pod.
-// When a Redis counter is configured the increment is performed atomically in
-// Redis and the returned global value is stored locally; otherwise the local
-// atomic counter is incremented directly.
+// IncrPodOnFlightRequests counts one more request of this router in flight to
+// the given pod. It does not call Redis; the count reaches the other routers
+// with the next publish.
 func (s *store) IncrPodOnFlightRequests(podName types.NamespacedName) {
-	value, ok := s.pods.Load(podName)
-	if !ok {
-		klog.V(4).Infof("IncrPodOnFlightRequests: pod %s not found in store", podName)
-		return
-	}
-	podInfo := value.(*PodInfo)
-	if s.onFlightCounter != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		defer cancel()
-		if count, err := s.onFlightCounter.Incr(ctx, podName); err == nil {
-			podInfo.SetOnFlightRequestNum(count)
-			return
-		} else {
-			klog.V(4).Infof("Redis on-flight incr failed for pod %s: %v, falling back to local counter", podName, err)
-		}
-	}
-	podInfo.IncrOnFlightRequests()
+	s.addPodOnFlightRequests(podName, 1)
 }
 
-// DecrPodOnFlightRequests decrements the in-flight counter for the given pod.
+// DecrPodOnFlightRequests counts one request of this router to the given pod
+// as finished. It also counts requests to a pod that has left the store since
+// they started, so that the pod's count is right if it comes back.
 func (s *store) DecrPodOnFlightRequests(podName types.NamespacedName) {
-	value, ok := s.pods.Load(podName)
-	if !ok {
-		klog.V(4).Infof("DecrPodOnFlightRequests: pod %s not found in store", podName)
-		return
-	}
-	podInfo := value.(*PodInfo)
-	if s.onFlightCounter != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		defer cancel()
-		if count, err := s.onFlightCounter.Decr(ctx, podName); err == nil {
-			podInfo.SetOnFlightRequestNum(count)
-			return
-		} else {
-			klog.V(4).Infof("Redis on-flight decr failed for pod %s: %v, falling back to local counter", podName, err)
+	s.addPodOnFlightRequests(podName, -1)
+}
+
+func (s *store) addPodOnFlightRequests(podName types.NamespacedName, delta int64) {
+	s.onFlightMu.Lock()
+	defer s.onFlightMu.Unlock()
+	count := s.localOnFlight[podName] + delta
+	switch {
+	case count > 0:
+		if s.localOnFlight == nil {
+			s.localOnFlight = make(map[types.NamespacedName]int64)
 		}
+		s.localOnFlight[podName] = count
+	case count == 0:
+		delete(s.localOnFlight, podName)
+	default:
+		klog.Warningf("On-flight count of pod %s dropped below zero, resetting it to zero", podName)
+		delete(s.localOnFlight, podName)
+		count = 0
 	}
-	podInfo.DecrOnFlightRequests()
+	if value, ok := s.pods.Load(podName); ok {
+		value.(*PodInfo).SetOnFlightRequestNum(count + s.remoteOnFlight[podName])
+	}
 }
 
 func (s *store) AddOrUpdateModelServer(ms *aiv1alpha1.ModelServer, pods sets.Set[types.NamespacedName]) error {
@@ -1513,6 +1613,9 @@ func (s *store) AddOrUpdatePod(pod *corev1.Pod, modelServers []*aiv1alpha1.Model
 		models:      sets.New[string](),
 	}
 	s.pods.Store(podName, newPodInfo)
+	// Requests sent before the pod left the store, for example while it was
+	// NotReady for a moment, may still be in flight.
+	s.refreshPodOnFlightRequests(podName, newPodInfo)
 	s.triggerCallbacks("Pod", EventData{
 		EventType: EventAdd,
 		Pod:       podName,
@@ -1587,14 +1690,8 @@ func (s *store) DeletePod(podName types.NamespacedName) error {
 		// Removing the last pod serving a model changes the checker's answer
 		// (no pods -> allow), and no later scrape will signal it.
 		s.recheckSessionBoostQueues()
-		// Remove the pod's Redis counter so stale keys do not accumulate.
-		if s.onFlightCounter != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-			defer cancel()
-			if err := s.onFlightCounter.Delete(ctx, podName); err != nil {
-				klog.V(4).Infof("failed to delete Redis on-flight counter for pod %s: %v", podName, err)
-			}
-		}
+		// The pod's on-flight count stays until its requests finish, so that it
+		// is right if the pod comes back while they are in flight.
 	}
 
 	s.triggerCallbacks("Pod", EventData{
@@ -2490,26 +2587,15 @@ func (p *PodInfo) IsDraining() bool {
 	return pod != nil && pod.DeletionTimestamp != nil
 }
 
-// IncrOnFlightRequests atomically increments the local in-flight counter and
-// returns the new value.
-func (p *PodInfo) IncrOnFlightRequests() int64 {
-	return p.onFlightRequestNum.Add(1)
-}
-
-// DecrOnFlightRequests atomically decrements the local in-flight counter and
-// returns the new value.
-func (p *PodInfo) DecrOnFlightRequests() int64 {
-	return p.onFlightRequestNum.Add(-1)
-}
-
-// SetOnFlightRequestNum atomically stores a new value for the in-flight counter
-// (used to sync the global Redis value into the local field).
+// SetOnFlightRequestNum atomically stores a new value for the in-flight counter.
+// The store computes it from this router's count and the other routers' counts.
 func (p *PodInfo) SetOnFlightRequestNum(v int64) {
 	p.onFlightRequestNum.Store(v)
 }
 
-// GetOnFlightRequestNum returns the current in-flight request count as tracked
-// by this router instance (or globally, if a Redis counter is configured).
+// GetOnFlightRequestNum returns the number of requests in flight to this pod:
+// those of this router, plus those of the other routers if a Redis counter is
+// configured.
 func (p *PodInfo) GetOnFlightRequestNum() int64 {
 	return p.onFlightRequestNum.Load()
 }
