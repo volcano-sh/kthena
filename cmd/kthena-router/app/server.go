@@ -108,13 +108,15 @@ func parseDrainTimeout() time.Duration {
 
 func (s *Server) Run(ctx context.Context) {
 	// Build store options. When REDIS_HOST is set, use a Redis-backed on-flight
-	// counter so that multiple router replicas share a globally consistent view
-	// of in-flight request counts, enabling better cross-router scheduling.
+	// counter so that each router replica shares its in-flight request counts
+	// with the others, enabling better cross-router scheduling.
 	var storeOpts []datastore.Option
+	var onFlightCounter datastore.OnFlightCounter
 	if os.Getenv("REDIS_HOST") != "" {
 		if redisClient := utils.TryGetRedisClient(); redisClient != nil {
 			klog.Infof("Redis on-flight counter enabled: cross-router in-flight tracking active")
-			storeOpts = append(storeOpts, datastore.WithRedisOnFlightCounter(datastore.NewRedisOnFlightCounter(redisClient)))
+			onFlightCounter = datastore.NewRedisOnFlightCounter(redisClient)
+			storeOpts = append(storeOpts, datastore.WithRedisOnFlightCounter(onFlightCounter))
 		} else {
 			klog.Warningf("REDIS_HOST is set but Redis connection failed; falling back to local on-flight counter")
 		}
@@ -163,6 +165,20 @@ func (s *Server) Run(ctx context.Context) {
 	s.shutdown()
 	// The batch worker stopped with ctx; its hand-back to the queue still needs Redis and the store's loops, which run until Run returns.
 	waitForBatch(batchDone, batchShutdownWait)
+	if onFlightCounter != nil {
+		withdrawOnFlightCounts(onFlightCounter)
+	}
+}
+
+// withdrawOnFlightCounts removes this router's on-flight counts from Redis once
+// its requests have finished, so that the other routers stop counting them
+// right away instead of when they expire.
+func withdrawOnFlightCounts(counter datastore.OnFlightCounter) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := counter.Withdraw(ctx); err != nil {
+		klog.Warningf("Failed to withdraw on-flight counts from Redis, other routers stop counting them once they expire: %v", err)
+	}
 }
 
 // shutdown returns once the inference listeners have drained, or have been
@@ -174,7 +190,8 @@ func (s *Server) shutdown() {
 	s.listeners.closeAndWait()
 	// http.Server.Close does not wait for handlers to return. Handlers of
 	// connections force-closed at the drain timeout still run their cleanup,
-	// such as releasing the pod's on-flight count in Redis.
+	// such as releasing the pod's on-flight count, which the store publishes
+	// to Redis until Run returns.
 	s.requests.closeAndWait()
 	klog.Info("Router server stopped")
 }
