@@ -134,7 +134,7 @@ func (s *Server) Run(ctx context.Context) {
 	if s.ConfigSource == ConfigSourceFile {
 		s.controllers = s.startFileSource(store, transportRegistry, ctx.Done())
 	} else {
-		s.controllers = startControllers(store, ctx.Done(), s.EnableGatewayAPI, s.Port, s.EnableGatewayAPIInferenceExtension, s.KubeAPIQPS, s.KubeAPIBurst, transportRegistry)
+		s.controllers = startControllers(store, ctx.Done(), s.EnableGatewayAPI, s.Port, s.EnableGatewayAPIInferenceExtension, s.KubeAPIQPS, s.KubeAPIBurst, transportRegistry, r.PluginChainManager())
 	}
 
 	// Start store's periodic update loop after controllers have synced

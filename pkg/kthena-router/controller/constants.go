@@ -16,8 +16,14 @@ limitations under the License.
 
 package controller
 
+import "time"
+
 const (
 	maxRetries = 5
+
+	// profileResolutionPollInterval re-checks pending profile builds so a
+	// build voided by profile deletion still resolves.
+	profileResolutionPollInterval = time.Second
 
 	// DefaultGatewayClassName is the name of the default GatewayClass for kthena-router
 	DefaultGatewayClassName = "kthena-router"
