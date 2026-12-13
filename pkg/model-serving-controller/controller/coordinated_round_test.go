@@ -333,3 +333,43 @@ func TestCoordinatedScaleDownRetainsHistorySafetyForTheSurvivingGroup(t *testing
 		})
 	}
 }
+
+func BenchmarkCoordinatedLiveRoleLookups(b *testing.B) {
+	for _, count := range []int{128, 1024} {
+		b.Run(fmt.Sprintf("roles=%d", count), func(b *testing.B) {
+			ms := mergeReadyModelServing("lookup", 1, int32(count))
+			group, role := ms.Name+"-0", ms.Spec.Template.Roles[0].Name
+			instances := make([]datastore.Role, count)
+			pods := make([]*corev1.Pod, count)
+			for i := range pods {
+				id := utils.GenerateRoleID(role, i)
+				instances[i] = datastore.Role{Name: id}
+				pods[i] = &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+					Name: utils.GeneratePodName(group, id, 0),
+					Labels: map[string]string{
+						api.GroupNameLabelKey: group,
+						api.RoleLabelKey:      role,
+						api.RoleIDKey:         id,
+					},
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: api.SchemeGroupVersion.String(),
+						Kind:       api.ModelServingKind.Kind,
+						UID:        ms.UID,
+					}},
+				}}
+			}
+			c := &ModelServingController{}
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx := withCoordinatedRound(context.Background(), ms)
+				round := coordinatedRoundOf(ctx, ms)
+				round.pods, round.podsLoaded = pods, true
+				for _, instance := range instances {
+					if _, pod, err := c.coordinatedLiveRole(ctx, ms, group, role, instance); err != nil || pod == nil {
+						b.Fatalf("observe %s: pod found=%t, err=%v", instance.Name, pod != nil, err)
+					}
+				}
+			}
+		})
+	}
+}

@@ -40,16 +40,9 @@ func (c *ModelServingController) coordinatedLiveRole(ctx context.Context, ms *ap
 	if ms.ResourceVersion == "" {
 		return instance, nil, nil
 	}
-	pods, err := c.coordinatedPods(ctx, ms, labels.Everything())
+	pod, err := c.coordinatedPodByName(ctx, ms, utils.GeneratePodName(group, instance.Name, 0))
 	if err != nil {
 		return instance, nil, err
-	}
-	var pod *corev1.Pod
-	for _, observed := range pods {
-		if observed.Name == utils.GeneratePodName(group, instance.Name, 0) {
-			pod = observed
-			break
-		}
 	}
 	if pod == nil {
 		return instance, nil, nil
