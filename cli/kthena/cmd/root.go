@@ -40,8 +40,9 @@ Examples:
   kthena describe template DeepSeek-R1-Distill-Qwen-32B
   kthena get template DeepSeek-R1-Distill-Qwen-32B -o yaml
   kthena create manifest --name my-model --template DeepSeek-R1-Distill-Qwen-32B
-  kthena get model-boosters
-  kthena get model-servings --all-namespaces`,
+  kthena get model-servings --all-namespaces
+  kthena get model-servers --all-namespaces
+  kthena get model-routes --all-namespaces`,
 }
 
 // Execute adds all child commands to the root command and sets flags appropriately.

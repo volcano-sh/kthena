@@ -116,6 +116,7 @@ func runCreateManifest(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	warnIfModelBoosterResources(cmd.ErrOrStderr(), resources)
 
 	// Show rendered YAML
 	fmt.Println("Generated YAML:")

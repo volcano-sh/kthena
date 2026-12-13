@@ -44,17 +44,27 @@ func (mc *ModelBoosterController) createOrUpdateModelServing(ctx context.Context
 
 	oldModelServing, err := mc.modelServingLister.ModelServings(modelServing.Namespace).Get(modelServing.Name)
 	if err != nil {
-		// check if not found error directly return
 		if !apierrors.IsNotFound(err) {
 			klog.Errorf("failed to get ModelServing %s: %v", klog.KObj(modelServing), err)
 			return err
 		}
-		// resource not found need create
+		// Check live state before creating so detached resources without controller labels are never overwritten.
+		liveModelServing, getErr := mc.client.WorkloadV1alpha1().ModelServings(model.Namespace).Get(ctx, modelServing.Name, metav1.GetOptions{})
+		if getErr == nil {
+			oldModelServing = liveModelServing
+		} else if !apierrors.IsNotFound(getErr) {
+			klog.Errorf("failed to get live ModelServing %s: %v", klog.KObj(modelServing), getErr)
+			return getErr
+		}
+	}
+	if oldModelServing == nil {
 		klog.V(4).Infof("Create ModelServing %s", modelServing.Name)
 		if _, err := mc.client.WorkloadV1alpha1().ModelServings(model.Namespace).Create(ctx, modelServing, metav1.CreateOptions{}); err != nil {
 			klog.Errorf("failed to create ModelServing %s: %v", klog.KObj(modelServing), err)
 			return err
 		}
+	} else if !isOwnedByModelBooster(oldModelServing, model) {
+		klog.Warningf("Skipping update for ModelServing %s: not owned by ModelBooster %s", klog.KObj(oldModelServing), klog.KObj(model))
 	} else if oldModelServing.Labels[utils.RevisionLabelKey] == modelServing.Labels[utils.RevisionLabelKey] {
 		// The revision label is derived from the ModelBooster, so an equal label
 		// means the user changed nothing. Skip the legacy-child check here: the
@@ -81,9 +91,9 @@ func (mc *ModelBoosterController) createOrUpdateModelServing(ctx context.Context
 		klog.V(4).Infof("Updated ModelServing %s for model %s", modelServing.Name, model.Name)
 	}
 
-	// Delete old ModelServings that are not the current one
+	// Delete old ModelServings that are not the current one and are still owned by this ModelBooster.
 	for _, existingModelServing := range existingModelServings {
-		if existingModelServing.Name == modelServing.Name {
+		if existingModelServing.Name == modelServing.Name || !isOwnedByModelBooster(existingModelServing, model) {
 			continue
 		}
 		if err := mc.client.WorkloadV1alpha1().ModelServings(model.Namespace).Delete(ctx, existingModelServing.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {

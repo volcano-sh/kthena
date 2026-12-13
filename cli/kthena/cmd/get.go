@@ -44,15 +44,15 @@ var getCmd = &cobra.Command{
 	Short: "Display one or many resources",
 	Long: `Display one or many resources.
 
-You can get templates, models, model-servings, and autoscaling policies.
+You can get templates, model-servings, model-servers, model-routes, and autoscaling policies.
 
 Examples:
   kthena get templates
   kthena get template deepseek-r1-distill-llama-8b
   kthena get template deepseek-r1-distill-llama-8b -o yaml
-  kthena get model-boosters
-  kthena get model-boosters --all-namespaces
-  kthena get model-servings -n production`,
+  kthena get model-servings -n production
+  kthena get model-servers --all-namespaces
+  kthena get model-routes --all-namespaces`,
 }
 
 // getTemplatesCmd represents the get templates command
@@ -80,10 +80,15 @@ Use -o yaml flag to output the template content in YAML format.`,
 
 // getModelBoostersCmd represents the get model-boosters command
 var getModelBoostersCmd = &cobra.Command{
-	Use:     "model-boosters [NAME]",
-	Aliases: []string{"model-booster"},
-	Short:   "List registered models",
-	Long: `List Model resources in the cluster. 
+	Use:        "model-boosters [NAME]",
+	Aliases:    []string{"model-booster"},
+	Deprecated: getModelBoosterDeprecatedMsg,
+	Short:      "List ModelBooster resources (deprecated)",
+	Long: `List ModelBooster resources in the cluster.
+
+ModelBooster and its CLI alias "model-booster" are deprecated as of Kthena v1.1
+and will be removed no earlier than Kthena v1.5.
+Use "kthena get model-servings", "kthena get model-servers", and "kthena get model-routes" instead.
 
 If NAME is provided, only models containing the specified name will be displayed.`,
 	Args: cobra.MaximumNArgs(1),
