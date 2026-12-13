@@ -117,16 +117,18 @@ func runCreateManifest(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	if dryRun {
+		if _, err := fmt.Fprintln(cmd.OutOrStdout(), renderedYAML); err != nil {
+			return fmt.Errorf("failed to write rendered manifest: %w", err)
+		}
+		return nil
+	}
+
 	// Show rendered YAML
 	fmt.Println("Generated YAML:")
 	fmt.Println("================")
 	fmt.Println(renderedYAML)
 	fmt.Println("================")
-
-	if dryRun {
-		fmt.Println("Dry run mode: not applying to cluster")
-		return nil
-	}
 
 	// Ask for confirmation
 	if !askForConfirmation(cmd.InOrStdin(), cmd.OutOrStdout(), "Do you want to apply these resources to the cluster?") {
