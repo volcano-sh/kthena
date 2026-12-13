@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -733,6 +734,91 @@ func TestEvictionHandlerResetsTrackerFromPreviousSameNamedModelServing(t *testin
 	assert.NoError(t, err)
 	assert.NotContains(t, entries, servingGroupUnit(ms, "ms-0").key())
 	assert.Contains(t, entries, servingGroupUnit(ms, "ms-2").key())
+}
+
+func TestEvictionHandlerKeepsValidTrackerEntriesWhenOneIsUndecodable(t *testing.T) {
+	ms := &workloadv1alpha1.ModelServing{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-ms",
+			Namespace: "default",
+		},
+		Spec: workloadv1alpha1.ModelServingSpec{
+			Replicas: int32Ptr(3),
+			RolloutStrategy: &workloadv1alpha1.RolloutStrategy{
+				EvictionStrategy: &workloadv1alpha1.EvictionStrategySpec{
+					ProtectionLevel: workloadv1alpha1.ProtectionLevelServingGroup,
+					MinAvailable:    intstrPtr(intstr.FromInt(2)),
+				},
+			},
+		},
+	}
+	pods := []*corev1.Pod{
+		createRolePodWithUID("pod-g1", "ms-0", "worker", "worker-0", "uid-g1", true),
+		createPod("pod-g2", "ms-1", true),
+		createPod("pod-g3", "ms-2", true),
+	}
+	valid := fmt.Sprintf(`{"ServingGroup/default/test-ms/ms-0":{"expiresAt":%q,"triggerPodUID":"uid-g1","triggerPodName":"pod-g1"},`+
+		`"ServingGroup/default/test-ms/ms-2":{"triggerPodName":"pod-g3"}}`,
+		time.Now().Add(time.Minute).Format(time.RFC3339Nano))
+	tracker := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      trackerConfigMapName(ms.Name),
+			Namespace: ms.Namespace,
+			Labels:    map[string]string{workloadv1alpha1.ModelServingNameLabelKey: ms.Name},
+		},
+		Data: map[string]string{trackerEntriesKey: valid},
+	}
+
+	handler, _ := newTestEvictionHandlerWithLivePods(ms, pods, pods, tracker)
+
+	resp := handleEvictionRequest(handler, "pod-g2")
+	assert.False(t, resp.Allowed)
+	assert.Contains(t, resp.Result.Message, "Current ready groups (2) <= minAvailable (2)")
+}
+
+func TestEvictionHandlerResetsUnparsableTracker(t *testing.T) {
+	ms := &workloadv1alpha1.ModelServing{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-ms",
+			Namespace: "default",
+		},
+		Spec: workloadv1alpha1.ModelServingSpec{
+			Replicas: int32Ptr(3),
+			RolloutStrategy: &workloadv1alpha1.RolloutStrategy{
+				EvictionStrategy: &workloadv1alpha1.EvictionStrategySpec{
+					ProtectionLevel: workloadv1alpha1.ProtectionLevelServingGroup,
+					MinAvailable:    intstrPtr(intstr.FromInt(1)),
+				},
+			},
+		},
+	}
+	pods := []*corev1.Pod{
+		createPod("pod-g1", "ms-0", true),
+		createPod("pod-g2", "ms-1", true),
+		createPod("pod-g3", "ms-2", true),
+	}
+	tracker := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      trackerConfigMapName(ms.Name),
+			Namespace: ms.Namespace,
+			Labels:    map[string]string{workloadv1alpha1.ModelServingNameLabelKey: ms.Name},
+		},
+		Data: map[string]string{trackerEntriesKey: "not json at all"},
+	}
+
+	handler, kubeClient := newTestEvictionHandlerWithLivePods(ms, pods, pods, tracker)
+
+	resp := handleEvictionRequest(handler, "pod-g1")
+	assert.True(t, resp.Allowed)
+
+	resp = handleEvictionRequest(handler, "pod-g2")
+	assert.True(t, resp.Allowed)
+
+	cm, err := kubeClient.CoreV1().ConfigMaps(ms.Namespace).Get(context.Background(), trackerConfigMapName(ms.Name), metav1.GetOptions{})
+	assert.NoError(t, err)
+	entries, err := decodeDisruptionEntries(cm)
+	assert.NoError(t, err)
+	assert.Len(t, entries, 2)
 }
 
 func TestEvictionHandlerIgnoresPodsFromPreviousSameNamedModelServing(t *testing.T) {
