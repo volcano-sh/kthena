@@ -21,8 +21,9 @@ Examples:
   kthena describe template DeepSeek-R1-Distill-Qwen-32B
   kthena get template DeepSeek-R1-Distill-Qwen-32B -o yaml
   kthena create manifest --name my-model --template DeepSeek-R1-Distill-Qwen-32B
-  kthena get model-boosters
   kthena get model-servings --all-namespaces
+  kthena get model-servers --all-namespaces
+  kthena get model-routes --all-namespaces
 
 ### Options
 
@@ -35,4 +36,5 @@ Examples:
 * [kthena create](kthena_create.md)	 - Create kthena resources
 * [kthena describe](kthena_describe.md)	 - Show detailed information about a specific resource
 * [kthena get](kthena_get.md)	 - Display one or many resources
+* [kthena migrate](kthena_migrate.md)	 - Migrate deprecated Kthena resources
 

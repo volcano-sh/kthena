@@ -16,4 +16,4 @@ This page contains information about Kthena releases and version history.
 
 ## Migration Guides
 
-<!-- Add migration guides here -->
+- [Migrating from ModelBooster](../user-guide/modelbooster-migration.md) — step-by-step guide, field mapping, and CLI tooling for moving from the deprecated `ModelBooster` API to `ModelServing`, `ModelServer`, and `ModelRoute`.

@@ -10,7 +10,7 @@ For new deployments, create and manage `ModelServing`, `ModelServer`, and `Model
 
 ModelBooster remains available and its controller remains enabled by default in v1.1. The ModelBooster examples below are retained for existing users. Deprecation does not require deleting existing resources: deleting a ModelBooster can also delete its generated resources through Kubernetes owner references.
 
-The earliest removal version is a lower bound, not a scheduled removal date. Follow [the deprecation tracking issue](https://github.com/volcano-sh/kthena/issues/1706) for migration work and future disabling and removal milestones; see [the original discussion](https://github.com/volcano-sh/kthena/issues/1679) for the rationale.
+The earliest removal version is a lower bound, not a scheduled removal date. Follow the [ModelBooster migration guide](./modelbooster-migration.md) to move existing workloads to `ModelServing`, `ModelServer`, and `ModelRoute` without restarting inference pods. Follow [the deprecation tracking issue](https://github.com/volcano-sh/kthena/issues/1706) for migration work and future disabling and removal milestones; see [the original discussion](https://github.com/volcano-sh/kthena/issues/1679) for the rationale.
 
 ## ModelBooster vs ModelServing Deployment Approaches
 
