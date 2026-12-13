@@ -58,6 +58,27 @@ class AllBlocksCleared(KVCacheEvent):
 class KVEventBatch(EventBatch):
     events: list[Union[BlockStored, BlockRemoved, AllBlocksCleared]]
 
+# SGLang v0.5.20 and later (sgl-project/sglang#37482) encode events as tagged
+# maps instead of arrays; EventBatch is still an array. Field sets are trimmed
+# to what the runtime consumes; msgspec ignores unknown map fields.
+class MapBlockStored(msgspec.Struct, omit_defaults=True, gc=False, tag="BlockStored"):
+    block_hashes: list[int]
+    parent_block_hash: Optional[int] = None
+    token_ids: list[int] = []
+    block_size: int = 0
+    lora_id: Optional[int] = None
+    medium: Optional[str] = None
+
+class MapBlockRemoved(msgspec.Struct, omit_defaults=True, gc=False, tag="BlockRemoved"):
+    block_hashes: list[int]
+    medium: Optional[str] = None
+
+class MapAllBlocksCleared(msgspec.Struct, omit_defaults=True, gc=False, tag="AllBlocksCleared"):
+    pass
+
+class MapKVEventBatch(EventBatch):
+    events: list[Union[MapBlockStored, MapBlockRemoved, MapAllBlocksCleared]]
+
 class SGLangZMQSubscriber:
     def __init__(self, pod_identifier: str, model_name: str):
         self.config = get_sglang_config(pod_identifier, model_name)
@@ -66,6 +87,7 @@ class SGLangZMQSubscriber:
         self.running = False
         self.event_publisher = get_event_publisher()
         self.decoder = Decoder(type=KVEventBatch)
+        self.map_decoder = Decoder(type=MapKVEventBatch)
         self._connection_lock = asyncio.Lock()
         self._shutdown_event = asyncio.Event()
 
@@ -188,7 +210,11 @@ class SGLangZMQSubscriber:
             return
 
         try:
-            event_batch = self.decoder.decode(payload)
+            try:
+                event_batch = self.decoder.decode(payload)
+            except msgspec.ValidationError:
+                # SGLang v0.5.20 and later encode events as tagged maps.
+                event_batch = self.map_decoder.decode(payload)
 
             if not event_batch or not hasattr(event_batch, 'events'):
                 logger.warning("Invalid event batch structure")
@@ -224,7 +250,7 @@ class SGLangZMQSubscriber:
             return
 
         try:
-            if isinstance(event, BlockStored):
+            if isinstance(event, (BlockStored, MapBlockStored)):
                 sglang_event = SGLangBlockStoredEvent(
                     block_hashes=event.block_hashes,
                     parent_block_hash=event.parent_block_hash,
@@ -235,14 +261,14 @@ class SGLangZMQSubscriber:
                 )
                 event_type = EventType.SGLANG_BLOCK_STORED
 
-            elif isinstance(event, BlockRemoved):
+            elif isinstance(event, (BlockRemoved, MapBlockRemoved)):
                 sglang_event = SGLangBlockRemovedEvent(
                     block_hashes=event.block_hashes,
                     medium=event.medium,
                 )
                 event_type = EventType.SGLANG_BLOCK_REMOVED
 
-            elif isinstance(event, AllBlocksCleared):
+            elif isinstance(event, (AllBlocksCleared, MapAllBlocksCleared)):
                 sglang_event = SGLangAllBlocksClearedEvent()
                 event_type = EventType.SGLANG_ALL_BLOCKS_CLEARED
 
