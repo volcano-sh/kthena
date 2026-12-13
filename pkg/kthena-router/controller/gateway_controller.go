@@ -67,13 +67,7 @@ func NewGatewayController(
 
 	// Filter handler to only process Gateways that reference the kthena-router GatewayClass
 	filterHandler := &cache.FilteringResourceEventHandler{
-		FilterFunc: func(obj interface{}) bool {
-			gateway, ok := obj.(*gatewayv1.Gateway)
-			if !ok {
-				return false
-			}
-			return string(gateway.Spec.GatewayClassName) == DefaultGatewayClassName
-		},
+		FilterFunc: isKthenaRouterGateway,
 		Handler: cache.ResourceEventHandlerFuncs{
 			AddFunc: controller.enqueueGateway,
 			UpdateFunc: func(old, new interface{}) {
@@ -314,6 +308,15 @@ func supportedKindsForListener(listener gatewayv1.Listener) []gatewayv1.RouteGro
 	default:
 		return nil
 	}
+}
+
+// isKthenaRouterGateway reports whether obj, or the object a tombstone holds, is a Gateway of the kthena-router class.
+func isKthenaRouterGateway(obj interface{}) bool {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+	gateway, ok := obj.(*gatewayv1.Gateway)
+	return ok && string(gateway.Spec.GatewayClassName) == DefaultGatewayClassName
 }
 
 func (c *GatewayController) enqueueGateway(obj interface{}) {

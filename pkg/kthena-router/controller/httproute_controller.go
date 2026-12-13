@@ -88,10 +88,7 @@ func NewHTTPRouteController(
 	}
 
 	gatewayFilter := &cache.FilteringResourceEventHandler{
-		FilterFunc: func(obj interface{}) bool {
-			gw, ok := obj.(*gatewayv1.Gateway)
-			return ok && string(gw.Spec.GatewayClassName) == DefaultGatewayClassName
-		},
+		FilterFunc: isKthenaRouterGateway,
 		Handler: cache.ResourceEventHandlerFuncs{
 			AddFunc:    controller.enqueueHTTPRoutesForGateway,
 			UpdateFunc: func(_, new interface{}) { controller.enqueueHTTPRoutesForGateway(new) },
