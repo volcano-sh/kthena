@@ -472,6 +472,8 @@ type store struct {
 	remoteOnFlight map[types.NamespacedName]int64
 	// remoteOnFlightAt is when remoteOnFlight was last read from Redis.
 	remoteOnFlightAt time.Time
+	// remoteOnFlightExpiry clears remoteOnFlight onFlightTTL after the last read.
+	remoteOnFlightExpiry *time.Timer
 
 	routeMutex sync.RWMutex
 	// Model routing fields
@@ -825,17 +827,32 @@ func (s *store) refreshOnFlightCountsOnce(ctx context.Context) {
 	defer s.onFlightMu.Unlock()
 	if err != nil {
 		klog.V(4).Infof("Failed to read the other routers' on-flight counts from Redis: %v", err)
-		if time.Since(s.remoteOnFlightAt) < onFlightTTL {
-			// Keep the counts read last; they are recent enough.
-			return
-		}
-		// The counts read last are older than the counts in Redis live, so
-		// some may be of routers that are gone. Stop counting them.
-		remote = nil
-	} else {
-		s.remoteOnFlightAt = time.Now()
+		return
 	}
+	s.remoteOnFlightAt = time.Now()
 	s.remoteOnFlight = remote
+	s.setPodOnFlightCountsLocked()
+	if s.remoteOnFlightExpiry == nil {
+		s.remoteOnFlightExpiry = time.AfterFunc(onFlightTTL, s.expireRemoteOnFlight)
+	} else {
+		s.remoteOnFlightExpiry.Reset(onFlightTTL)
+	}
+}
+
+// expireRemoteOnFlight drops the other routers' counts once older than onFlightTTL.
+func (s *store) expireRemoteOnFlight() {
+	s.onFlightMu.Lock()
+	defer s.onFlightMu.Unlock()
+	// A read may have succeeded while this waited for the lock.
+	if time.Since(s.remoteOnFlightAt) < onFlightTTL {
+		return
+	}
+	s.remoteOnFlight = nil
+	s.setPodOnFlightCountsLocked()
+}
+
+// setPodOnFlightCountsLocked requires onFlightMu.
+func (s *store) setPodOnFlightCountsLocked() {
 	s.pods.Range(func(k, v any) bool {
 		podName, ok := k.(types.NamespacedName)
 		if !ok {
