@@ -161,6 +161,7 @@ func (r *RedisOnFlightCounter) Publish(ctx context.Context, counts map[OnFlightP
 		pipe.HSet(ctx, r.key, fields)
 		pipe.PExpire(ctx, r.key, r.ttl)
 		pipe.ZAdd(ctx, onFlightRoutersKey, redis.Z{Score: float64(r.now().UnixMilli()), Member: r.routerID})
+		r.removeIdleRouters(ctx, pipe)
 		return nil
 	})
 	return err
@@ -185,6 +186,13 @@ func (r *RedisOnFlightCounter) remove(ctx context.Context) error {
 	return err
 }
 
+// removeIdleRouters removes the IDs of the routers that have not published for
+// onFlightRouterIdleTimeout.
+func (r *RedisOnFlightCounter) removeIdleRouters(ctx context.Context, pipe redis.Pipeliner) {
+	idleBefore := r.now().Add(-onFlightRouterIdleTimeout).UnixMilli()
+	pipe.ZRemRangeByScore(ctx, onFlightRoutersKey, "-inf", "("+strconv.FormatInt(idleBefore, 10))
+}
+
 // FetchOthers skips the counts of this router, which the caller counts itself.
 // It reads only the fields of pods, in two round trips: one for the IDs of
 // the routers, and one, pipelined, for their hashes. It removes the IDs of the
@@ -195,10 +203,9 @@ func (r *RedisOnFlightCounter) FetchOthers(ctx context.Context, pods []OnFlightP
 	if len(pods) == 0 {
 		return nil, nil
 	}
-	idleBefore := r.now().Add(-onFlightRouterIdleTimeout).UnixMilli()
 	var idsCmd *redis.StringSliceCmd
 	if _, err := r.client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
-		pipe.ZRemRangeByScore(ctx, onFlightRoutersKey, "-inf", "("+strconv.FormatInt(idleBefore, 10))
+		r.removeIdleRouters(ctx, pipe)
 		idsCmd = pipe.ZRange(ctx, onFlightRoutersKey, 0, -1)
 		return nil
 	}); err != nil {
