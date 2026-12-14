@@ -39,6 +39,7 @@ type coordinatedRound struct {
 	owner      types.UID
 	podsLoaded bool
 	pods       []*corev1.Pod
+	podsByName map[string]*corev1.Pod
 	podErr     error
 	revisions  map[string]coordinatedRevision
 	snapshots  map[string]controllerRevisionObservation
@@ -114,6 +115,33 @@ func (c *ModelServingController) coordinatedPods(ctx context.Context, ms *api.Mo
 		round.pods, round.podErr, round.podsLoaded = pods, err, true
 	}
 	return selectCoordinatedPods(round.pods, selector), round.podErr
+}
+
+// coordinatedPodByName indexes the same owned Pod snapshot used by the round.
+func (c *ModelServingController) coordinatedPodByName(ctx context.Context, ms *api.ModelServing, name string) (*corev1.Pod, error) {
+	round := coordinatedRoundOf(ctx, ms)
+	if round != nil && round.podsByName != nil {
+		return round.podsByName[name], nil
+	}
+
+	pods, err := c.coordinatedPods(ctx, ms, labels.Everything())
+	if err != nil {
+		return nil, err
+	}
+	if round == nil {
+		for _, pod := range pods {
+			if pod.Name == name {
+				return pod, nil
+			}
+		}
+		return nil, nil
+	}
+
+	round.podsByName = make(map[string]*corev1.Pod, len(pods))
+	for _, pod := range pods {
+		round.podsByName[pod.Name] = pod
+	}
+	return round.podsByName[name], nil
 }
 
 func selectCoordinatedPods(pods []*corev1.Pod, selector labels.Selector) []*corev1.Pod {
