@@ -226,6 +226,9 @@ func TestDecodeTemplateValues(t *testing.T) {
 	}{
 		{name: "empty"},
 		{name: "single mapping", input: "namespace: staging", wantNamespace: "staging"},
+		{name: "duplicate namespace", input: "namespace: staging\nnamespace: default\n", wantErr: "mapping key \"namespace\" already defined"},
+		{name: "duplicate nested key", input: "worker:\n  replicas: 1\n  replicas: 2\n", wantErr: "mapping key \"replicas\" already defined"},
+		{name: "explicit key overrides merge defaults", input: "defaults: &defaults {namespace: default}\n<<: *defaults\nnamespace: staging\n", wantNamespace: "staging"},
 		{name: "inline document", input: "--- {namespace: staging}", wantNamespace: "staging"},
 		{name: "document marker after header", input: "# values\n---\nnamespace: staging\n", wantNamespace: "staging"},
 		{name: "empty trailing document", input: "namespace: staging\n---\n# end\n", wantNamespace: "staging"},
