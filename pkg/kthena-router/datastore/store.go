@@ -1614,7 +1614,13 @@ func (s *store) AddOrUpdatePod(pod *corev1.Pod, modelServers []*aiv1alpha1.Model
 			}
 		}
 
+		oldUID := oldPodInfo.GetPod().UID
 		oldPodInfo.UpdatePod(pod, engine, newModelServers)
+		if pod.UID != oldUID {
+			// The pod was recreated under the same name without leaving the
+			// store; its count must not include the old pod's requests.
+			s.refreshPodOnFlightRequests(oldPodInfo)
+		}
 		s.triggerCallbacks("Pod", EventData{
 			EventType: EventUpdate,
 			Pod:       podName,

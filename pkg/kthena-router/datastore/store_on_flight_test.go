@@ -172,6 +172,28 @@ func TestStoreOnFlightCountsOfRecreatedPod(t *testing.T) {
 	assert.Equal(t, map[OnFlightPod]int64{onFlightPodA: 1, recreated: 1}, published)
 }
 
+func TestStoreOnFlightCountsOfPodRecreatedInPlace(t *testing.T) {
+	counter := &fakeOnFlightCounter{}
+	s := newOnFlightTestStore(counter)
+	podInfo := addOnFlightTestPod(t, s, onFlightPodA)
+	s.IncrPodOnFlightRequests(onFlightPodA)
+	s.IncrPodOnFlightRequests(onFlightPodA)
+	counter.setOthers(map[OnFlightPod]int64{onFlightPodA: 5}, nil)
+	syncOnFlightNow(s)
+	require.Equal(t, int64(7), podInfo.GetOnFlightRequestNum())
+
+	// The pod is recreated under the same name and updated without being
+	// deleted from the store first.
+	recreated := OnFlightPod{Name: onFlightPodA.Name, UID: "uid-a2"}
+	require.NoError(t, s.AddOrUpdatePod(onFlightTestPod(recreated), nil))
+	assert.Equal(t, int64(0), podInfo.GetOnFlightRequestNum(),
+		"a recreated pod must not count the old pod's requests")
+
+	s.IncrPodOnFlightRequests(recreated)
+	s.DecrPodOnFlightRequests(onFlightPodA)
+	assert.Equal(t, int64(1), podInfo.GetOnFlightRequestNum())
+}
+
 func TestStoreOnFlightCountNeverBelowZero(t *testing.T) {
 	s := newOnFlightTestStore(nil)
 	podInfo := addOnFlightTestPod(t, s, onFlightPodA)
