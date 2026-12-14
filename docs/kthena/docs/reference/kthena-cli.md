@@ -23,7 +23,11 @@ Download the latest binary from the
 source:
 
 ```bash
+# Latest release
 go install github.com/volcano-sh/kthena/cli/kthena@latest
+
+# Build matching this guide (current main)
+go install github.com/volcano-sh/kthena/cli/kthena@main
 ```
 
 Verify the installation:
@@ -31,6 +35,12 @@ Verify the installation:
 ```bash
 kthena --help
 ```
+
+:::note Version-specific behavior
+This page describes the current `main` branch. Where behavior changed after the
+latest release, the affected sections call out the difference. Install `@main`
+(or build from source) to match every example on this page.
+:::
 
 See [Installation](../getting-started/installation.md#kthena-cli) for the full
 setup, including the CRDs the CLI talks to.
@@ -41,9 +51,10 @@ The CLI uses the same client configuration as `kubectl`:
 
 - **Kubeconfig loading** follows kubectl's precedence: the `KUBECONFIG`
   environment variable (a path list) first, then `~/.kube/config`.
-- **Context** comes from the active kubeconfig context. Switch contexts with
-  `kubectl config use-context`, or point `KUBECONFIG` at another file for one
-  command.
+- **Context** comes from the active kubeconfig context. Switch between existing
+  contexts with `kubectl config use-context`, or point `KUBECONFIG` at another
+  file for one command. If you have no kubeconfig yet, obtain one from your
+  cluster administrator or provider first.
 - **Namespace** resolution for `get` is, in order:
   1. `-A`/`--all-namespaces` — list across every namespace.
   2. `-n`/`--namespace` — the namespace you pass.
@@ -52,9 +63,11 @@ The CLI uses the same client configuration as `kubectl`:
   kubeconfig context. It has no `-A`/`--all-namespaces` flag.
 - **Templates** (`get templates`, `get template`, `describe template`) are
   read from bundled files and ignore namespace flags.
-- **`create manifest`** uses `-n`/`--namespace` with a `default` default. An
-  explicit `-n` overrides a `namespace` value from `--values-file` or `--set`;
-  otherwise a namespace from those values is kept.
+- **`create manifest`** uses `-n`/`--namespace` with a `default` default. On
+  current `main`, an explicit `-n` overrides a `namespace` value from
+  `--values-file` or `--set`; otherwise a namespace from those values is kept.
+  In v1.1.0 and earlier, `-n` only applies when those values do not set
+  `namespace`, so `--set namespace=prod -n dev` renders `prod` there.
 
 The CLI authenticates as your kubeconfig identity:
 
@@ -144,8 +157,8 @@ not gain one.
 - `STATUS` for a ModelServing is derived from its conditions: `Available`,
   `Updating`, `Progressing`, or `Unknown`. For a ModelBooster it is `Failed`,
   `Active`, `Initialized`, or `Unknown`.
-- `ENGINE` is `spec.inferenceEngine` (for example `vLLM`, `SGLang`, or
-  `TensorRT-LLM`) and `PORT` is `spec.workloadPort.port`.
+- `ENGINE` is `spec.inferenceEngine`, one of `vLLM`, `SGLang`, or
+  `TensorRTLLM`, and `PORT` is `spec.workloadPort.port`.
 - `MODEL` is `spec.modelName`. When a route only serves LoRA adapters, it lists
   them comma-separated, or prints `<lora>` when none are set. `RULES` is the
   number of rules in the route.
@@ -193,7 +206,9 @@ Template values come from `--values-file`, `--set`, `--name`, and
 4. Template defaults.
 
 Without an explicit `-n`, a `namespace` from `--values-file` or `--set` is
-kept; otherwise the flag default `default` is used.
+kept; otherwise the flag default `default` is used. On v1.1.0 and earlier, an
+explicit `-n` also does not override a `namespace` from `--values-file` or
+`--set`.
 
 For the Qwen3-8B template, common values include `name`, `namespace`,
 `modelName`, `owner`, `backendName`, `backendType`, `modelURI`, `cacheURI`,
@@ -283,7 +298,7 @@ kthena get model-routes -n <namespace>
 
 | Symptom | Likely cause | Fix |
 |---------|--------------|-----|
-| `failed to load kubeconfig` | No kubeconfig, or `KUBECONFIG` points at a missing file | Create a context with `kubectl config use-context`, or fix `KUBECONFIG` |
+| `failed to load kubeconfig` | No kubeconfig, or `KUBECONFIG` points at a missing file | Obtain a valid kubeconfig from your cluster administrator or provider and save it to `~/.kube/config`, or point `KUBECONFIG` at it. Use `kubectl config use-context` only to switch between existing contexts. |
 | `No ModelServings found in namespace X` | Wrong namespace | Pass the right `-n`, or use `-A` to search all namespaces |
 | List returns a `forbidden` or `permission denied` error | The kubeconfig identity cannot `get`/`list` the resource | Grant the RBAC permissions described in [Connecting to a cluster](#connecting-to-a-cluster) |
 | List returns `the server could not find the requested resource` | Kthena CRDs are not installed | Install the CRDs or the Helm chart (see [Installation](../getting-started/installation.md)) |
