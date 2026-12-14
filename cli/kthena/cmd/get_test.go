@@ -257,15 +257,14 @@ func TestModelRouteNames(t *testing.T) {
 		spec networking.ModelRouteSpec
 		want string
 	}{
+		{name: "empty route names", want: "<lora>"},
 		{name: "base model", spec: networking.ModelRouteSpec{ModelName: "base"}, want: "base"},
 		{name: "adapters only", spec: networking.ModelRouteSpec{LoraAdapters: []string{"code", "chat"}}, want: "code,chat"},
 		{name: "base model and adapters", spec: networking.ModelRouteSpec{ModelName: "base", LoraAdapters: []string{"code", "chat"}}, want: "base,code,chat"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := modelRouteNames(tt.spec); got != tt.want {
-				t.Errorf("modelRouteNames() = %q, want %q", got, tt.want)
-			}
+			assert.Equal(t, tt.want, modelRouteNames(tt.spec))
 		})
 	}
 }
