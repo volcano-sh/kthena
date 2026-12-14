@@ -185,25 +185,55 @@ func TestStoreOnFlightCountsAddOtherRouters(t *testing.T) {
 	assert.Equal(t, int64(0), podB.GetOnFlightRequestNum())
 }
 
-func TestStoreOnFlightSyncDropsOtherRoutersAfterRedisErrorsForTTL(t *testing.T) {
-	counter := &fakeOnFlightCounter{}
-	s := newOnFlightTestStore(counter)
-	podInfo := addOnFlightTestPod(t, s, onFlightPodA)
-	s.IncrPodOnFlightRequests(onFlightPodA)
+func TestStoreOnFlightCountsOfOtherRoutersExpire(t *testing.T) {
+	tests := []struct {
+		name        string
+		everySecond func(*store, *fakeOnFlightCounter)
+		want        int64
+	}{
+		{
+			name:        "no reads",
+			everySecond: func(*store, *fakeOnFlightCounter) {},
+			want:        1,
+		},
+		{
+			name: "failed reads",
+			everySecond: func(s *store, c *fakeOnFlightCounter) {
+				c.setOthers(nil, errors.New("redis down"))
+				syncOnFlightNow(s)
+			},
+			want: 1,
+		},
+		{
+			name:        "successful reads",
+			everySecond: func(s *store, _ *fakeOnFlightCounter) { syncOnFlightNow(s) },
+			want:        6,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				counter := &fakeOnFlightCounter{others: map[types.NamespacedName]int64{onFlightPodA: 5}}
+				s := newOnFlightTestStore(counter)
+				podInfo := addOnFlightTestPod(t, s, onFlightPodA)
+				s.IncrPodOnFlightRequests(onFlightPodA)
+				syncOnFlightNow(s)
+				require.Equal(t, int64(6), podInfo.GetOnFlightRequestNum())
 
-	counter.setOthers(map[types.NamespacedName]int64{onFlightPodA: 5}, nil)
-	syncOnFlightNow(s)
-	require.Equal(t, int64(6), podInfo.GetOnFlightRequestNum())
+				time.Sleep(time.Second)
+				tt.everySecond(s, counter)
+				synctest.Wait()
+				assert.Equal(t, int64(6), podInfo.GetOnFlightRequestNum())
 
-	counter.setOthers(nil, errors.New("redis down"))
-	syncOnFlightNow(s)
-	assert.Equal(t, int64(6), podInfo.GetOnFlightRequestNum(),
-		"counts read less than a TTL ago must be kept")
-
-	s.remoteOnFlightAt = time.Now().Add(-onFlightTTL)
-	syncOnFlightNow(s)
-	assert.Equal(t, int64(1), podInfo.GetOnFlightRequestNum(),
-		"counts older than a TTL may be of routers that are gone and must be dropped")
+				for range 4 {
+					time.Sleep(time.Second)
+					tt.everySecond(s, counter)
+					synctest.Wait()
+				}
+				assert.Equal(t, tt.want, podInfo.GetOnFlightRequestNum())
+			})
+		})
+	}
 }
 
 // TestStoreOnFlightCountsOfCrashedRouterExpire runs two routers on one Redis.
