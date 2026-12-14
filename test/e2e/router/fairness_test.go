@@ -71,10 +71,11 @@ const (
 )
 
 const (
-	fairnessQueueSizeMetric     = "kthena_router_fairness_queue_size"
-	fairnessQueueInflightMetric = "kthena_router_fairness_queue_inflight"
-	fairnessQueueDequeueMetric  = "kthena_router_fairness_queue_dequeue_total"
-	fairnessQueueDurationMetric = "kthena_router_fairness_queue_duration_seconds"
+	fairnessQueueSizeMetric      = "kthena_router_fairness_queue_size"
+	fairnessQueueInflightMetric  = "kthena_router_fairness_queue_inflight"
+	fairnessQueueDequeueMetric   = "kthena_router_fairness_queue_dequeue_total"
+	fairnessQueueDurationMetric  = "kthena_router_fairness_queue_duration_seconds"
+	activeUpstreamRequestsMetric = "kthena_router_active_upstream_requests"
 )
 
 // fairnessEnv holds what the fairness scheduling subtests share.
@@ -201,7 +202,10 @@ func TestFairnessScheduling(t *testing.T) {
 			close(done)
 		}()
 
-		var maxInflight, maxQueueSize float64
+		// The fairness inflight gauge may briefly read one over the limit while a released
+		// permit is handed to the next request, so measure the concurrent upstream requests
+		// of the route instead; they end before the request releases its permit.
+		var maxUpstream, maxQueueSize float64
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
 		for running := true; running; {
@@ -213,7 +217,8 @@ func TestFairnessScheduling(t *testing.T) {
 				if err != nil {
 					continue
 				}
-				maxInflight = max(maxInflight, env.gauge(m, fairnessQueueInflightMetric))
+				maxUpstream = max(maxUpstream, utils.GetGaugeValue(m, activeUpstreamRequestsMetric,
+					map[string]string{"model_route": testNamespace + "/" + fairnessMockName}))
 				maxQueueSize = max(maxQueueSize, env.gauge(m, fairnessQueueSizeMetric))
 			}
 		}
@@ -222,7 +227,7 @@ func TestFairnessScheduling(t *testing.T) {
 			require.NoError(t, r.err, "request %s failed", r.name)
 			require.Equal(t, http.StatusOK, r.status, "request %s: %s", r.name, r.body)
 		}
-		require.Equal(t, float64(fairnessMaxConcurrent), maxInflight, "inflight must not exceed FAIRNESS_MAX_CONCURRENT")
+		require.Equal(t, float64(fairnessMaxConcurrent), maxUpstream, "concurrent upstream requests must not exceed FAIRNESS_MAX_CONCURRENT")
 		require.GreaterOrEqual(t, maxQueueSize, 1.0, "requests beyond FAIRNESS_MAX_CONCURRENT should wait in the queue")
 		env.waitForQueueIdle(t)
 	})
@@ -232,10 +237,12 @@ func TestFairnessScheduling(t *testing.T) {
 		suffix := utils.RandomString(6)
 		heavyUser, lightUser := "fairness-heavy-"+suffix, "fairness-light-"+suffix
 
-		// Build up recent token usage for the heavy user only.
+		// Both users send the same number of requests, but the heavy user's use more
+		// tokens, so only token usage tells the users apart.
 		heavyMessages, heavyMaxTokens := echoFairnessRequest(time.Second)
 		for i := range 2 {
-			env.chat(t, heavyUser, fmt.Sprintf("fairness-warmup-%d-%s", i, suffix), heavyMessages, heavyMaxTokens)
+			env.chat(t, heavyUser, fmt.Sprintf("fairness-warmup-heavy-%d-%s", i, suffix), heavyMessages, heavyMaxTokens)
+			env.chat(t, lightUser, fmt.Sprintf("fairness-warmup-light-%d-%s", i, suffix), shortFairnessMessages(), utils.DefaultChatMaxTokens)
 		}
 
 		since := metav1.Now()
@@ -359,6 +366,9 @@ func deployFairnessJWKS(t *testing.T, key jwk.Key) string {
 	_, err = testCtx.KubeClient.CoreV1().Services(testNamespace).Create(ctx, service, metav1.CreateOptions{})
 	require.NoError(t, err, "Failed to create JWKS Service")
 	t.Cleanup(func() {
+		if routerUsesTemporaryConfig(t) {
+			return
+		}
 		if err := testCtx.KubeClient.CoreV1().Services(testNamespace).Delete(context.Background(), fairnessJWKSName, metav1.DeleteOptions{}); err != nil {
 			t.Logf("Warning: Failed to delete Service %s/%s: %v", testNamespace, fairnessJWKSName, err)
 		}
@@ -376,6 +386,9 @@ func deployFairnessJWKS(t *testing.T, key jwk.Key) string {
 	_, err = testCtx.KubeClient.AppsV1().Deployments(testNamespace).Create(ctx, deployment, metav1.CreateOptions{})
 	require.NoError(t, err, "Failed to create JWKS Deployment")
 	t.Cleanup(func() {
+		if routerUsesTemporaryConfig(t) {
+			return
+		}
 		if err := testCtx.KubeClient.AppsV1().Deployments(testNamespace).Delete(context.Background(), fairnessJWKSName, metav1.DeleteOptions{}); err != nil {
 			t.Logf("Warning: Failed to delete Deployment %s/%s: %v", testNamespace, fairnessJWKSName, err)
 		}
@@ -452,11 +465,34 @@ func createFairnessRouterConfig(t *testing.T, name, jwksURL string) string {
 	_, err = testCtx.KubeClient.CoreV1().ConfigMaps(kthenaNamespace).Create(ctx, cm, metav1.CreateOptions{})
 	require.NoError(t, err, "Failed to create fairness router configuration")
 	t.Cleanup(func() {
+		if routerUsesTemporaryConfig(t) {
+			return
+		}
 		if err := testCtx.KubeClient.CoreV1().ConfigMaps(kthenaNamespace).Delete(context.Background(), name, metav1.DeleteOptions{}); err != nil {
 			t.Logf("Warning: Failed to delete ConfigMap %s/%s: %v", kthenaNamespace, name, err)
 		}
 	})
 	return name
+}
+
+// routerUsesTemporaryConfig reports whether the kthena-router Deployment still mounts a
+// router configuration other than the installed one, for example because restoring it
+// failed. The temporary configuration and the JWKS endpoint it points to must then be kept,
+// or the router would reject every request and its new pods could not start.
+func routerUsesTemporaryConfig(t *testing.T) bool {
+	t.Helper()
+	deploy, err := testCtx.KubeClient.AppsV1().Deployments(kthenaNamespace).Get(context.Background(), utils.RouterDeploymentName, metav1.GetOptions{})
+	if err != nil {
+		t.Errorf("Failed to get kthena-router deployment, keeping its fairness test dependencies: %v", err)
+		return true
+	}
+	for _, v := range deploy.Spec.Template.Spec.Volumes {
+		if v.Name == routerConfigVolume && v.ConfigMap != nil && v.ConfigMap.Name != utils.RouterConfigMapName {
+			t.Errorf("kthena-router still uses ConfigMap %s/%s, keeping its fairness test dependencies", kthenaNamespace, v.ConfigMap.Name)
+			return true
+		}
+	}
+	return false
 }
 
 // enableRouterFairness switches kthena-router to the routerConfig ConfigMap, enables fairness
@@ -477,7 +513,9 @@ func enableRouterFairness(t *testing.T, routerConfig string) {
 			d.Spec.Template.Spec = *original.DeepCopy()
 		}, utils.RouterRolloutTimeout)
 		if err != nil {
-			t.Logf("Warning: Failed to restore kthena-router deployment: %v", err)
+			// The router may still use the temporary configuration, whose ConfigMap and
+			// JWKS endpoint are kept by routerUsesTemporaryConfig.
+			t.Errorf("Failed to restore kthena-router deployment: %v", err)
 			return
 		}
 		// The rollouts replaced the router pod that the suite-wide port-forwards were bound to.
