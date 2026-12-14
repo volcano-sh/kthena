@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/klog/v2"
@@ -64,17 +65,28 @@ type OnFlightCounter interface {
 	// Publish replaces the counts this router published with counts and
 	// refreshes their expiry. A pod missing from counts has no request of this
 	// router in flight.
-	Publish(ctx context.Context, counts map[types.NamespacedName]int64) error
-	// FetchOthers returns, for each of podNames, the sum of the counts that
-	// the other live routers published. Pods without such counts are left out.
-	FetchOthers(ctx context.Context, podNames []types.NamespacedName) (map[types.NamespacedName]int64, error)
+	Publish(ctx context.Context, counts map[OnFlightPod]int64) error
+	// FetchOthers returns, for each of pods, the sum of the counts that the
+	// other live routers published. Pods without such counts are left out.
+	FetchOthers(ctx context.Context, pods []OnFlightPod) (map[OnFlightPod]int64, error)
 	// Withdraw removes the counts this router published. Publish does nothing
 	// once Withdraw has been called.
 	Withdraw(ctx context.Context) error
 }
 
-func podOnFlightField(podName types.NamespacedName) string {
-	return podName.Namespace + "/" + podName.Name
+// OnFlightPod identifies a pod by name and UID, so that a pod recreated under
+// the same name does not take over the requests of the one it replaced.
+type OnFlightPod struct {
+	Name types.NamespacedName
+	UID  types.UID
+}
+
+func OnFlightPodOf(pod *corev1.Pod) OnFlightPod {
+	return OnFlightPod{Name: types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}, UID: pod.UID}
+}
+
+func podOnFlightField(pod OnFlightPod) string {
+	return pod.Name.Namespace + "/" + pod.Name.Name + "/" + string(pod.UID)
 }
 
 func onFlightRouterKey(routerID string) string {
@@ -130,7 +142,7 @@ func newRedisOnFlightCounter(client *redis.Client, routerID string, ttl time.Dur
 // read a partly written hash. Each publish lists the router's ID again, so a
 // live router whose ID was removed, for example after its clock jumped, is
 // found again.
-func (r *RedisOnFlightCounter) Publish(ctx context.Context, counts map[types.NamespacedName]int64) error {
+func (r *RedisOnFlightCounter) Publish(ctx context.Context, counts map[OnFlightPod]int64) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.withdrawn {
@@ -140,8 +152,8 @@ func (r *RedisOnFlightCounter) Publish(ctx context.Context, counts map[types.Nam
 		return r.remove(ctx)
 	}
 	fields := make(map[string]any, len(counts))
-	for podName, count := range counts {
-		fields[podOnFlightField(podName)] = count
+	for pod, count := range counts {
+		fields[podOnFlightField(pod)] = count
 	}
 	_, err := r.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 		// Delete first, so that pods whose requests all finished drop out.
@@ -174,13 +186,13 @@ func (r *RedisOnFlightCounter) remove(ctx context.Context) error {
 }
 
 // FetchOthers skips the counts of this router, which the caller counts itself.
-// It reads only the fields of podNames, in two round trips: one for the IDs of
+// It reads only the fields of pods, in two round trips: one for the IDs of
 // the routers, and one, pipelined, for their hashes. It removes the IDs of the
 // routers that have not published for onFlightRouterIdleTimeout, but never an
 // ID only because its hash is missing: the hash of a live router can be
 // missing for a moment, and a missing hash counts as zero anyway.
-func (r *RedisOnFlightCounter) FetchOthers(ctx context.Context, podNames []types.NamespacedName) (map[types.NamespacedName]int64, error) {
-	if len(podNames) == 0 {
+func (r *RedisOnFlightCounter) FetchOthers(ctx context.Context, pods []OnFlightPod) (map[OnFlightPod]int64, error) {
+	if len(pods) == 0 {
 		return nil, nil
 	}
 	idleBefore := r.now().Add(-onFlightRouterIdleTimeout).UnixMilli()
@@ -202,9 +214,9 @@ func (r *RedisOnFlightCounter) FetchOthers(ctx context.Context, podNames []types
 		return nil, nil
 	}
 
-	fields := make([]string, len(podNames))
-	for i, podName := range podNames {
-		fields[i] = podOnFlightField(podName)
+	fields := make([]string, len(pods))
+	for i, pod := range pods {
+		fields[i] = podOnFlightField(pod)
 	}
 	cmds := make([]*redis.SliceCmd, len(others))
 	if _, err := r.client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
@@ -216,7 +228,7 @@ func (r *RedisOnFlightCounter) FetchOthers(ctx context.Context, podNames []types
 		return nil, err
 	}
 
-	result := make(map[types.NamespacedName]int64)
+	result := make(map[OnFlightPod]int64)
 	for i, cmd := range cmds {
 		for j, value := range cmd.Val() {
 			s, ok := value.(string)
@@ -226,10 +238,10 @@ func (r *RedisOnFlightCounter) FetchOthers(ctx context.Context, podNames []types
 			}
 			count, err := strconv.ParseInt(s, 10, 64)
 			if err != nil {
-				klog.V(4).Infof("skipping on-flight count of pod %s of router %s: %v", podNames[j], others[i], err)
+				klog.V(4).Infof("skipping on-flight count of pod %s of router %s: %v", podOnFlightField(pods[j]), others[i], err)
 				continue
 			}
-			result[podNames[j]] += count
+			result[pods[j]] += count
 		}
 	}
 	return result, nil

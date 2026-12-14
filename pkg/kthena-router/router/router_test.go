@@ -3359,15 +3359,11 @@ type countingPodFlightAccountingStore struct {
 	decrCalls atomic.Int32
 }
 
-func (s *countingPodFlightAccountingStore) IncrPodOnFlightRequests(
-	_ types.NamespacedName,
-) {
+func (s *countingPodFlightAccountingStore) IncrPodOnFlightRequests(datastore.OnFlightPod) {
 	s.incrCalls.Add(1)
 }
 
-func (s *countingPodFlightAccountingStore) DecrPodOnFlightRequests(
-	_ types.NamespacedName,
-) {
+func (s *countingPodFlightAccountingStore) DecrPodOnFlightRequests(datastore.OnFlightPod) {
 	s.decrCalls.Add(1)
 }
 

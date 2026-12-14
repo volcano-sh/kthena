@@ -33,9 +33,9 @@ import (
 )
 
 var (
-	onFlightPodA = types.NamespacedName{Namespace: "ns", Name: "pod-a"}
-	onFlightPodB = types.NamespacedName{Namespace: "ns", Name: "pod-b"}
-	onFlightPods = []types.NamespacedName{onFlightPodA, onFlightPodB}
+	onFlightPodA = OnFlightPod{Name: types.NamespacedName{Namespace: "ns", Name: "pod-a"}, UID: "uid-a"}
+	onFlightPodB = OnFlightPod{Name: types.NamespacedName{Namespace: "ns", Name: "pod-b"}, UID: "uid-b"}
+	onFlightPods = []OnFlightPod{onFlightPodA, onFlightPodB}
 )
 
 func newTestRedis(t *testing.T) (*redis.Client, *miniredis.Miniredis) {
@@ -93,21 +93,21 @@ func TestRedisOnFlightCounterFetchOthersSumsOtherRouters(t *testing.T) {
 	r1, r2, r3 := counters[0], counters[1], counters[2]
 	ctx := context.Background()
 
-	require.NoError(t, r1.Publish(ctx, map[types.NamespacedName]int64{onFlightPodA: 2, onFlightPodB: 1}))
-	require.NoError(t, r2.Publish(ctx, map[types.NamespacedName]int64{onFlightPodA: 3}))
+	require.NoError(t, r1.Publish(ctx, map[OnFlightPod]int64{onFlightPodA: 2, onFlightPodB: 1}))
+	require.NoError(t, r2.Publish(ctx, map[OnFlightPod]int64{onFlightPodA: 3}))
 
 	got, err := r3.FetchOthers(ctx, onFlightPods)
 	require.NoError(t, err)
-	assert.Equal(t, map[types.NamespacedName]int64{onFlightPodA: 5, onFlightPodB: 1}, got)
+	assert.Equal(t, map[OnFlightPod]int64{onFlightPodA: 5, onFlightPodB: 1}, got)
 
 	got, err = r1.FetchOthers(ctx, onFlightPods)
 	require.NoError(t, err)
-	assert.Equal(t, map[types.NamespacedName]int64{onFlightPodA: 3}, got,
+	assert.Equal(t, map[OnFlightPod]int64{onFlightPodA: 3}, got,
 		"a router must not count its own published counts")
 
-	got, err = r3.FetchOthers(ctx, []types.NamespacedName{onFlightPodB})
+	got, err = r3.FetchOthers(ctx, []OnFlightPod{onFlightPodB})
 	require.NoError(t, err)
-	assert.Equal(t, map[types.NamespacedName]int64{onFlightPodB: 1}, got,
+	assert.Equal(t, map[OnFlightPod]int64{onFlightPodB: 1}, got,
 		"only the requested pods must be read")
 }
 
@@ -125,11 +125,11 @@ func TestRedisOnFlightCounterPublishReplacesPreviousCounts(t *testing.T) {
 	r1, r2 := counters[0], counters[1]
 	ctx := context.Background()
 
-	require.NoError(t, r1.Publish(ctx, map[types.NamespacedName]int64{onFlightPodA: 2, onFlightPodB: 1}))
-	require.NoError(t, r1.Publish(ctx, map[types.NamespacedName]int64{onFlightPodA: 1}))
+	require.NoError(t, r1.Publish(ctx, map[OnFlightPod]int64{onFlightPodA: 2, onFlightPodB: 1}))
+	require.NoError(t, r1.Publish(ctx, map[OnFlightPod]int64{onFlightPodA: 1}))
 	got, err := r2.FetchOthers(ctx, onFlightPods)
 	require.NoError(t, err)
-	assert.Equal(t, map[types.NamespacedName]int64{onFlightPodA: 1}, got,
+	assert.Equal(t, map[OnFlightPod]int64{onFlightPodA: 1}, got,
 		"a pod whose requests all finished must drop out")
 	assert.Equal(t, onFlightTTL, mr.TTL(onFlightRouterKey("r1")), "a publish must set the expiry")
 	assert.Equal(t, []string{"r1"}, routerIDsInRedis(t, mr))
@@ -147,36 +147,36 @@ func TestRedisOnFlightCounterCountsOfDeadRouterExpire(t *testing.T) {
 	dead, live, reader := counters[0], counters[1], counters[2]
 	ctx := context.Background()
 
-	require.NoError(t, dead.Publish(ctx, map[types.NamespacedName]int64{onFlightPodA: 10}))
-	require.NoError(t, live.Publish(ctx, map[types.NamespacedName]int64{onFlightPodA: 1}))
+	require.NoError(t, dead.Publish(ctx, map[OnFlightPod]int64{onFlightPodA: 10}))
+	require.NoError(t, live.Publish(ctx, map[OnFlightPod]int64{onFlightPodA: 1}))
 	got, err := reader.FetchOthers(ctx, onFlightPods)
 	require.NoError(t, err)
-	assert.Equal(t, map[types.NamespacedName]int64{onFlightPodA: 11}, got)
+	assert.Equal(t, map[OnFlightPod]int64{onFlightPodA: 11}, got)
 
 	// "dead" stops publishing; "live" keeps refreshing its counts.
 	mr.FastForward(onFlightTTL / 2)
-	require.NoError(t, live.Publish(ctx, map[types.NamespacedName]int64{onFlightPodA: 1}))
+	require.NoError(t, live.Publish(ctx, map[OnFlightPod]int64{onFlightPodA: 1}))
 	mr.FastForward(onFlightTTL / 2)
 
 	got, err = reader.FetchOthers(ctx, onFlightPods)
 	require.NoError(t, err)
-	assert.Equal(t, map[types.NamespacedName]int64{onFlightPodA: 1}, got,
+	assert.Equal(t, map[OnFlightPod]int64{onFlightPodA: 1}, got,
 		"the counts of a router that stopped publishing must expire")
 	assert.ElementsMatch(t, []string{"dead", "live"}, routerIDsInRedis(t, mr),
 		"an ID must not be removed only because its hash is missing")
 
 	// Long after its last publish, the ID of "dead" is removed; "live" stays.
 	clock.Advance(onFlightRouterIdleTimeout + time.Second)
-	require.NoError(t, live.Publish(ctx, map[types.NamespacedName]int64{onFlightPodA: 1}))
+	require.NoError(t, live.Publish(ctx, map[OnFlightPod]int64{onFlightPodA: 1}))
 	_, err = reader.FetchOthers(ctx, onFlightPods)
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"live"}, routerIDsInRedis(t, mr))
 
 	// A router whose ID was removed while it was alive lists itself again.
-	require.NoError(t, dead.Publish(ctx, map[types.NamespacedName]int64{onFlightPodA: 2}))
+	require.NoError(t, dead.Publish(ctx, map[OnFlightPod]int64{onFlightPodA: 2}))
 	got, err = reader.FetchOthers(ctx, onFlightPods)
 	require.NoError(t, err)
-	assert.Equal(t, map[types.NamespacedName]int64{onFlightPodA: 3}, got)
+	assert.Equal(t, map[OnFlightPod]int64{onFlightPodA: 3}, got)
 }
 
 func TestRedisOnFlightCounterWithdraw(t *testing.T) {
@@ -184,12 +184,12 @@ func TestRedisOnFlightCounterWithdraw(t *testing.T) {
 	r1, r2 := counters[0], counters[1]
 	ctx := context.Background()
 
-	require.NoError(t, r1.Publish(ctx, map[types.NamespacedName]int64{onFlightPodA: 2}))
+	require.NoError(t, r1.Publish(ctx, map[OnFlightPod]int64{onFlightPodA: 2}))
 	require.NoError(t, r1.Withdraw(ctx))
 	assert.False(t, mr.Exists(onFlightRouterKey("r1")))
 	assert.Empty(t, routerIDsInRedis(t, mr))
 
-	require.NoError(t, r1.Publish(ctx, map[types.NamespacedName]int64{onFlightPodA: 1}))
+	require.NoError(t, r1.Publish(ctx, map[OnFlightPod]int64{onFlightPodA: 1}))
 	assert.False(t, mr.Exists(onFlightRouterKey("r1")), "Publish must do nothing after Withdraw")
 	got, err := r2.FetchOthers(ctx, onFlightPods)
 	require.NoError(t, err)
@@ -202,24 +202,25 @@ func TestRedisOnFlightCounterFetchOthersSkipsInvalidCounts(t *testing.T) {
 	key := onFlightRouterKey("other")
 	_, err := mr.ZAdd(onFlightRoutersKey, float64(clock.Now().UnixMilli()), "other")
 	require.NoError(t, err)
-	mr.HSet(key, "ns/pod-a", "4")
-	mr.HSet(key, "ns/pod-b", "not-a-number")
+	mr.HSet(key, podOnFlightField(onFlightPodA), "4")
+	mr.HSet(key, podOnFlightField(onFlightPodB), "not-a-number")
 
 	got, err := reader.FetchOthers(context.Background(), onFlightPods)
 	require.NoError(t, err)
-	assert.Equal(t, map[types.NamespacedName]int64{onFlightPodA: 4}, got)
+	assert.Equal(t, map[OnFlightPod]int64{onFlightPodA: 4}, got)
 }
 
-func TestRedisOnFlightCounterSeparatesNamespaces(t *testing.T) {
+func TestRedisOnFlightCounterSeparatesPods(t *testing.T) {
 	counters, _, _ := newTestOnFlightCounters(t, "r1", "r2")
 	ctx := context.Background()
-	a := types.NamespacedName{Namespace: "ns1", Name: "pod"}
-	b := types.NamespacedName{Namespace: "ns2", Name: "pod"}
+	a := OnFlightPod{Name: types.NamespacedName{Namespace: "ns1", Name: "pod"}, UID: "uid"}
+	b := OnFlightPod{Name: types.NamespacedName{Namespace: "ns2", Name: "pod"}, UID: "uid"}
+	recreated := OnFlightPod{Name: a.Name, UID: "new-uid"}
 
-	require.NoError(t, counters[0].Publish(ctx, map[types.NamespacedName]int64{a: 1, b: 2}))
-	got, err := counters[1].FetchOthers(ctx, []types.NamespacedName{a, b})
+	require.NoError(t, counters[0].Publish(ctx, map[OnFlightPod]int64{a: 1, b: 2}))
+	got, err := counters[1].FetchOthers(ctx, []OnFlightPod{a, b, recreated})
 	require.NoError(t, err)
-	assert.Equal(t, map[types.NamespacedName]int64{a: 1, b: 2}, got)
+	assert.Equal(t, map[OnFlightPod]int64{a: 1, b: 2}, got)
 }
 
 func TestRedisOnFlightCounterReturnsRedisErrors(t *testing.T) {
@@ -228,7 +229,7 @@ func TestRedisOnFlightCounterReturnsRedisErrors(t *testing.T) {
 	ctx := context.Background()
 	mr.Close()
 
-	assert.Error(t, c.Publish(ctx, map[types.NamespacedName]int64{onFlightPodA: 1}))
+	assert.Error(t, c.Publish(ctx, map[OnFlightPod]int64{onFlightPodA: 1}))
 	_, err := c.FetchOthers(ctx, onFlightPods)
 	assert.Error(t, err)
 	assert.Error(t, c.Withdraw(ctx))
@@ -274,7 +275,7 @@ func newStalledOnFlightCounter(t *testing.T) (*RedisOnFlightCounter, <-chan stru
 }
 
 func TestRedisOnFlightCounterStopsAtDeadlineWhenRedisDoesNotReply(t *testing.T) {
-	counts := map[types.NamespacedName]int64{onFlightPodA: 1}
+	counts := map[OnFlightPod]int64{onFlightPodA: 1}
 	tests := []struct {
 		name string
 		call func(context.Context, *RedisOnFlightCounter) error
@@ -309,7 +310,7 @@ func TestRedisOnFlightCounterWithdrawDuringStalledPublish(t *testing.T) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), onFlightRedisTimeout)
 		defer cancel()
-		publishDone <- c.Publish(ctx, map[types.NamespacedName]int64{onFlightPodA: 1})
+		publishDone <- c.Publish(ctx, map[OnFlightPod]int64{onFlightPodA: 1})
 	}()
 	<-received
 
@@ -327,21 +328,21 @@ func TestRedisOnFlightCounterNextPublishCorrectsFailedPublish(t *testing.T) {
 	writer, reader := counters[0], counters[1]
 	ctx := context.Background()
 
-	require.NoError(t, writer.Publish(ctx, map[types.NamespacedName]int64{onFlightPodA: 2, onFlightPodB: 1}))
+	require.NoError(t, writer.Publish(ctx, map[OnFlightPod]int64{onFlightPodA: 2, onFlightPodB: 1}))
 
 	// One request to each pod finishes while Redis is unreachable.
 	mr.Close()
-	require.Error(t, writer.Publish(ctx, map[types.NamespacedName]int64{onFlightPodA: 1}))
+	require.Error(t, writer.Publish(ctx, map[OnFlightPod]int64{onFlightPodA: 1}))
 	require.NoError(t, mr.Restart())
 	got, err := reader.FetchOthers(ctx, onFlightPods)
 	require.NoError(t, err)
-	assert.Equal(t, map[types.NamespacedName]int64{onFlightPodA: 2, onFlightPodB: 1}, got,
+	assert.Equal(t, map[OnFlightPod]int64{onFlightPodA: 2, onFlightPodB: 1}, got,
 		"a failed publish must leave the previous counts in place")
 
-	require.NoError(t, writer.Publish(ctx, map[types.NamespacedName]int64{onFlightPodA: 1}))
+	require.NoError(t, writer.Publish(ctx, map[OnFlightPod]int64{onFlightPodA: 1}))
 	got, err = reader.FetchOthers(ctx, onFlightPods)
 	require.NoError(t, err)
-	assert.Equal(t, map[types.NamespacedName]int64{onFlightPodA: 1}, got,
+	assert.Equal(t, map[OnFlightPod]int64{onFlightPodA: 1}, got,
 		"the next publish must replace the counts the failed one left behind")
 	assert.Equal(t, onFlightTTL, mr.TTL(onFlightRouterKey("writer")))
 }

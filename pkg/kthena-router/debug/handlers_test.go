@@ -405,9 +405,9 @@ func (m *MockStore) GetSecret(name types.NamespacedName) *corev1.Secret {
 
 func (m *MockStore) SyncOnFlightCounts() {}
 
-func (m *MockStore) IncrPodOnFlightRequests(podName types.NamespacedName) {}
+func (m *MockStore) IncrPodOnFlightRequests(datastore.OnFlightPod) {}
 
-func (m *MockStore) DecrPodOnFlightRequests(podName types.NamespacedName) {}
+func (m *MockStore) DecrPodOnFlightRequests(datastore.OnFlightPod) {}
 
 func newTestContext(params gin.Params) (*gin.Context, *httptest.ResponseRecorder) {
 	w := httptest.NewRecorder()
