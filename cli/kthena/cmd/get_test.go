@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	networking "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 )
 
@@ -246,6 +247,25 @@ func TestGetListOnlyCommandsRejectPositionalArguments(t *testing.T) {
 			require.Equal(t, name, cmd.Name())
 			require.ErrorContains(t, cmd.ValidateArgs(args), "my-resource")
 			require.NoError(t, cmd.ValidateArgs(nil))
+		})
+	}
+}
+
+func TestModelRouteNames(t *testing.T) {
+	tests := []struct {
+		name string
+		spec networking.ModelRouteSpec
+		want string
+	}{
+		{name: "base model", spec: networking.ModelRouteSpec{ModelName: "base"}, want: "base"},
+		{name: "adapters only", spec: networking.ModelRouteSpec{LoraAdapters: []string{"code", "chat"}}, want: "code,chat"},
+		{name: "base model and adapters", spec: networking.ModelRouteSpec{ModelName: "base", LoraAdapters: []string{"code", "chat"}}, want: "base,code,chat"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := modelRouteNames(tt.spec); got != tt.want {
+				t.Errorf("modelRouteNames() = %q, want %q", got, tt.want)
+			}
 		})
 	}
 }
