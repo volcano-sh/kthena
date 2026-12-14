@@ -44,6 +44,8 @@ type HomogeneousTargetApplyConfiguration struct {
 	MinReplicas *int32 `json:"minReplicas,omitempty"`
 	// MaxReplicas defines the maximum number of replicas allowed (e.g., 6).
 	MaxReplicas *int32 `json:"maxReplicas,omitempty"`
+	// Schedules overrides min/max during time windows.
+	Schedules []AutoscalingScheduleApplyConfiguration `json:"schedules,omitempty"`
 }
 
 // HomogeneousTargetApplyConfiguration constructs a declarative configuration of the HomogeneousTarget type for use with
@@ -73,5 +75,18 @@ func (b *HomogeneousTargetApplyConfiguration) WithMinReplicas(value int32) *Homo
 // If called multiple times, the MaxReplicas field is set to the value of the last call.
 func (b *HomogeneousTargetApplyConfiguration) WithMaxReplicas(value int32) *HomogeneousTargetApplyConfiguration {
 	b.MaxReplicas = &value
+	return b
+}
+
+// WithSchedules adds the given value to the Schedules field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the Schedules field.
+func (b *HomogeneousTargetApplyConfiguration) WithSchedules(values ...*AutoscalingScheduleApplyConfiguration) *HomogeneousTargetApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithSchedules")
+		}
+		b.Schedules = append(b.Schedules, *values[i])
+	}
 	return b
 }

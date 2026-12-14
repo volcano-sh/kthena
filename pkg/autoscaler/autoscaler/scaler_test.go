@@ -146,3 +146,38 @@ func TestNeedUpdateAfterPolicyEditOrRecreate(t *testing.T) {
 		})
 	}
 }
+
+func TestScaleOneTargetScheduledBounds(t *testing.T) {
+	behavior := &workload.AutoscalingPolicyBehavior{}
+	schedules := []workload.AutoscalingSchedule{{
+		Name:        "daily-peak",
+		StartTime:   "09:00",
+		EndTime:     "18:00",
+		MinReplicas: ptr(int32(10)),
+		MaxReplicas: ptr(int32(10)),
+	}}
+	base := scaleOneTargetInput{
+		Status:                        NewStatus(behavior),
+		Behavior:                      behavior,
+		MinReplicas:                   1,
+		MaxReplicas:                   5,
+		CurrentReplicas:               2,
+		TolerancePercent:              0,
+		MetricTargets:                 algorithm.Metrics{"load": 1},
+		UnreadyInstancesCountByMetric: map[string]int32{},
+		Schedules:                     schedules,
+	}
+
+	inWindow := base
+	inWindow.Now = time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	if got := scaleOneTarget(inWindow); got.CorrectedReplicas != 10 {
+		t.Fatalf("in-window corrected replicas = %d, want 10", got.CorrectedReplicas)
+	}
+
+	outside := base
+	outside.Status = NewStatus(behavior)
+	outside.Now = time.Date(2026, 12, 14, 19, 0, 0, 0, time.UTC)
+	if got := scaleOneTarget(outside); got.CorrectedReplicas > 5 {
+		t.Fatalf("outside-window corrected replicas = %d, want <= 5", got.CorrectedReplicas)
+	}
+}

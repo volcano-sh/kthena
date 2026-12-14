@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	registryv1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
+	"github.com/volcano-sh/kthena/pkg/autoscaler/algorithm"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -101,6 +102,9 @@ func (v *AutoscalingPolicyValidator) validateAutoscalingPolicy(policy *registryv
 
 	// Validate disaggregated target role-level metric and ratio configuration.
 	allErrs = append(allErrs, v.validateDisaggregatedTarget(policy)...)
+
+	// Validate time-based replica bounds on both target types.
+	allErrs = append(allErrs, v.validateSchedules(policy)...)
 
 	// Validate scale down behavior
 	allErrs = append(allErrs, v.validateScaleDownBehavior(policy)...)
@@ -181,6 +185,37 @@ func validateTargetRef(targetRef *corev1.ObjectReference, path *field.Path) fiel
 			targetRef.Name,
 			"targetRef.name must be set, but got empty",
 		))
+	}
+	return allErrs
+}
+
+// validateSchedules validates time-based replica bounds on both target types.
+func (v *AutoscalingPolicyValidator) validateSchedules(policy *registryv1.AutoscalingPolicy) field.ErrorList {
+	var allErrs field.ErrorList
+	specPath := field.NewPath("spec")
+
+	if policy.Spec.HomogeneousTarget != nil {
+		for i := range policy.Spec.HomogeneousTarget.Schedules {
+			if len(policy.Spec.HomogeneousTarget.Schedules[i].Roles) > 0 {
+				allErrs = append(allErrs, field.Invalid(
+					specPath.Child("homogeneousTarget").Child("schedules").Index(i).Child("roles"),
+					"",
+					"roles is only supported for disaggregatedTarget",
+				))
+			}
+		}
+		for _, err := range algorithm.ValidateSchedules(policy.Spec.HomogeneousTarget.Schedules, nil) {
+			allErrs = append(allErrs, field.Invalid(specPath.Child("homogeneousTarget").Child("schedules"), "", err.Error()))
+		}
+	}
+	if policy.Spec.DisaggregatedTarget != nil {
+		roles := make(map[string]struct{}, len(policy.Spec.DisaggregatedTarget.Roles))
+		for role := range policy.Spec.DisaggregatedTarget.Roles {
+			roles[role] = struct{}{}
+		}
+		for _, err := range algorithm.ValidateSchedules(policy.Spec.DisaggregatedTarget.Schedules, roles) {
+			allErrs = append(allErrs, field.Invalid(specPath.Child("disaggregatedTarget").Child("schedules"), "", err.Error()))
+		}
 	}
 	return allErrs
 }
