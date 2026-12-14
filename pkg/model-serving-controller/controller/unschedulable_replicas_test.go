@@ -358,6 +358,12 @@ func TestUpdatePodFiltersCoordinatedRolloutEnqueues(t *testing.T) {
 		{name: "unrelated annotation", change: func(p *corev1.Pod) {
 			p.Annotations = map[string]string{"example.com/updated": "true"}
 		}},
+		{name: "unrelated label", change: func(p *corev1.Pod) {
+			p.Labels["example.com/team"] = "ml"
+		}},
+		{name: "role template hash changes", change: func(p *corev1.Pod) {
+			p.Labels[workloadv1alpha1.RoleTemplateHashLabelKey] = "new-hash"
+		}, wantEnqueue: true},
 		{name: "readiness loss", wasReady: true, wantEnqueue: true},
 		{name: "revision changes", change: func(p *corev1.Pod) {
 			p.Labels[workloadv1alpha1.RevisionLabelKey] = "new-revision"

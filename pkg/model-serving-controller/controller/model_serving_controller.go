@@ -21,7 +21,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"reflect"
 	"slices"
@@ -466,10 +465,30 @@ func coordinatedPodObservationChanged(oldPod, newPod *corev1.Pod) bool {
 		oldPod.UID != newPod.UID ||
 		oldPod.Status.Phase != newPod.Status.Phase ||
 		utils.IsPodRunningAndReady(oldPod) ||
-		!maps.Equal(oldPod.Labels, newPod.Labels) ||
+		coordinatedPodLabelsChanged(oldPod.Labels, newPod.Labels) ||
 		!reflect.DeepEqual(metav1.GetControllerOfNoCopy(oldPod), metav1.GetControllerOfNoCopy(newPod)) ||
 		oldPod.Annotations[surgeAnnotation] != newPod.Annotations[surgeAnnotation] ||
 		oldPod.Annotations[workloadv1alpha1.InPlaceUpdateStateAnnotationKey] != newPod.Annotations[workloadv1alpha1.InPlaceUpdateStateAnnotationKey]
+}
+
+// Compare the labels used to select Pods and identify their role, template, and revision.
+func coordinatedPodLabelsChanged(oldLabels, newLabels map[string]string) bool {
+	for _, key := range [...]string{
+		workloadv1alpha1.ModelServingNameLabelKey,
+		workloadv1alpha1.GroupNameLabelKey,
+		workloadv1alpha1.RoleLabelKey,
+		workloadv1alpha1.RoleIDKey,
+		workloadv1alpha1.EntryLabelKey,
+		workloadv1alpha1.RevisionLabelKey,
+		workloadv1alpha1.RoleTemplateHashLabelKey,
+	} {
+		oldValue, oldExists := oldLabels[key]
+		newValue, newExists := newLabels[key]
+		if oldValue != newValue || oldExists != newExists {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *ModelServingController) addServingGroupAndRoleFromPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, pod *corev1.Pod) {
