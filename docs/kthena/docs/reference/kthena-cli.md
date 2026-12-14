@@ -44,18 +44,26 @@ The CLI uses the same client configuration as `kubectl`:
 - **Context** comes from the active kubeconfig context. Switch contexts with
   `kubectl config use-context`, or point `KUBECONFIG` at another file for one
   command.
-- **Namespace** resolution for `get` and `describe` is, in order:
+- **Namespace** resolution for `get` is, in order:
   1. `-A`/`--all-namespaces` — list across every namespace.
   2. `-n`/`--namespace` — the namespace you pass.
   3. The kubeconfig context namespace (falls back to `default`).
+- **`describe`** resolves the namespace from `-n`/`--namespace`, then the
+  kubeconfig context. It has no `-A`/`--all-namespaces` flag.
+- **Templates** (`get templates`, `get template`, `describe template`) are
+  read from bundled files and ignore namespace flags.
 - **`create manifest`** uses `-n`/`--namespace` with a `default` default. An
   explicit `-n` overrides a `namespace` value from `--values-file` or `--set`;
   otherwise a namespace from those values is kept.
 
-The CLI authenticates as your kubeconfig identity, so it needs `get`/`list` on
-the resources you read and `create` on the kinds you apply with
-`create manifest`. Scope those permissions to the namespaces you use; no
-cluster-wide access is required for namespaced resources.
+The CLI authenticates as your kubeconfig identity:
+
+- Reading namespaced resources needs `get`/`list` in the target namespaces. A
+  namespaced Role/RoleBinding is enough.
+- `-A`/`--all-namespaces` lists across every namespace, so it needs a
+  cluster-wide `list` (a ClusterRole/ClusterRoleBinding).
+- `create manifest` (without `--dry-run`) needs `create` on the rendered
+  kinds in the target namespace.
 
 ## Command overview
 
@@ -128,7 +136,9 @@ The `-o`/`--output` flag is currently honored by the template commands:
 | `get autoscaling-policies` | `NAME`, `AGE` |
 | `get model-boosters` | `NAME`, `STATUS`, `AGE` |
 
-With `-A`/`--all-namespaces`, every table gains a leading `NAMESPACE` column.
+`-A`/`--all-namespaces` is available on `get` and adds a leading `NAMESPACE`
+column to the cluster resource tables. The template listings are local and do
+not gain one.
 
 - `READY` is `availableReplicas/replicas` for the ModelServing.
 - `STATUS` for a ModelServing is derived from its conditions: `Available`,
@@ -154,8 +164,10 @@ kthena describe autoscaling-policy my-policy
 kthena describe template deepseek-ai/DeepSeek-R1-Distill-Qwen-32B
 ```
 
-Describe verbs accept the same aliases as `get` (`ms`, `mserver`, `mroute`,
-`asp`).
+Describe uses the singular resource name (`model-serving`, `model-server`,
+`model-route`, `autoscaling-policy`, `model-booster`) and accepts the short
+aliases `ms`, `mserver`, `mroute`, and `asp`. Unlike `get`, the plural forms
+are not registered, and `describe` has no `-A`/`--all-namespaces` flag.
 
 ## `kthena create manifest`
 
@@ -258,17 +270,13 @@ its namespace.
 Start broad, then narrow down with `describe`:
 
 ```bash
-# Is the workload ready, and which namespace is it in?
+# 1. Find the workload and note its namespace
 kthena get model-servings --all-namespaces
 
-# What did the controller report?
-kthena describe model-serving my-serving
-
-# Is the backend discovered with the expected engine and port?
-kthena get model-servers
-
-# Does a route exist for the model name clients send?
-kthena get model-routes
+# 2. Use that namespace for the remaining commands
+kthena describe model-serving my-serving -n <namespace>
+kthena get model-servers -n <namespace>
+kthena get model-routes -n <namespace>
 ```
 
 ## Troubleshooting
@@ -289,6 +297,15 @@ The generated per-command reference pages list every flag:
 - [kthena get](kthena-cli/kthena_get.md) — list resources
 - [kthena describe](kthena-cli/kthena_describe.md) — inspect a resource
 - [kthena create manifest](kthena-cli/kthena_create_manifest.md) — render and create
+
+:::tip Keeping this page in sync
+The per-command pages under `reference/kthena-cli/` are generated from the
+cobra `Long`/`Example` text in `cli/kthena/cmd/*.go`. When a CLI change
+affects user-visible behavior, update that help text and run `make gen-docs`
+(or `go run ./cli/kthena/internal/tools/docgen/main.go`) instead of editing
+the generated pages by hand. `make gen-check` in CI regenerates the pages and
+fails if the tracked tree is stale.
+:::
 
 ## Integrating with kubectl-ai
 

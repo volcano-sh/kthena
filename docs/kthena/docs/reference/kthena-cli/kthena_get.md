@@ -19,8 +19,9 @@ Supported resources:
   model-boosters         List deprecated ModelBooster resources (alias: model-booster)
 
 The namespace comes from -n/--namespace and falls back to the current
-kubeconfig context. -A/--all-namespaces lists resources across every
-namespace and adds a NAMESPACE column to the table output.
+kubeconfig context. For cluster resources, -A/--all-namespaces lists
+across every namespace and adds a NAMESPACE column. Templates are local
+and ignore both flags.
 
 ### Examples
 
