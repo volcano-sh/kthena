@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -188,6 +189,7 @@ func (c *HTTPRouteController) syncHandler(key string) error {
 	// Check all parentRefs and keep the listeners that accept the route
 	var gatewayPending bool
 	var acceptedParentRefs []gatewayv1.ParentReference
+	var parentStatuses []gatewayv1.RouteParentStatus
 	for _, parentRef := range httpRoute.Spec.ParentRefs {
 		if !isGatewayParentRef(parentRef) {
 			continue
@@ -208,6 +210,7 @@ func (c *HTTPRouteController) syncHandler(key string) error {
 				return err
 			}
 			acceptedParentRefs = append(acceptedParentRefs, parentRefs...)
+			parentStatuses = append(parentStatuses, routeParentStatus(gw, httpRoute, parentRef, len(parentRefs) > 0))
 		}
 	}
 	if len(acceptedParentRefs) > 0 {
@@ -216,26 +219,16 @@ func (c *HTTPRouteController) syncHandler(key string) error {
 		if err := c.store.AddOrUpdateHTTPRoute(storedRoute); err != nil {
 			return err
 		}
-
-		// Update HTTPRoute status with Accepted=True and ResolvedRefs=True
-		if err := c.updateHTTPRouteStatus(httpRoute, acceptedParentRefs); err != nil {
-			klog.Errorf("Failed to update HTTPRoute %s/%s status: %v", namespace, name, err)
-		}
-		return nil
-	}
-	if gatewayPending {
-		// No Gateway accepts the route now. Stop serving it and remove the
-		// status entries this controller wrote for it. The route is queued
+	} else {
+		// No Gateway accepts the route now, so stop serving it. The route is queued
 		// again when a kthena-router Gateway it references is created or updated.
 		_ = c.store.DeleteHTTPRoute(key)
-		if err := c.updateHTTPRouteStatus(httpRoute, nil); err != nil {
-			klog.Errorf("Failed to update HTTPRoute %s/%s status: %v", namespace, name, err)
-		}
-		klog.V(2).Infof("HTTPRoute %s/%s is waiting for its Gateway", namespace, name)
-		return nil
+		klog.V(2).Infof("HTTPRoute %s/%s is not served: gatewayPending=%t, rejected parents=%d", namespace, name, gatewayPending, len(parentStatuses))
 	}
-	klog.V(4).Infof("Skipping HTTPRoute %s/%s: does not reference kthena-router Gateway", namespace, name)
-	_ = c.store.DeleteHTTPRoute(key)
+
+	if err := c.updateHTTPRouteStatus(httpRoute, parentStatuses); err != nil {
+		klog.Errorf("Failed to update HTTPRoute %s/%s status: %v", namespace, name, err)
+	}
 	return nil
 }
 
@@ -382,45 +375,71 @@ func (c *HTTPRouteController) enqueueHTTPRoutesForNamespace(obj interface{}) {
 	}
 }
 
-// updateHTTPRouteStatus patches the HTTPRoute status with Accepted=True and ResolvedRefs=True
-// for each accepted parent reference.
-func (c *HTTPRouteController) updateHTTPRouteStatus(httpRoute *gatewayv1.HTTPRoute, acceptedParentRefs []gatewayv1.ParentReference) error {
+func routeParentStatus(gw *gatewayv1.Gateway, httpRoute *gatewayv1.HTTPRoute, parentRef gatewayv1.ParentReference, accepted bool) gatewayv1.RouteParentStatus {
+	now := metav1.Now()
+	status := gatewayv1.RouteParentStatus{
+		ParentRef:      parentRef,
+		ControllerName: gatewayv1.GatewayController(ControllerName),
+	}
+	if !accepted {
+		reason, message := gatewayv1.RouteReasonNoMatchingParent, "No listener of the Gateway matches the sectionName and port of the parentRef"
+		for _, listener := range gw.Spec.Listeners {
+			if parentRefSelectsListener(parentRef, listener) {
+				reason, message = gatewayv1.RouteReasonNotAllowedByListeners, "The allowedRoutes of the Gateway listeners do not allow this route"
+				break
+			}
+		}
+		status.Conditions = []metav1.Condition{{
+			Type:               string(gatewayv1.RouteConditionAccepted),
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: httpRoute.Generation,
+			LastTransitionTime: now,
+			Reason:             string(reason),
+			Message:            message,
+		}}
+		return status
+	}
+	status.Conditions = []metav1.Condition{
+		{
+			Type:               string(gatewayv1.RouteConditionAccepted),
+			Status:             metav1.ConditionTrue,
+			ObservedGeneration: httpRoute.Generation,
+			LastTransitionTime: now,
+			Reason:             string(gatewayv1.RouteReasonAccepted),
+			Message:            "Route is accepted by kthena-router controller",
+		},
+		{
+			Type:               string(gatewayv1.RouteConditionResolvedRefs),
+			Status:             metav1.ConditionTrue,
+			ObservedGeneration: httpRoute.Generation,
+			LastTransitionTime: now,
+			Reason:             string(gatewayv1.RouteReasonResolvedRefs),
+			Message:            "All backend references are resolved",
+		},
+	}
+	return status
+}
+
+// updateHTTPRouteStatus writes the given parent statuses to the HTTPRoute and removes
+// the other entries this controller wrote for it.
+func (c *HTTPRouteController) updateHTTPRouteStatus(httpRoute *gatewayv1.HTTPRoute, parentStatuses []gatewayv1.RouteParentStatus) error {
 	ctx := context.Background()
+	controllerName := gatewayv1.GatewayController(ControllerName)
+
+	if len(parentStatuses) == 0 && !slices.ContainsFunc(httpRoute.Status.Parents, func(parent gatewayv1.RouteParentStatus) bool {
+		return parent.ControllerName == controllerName
+	}) {
+		return nil
+	}
 
 	current, err := c.gatewayClient.GatewayV1().HTTPRoutes(httpRoute.Namespace).Get(ctx, httpRoute.Name, metav1.GetOptions{})
 	if err != nil {
 		return fmt.Errorf("failed to get httproute for status update: %w", err)
 	}
 
-	now := metav1.Now()
-	controllerName := gatewayv1.GatewayController(ControllerName)
-
-	// Build our desired parent status entries, keyed by parent reference identity.
 	desiredByParent := make(map[string]gatewayv1.RouteParentStatus)
-	for _, parentRef := range acceptedParentRefs {
-		key := parentRefKey(parentRef)
-		desiredByParent[key] = gatewayv1.RouteParentStatus{
-			ParentRef:      parentRef,
-			ControllerName: controllerName,
-			Conditions: []metav1.Condition{
-				{
-					Type:               string(gatewayv1.RouteConditionAccepted),
-					Status:             metav1.ConditionTrue,
-					ObservedGeneration: current.Generation,
-					LastTransitionTime: now,
-					Reason:             string(gatewayv1.RouteReasonAccepted),
-					Message:            "Route is accepted by kthena-router controller",
-				},
-				{
-					Type:               string(gatewayv1.RouteConditionResolvedRefs),
-					Status:             metav1.ConditionTrue,
-					ObservedGeneration: current.Generation,
-					LastTransitionTime: now,
-					Reason:             string(gatewayv1.RouteReasonResolvedRefs),
-					Message:            "All backend references are resolved",
-				},
-			},
-		}
+	for _, parentStatus := range parentStatuses {
+		desiredByParent[parentRefKey(parentStatus.ParentRef)] = parentStatus
 	}
 
 	// Merge: preserve foreign controller entries, update only our own.
@@ -465,7 +484,7 @@ func (c *HTTPRouteController) updateHTTPRouteStatus(httpRoute *gatewayv1.HTTPRou
 		return fmt.Errorf("failed to update httproute status: %w", err)
 	}
 
-	klog.V(2).Infof("Updated HTTPRoute %s/%s status: %d parents (Accepted=True, ResolvedRefs=True)", httpRoute.Namespace, httpRoute.Name, len(newParents))
+	klog.V(2).Infof("Updated HTTPRoute %s/%s status: %d parents", httpRoute.Namespace, httpRoute.Name, len(newParents))
 	return nil
 }
 
@@ -480,7 +499,15 @@ func parentRefKey(ref gatewayv1.ParentReference) string {
 	if ref.Kind != nil {
 		kind = string(*ref.Kind)
 	}
-	return fmt.Sprintf("%s/%s/%s", ns, ref.Name, kind)
+	section := ""
+	if ref.SectionName != nil {
+		section = string(*ref.SectionName)
+	}
+	port := gatewayv1.PortNumber(0)
+	if ref.Port != nil {
+		port = *ref.Port
+	}
+	return fmt.Sprintf("%s/%s/%s/%s/%d", ns, ref.Name, kind, section, port)
 }
 
 // routeStatusEqual checks if two []RouteParentStatus slices are equivalent
@@ -493,7 +520,7 @@ func routeStatusEqual(a, b []gatewayv1.RouteParentStatus) bool {
 		if a[i].ControllerName != b[i].ControllerName {
 			return false
 		}
-		if a[i].ParentRef.Name != b[i].ParentRef.Name {
+		if parentRefKey(a[i].ParentRef) != parentRefKey(b[i].ParentRef) {
 			return false
 		}
 		for _, condType := range []string{
@@ -505,7 +532,7 @@ func routeStatusEqual(a, b []gatewayv1.RouteParentStatus) bool {
 			if (ac == nil) != (bc == nil) {
 				return false
 			}
-			if ac != nil && ac.Status != bc.Status {
+			if ac != nil && (ac.Status != bc.Status || ac.Reason != bc.Reason) {
 				return false
 			}
 		}
