@@ -69,16 +69,17 @@ func addOpenAIStreamingTokenUsage(c *gin.Context, modelRequest map[string]interf
 		return false
 	}
 
-	streamOptionsValue, exists := modelRequest["stream_options"]
+	// A JSON null is the same as an omitted field in the OpenAI schema.
+	streamOptionsValue := modelRequest["stream_options"]
 	streamOptions, ok := streamOptionsValue.(map[string]interface{})
-	if exists && !ok {
+	if streamOptionsValue != nil && !ok {
 		return false
 	}
-	if !exists {
+	if streamOptionsValue == nil {
 		streamOptions = map[string]interface{}{}
 		modelRequest["stream_options"] = streamOptions
 	}
-	if includeUsageValue, exists := streamOptions["include_usage"]; exists {
+	if includeUsageValue := streamOptions["include_usage"]; includeUsageValue != nil {
 		includeUsage, ok := includeUsageValue.(bool)
 		if !ok || includeUsage {
 			return false
