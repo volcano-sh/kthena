@@ -190,6 +190,14 @@ func decodeTemplateValues(data []byte, values *map[string]interface{}) error {
 		if err != nil {
 			return fmt.Errorf("document %d: %w", document, err)
 		}
+		if document == 1 {
+			// Decode checks duplicate keys while allowing explicit values to override YAML merge defaults.
+			// Keep the existing Helm values conversion for YAML scalar types.
+			var parsed any
+			if err := node.Decode(&parsed); err != nil {
+				return fmt.Errorf("document %d: %w", document, err)
+			}
+		}
 		if document > 1 && node.Content[0].ShortTag() != "!!null" {
 			return fmt.Errorf("document %d: values file must contain a single YAML mapping", document)
 		}
