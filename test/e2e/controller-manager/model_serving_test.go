@@ -20,7 +20,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/rand"
+	"net/http"
 	"strconv"
 	"testing"
 	"time"
@@ -49,6 +51,77 @@ const (
 	nginxImage       = "nginx:1.28.2"
 	nginxAlpineImage = "nginx:alpine"
 )
+
+// TestModelServingRuntimeDrain uses a Python-free engine. Its metrics switch
+// to idle only when nginx logs the completed streaming response.
+func TestModelServingRuntimeDrain(t *testing.T) {
+	ctx, kthenaClient, kubeClient := setupControllerManagerE2ETest(t)
+	ms := createBasicModelServing("test-runtime-drain", 1, 0)
+	ms.Annotations = map[string]string{workload.DrainTimeoutAnnotationKey: "60s"}
+	engine := &ms.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0]
+	engine.Image = nginxAlpineImage
+	engine.Command = []string{"sh", "-ec", `
+dd if=/dev/zero of=/tmp/stream bs=1024 count=8
+cat >/tmp/nginx.conf <<'EOF'
+events {}
+http {
+  log_format scrape 'running=$running';
+  server {
+    listen 80;
+    location = /stream {
+      root /tmp;
+      limit_rate 2k;
+      access_log /tmp/completed;
+    }
+    location = /metrics {
+      set $running 1;
+      if (-s /tmp/completed) { set $running 0; }
+      access_log /dev/stdout scrape;
+      return 200 "vllm:num_requests_running $running\nvllm:num_requests_waiting 0\n";
+    }
+  }
+}
+EOF
+echo 'Starting streaming fixture'
+exec nginx -c /tmp/nginx.conf -g 'daemon off;'
+`}
+	engine.ReadinessProbe = &corev1.Probe{
+		ProbeHandler: corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt(80)}},
+	}
+	createAndWaitForModelServing(t, ctx, kthenaClient, ms)
+	pods := kubeClient.CoreV1().Pods(testNamespace)
+	list, err := pods.List(ctx, metav1.ListOptions{LabelSelector: modelServingLabelSelector(ms.Name)})
+	require.NoError(t, err)
+	require.Len(t, list.Items, 1)
+	pod := list.Items[0]
+	port := utils.AllocateLocalPort(t)
+	pf, err := utils.SetupPortForwardToPod(testNamespace, pod.Name, port, "80")
+	require.NoError(t, err)
+	defer pf.Close()
+
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	logs, err := pods.GetLogs(pod.Name, &corev1.PodLogOptions{Container: engine.Name, Follow: true}).Stream(ctx)
+	require.NoError(t, err)
+	defer logs.Close()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+port+"/stream", nil)
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	_, err = io.ReadFull(resp.Body, make([]byte, 1))
+	require.NoError(t, err)
+	start := time.Now()
+	require.NoError(t, pods.Delete(ctx, pod.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pod.UID}}))
+	n, err := io.Copy(io.Discard, resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, int64(8191), n)
+	output, err := io.ReadAll(logs)
+	require.NoError(t, err)
+	assert.Regexp(t, `(?s)running=1.*running=0`, string(output))
+	assert.Less(t, time.Since(start), 21*time.Second, "engine should exit before the default drain budget expires")
+}
 
 // TestModelServingLifecycle verifies the full lifecycle of a ModelServing resource:
 // Create -> Verify Ready -> Update (change image) -> Verify Updated -> Delete -> Verify Deleted.
