@@ -32,13 +32,22 @@ var describeCmd = &cobra.Command{
 	Short: "Show detailed information about a specific resource",
 	Long: `Show detailed information about a specific resource.
 
-You can describe templates and other kthena resources.
+describe prints a short header (name, namespace, creation time, age) followed
+by the full resource as YAML.
 
-Examples:
-  kthena describe template DeepSeek-R1-Distill-Qwen-32B
-  kthena describe model-booster my-model
+Supported resources:
+  template NAME          Show one bundled manifest template
+  model-servings         Describe a ModelServing (alias: ms)
+  model-servers          Describe a ModelServer (alias: mserver)
+  model-routes           Describe a ModelRoute (alias: mroute)
+  autoscaling-policies   Describe an AutoscalingPolicy (alias: asp)
+  model-boosters         Describe a deprecated ModelBooster (alias: model-booster)`,
+	Example: `  kthena describe template deepseek-ai/DeepSeek-R1-Distill-Qwen-32B
   kthena describe model-serving my-serving
-  kthena describe autoscaling-policy my-policy`,
+  kthena describe model-server my-server
+  kthena describe model-route my-route
+  kthena describe asp my-policy
+  kthena describe model-serving my-serving -n production`,
 }
 
 // describeTemplateCmd represents the describe template command
@@ -48,8 +57,11 @@ var describeTemplateCmd = &cobra.Command{
 	Long: `Show detailed information about a specific template.
 
 This will display the template description, available variables,
-and the full template content.`,
+and the full template content. Use the vendor/model name shown by
+"kthena get templates".`,
 	Args: cobra.ExactArgs(1),
+	Example: `  kthena describe template deepseek-ai/DeepSeek-R1-Distill-Qwen-32B
+  kthena describe template Qwen/Qwen3-8B`,
 	RunE: runDescribeTemplate,
 }
 
@@ -59,8 +71,11 @@ var describeModelBoosterCmd = &cobra.Command{
 	Short: "Show detailed information about a model booster",
 	Long: `Show detailed information about a specific ModelBooster resource in the cluster.
 
+ModelBooster is deprecated in v1.1; prefer model-serving and model-server.
 This will display the model booster configuration, status, and resource details.`,
 	Args: cobra.ExactArgs(1),
+	Example: `  kthena describe model-booster my-model
+  kthena describe model-booster my-model -n production`,
 	RunE: runDescribeModelBooster,
 }
 
@@ -73,6 +88,8 @@ var describeModelServingCmd = &cobra.Command{
 
 This will display the model serving configuration, status, and resource details.`,
 	Args: cobra.ExactArgs(1),
+	Example: `  kthena describe model-serving my-serving
+  kthena describe ms my-serving -n production`,
 	RunE: runDescribeModelServing,
 }
 
@@ -85,6 +102,8 @@ var describeAutoscalingPolicyCmd = &cobra.Command{
 
 This will display the autoscaling policy configuration and rules.`,
 	Args: cobra.ExactArgs(1),
+	Example: `  kthena describe autoscaling-policy my-policy
+  kthena describe asp my-policy -n production`,
 	RunE: runDescribeAutoscalingPolicy,
 }
 var describeModelRouteCmd = &cobra.Command{
@@ -95,6 +114,8 @@ var describeModelRouteCmd = &cobra.Command{
 
 This will display the model route configuration including rules, target models, and rate limits.`,
 	Args: cobra.ExactArgs(1),
+	Example: `  kthena describe model-route my-route
+  kthena describe mroute my-route -n production`,
 	RunE: runDescribeModelRoute,
 }
 
@@ -106,6 +127,8 @@ var describeModelServerCmd = &cobra.Command{
 
 This will display the model server configuration including inference engine, workload selector, and traffic policy.`,
 	Args: cobra.ExactArgs(1),
+	Example: `  kthena describe model-server my-server
+  kthena describe mserver my-server -n production`,
 	RunE: runDescribeModelServer,
 }
 

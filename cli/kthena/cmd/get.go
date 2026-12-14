@@ -44,15 +44,37 @@ var getCmd = &cobra.Command{
 	Short: "Display one or many resources",
 	Long: `Display one or many resources.
 
-You can get templates, models, model-servings, and autoscaling policies.
+Supported resources:
+  templates              List the bundled manifest templates
+  template NAME          Show one bundled manifest template
+  model-servings         List ModelServing resources (alias: ms, model-serving)
+  model-servers          List ModelServer resources (alias: mserver, model-server)
+  model-routes           List ModelRoute resources (alias: mroute, model-route)
+  autoscaling-policies   List AutoscalingPolicy resources (alias: asp, autoscaling-policy)
+  model-boosters         List deprecated ModelBooster resources (alias: model-booster)
 
-Examples:
+The namespace comes from -n/--namespace and falls back to the current
+kubeconfig context. -A/--all-namespaces lists resources across every
+namespace and adds a NAMESPACE column to the table output.`,
+	Example: `  # Browse and inspect bundled templates
   kthena get templates
-  kthena get template deepseek-r1-distill-llama-8b
-  kthena get template deepseek-r1-distill-llama-8b -o yaml
-  kthena get model-boosters
-  kthena get model-boosters --all-namespaces
-  kthena get model-servings -n production`,
+  kthena get template deepseek-ai/DeepSeek-R1-Distill-Qwen-32B
+  kthena get template deepseek-ai/DeepSeek-R1-Distill-Qwen-32B -o yaml
+
+  # List resources in the current namespace
+  kthena get model-servings
+  kthena get model-servers
+  kthena get model-routes
+  kthena get autoscaling-policies
+
+  # Pick a namespace or list across all namespaces
+  kthena get model-servings -n production
+  kthena get model-servers --all-namespaces
+
+  # Resource aliases are accepted
+  kthena get ms
+  kthena get mserver
+  kthena get mroute`,
 }
 
 // getTemplatesCmd represents the get templates command
@@ -64,6 +86,8 @@ var getTemplatesCmd = &cobra.Command{
 Templates are predefined combinations of kthena resources that can be
 customized with your specific values.`,
 	Args: cobra.NoArgs,
+	Example: `  kthena get templates
+  kthena get templates -o yaml`,
 	RunE: runGetTemplates,
 }
 
@@ -75,6 +99,8 @@ var getTemplateCmd = &cobra.Command{
 
 Use -o yaml flag to output the template content in YAML format.`,
 	Args: cobra.ExactArgs(1),
+	Example: `  kthena get template deepseek-ai/DeepSeek-R1-Distill-Qwen-32B
+  kthena get template deepseek-ai/DeepSeek-R1-Distill-Qwen-32B -o yaml`,
 	RunE: runGetTemplate,
 }
 
@@ -85,8 +111,12 @@ var getModelBoostersCmd = &cobra.Command{
 	Short:   "List registered models",
 	Long: `List Model resources in the cluster. 
 
+ModelBooster is deprecated in v1.1; prefer ModelServing and ModelServer.
 If NAME is provided, only models containing the specified name will be displayed.`,
 	Args: cobra.MaximumNArgs(1),
+	Example: `  kthena get model-boosters
+  kthena get model-boosters my-model
+  kthena get model-boosters --all-namespaces`,
 	RunE: runGetModelBoosters,
 }
 
@@ -95,9 +125,14 @@ var getModelServingsCmd = &cobra.Command{
 	Use:     "model-servings",
 	Aliases: []string{"ms", "model-serving"},
 	Short:   "List model serving workloads",
-	Long:    `List ModelServing resources in the cluster.`,
-	Args:    cobra.NoArgs,
-	RunE:    runGetModelServings,
+	Long: `List ModelServing resources in the cluster.
+
+Columns: NAME, READY, STATUS, AGE (plus NAMESPACE with --all-namespaces).`,
+	Args: cobra.NoArgs,
+	Example: `  kthena get model-servings
+  kthena get model-servings -n production
+  kthena get model-servings --all-namespaces`,
+	RunE: runGetModelServings,
 }
 
 // getAutoscalingPoliciesCmd represents the get autoscaling-policies command
@@ -105,9 +140,13 @@ var getAutoscalingPoliciesCmd = &cobra.Command{
 	Use:     "autoscaling-policies",
 	Aliases: []string{"asp", "autoscaling-policy"},
 	Short:   "List autoscaling policies",
-	Long:    `List AutoscalingPolicy resources in the cluster.`,
-	Args:    cobra.NoArgs,
-	RunE:    runGetAutoscalingPolicies,
+	Long: `List AutoscalingPolicy resources in the cluster.
+
+Columns: NAME, AGE (plus NAMESPACE with --all-namespaces).`,
+	Args: cobra.NoArgs,
+	Example: `  kthena get autoscaling-policies
+  kthena get autoscaling-policies -n production`,
+	RunE: runGetAutoscalingPolicies,
 }
 
 func init() {
@@ -458,18 +497,31 @@ var getModelRoutesCmd = &cobra.Command{
 	Use:     "model-routes",
 	Aliases: []string{"mroute", "model-route"},
 	Short:   "List model routes",
-	Long:    `List ModelRoute resources in the cluster.`,
-	Args:    cobra.NoArgs,
-	RunE:    runGetModelRoutes,
+	Long: `List ModelRoute resources in the cluster.
+
+Columns: NAME, MODEL, RULES, AGE (plus NAMESPACE with --all-namespaces).
+MODEL is the routed model name, or the LoRA adapters when the route only
+serves adapters. RULES is the number of rules in the route.`,
+	Args: cobra.NoArgs,
+	Example: `  kthena get model-routes
+  kthena get mroute -n production
+  kthena get model-routes --all-namespaces`,
+	RunE: runGetModelRoutes,
 }
 
 var getModelServersCmd = &cobra.Command{
 	Use:     "model-servers",
 	Aliases: []string{"mserver", "model-server"},
 	Short:   "List model servers",
-	Long:    `List ModelServer resources in the cluster.`,
-	Args:    cobra.NoArgs,
-	RunE:    runGetModelServers,
+	Long: `List ModelServer resources in the cluster.
+
+Columns: NAME, ENGINE, PORT, AGE (plus NAMESPACE with --all-namespaces).
+ENGINE is spec.inferenceEngine and PORT is spec.workloadPort.port.`,
+	Args: cobra.NoArgs,
+	Example: `  kthena get model-servers
+  kthena get mserver -n production
+  kthena get model-servers --all-namespaces`,
+	RunE: runGetModelServers,
 }
 
 func runGetModelRoutes(cmd *cobra.Command, args []string) error {
