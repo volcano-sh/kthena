@@ -251,6 +251,7 @@ async def test_process_message_decodes_map_format():
     assert stored.token_ids == [1, 2, 3, 4]
     assert stored.block_size == 2
     assert stored.medium == "GPU"
+    assert stored.cache_salt == "salt"
 
     assert published[1].sglang_event.block_hashes == [-12]
     assert isinstance(published[2].sglang_event, SGLangAllBlocksClearedEvent)
