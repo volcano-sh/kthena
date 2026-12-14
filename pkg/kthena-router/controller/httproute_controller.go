@@ -46,6 +46,7 @@ type HTTPRouteController struct {
 	gatewayLister   gatewaylisters.GatewayLister
 	namespaceLister corelisters.NamespaceLister
 	httpRouteSynced cache.InformerSynced
+	gatewaySynced   cache.InformerSynced
 	namespaceSynced cache.InformerSynced
 	registration    cache.ResourceEventHandlerRegistration
 	gatewayClient   gatewayclientset.Interface
@@ -70,6 +71,7 @@ func NewHTTPRouteController(
 		gatewayLister:   gatewayInformer.Lister(),
 		namespaceLister: namespaceInformer.Lister(),
 		httpRouteSynced: httpRouteInformer.Informer().HasSynced,
+		gatewaySynced:   gatewayInformer.Informer().HasSynced,
 		namespaceSynced: namespaceInformer.Informer().HasSynced,
 		gatewayClient:   gatewayClient,
 		workqueue:       workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[any]()),
@@ -119,7 +121,7 @@ func (c *HTTPRouteController) Run(stopCh <-chan struct{}) error {
 	defer utilruntime.HandleCrash()
 	defer c.workqueue.ShutDown()
 
-	if ok := cache.WaitForCacheSync(stopCh, c.httpRouteSynced, c.namespaceSynced); !ok {
+	if ok := cache.WaitForCacheSync(stopCh, c.httpRouteSynced, c.gatewaySynced, c.namespaceSynced); !ok {
 		return fmt.Errorf("failed to wait for caches to sync")
 	}
 	c.workqueue.Add(initialSyncSignal)
@@ -194,15 +196,11 @@ func (c *HTTPRouteController) syncHandler(key string) error {
 		if parentRef.Namespace != nil {
 			gatewayNamespace = string(*parentRef.Namespace)
 		}
-		gatewayKey := fmt.Sprintf("%s/%s", gatewayNamespace, string(parentRef.Name))
-		gw := c.store.GetGateway(gatewayKey)
-		if gw == nil {
-			informerGateway, err := c.gatewayLister.Gateways(gatewayNamespace).Get(string(parentRef.Name))
-			if err != nil {
-				gatewayPending = true
-				continue
-			}
-			gw = informerGateway
+		// The store may still hold the old Gateway here, because another controller updates it.
+		gw, err := c.gatewayLister.Gateways(gatewayNamespace).Get(string(parentRef.Name))
+		if err != nil {
+			gatewayPending = true
+			continue
 		}
 		if string(gw.Spec.GatewayClassName) == DefaultGatewayClassName {
 			parentRefs, err := c.acceptedGatewayParentRefs(gw, httpRoute, parentRef)
