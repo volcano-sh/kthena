@@ -65,7 +65,9 @@ func (b *AutoscalingScheduleApplyConfiguration) WithTimezone(value string) *Auto
 // and returns the receiver, so that objects can be build by chaining "With" function invocations.
 // If called multiple times, values provided by each call will be appended to the DaysOfWeek field.
 func (b *AutoscalingScheduleApplyConfiguration) WithDaysOfWeek(values ...string) *AutoscalingScheduleApplyConfiguration {
-	b.DaysOfWeek = append(b.DaysOfWeek, values...)
+	for i := range values {
+		b.DaysOfWeek = append(b.DaysOfWeek, values[i])
+	}
 	return b
 }
 
