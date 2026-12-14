@@ -30,8 +30,29 @@ func TestCreateManifestDryRunOutputsYAML(t *testing.T) {
 
 	var output bytes.Buffer
 	root := cmd.GetRootCmd()
+	args := []string{"create", "manifest", "--template", "Qwen/Qwen3-8B", "--name", "dry-run-test", "--dry-run"}
+	manifestCmd, _, err := root.Find(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"template", "name", "dry-run"} {
+		flag := manifestCmd.Flags().Lookup(name)
+		value, changed := flag.Value.String(), flag.Changed
+		t.Cleanup(func() {
+			if err := flag.Value.Set(value); err != nil {
+				t.Errorf("restore --%s: %v", name, err)
+			}
+			flag.Changed = changed
+		})
+	}
+
+	previousOutput := root.OutOrStdout()
+	t.Cleanup(func() {
+		root.SetOut(previousOutput)
+		root.SetArgs(nil)
+	})
 	root.SetOut(&output)
-	root.SetArgs([]string{"create", "manifest", "--template", "Qwen/Qwen3-8B", "--name", "dry-run-test", "--dry-run"})
+	root.SetArgs(args)
 	if err := root.Execute(); err != nil {
 		t.Fatal(err)
 	}
