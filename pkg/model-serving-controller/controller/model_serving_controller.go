@@ -3392,6 +3392,7 @@ func (c *ModelServingController) createPod(
 			Role:          role,
 			IsEntry:       isEntry,
 			Pod:           pod,
+			Recorder:      c.recorder,
 			KubeClient:    c.kubeClientSet,
 			ServiceLister: c.servicesLister,
 		}

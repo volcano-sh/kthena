@@ -32,6 +32,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 from kthena.downloader.app import load_config
 from kthena.downloader.downloader import download_model
 from kthena.runtime.collect import process_metrics
+from kthena.runtime.drain import DrainManager
 from kthena.runtime.events import get_event_publisher, EventType
 from kthena.runtime.kv_cache_manager import (
     get_vllm_kv_cache_handler,
@@ -73,6 +74,8 @@ class AppState:
         self.sglang_zmq_subscriber = None
         self.tensorrtllm_kv_poller = None
         self.metric_standard: Optional[MetricStandard] = None
+        self.drain_manager: Optional[DrainManager] = None
+        self.drain_only = False
         self.engine_base_url: Optional[str] = None
         self.engine_metrics_url: Optional[str] = None
         self.pod_identifier: Optional[str] = None
@@ -121,6 +124,11 @@ async def lifespan(app: FastAPI):
         timeout=httpx.Timeout(TIMEOUT),
         follow_redirects=True,
     )
+
+    if state.drain_only:
+        async with state.client:
+            yield
+        return
 
     state.kv_sync_mode = get_kv_event_sync_mode()
     if state.kv_sync_mode == KV_SYNC_MODE_MEMORY:
@@ -370,17 +378,37 @@ async def get_metrics(request: Request) -> Response:
         )
 
 
+async def drain(request: Request) -> JSONResponse:
+    state = get_app_state(request.app)
+    result = await state.drain_manager.drain(state.client)
+    # Non-2xx lets kubelet record FailedPreStopHook for incomplete drains.
+    return JSONResponse({"status": result}, status_code=200 if result == "drained" else 503)
+
+
 def create_application(args: argparse.Namespace) -> FastAPI:
     app = FastAPI(lifespan=lifespan)
 
     state = get_app_state(app)
-    state.metric_standard = MetricStandard(args.engine)
+    state.drain_only = getattr(args, "drain_only", False)
+    if args.engine:
+        state.metric_standard = MetricStandard(args.engine)
     state.engine_base_url = args.engine_base_url
     state.engine_metrics_url = args.engine_base_url + args.engine_metrics_path
     state.pod_identifier = args.pod
     state.model_name = args.model
 
-    app.include_router(router)
+    if state.drain_only:
+        app.add_api_route("/health", health_check, methods=["GET"])
+    else:
+        app.include_router(router)
+
+    if state.drain_only or "DRAIN_BUDGET_SECONDS" in os.environ:
+        budget = int(os.getenv("DRAIN_BUDGET_SECONDS", "0"))
+        buffer = int(os.getenv("DRAIN_BUFFER_SECONDS", "0"))
+        if budget <= 0 or not 0 <= buffer <= 30:
+            raise ValueError("Drain requires a positive budget and a KV buffer between 0 and 30 seconds")
+        state.drain_manager = DrainManager(state.engine_metrics_url, state.metric_standard, budget, buffer)
+        app.add_api_route("/drain", drain, methods=["GET"])
 
     logger.info("Application configured for engine: %s", args.engine)
     logger.info("Engine base URL: %s", args.engine_base_url)
@@ -397,10 +425,10 @@ def parse_arguments() -> argparse.Namespace:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
 
+    parser.add_argument("--drain-only", action="store_true", help="Serve only health and drain endpoints")
     parser.add_argument(
         "-E", "--engine",
         type=str,
-        required=True,
         help="Inference engine name"
     )
 
@@ -435,18 +463,19 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "-I", "--pod",
         type=str,
-        required=True,
         help="Pod identifier"
     )
 
     parser.add_argument(
         "-N", "--model",
         type=str,
-        required=True,
         help="Model name"
     )
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not args.drain_only and not (args.engine and args.pod and args.model):
+        parser.error("--engine, --pod and --model are required unless --drain-only is set")
+    return args
 
 
 # Bound of the graceful shutdown. Connections whose client does not read

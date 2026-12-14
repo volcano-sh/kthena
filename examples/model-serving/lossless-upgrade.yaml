@@ -1,7 +1,8 @@
 # Lossless upgrade example: aggregated (non-PD) ModelServing.
 #
 # The annotation below enables the lossless drain: on deletion the router stops
-# dispatching new requests to the Pod and its preStop hook polls the engine
+# dispatching new requests to the Pod and its HTTP preStop calls Kthena Runtime.
+# The injected native sidecar (Kubernetes 1.29+ by default) polls engine
 # metrics until in-flight reaches zero. Both the polling and the optional KV
 # buffer hold share the preStop budget min(drain-timeout, 70% of the Pod's
 # terminationGracePeriodSeconds) before SIGTERM is sent. Remove the annotation
@@ -33,5 +34,5 @@ spec:
               - name: vllm
                 image: ghcr.io/volcano-sh/kthena-engine:vllm-ascend_v0.10.1rc1_mooncake_v0.3.5
                 ports:
-                  - containerPort: 8000    # serving + metrics port, read by the preStop hook
+                  - containerPort: 8000    # serving + metrics port, polled by Runtime
         workerReplicas: 0

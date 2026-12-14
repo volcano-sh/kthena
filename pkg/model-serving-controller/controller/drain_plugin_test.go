@@ -106,7 +106,10 @@ func TestCreatePodInjectsDrainHookThroughPlugin(t *testing.T) {
 			}
 			require.NotNil(t, lifecycle)
 			require.NotNil(t, lifecycle.PreStop)
-			assert.Contains(t, lifecycle.PreStop.Exec.Command, "python3")
+			require.NotNil(t, lifecycle.PreStop.HTTPGet)
+			assert.Equal(t, "/drain", lifecycle.PreStop.HTTPGet.Path)
+			require.Len(t, pod.Spec.InitContainers, 1)
+			assert.Equal(t, ptr.To(corev1.ContainerRestartPolicyAlways), pod.Spec.InitContainers[0].RestartPolicy)
 		})
 	}
 }

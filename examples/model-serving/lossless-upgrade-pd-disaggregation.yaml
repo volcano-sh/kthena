@@ -1,6 +1,8 @@
 # Lossless upgrade example: PD disaggregated ModelServing.
 #
 # The drain-timeout annotation on the ModelServing enables the lossless drain.
+# Each engine's HTTP preStop calls an injected Runtime native sidecar
+# (Kubernetes 1.29+ by default). The engine image does not need Python.
 # The drain-kv-buffer annotation on the prefill role's entryTemplate holds the
 # prefill Pod for up to 30s after its own in-flight requests drain (inside the
 # shared preStop budget), so its paired decodes can finish pulling the last KV
