@@ -87,6 +87,7 @@ Environment variables:
 
 - `KV_EVENT_SYNC_MODE` (default `redis`): KV cache event sync backend, `redis` or `memory`. In `memory` mode the runtime does not connect to Redis; instead it streams KV events to router instances that registered themselves via `POST /kvcache/routers/register`. See the [`kvcache-aware`](kvcache-aware.md) guide for the full setup.
 - `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`: Redis connection used in `redis` mode.
+- `VLLM_DATA_PARALLEL_SIZE_LOCAL` (default `1`), `VLLM_DATA_PARALLEL_START_RANK` (default `0`): data parallel ranks of the vLLM engine in this Pod, i.e. its `--data-parallel-size-local` (or `--data-parallel-size` on a single node) and `--data-parallel-start-rank`. Each rank publishes KV events on its own port, the `VLLM_ZMQ_ENDPOINT` port plus the rank, and the runtime subscribes to all of them. SGLang uses `SGLANG_DP_SIZE_LOCAL` and `SGLANG_DP_START_RANK` the same way.
 - TensorRT-LLM KV poller (only when `--engine tensorrtllm`):
   - `TRTLLM_KV_EVENTS_MIN_SLEEP_SEC` (default `0.005`): idle sleep after a drain with events, and the backoff floor.
   - `TRTLLM_KV_EVENTS_MAX_SLEEP_SEC` (default `0.02`): idle sleep cap when `/kv_cache_events` keeps returning empty.

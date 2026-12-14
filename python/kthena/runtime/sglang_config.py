@@ -14,6 +14,9 @@
 
 import os
 from dataclasses import dataclass
+from typing import List
+
+from kthena.runtime.vllm_config import offset_endpoint_port
 
 DEFAULT_SGLANG_ZMQ_ENDPOINT = "tcp://localhost:5557"
 DEFAULT_SGLANG_ZMQ_TOPIC_FILTER = ""
@@ -28,6 +31,14 @@ class SGLangConfig:
     zmq_retry_interval: float = 5.0
     zmq_poll_timeout: int = 250
     zmq_max_retries: int = -1
+    dp_size_local: int = 1
+    dp_start_rank: int = 0
+
+    @property
+    def zmq_endpoints(self) -> List[str]:
+        start = self.dp_start_rank
+        return [offset_endpoint_port(self.zmq_endpoint, rank)
+                for rank in range(start, start + self.dp_size_local)]
 
 
 def get_sglang_config(pod_identifier: str, model_name: str) -> SGLangConfig:
@@ -36,4 +47,6 @@ def get_sglang_config(pod_identifier: str, model_name: str) -> SGLangConfig:
         model_name=model_name,
         zmq_endpoint=os.getenv("SGLANG_ZMQ_ENDPOINT", DEFAULT_SGLANG_ZMQ_ENDPOINT),
         zmq_topic_filter=os.getenv("SGLANG_ZMQ_TOPIC_FILTER", DEFAULT_SGLANG_ZMQ_TOPIC_FILTER),
+        dp_size_local=int(os.getenv("SGLANG_DP_SIZE_LOCAL", "1")),
+        dp_start_rank=int(os.getenv("SGLANG_DP_START_RANK", "0")),
     )

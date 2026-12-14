@@ -172,11 +172,13 @@ class VLLMZMQSubscriber:
             self.context = zmq.asyncio.Context()
             self.socket = self.context.socket(zmq.SUB)
 
-            self.socket.connect(self.config.zmq_endpoint)
+            endpoints = self.config.zmq_endpoints
+            for endpoint in endpoints:
+                self.socket.connect(endpoint)
             self.socket.setsockopt_string(zmq.SUBSCRIBE, self.config.zmq_topic_filter)
             self.socket.setsockopt(zmq.RCVTIMEO, self.config.zmq_poll_timeout)
 
-            logger.info(f"Connected to ZMQ endpoint: {self.config.zmq_endpoint}")
+            logger.info(f"Connected to ZMQ endpoints: {', '.join(endpoints)}")
 
             expected_topic = self.config.zmq_topic_filter
 

@@ -17,6 +17,7 @@ import msgspec
 import pytest
 
 from kthena.runtime import zmq_subscriber
+from kthena.runtime.vllm_config import get_vllm_config, offset_endpoint_port
 from kthena.runtime.zmq_subscriber import VLLMZMQSubscriber
 
 
@@ -170,3 +171,55 @@ async def test_process_message_keeps_extra_keys_of_map_format():
     assert len(publisher.events) == 1
     assert publisher.events[0].vllm_event.extra_keys == [
         [["content:abc", 2]], ["my-lora", ["content:abc", -2], "salt"]]
+
+
+def test_offset_endpoint_port():
+    assert offset_endpoint_port("tcp://localhost:5557", 0) == "tcp://localhost:5557"
+    assert offset_endpoint_port("tcp://localhost:5557", 3) == "tcp://localhost:5560"
+    assert offset_endpoint_port("ipc:///tmp/kv", 1) == "ipc:///tmp/kv_dp1"
+
+
+def test_vllm_config_lists_endpoint_of_every_local_rank(monkeypatch):
+    monkeypatch.setenv("VLLM_DATA_PARALLEL_SIZE_LOCAL", "2")
+    monkeypatch.setenv("VLLM_DATA_PARALLEL_START_RANK", "2")
+
+    config = get_vllm_config("pod-a", "m")
+
+    assert config.zmq_endpoints == ["tcp://localhost:5559", "tcp://localhost:5560"]
+
+
+@pytest.mark.asyncio
+async def test_vllm_subscriber_connects_to_every_data_parallel_rank(monkeypatch):
+    sub = VLLMZMQSubscriber(pod_identifier="pod-a", model_name="m")
+    sub.config = replace(sub.config, data_parallel_size_local=2)
+    connected = []
+
+    class _FakeZMQ:
+        def socket(self, socket_type):
+            return self
+
+        def connect(self, endpoint):
+            connected.append(endpoint)
+
+        def setsockopt_string(self, option, value):
+            pass
+
+        def setsockopt(self, option, value):
+            pass
+
+        async def recv_multipart(self, flags):
+            sub.running = False
+            raise zmq_subscriber.zmq.Again()
+
+        def close(self):
+            pass
+
+        def term(self):
+            pass
+
+    monkeypatch.setattr(zmq_subscriber.zmq.asyncio, "Context", lambda: _FakeZMQ())
+    sub.running = True
+
+    await sub._run_subscriber()
+
+    assert connected == ["tcp://localhost:5557", "tcp://localhost:5558"]
