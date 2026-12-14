@@ -310,9 +310,11 @@ func (c *ModelServingController) updateModelServing(old, cur interface{}) {
 		return
 	}
 
-	if reflect.DeepEqual(oldms.Spec, curms.Spec) {
-		// If the spec has not changed, we do not need to reconcile.
-		klog.V(4).InfoS("Spec has not changed, skipping update", "modelServing", klog.KObj(curms))
+	// The Volcano queue comes from an annotation, not the spec, but it is
+	// still copied to the PodGroups, so a queue change needs a reconcile too.
+	if reflect.DeepEqual(oldms.Spec, curms.Spec) &&
+		oldms.Annotations[schedulingv1beta1.QueueNameAnnotationKey] == curms.Annotations[schedulingv1beta1.QueueNameAnnotationKey] {
+		klog.V(4).InfoS("Spec and queue have not changed, skipping update", "modelServing", klog.KObj(curms))
 		return
 	}
 
