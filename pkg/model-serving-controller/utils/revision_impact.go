@@ -14,12 +14,17 @@ limitations under the License.
 package utils
 
 import (
+	"encoding/json"
+
 	appsv1 "k8s.io/api/apps/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 )
 
 // ScaleChange describes desired replica changes, which are not stored in
-// workload revisions. Its zero value cannot authorize a Role-local rollout.
+// workload revisions. ScaleUnchanged requires persisted evidence that the
+// desired ModelServing and all Role replica counts stayed unchanged across
+// the update. Matching live Pod counts cannot prove this. Use ScaleUnknown
+// when that history is unavailable.
 type ScaleChange int
 
 const (
@@ -55,10 +60,10 @@ func ClassifyRevisionImpact(live []*appsv1.ControllerRevision, target *appsv1.Co
 		return RevisionImpact{Kind: ImpactUnknown}
 	}
 
-	roles := make(map[string]modelServingRoleRevisionProjection, len(desired.Spec.Template.Roles))
+	roles := make(map[string]modelServingRevisionRole, len(desired.Spec.Template.Roles))
 	for i := range desired.Spec.Template.Roles {
 		role := &desired.Spec.Template.Roles[i]
-		roles[role.Name] = projectRevisionRole(desired, *role)
+		roles[role.Name] = projectRevisionRole(desired, *role).Role
 	}
 
 	impact := RevisionImpact{Kind: ImpactNone}
@@ -83,15 +88,15 @@ func ClassifyRevisionImpact(live []*appsv1.ControllerRevision, target *appsv1.Co
 }
 
 // Only changes confined to the same Role in every source can stay local.
-func mergeRevisionImpact(impact RevisionImpact, source, desired *modelServingRevisionPatch, roles map[string]modelServingRoleRevisionProjection) RevisionImpact {
+func mergeRevisionImpact(impact RevisionImpact, source, desired *modelServingRevisionPatch, roles map[string]modelServingRevisionRole) RevisionImpact {
+	// Plugin lifecycle hooks can run even when no Pod uses the plugin.
+	// Adaptive rollout therefore requires identical canonical declarations.
 	if impact.Kind == ImpactServingGroup ||
+		!apiequality.Semantic.DeepEqual(source.Spec.Plugins, desired.Spec.Plugins) ||
 		source.Spec.SchedulerName != desired.Spec.SchedulerName ||
 		len(source.Spec.Template.Roles) != len(roles) {
 		return RevisionImpact{Kind: ImpactServingGroup}
 	}
-	// A worker count change can activate an unchanged hook. Only a change
-	// to the declarations that also changes effective hooks widens the scope.
-	pluginsChanged := !apiequality.Semantic.DeepEqual(source.Spec.Plugins, desired.Spec.Plugins)
 	for i := range source.Spec.Template.Roles {
 		old := &source.Spec.Template.Roles[i]
 		next, ok := roles[old.Name]
@@ -99,10 +104,7 @@ func mergeRevisionImpact(impact RevisionImpact, source, desired *modelServingRev
 			return RevisionImpact{Kind: ImpactServingGroup}
 		}
 		previous := projectRevisionRole(source, *old)
-		if pluginsChanged && !apiequality.Semantic.DeepEqual(previous.Plugins, next.Plugins) {
-			return RevisionImpact{Kind: ImpactServingGroup}
-		}
-		if apiequality.Semantic.DeepEqual(previous.Role, next.Role) {
+		if apiequality.Semantic.DeepEqual(previous.Role, next) {
 			continue
 		}
 		if impact.Kind == ImpactRole && impact.Role != old.Name {
@@ -118,7 +120,7 @@ func impactPatch(revision *appsv1.ControllerRevision) *modelServingRevisionPatch
 		return nil
 	}
 	patch, err := decodeRevisionPatch(revision.Data.Raw)
-	if err != nil || patch.Spec.SchedulerName == "" {
+	if err != nil || patch.Spec.SchedulerName == "" || patch.Spec.Plugins == nil || !hasWorkerCounts(revision.Data.Raw) {
 		return nil
 	}
 	for i := range patch.Spec.Template.Roles {
@@ -129,4 +131,27 @@ func impactPatch(revision *appsv1.ControllerRevision) *modelServingRevisionPatch
 		}
 	}
 	return patch
+}
+
+// The shared decoder maps both absent and null workerReplicas to zero.
+// Only the adaptive classifier needs to distinguish these from explicit zero.
+func hasWorkerCounts(data []byte) bool {
+	var fields struct {
+		Spec struct {
+			Template struct {
+				Roles []struct {
+					WorkerReplicas *int32
+				}
+			}
+		}
+	}
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return false
+	}
+	for _, role := range fields.Spec.Template.Roles {
+		if role.WorkerReplicas == nil {
+			return false
+		}
+	}
+	return true
 }
