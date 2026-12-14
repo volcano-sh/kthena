@@ -33,15 +33,19 @@ var describeCmd = &cobra.Command{
 	Long: `Show detailed information about a specific resource.
 
 describe prints a short header (name, namespace, creation time, age) followed
-by the full resource as YAML.
+by the full resource as YAML. It resolves the namespace from -n/--namespace,
+then the kubeconfig context; it has no -A/--all-namespaces flag.
 
 Supported resources:
   template NAME          Show one bundled manifest template
-  model-servings         Describe a ModelServing (alias: ms)
-  model-servers          Describe a ModelServer (alias: mserver)
-  model-routes           Describe a ModelRoute (alias: mroute)
-  autoscaling-policies   Describe an AutoscalingPolicy (alias: asp)
-  model-boosters         Describe a deprecated ModelBooster (alias: model-booster)`,
+  model-serving          Describe a ModelServing (alias: ms)
+  model-server           Describe a ModelServer (alias: mserver)
+  model-route            Describe a ModelRoute (alias: mroute)
+  autoscaling-policy     Describe an AutoscalingPolicy (alias: asp)
+  model-booster          Describe a deprecated ModelBooster
+
+Unlike get, describe uses the singular resource name; the plural forms are
+not registered.`,
 	Example: `  kthena describe template deepseek-ai/DeepSeek-R1-Distill-Qwen-32B
   kthena describe model-serving my-serving
   kthena describe model-server my-server
