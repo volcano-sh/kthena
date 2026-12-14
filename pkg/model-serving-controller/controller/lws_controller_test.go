@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
@@ -395,6 +396,51 @@ func TestConstructModelServing(t *testing.T) {
 				assert.Equal(t, expectedRole.EntryTemplate.Metadata.Labels, role.EntryTemplate.Metadata.Labels)
 				assert.Equal(t, expectedRole.EntryTemplate.Metadata.Annotations, role.EntryTemplate.Metadata.Annotations)
 			}
+		})
+	}
+}
+
+func TestConstructModelServingRolloutStrategy(t *testing.T) {
+	tests := []struct {
+		name     string
+		replicas int32
+		config   *lwsv1.RollingUpdateConfiguration
+		want     *workloadv1alpha1.RollingUpdateConfiguration
+	}{
+		{name: "not configured", replicas: 2},
+		{
+			name:     "LWS defaults leave the partition unset",
+			replicas: 2,
+			config:   &lwsv1.RollingUpdateConfiguration{Partition: ptr.To[int32](0), MaxUnavailable: intstr.FromInt32(1), MaxSurge: intstr.FromInt32(0)},
+			want:     &workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: ptr.To(intstr.FromInt32(1)), MaxSurge: ptr.To(intstr.FromInt32(0))},
+		},
+		{
+			name:     "copies every limit",
+			replicas: 4,
+			config:   &lwsv1.RollingUpdateConfiguration{Partition: ptr.To[int32](3), MaxUnavailable: intstr.FromString("50%"), MaxSurge: intstr.FromInt32(2)},
+			want:     &workloadv1alpha1.RollingUpdateConfiguration{Partition: ptr.To(intstr.FromInt32(3)), MaxUnavailable: ptr.To(intstr.FromString("50%")), MaxSurge: ptr.To(intstr.FromInt32(2))},
+		},
+		{
+			name:     "caps integer limits at replicas",
+			replicas: 2,
+			config:   &lwsv1.RollingUpdateConfiguration{Partition: ptr.To[int32](5), MaxUnavailable: intstr.FromInt32(3), MaxSurge: intstr.FromInt32(0)},
+			want:     &workloadv1alpha1.RollingUpdateConfiguration{Partition: ptr.To(intstr.FromInt32(2)), MaxUnavailable: ptr.To(intstr.FromInt32(2)), MaxSurge: ptr.To(intstr.FromInt32(0))},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lws := &lwsv1.LeaderWorkerSet{Spec: lwsv1.LeaderWorkerSetSpec{
+				Replicas:        &tt.replicas,
+				RolloutStrategy: lwsv1.RolloutStrategy{Type: lwsv1.RollingUpdateStrategyType, RollingUpdateConfiguration: tt.config},
+			}}
+			got := (&LWSController{}).constructModelServing(lws).Spec.RolloutStrategy
+			if tt.want == nil {
+				assert.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			assert.Equal(t, workloadv1alpha1.ServingGroupRollingUpdate, got.Type)
+			assert.Equal(t, tt.want, got.RollingUpdateConfiguration)
 		})
 	}
 }
