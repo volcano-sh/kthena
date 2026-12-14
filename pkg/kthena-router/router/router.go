@@ -1238,10 +1238,10 @@ func (r *Router) proxy(
 		pod := ctx.BestPods[i]
 		podObj := pod.GetPod()
 		accesslog.StartUpstreamAttempt(c, i+1, podObj.Name, "")
-		podName := types.NamespacedName{Namespace: podObj.Namespace, Name: podObj.Name}
+		onFlightPod := datastore.OnFlightPodOf(podObj)
 
 		// Track this request as in-flight to the chosen pod.
-		r.store.IncrPodOnFlightRequests(podName)
+		r.store.IncrPodOnFlightRequests(onFlightPod)
 
 		if ctx.MetricsRecorder != nil {
 			ctx.MetricsRecorder.IncActiveUpstreamRequests()
@@ -1255,7 +1255,7 @@ func (r *Router) proxy(
 		}
 
 		// Request is complete (success or failure) — decrement on-flight counter.
-		r.store.DecrPodOnFlightRequests(podName)
+		r.store.DecrPodOnFlightRequests(onFlightPod)
 
 		if err != nil {
 			if requestErr := requestCtx.Err(); requestErr != nil {
@@ -1870,13 +1870,13 @@ func (r *Router) proxyToPDDisaggregated(
 
 		// Build on-flight hooks so the connector can update the per-pod counters
 		// at the precise point each phase starts and ends.
-		prefillPodName := types.NamespacedName{Namespace: prefillPod.Namespace, Name: prefillPod.Name}
-		decodePodName := types.NamespacedName{Namespace: decodePod.Namespace, Name: decodePod.Name}
+		prefillOnFlightPod := datastore.OnFlightPodOf(prefillPod)
+		decodeOnFlightPod := datastore.OnFlightPodOf(decodePod)
 		hooks := &connectors.OnFlightHooks{
-			IncrPrefill: func() { r.store.IncrPodOnFlightRequests(prefillPodName) },
-			DecrPrefill: func() { r.store.DecrPodOnFlightRequests(prefillPodName) },
-			IncrDecode:  func() { r.store.IncrPodOnFlightRequests(decodePodName) },
-			DecrDecode:  func() { r.store.DecrPodOnFlightRequests(decodePodName) },
+			IncrPrefill: func() { r.store.IncrPodOnFlightRequests(prefillOnFlightPod) },
+			DecrPrefill: func() { r.store.DecrPodOnFlightRequests(prefillOnFlightPod) },
+			IncrDecode:  func() { r.store.IncrPodOnFlightRequests(decodeOnFlightPod) },
+			DecrDecode:  func() { r.store.DecrPodOnFlightRequests(decodeOnFlightPod) },
 		}
 
 		// Execute the PD disaggregated proxy operation

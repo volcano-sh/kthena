@@ -31,28 +31,27 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 )
 
 // fakeOnFlightCounter records what the store publishes and returns others, or
 // fetchErr, as the other routers' counts, after fetchDelay.
 type fakeOnFlightCounter struct {
 	mu         sync.Mutex
-	published  []map[types.NamespacedName]int64
-	others     map[types.NamespacedName]int64
+	published  []map[OnFlightPod]int64
+	others     map[OnFlightPod]int64
 	fetchErr   error
 	fetchDelay time.Duration
-	fetched    [][]types.NamespacedName
+	fetched    [][]OnFlightPod
 }
 
-func (f *fakeOnFlightCounter) Publish(_ context.Context, counts map[types.NamespacedName]int64) error {
+func (f *fakeOnFlightCounter) Publish(_ context.Context, counts map[OnFlightPod]int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.published = append(f.published, maps.Clone(counts))
 	return nil
 }
 
-func (f *fakeOnFlightCounter) FetchOthers(_ context.Context, podNames []types.NamespacedName) (map[types.NamespacedName]int64, error) {
+func (f *fakeOnFlightCounter) FetchOthers(_ context.Context, podNames []OnFlightPod) (map[OnFlightPod]int64, error) {
 	time.Sleep(f.fetchDelay)
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -63,7 +62,7 @@ func (f *fakeOnFlightCounter) FetchOthers(_ context.Context, podNames []types.Na
 	return maps.Clone(f.others), nil
 }
 
-func (f *fakeOnFlightCounter) fetchedPods() [][]types.NamespacedName {
+func (f *fakeOnFlightCounter) fetchedPods() [][]OnFlightPod {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.fetched)
@@ -71,13 +70,13 @@ func (f *fakeOnFlightCounter) fetchedPods() [][]types.NamespacedName {
 
 func (f *fakeOnFlightCounter) Withdraw(context.Context) error { return nil }
 
-func (f *fakeOnFlightCounter) setOthers(others map[types.NamespacedName]int64, err error) {
+func (f *fakeOnFlightCounter) setOthers(others map[OnFlightPod]int64, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.others, f.fetchErr = others, err
 }
 
-func (f *fakeOnFlightCounter) lastPublished() (map[types.NamespacedName]int64, int) {
+func (f *fakeOnFlightCounter) lastPublished() (map[OnFlightPod]int64, int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.published) == 0 {
@@ -94,11 +93,14 @@ func newOnFlightTestStore(counter OnFlightCounter) *store {
 	return s
 }
 
-func addOnFlightTestPod(t *testing.T, s *store, podName types.NamespacedName) *PodInfo {
+func onFlightTestPod(pod OnFlightPod) *corev1.Pod {
+	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: pod.Name.Namespace, Name: pod.Name.Name, UID: pod.UID}}
+}
+
+func addOnFlightTestPod(t *testing.T, s *store, pod OnFlightPod) *PodInfo {
 	t.Helper()
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: podName.Namespace, Name: podName.Name}}
-	require.NoError(t, s.AddOrUpdatePod(pod, nil))
-	value, ok := s.pods.Load(podName)
+	require.NoError(t, s.AddOrUpdatePod(onFlightTestPod(pod), nil))
+	value, ok := s.pods.Load(pod.Name)
 	require.True(t, ok)
 	return value.(*PodInfo)
 }
@@ -119,7 +121,7 @@ func TestStoreOnFlightCountsSurvivePodFlap(t *testing.T) {
 	assert.Equal(t, int64(3), podInfo.GetOnFlightRequestNum())
 
 	// The pod is NotReady for a moment; one request finishes meanwhile.
-	require.NoError(t, s.DeletePod(onFlightPodA))
+	require.NoError(t, s.DeletePod(onFlightPodA.Name))
 	s.DecrPodOnFlightRequests(onFlightPodA)
 	podInfo = addOnFlightTestPod(t, s, onFlightPodA)
 	assert.Equal(t, int64(2), podInfo.GetOnFlightRequestNum(),
@@ -136,15 +138,38 @@ func TestStoreOnFlightCountsOfOtherRoutersSurvivePodFlap(t *testing.T) {
 	s := newOnFlightTestStore(counter)
 	podInfo := addOnFlightTestPod(t, s, onFlightPodA)
 	s.IncrPodOnFlightRequests(onFlightPodA)
-	counter.setOthers(map[types.NamespacedName]int64{onFlightPodA: 5}, nil)
+	counter.setOthers(map[OnFlightPod]int64{onFlightPodA: 5}, nil)
 	syncOnFlightNow(s)
 	require.Equal(t, int64(6), podInfo.GetOnFlightRequestNum())
 
 	// The pod is NotReady for a moment and comes back before the next read.
-	require.NoError(t, s.DeletePod(onFlightPodA))
+	require.NoError(t, s.DeletePod(onFlightPodA.Name))
 	podInfo = addOnFlightTestPod(t, s, onFlightPodA)
 	assert.Equal(t, int64(6), podInfo.GetOnFlightRequestNum(),
 		"a pod that comes back must count the other routers' requests read last, not only this router's")
+}
+
+func TestStoreOnFlightCountsOfRecreatedPod(t *testing.T) {
+	counter := &fakeOnFlightCounter{}
+	s := newOnFlightTestStore(counter)
+	addOnFlightTestPod(t, s, onFlightPodA)
+	s.IncrPodOnFlightRequests(onFlightPodA)
+	s.IncrPodOnFlightRequests(onFlightPodA)
+	counter.setOthers(map[OnFlightPod]int64{onFlightPodA: 5}, nil)
+	syncOnFlightNow(s)
+
+	require.NoError(t, s.DeletePod(onFlightPodA.Name))
+	recreated := OnFlightPod{Name: onFlightPodA.Name, UID: "uid-a2"}
+	podInfo := addOnFlightTestPod(t, s, recreated)
+	assert.Equal(t, int64(0), podInfo.GetOnFlightRequestNum())
+
+	s.IncrPodOnFlightRequests(recreated)
+	s.DecrPodOnFlightRequests(onFlightPodA)
+	assert.Equal(t, int64(1), podInfo.GetOnFlightRequestNum())
+
+	require.NoError(t, s.publishOnFlightCountsOnce(context.Background()))
+	published, _ := counter.lastPublished()
+	assert.Equal(t, map[OnFlightPod]int64{onFlightPodA: 1, recreated: 1}, published)
 }
 
 func TestStoreOnFlightCountNeverBelowZero(t *testing.T) {
@@ -167,7 +192,7 @@ func TestStoreOnFlightCountsAddOtherRouters(t *testing.T) {
 
 	s.IncrPodOnFlightRequests(onFlightPodA)
 	s.IncrPodOnFlightRequests(onFlightPodA)
-	counter.setOthers(map[types.NamespacedName]int64{onFlightPodA: 5, onFlightPodB: 1}, nil)
+	counter.setOthers(map[OnFlightPod]int64{onFlightPodA: 5, onFlightPodB: 1}, nil)
 	syncOnFlightNow(s)
 	assert.Equal(t, int64(7), podA.GetOnFlightRequestNum())
 	assert.Equal(t, int64(1), podB.GetOnFlightRequestNum())
@@ -213,7 +238,7 @@ func TestStoreOnFlightCountsOfOtherRoutersExpire(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				counter := &fakeOnFlightCounter{others: map[types.NamespacedName]int64{onFlightPodA: 5}}
+				counter := &fakeOnFlightCounter{others: map[OnFlightPod]int64{onFlightPodA: 5}}
 				s := newOnFlightTestStore(counter)
 				podInfo := addOnFlightTestPod(t, s, onFlightPodA)
 				s.IncrPodOnFlightRequests(onFlightPodA)
@@ -280,7 +305,7 @@ func TestStorePublishesOnFlightCountsPeriodically(t *testing.T) {
 		synctest.Wait()
 		published, n := counter.lastPublished()
 		assert.Equal(t, 1, n)
-		assert.Equal(t, map[types.NamespacedName]int64{onFlightPodA: 1}, published)
+		assert.Equal(t, map[OnFlightPod]int64{onFlightPodA: 1}, published)
 
 		s.DecrPodOnFlightRequests(onFlightPodA)
 		time.Sleep(onFlightPublishInterval)
@@ -300,7 +325,7 @@ func TestStorePublishesOnFlightCountsPeriodically(t *testing.T) {
 func TestStoreSyncOnFlightCountsDoesNotWaitForRedis(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		counter := &fakeOnFlightCounter{
-			others:     map[types.NamespacedName]int64{onFlightPodA: 5},
+			others:     map[OnFlightPod]int64{onFlightPodA: 5},
 			fetchDelay: 10 * time.Millisecond,
 		}
 		s := newOnFlightTestStore(counter)
@@ -320,7 +345,7 @@ func TestStoreSyncOnFlightCountsDoesNotWaitForRedis(t *testing.T) {
 		synctest.Wait()
 		assert.Equal(t, int64(5), podInfo.GetOnFlightRequestNum(),
 			"the background read must update the counts")
-		assert.Equal(t, [][]types.NamespacedName{{onFlightPodA}}, counter.fetchedPods(),
+		assert.Equal(t, [][]OnFlightPod{{onFlightPodA}}, counter.fetchedPods(),
 			"only the pods in the store must be read")
 
 		s.SyncOnFlightCounts()
@@ -341,11 +366,11 @@ func TestStoreSyncOnFlightCountsDoesNotWaitForRedis(t *testing.T) {
 // requests finish.
 func TestStoreOnFlightCountsConcurrentUpdates(t *testing.T) {
 	counter := &fakeOnFlightCounter{}
-	counter.setOthers(map[types.NamespacedName]int64{onFlightPodA: 5, onFlightPodB: 3}, nil)
+	counter.setOthers(map[OnFlightPod]int64{onFlightPodA: 5, onFlightPodB: 3}, nil)
 	s := newOnFlightTestStore(counter)
 	addOnFlightTestPod(t, s, onFlightPodA)
 	addOnFlightTestPod(t, s, onFlightPodB)
-	podB := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: onFlightPodB.Namespace, Name: onFlightPodB.Name}}
+	podB := onFlightTestPod(onFlightPodB)
 	ctx := context.Background()
 
 	const workers, iterations = 8, 500
@@ -367,7 +392,7 @@ func TestStoreOnFlightCountsConcurrentUpdates(t *testing.T) {
 	loop(func() { _ = s.publishOnFlightCountsOnce(ctx) })
 	// Pod B goes NotReady and comes back over and over.
 	loop(func() {
-		_ = s.DeletePod(onFlightPodB)
+		_ = s.DeletePod(onFlightPodB.Name)
 		_ = s.AddOrUpdatePod(podB, nil)
 	})
 
@@ -378,7 +403,7 @@ func TestStoreOnFlightCountsConcurrentUpdates(t *testing.T) {
 				s.IncrPodOnFlightRequests(onFlightPodA)
 				// Pod A never leaves the store, so its count must include
 				// at least this request, whatever runs at the same time.
-				if n := s.GetPodInfo(onFlightPodA).GetOnFlightRequestNum(); n < 1 {
+				if n := s.GetPodInfo(onFlightPodA.Name).GetOnFlightRequestNum(); n < 1 {
 					t.Errorf("pod A counts %d requests while one is in flight", n)
 				}
 				s.IncrPodOnFlightRequests(onFlightPodB)
@@ -395,8 +420,8 @@ func TestStoreOnFlightCountsConcurrentUpdates(t *testing.T) {
 	syncOnFlightNow(s)
 	require.NoError(t, s.publishOnFlightCountsOnce(ctx))
 	assert.Empty(t, s.localOnFlight, "all of this router's requests finished")
-	assert.Equal(t, int64(5), s.GetPodInfo(onFlightPodA).GetOnFlightRequestNum())
-	assert.Equal(t, int64(3), s.GetPodInfo(onFlightPodB).GetOnFlightRequestNum())
+	assert.Equal(t, int64(5), s.GetPodInfo(onFlightPodA.Name).GetOnFlightRequestNum())
+	assert.Equal(t, int64(3), s.GetPodInfo(onFlightPodB.Name).GetOnFlightRequestNum())
 	published, _ := counter.lastPublished()
 	assert.Empty(t, published, "the last publish must show no requests of this router in flight")
 }

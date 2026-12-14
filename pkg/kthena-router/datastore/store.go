@@ -306,11 +306,11 @@ type Store interface {
 	// the given pod. It updates only this router's in-memory count, without
 	// calling Redis; the other routers see it with the next publish. Must be
 	// called just before dispatching a request to the pod.
-	IncrPodOnFlightRequests(podName types.NamespacedName)
+	IncrPodOnFlightRequests(pod OnFlightPod)
 	// DecrPodOnFlightRequests counts one request of this router to the given pod
 	// as finished. Like IncrPodOnFlightRequests, it does not call Redis. Must be
 	// called once the response is received (or the request fails).
-	DecrPodOnFlightRequests(podName types.NamespacedName)
+	DecrPodOnFlightRequests(pod OnFlightPod)
 
 	// GetTokenCount returns the token count for a user and model
 	GetTokenCount(userId, modelName string) (float64, error)
@@ -466,10 +466,10 @@ type store struct {
 	// finished. Only pods with such requests have an entry. It is kept apart
 	// from PodInfo, so that the count survives the pod leaving and re-entering
 	// the store, for example while it is NotReady for a moment.
-	localOnFlight map[types.NamespacedName]int64
+	localOnFlight map[OnFlightPod]int64
 	// remoteOnFlight holds, per pod, the requests the other routers sent that
 	// have not finished, as last read from Redis.
-	remoteOnFlight map[types.NamespacedName]int64
+	remoteOnFlight map[OnFlightPod]int64
 	// remoteOnFlightAt is when remoteOnFlight was last read from Redis.
 	remoteOnFlightAt time.Time
 	// remoteOnFlightExpiry clears remoteOnFlight onFlightTTL after the last read.
@@ -812,16 +812,16 @@ func (s *store) refreshOnFlightCounts(ctx context.Context) {
 // counts that the other routers published to Redis, and sets each pod's count
 // to the sum of theirs and this router's.
 func (s *store) refreshOnFlightCountsOnce(ctx context.Context) {
-	var podNames []types.NamespacedName
-	s.pods.Range(func(k, _ any) bool {
-		if podName, ok := k.(types.NamespacedName); ok {
-			podNames = append(podNames, podName)
+	var pods []OnFlightPod
+	s.pods.Range(func(_, v any) bool {
+		if podInfo, ok := v.(*PodInfo); ok {
+			pods = append(pods, OnFlightPodOf(podInfo.GetPod()))
 		}
 		return true
 	})
 	ctx, cancel := context.WithTimeout(ctx, onFlightRedisTimeout)
 	defer cancel()
-	remote, err := s.onFlightCounter.FetchOthers(ctx, podNames)
+	remote, err := s.onFlightCounter.FetchOthers(ctx, pods)
 
 	s.onFlightMu.Lock()
 	defer s.onFlightMu.Unlock()
@@ -853,13 +853,9 @@ func (s *store) expireRemoteOnFlight() {
 
 // setPodOnFlightCountsLocked requires onFlightMu.
 func (s *store) setPodOnFlightCountsLocked() {
-	s.pods.Range(func(k, v any) bool {
-		podName, ok := k.(types.NamespacedName)
-		if !ok {
-			return true
-		}
+	s.pods.Range(func(_, v any) bool {
 		if podInfo, ok := v.(*PodInfo); ok {
-			podInfo.SetOnFlightRequestNum(s.localOnFlight[podName] + s.remoteOnFlight[podName])
+			s.setOnFlightCountLocked(podInfo)
 		}
 		return true
 	})
@@ -867,10 +863,15 @@ func (s *store) setPodOnFlightCountsLocked() {
 
 // refreshPodOnFlightRequests sets the on-flight count of a PodInfo that has
 // just been added to the store, which may already have requests in flight.
-func (s *store) refreshPodOnFlightRequests(podName types.NamespacedName, podInfo *PodInfo) {
+func (s *store) refreshPodOnFlightRequests(podInfo *PodInfo) {
 	s.onFlightMu.Lock()
 	defer s.onFlightMu.Unlock()
-	podInfo.SetOnFlightRequestNum(s.localOnFlight[podName] + s.remoteOnFlight[podName])
+	s.setOnFlightCountLocked(podInfo)
+}
+
+func (s *store) setOnFlightCountLocked(podInfo *PodInfo) {
+	pod := OnFlightPodOf(podInfo.GetPod())
+	podInfo.SetOnFlightRequestNum(s.localOnFlight[pod] + s.remoteOnFlight[pod])
 }
 
 func (s *store) GetTokenCount(userID, model string) (float64, error) {
@@ -1092,36 +1093,35 @@ func (s *store) GetPodInfo(podName types.NamespacedName) *PodInfo {
 // IncrPodOnFlightRequests counts one more request of this router in flight to
 // the given pod. It does not call Redis; the count reaches the other routers
 // with the next publish.
-func (s *store) IncrPodOnFlightRequests(podName types.NamespacedName) {
-	s.addPodOnFlightRequests(podName, 1)
+func (s *store) IncrPodOnFlightRequests(pod OnFlightPod) {
+	s.addPodOnFlightRequests(pod, 1)
 }
 
 // DecrPodOnFlightRequests counts one request of this router to the given pod
 // as finished. It also counts requests to a pod that has left the store since
 // they started, so that the pod's count is right if it comes back.
-func (s *store) DecrPodOnFlightRequests(podName types.NamespacedName) {
-	s.addPodOnFlightRequests(podName, -1)
+func (s *store) DecrPodOnFlightRequests(pod OnFlightPod) {
+	s.addPodOnFlightRequests(pod, -1)
 }
 
-func (s *store) addPodOnFlightRequests(podName types.NamespacedName, delta int64) {
+func (s *store) addPodOnFlightRequests(pod OnFlightPod, delta int64) {
 	s.onFlightMu.Lock()
 	defer s.onFlightMu.Unlock()
-	count := s.localOnFlight[podName] + delta
+	count := s.localOnFlight[pod] + delta
 	switch {
 	case count > 0:
 		if s.localOnFlight == nil {
-			s.localOnFlight = make(map[types.NamespacedName]int64)
+			s.localOnFlight = make(map[OnFlightPod]int64)
 		}
-		s.localOnFlight[podName] = count
+		s.localOnFlight[pod] = count
 	case count == 0:
-		delete(s.localOnFlight, podName)
+		delete(s.localOnFlight, pod)
 	default:
-		klog.Warningf("On-flight count of pod %s dropped below zero, resetting it to zero", podName)
-		delete(s.localOnFlight, podName)
-		count = 0
+		klog.Warningf("On-flight count of pod %s dropped below zero, resetting it to zero", pod.Name)
+		delete(s.localOnFlight, pod)
 	}
-	if value, ok := s.pods.Load(podName); ok {
-		value.(*PodInfo).SetOnFlightRequestNum(count + s.remoteOnFlight[podName])
+	if value, ok := s.pods.Load(pod.Name); ok {
+		s.setOnFlightCountLocked(value.(*PodInfo))
 	}
 }
 
@@ -1632,7 +1632,7 @@ func (s *store) AddOrUpdatePod(pod *corev1.Pod, modelServers []*aiv1alpha1.Model
 	s.pods.Store(podName, newPodInfo)
 	// Requests sent before the pod left the store, for example while it was
 	// NotReady for a moment, may still be in flight.
-	s.refreshPodOnFlightRequests(podName, newPodInfo)
+	s.refreshPodOnFlightRequests(newPodInfo)
 	s.triggerCallbacks("Pod", EventData{
 		EventType: EventAdd,
 		Pod:       podName,
