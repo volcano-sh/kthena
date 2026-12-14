@@ -9,15 +9,42 @@ Display one or many resources
 
 Display one or many resources.
 
-You can get templates, models, model-servings, and autoscaling policies.
+Supported resources:
+  templates              List the bundled manifest templates
+  template NAME          Show one bundled manifest template
+  model-servings         List ModelServing resources (alias: ms, model-serving)
+  model-servers          List ModelServer resources (alias: mserver, model-server)
+  model-routes           List ModelRoute resources (alias: mroute, model-route)
+  autoscaling-policies   List AutoscalingPolicy resources (alias: asp, autoscaling-policy)
+  model-boosters         List deprecated ModelBooster resources (alias: model-booster)
 
-Examples:
+The namespace comes from -n/--namespace and falls back to the current
+kubeconfig context. -A/--all-namespaces lists resources across every
+namespace and adds a NAMESPACE column to the table output.
+
+### Examples
+
+```
+  # Browse and inspect bundled templates
   kthena get templates
-  kthena get template deepseek-r1-distill-llama-8b
-  kthena get template deepseek-r1-distill-llama-8b -o yaml
-  kthena get model-boosters
-  kthena get model-boosters --all-namespaces
+  kthena get template deepseek-ai/DeepSeek-R1-Distill-Qwen-32B
+  kthena get template deepseek-ai/DeepSeek-R1-Distill-Qwen-32B -o yaml
+
+  # List resources in the current namespace
+  kthena get model-servings
+  kthena get model-servers
+  kthena get model-routes
+  kthena get autoscaling-policies
+
+  # Pick a namespace or list across all namespaces
   kthena get model-servings -n production
+  kthena get model-servers --all-namespaces
+
+  # Resource aliases are accepted
+  kthena get ms
+  kthena get mserver
+  kthena get mroute
+```
 
 ### Options
 

@@ -9,10 +9,19 @@ List registered models
 
 List Model resources in the cluster. 
 
+ModelBooster is deprecated in v1.1; prefer ModelServing and ModelServer.
 If NAME is provided, only models containing the specified name will be displayed.
 
 ```
 kthena get model-boosters [NAME] [flags]
+```
+
+### Examples
+
+```
+  kthena get model-boosters
+  kthena get model-boosters my-model
+  kthena get model-boosters --all-namespaces
 ```
 
 ### Options
