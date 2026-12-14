@@ -1,4 +1,4 @@
-fastapi==0.165.1
+fastapi==0.167.0
 uvicorn[standard]==0.24.0
 starlette==1.10.0
 prometheus-client==0.26.0
