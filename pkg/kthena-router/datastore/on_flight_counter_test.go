@@ -179,6 +179,17 @@ func TestRedisOnFlightCounterCountsOfDeadRouterExpire(t *testing.T) {
 	assert.Equal(t, map[OnFlightPod]int64{onFlightPodA: 3}, got)
 }
 
+func TestRedisOnFlightCounterPublishRemovesIdleRouters(t *testing.T) {
+	counters, mr, clock := newTestOnFlightCounters(t, "dead", "live")
+	dead, live := counters[0], counters[1]
+	ctx := context.Background()
+
+	require.NoError(t, dead.Publish(ctx, map[OnFlightPod]int64{onFlightPodA: 1}))
+	clock.Advance(onFlightRouterIdleTimeout + time.Second)
+	require.NoError(t, live.Publish(ctx, map[OnFlightPod]int64{onFlightPodA: 1}))
+	assert.Equal(t, []string{"live"}, routerIDsInRedis(t, mr))
+}
+
 func TestRedisOnFlightCounterWithdraw(t *testing.T) {
 	counters, mr, _ := newTestOnFlightCounters(t, "r1", "r2")
 	r1, r2 := counters[0], counters[1]
