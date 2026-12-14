@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"time"
 
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/autoscaler/algorithm"
@@ -131,28 +132,57 @@ func (autoscaler *DisaggregatedAutoscaler) Scale(ctx context.Context, podLister 
 		return nil, fmt.Errorf("scaler is not properly initialized")
 	}
 
+	active, err := algorithm.ResolveSchedule(autoscaler.Meta.Config.Schedules, time.Now())
+	if err != nil {
+		return nil, fmt.Errorf("resolve schedules: %w", err)
+	}
+
 	correctedReplicas := make(map[string]int32, len(autoscaler.Meta.Config.Roles))
 	desiredReplicas := make(map[string]int32, len(autoscaler.Meta.Config.Roles))
 	scaleResults := make(map[string]scaleOneTargetResult, len(autoscaler.Meta.Config.Roles))
 	bounds := make(map[string]algorithm.ReplicaBounds, len(autoscaler.Meta.Config.Roles))
 	roleNames := make([]string, 0, len(autoscaler.Meta.Config.Roles))
 
-	// Build deterministic role order for stable status output and collect each
-	// role's replica bounds for the later ratio projection.
+	// Build deterministic role order for stable status output and resolve the
+	// scheduled bounds once per cycle.
+	effectiveBounds := make(map[string]algorithm.ReplicaBounds, len(autoscaler.Meta.Config.Roles))
 	for roleName, roleParam := range autoscaler.Meta.Config.Roles {
 		roleNames = append(roleNames, roleName)
-		bounds[roleName] = algorithm.ReplicaBounds{Min: roleParam.MinReplicas, Max: roleParam.MaxReplicas}
+		minReplicas, maxReplicas := roleParam.MinReplicas, roleParam.MaxReplicas
+		if active != nil {
+			if roleBounds, ok := active.Roles[roleName]; ok {
+				if roleBounds.MinReplicas != nil {
+					minReplicas = *roleBounds.MinReplicas
+				}
+				if roleBounds.MaxReplicas != nil {
+					maxReplicas = *roleBounds.MaxReplicas
+				}
+			} else {
+				if active.MinReplicas != nil {
+					minReplicas = *active.MinReplicas
+				}
+				if active.MaxReplicas != nil {
+					maxReplicas = *active.MaxReplicas
+				}
+			}
+		}
+		effectiveBounds[roleName] = algorithm.ReplicaBounds{Min: minReplicas, Max: maxReplicas}
+		bounds[roleName] = effectiveBounds[roleName]
 	}
 	sort.Strings(roleNames)
 
 	for _, roleName := range roleNames {
 		roleParam := autoscaler.Meta.Config.Roles[roleName]
+		effective := effectiveBounds[roleName]
+		effectiveParam := roleParam
+		effectiveParam.MinReplicas = effective.Min
+		effectiveParam.MaxReplicas = effective.Max
 		current := currentReplicas[roleName]
-		if isFixedRole(roleParam) {
+		if isFixedRole(effectiveParam) {
 			// A fixed role is intentionally not autoscaled. This allows policies that
 			// scale only one role while keeping peer roles at a constant size.
-			desiredReplicas[roleName] = roleParam.MinReplicas
-			correctedReplicas[roleName] = roleParam.MinReplicas
+			desiredReplicas[roleName] = effective.Min
+			correctedReplicas[roleName] = effective.Min
 			continue
 		}
 
@@ -176,8 +206,8 @@ func (autoscaler *DisaggregatedAutoscaler) Scale(ctx context.Context, podLister 
 		scaleResult := scaleOneTarget(scaleOneTargetInput{
 			Status:                        status,
 			Behavior:                      &policy.Spec.Behavior,
-			MinReplicas:                   roleParam.MinReplicas,
-			MaxReplicas:                   roleParam.MaxReplicas,
+			MinReplicas:                   effective.Min,
+			MaxReplicas:                   effective.Max,
 			CurrentReplicas:               current,
 			TolerancePercent:              policy.Spec.TolerancePercent,
 			MetricTargets:                 collector.MetricTargets,
@@ -247,7 +277,9 @@ func GetDisaggregatedMetricTargets(policy *workload.AutoscalingPolicy) map[strin
 		return metricTargetsByRole
 	}
 	for roleName, roleParam := range policy.Spec.DisaggregatedTarget.Roles {
-		if isFixedRole(roleParam) {
+		// A schedule can make a statically fixed role scalable inside a window,
+		// so keep its metric targets unless no schedule is configured at all.
+		if len(policy.Spec.DisaggregatedTarget.Schedules) == 0 && isFixedRole(roleParam) {
 			metricTargetsByRole[roleName] = algorithm.Metrics{}
 			continue
 		}

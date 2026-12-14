@@ -18,6 +18,7 @@ package autoscaler
 
 import (
 	"context"
+	"time"
 
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/autoscaler/algorithm"
@@ -81,6 +82,8 @@ func (autoscaler *Autoscaler) Scale(ctx context.Context, podLister listerv1.PodL
 		UnreadyInstancesCountByMetric: unreadyInstancesCountByMetric,
 		ReadyInstancesMetrics:         readyInstancesMetrics,
 		ExternalMetrics:               externalMetrics,
+		Schedules:                     autoscaler.Meta.Config.Schedules,
+		Now:                           time.Now(),
 	})
 	if result.Skip {
 		klog.InfoS("skip recommended instances")
@@ -103,6 +106,8 @@ type scaleOneTargetInput struct {
 	UnreadyInstancesCountByMetric map[string]int32
 	ReadyInstancesMetrics         map[string][]algorithm.Metrics
 	ExternalMetrics               algorithm.Metrics
+	Schedules                     []workload.AutoscalingSchedule
+	Now                           time.Time
 }
 
 type scaleOneTargetResult struct {
@@ -116,10 +121,23 @@ type scaleOneTargetResult struct {
 // the one-time seed of the stabilization windows. Results are recorded by
 // recordScaleOneTargetResult.
 func scaleOneTarget(input scaleOneTargetInput) scaleOneTargetResult {
+	// Scheduled bounds are a time-varying override of the static min/max.
+	minReplicas, maxReplicas := input.MinReplicas, input.MaxReplicas
+	if active, err := algorithm.ResolveSchedule(input.Schedules, input.Now); err != nil {
+		klog.ErrorS(err, "failed to resolve autoscaling schedules, using static bounds")
+	} else if active != nil {
+		if active.MinReplicas != nil {
+			minReplicas = *active.MinReplicas
+		}
+		if active.MaxReplicas != nil {
+			maxReplicas = *active.MaxReplicas
+		}
+	}
+
 	input.Status.RecordInitialRecommendation(input.CurrentReplicas)
 	instancesAlgorithm := algorithm.RecommendedInstancesAlgorithm{
-		MinInstances:                  input.MinReplicas,
-		MaxInstances:                  input.MaxReplicas,
+		MinInstances:                  minReplicas,
+		MaxInstances:                  maxReplicas,
 		CurrentInstancesCount:         input.CurrentReplicas,
 		Tolerance:                     float64(input.TolerancePercent) * 0.01,
 		MetricTargets:                 input.MetricTargets,
@@ -142,8 +160,8 @@ func scaleOneTarget(input scaleOneTargetInput) scaleOneTargetResult {
 		IsPanic:              isPanic,
 		History:              input.Status.History,
 		Behavior:             input.Behavior,
-		MinInstances:         input.MinReplicas,
-		MaxInstances:         input.MaxReplicas,
+		MinInstances:         minReplicas,
+		MaxInstances:         maxReplicas,
 		CurrentInstances:     input.CurrentReplicas,
 		RecommendedInstances: recommendedReplicas,
 	}
