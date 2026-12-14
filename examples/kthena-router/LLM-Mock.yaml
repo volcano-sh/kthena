@@ -1,9 +1,6 @@
 # This example shows how to deploy a mock vLLM server for testing.
-# The mock server will return a fixed response for any input.
+# The mock server echoes the request back instead of running a real model.
 # You can use this mock server to test the inference router without deploying a real LLM server.
-#
-# NOTE: `ghcr.io/faust-benchou/dynamo-mocker-vllm:latest` is built based on `https://github.com/YaoZengzeng/aibrix/tree/vllm-mock`.
-# Move the image to kthena registry once it's public.
 
 apiVersion: apps/v1
 kind: Deployment
@@ -21,12 +18,23 @@ spec:
     spec:
       containers:
         - name: llm-engine
-          image: ghcr.io/faust-benchou/dynamo-mocker-vllm:latest
+          image: ghcr.io/llm-d/llm-d-inference-sim:v0.10.2
           imagePullPolicy: IfNotPresent
-          env:
-            # specify the model name to mock
-            - name: MODEL_NAME
-              value: "meta-llama/Llama-3.1-8B-Instruct"
+          args:
+            - --model=kthena-mock-8b
+            - --served-model-name=meta-llama/Llama-3.1-8B-Instruct
+            - --port=8000
+            - --mode=echo
+            - --time-to-first-token=0
+            - --inter-token-latency=0
+          ports:
+            - containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 2
+            periodSeconds: 2
 ---
 apiVersion: networking.serving.volcano.sh/v1alpha1
 kind: ModelRoute
