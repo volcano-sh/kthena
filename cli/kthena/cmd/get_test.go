@@ -273,3 +273,22 @@ func TestModelServerPorts(t *testing.T) {
 		})
 	}
 }
+
+func TestModelRouteNames(t *testing.T) {
+	tests := []struct {
+		name string
+		spec networking.ModelRouteSpec
+		want string
+	}{
+		{name: "base model", spec: networking.ModelRouteSpec{ModelName: "base"}, want: "base"},
+		{name: "adapters only", spec: networking.ModelRouteSpec{LoraAdapters: []string{"code", "chat"}}, want: "code,chat"},
+		{name: "base model and adapters", spec: networking.ModelRouteSpec{ModelName: "base", LoraAdapters: []string{"code", "chat"}}, want: "base,code,chat"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := modelRouteNames(tt.spec); got != tt.want {
+				t.Errorf("modelRouteNames() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
