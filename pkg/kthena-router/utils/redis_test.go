@@ -65,6 +65,7 @@ func TestTryGetRedisClient(t *testing.T) {
 	require.NotNil(t, client, "a reachable Redis gives a client")
 	defer client.Close()
 	require.NoError(t, client.Ping(context.Background()).Err())
+	assert.True(t, client.Options().ContextTimeoutEnabled)
 
 	redisServer.Close()
 	assert.Nil(t, TryGetRedisClient(), "an unreachable Redis gives no client")

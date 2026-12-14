@@ -18,6 +18,7 @@ package datastore
 
 import (
 	"context"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -231,6 +232,94 @@ func TestRedisOnFlightCounterReturnsRedisErrors(t *testing.T) {
 	_, err := c.FetchOthers(ctx, onFlightPods)
 	assert.Error(t, err)
 	assert.Error(t, c.Withdraw(ctx))
+}
+
+// newStalledOnFlightCounter returns a counter on a Redis that reads commands
+// but never replies.
+func newStalledOnFlightCounter(t *testing.T) (*RedisOnFlightCounter, <-chan struct{}) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	received := make(chan struct{}, 1)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+			go func() {
+				buf := make([]byte, 4096)
+				for {
+					if _, err := conn.Read(buf); err != nil {
+						return
+					}
+					select {
+					case received <- struct{}{}:
+					default:
+					}
+				}
+			}()
+		}
+	}()
+	client := redis.NewClient(&redis.Options{
+		Addr:                  ln.Addr().String(),
+		ContextTimeoutEnabled: true, // as utils.TryGetRedisClient sets it
+		ReadTimeout:           time.Minute,
+		WriteTimeout:          time.Minute,
+	})
+	t.Cleanup(func() { _ = client.Close() })
+	return newRedisOnFlightCounter(client, "r1", onFlightTTL), received
+}
+
+func TestRedisOnFlightCounterStopsAtDeadlineWhenRedisDoesNotReply(t *testing.T) {
+	counts := map[types.NamespacedName]int64{onFlightPodA: 1}
+	tests := []struct {
+		name string
+		call func(context.Context, *RedisOnFlightCounter) error
+	}{
+		{name: "publish", call: func(ctx context.Context, c *RedisOnFlightCounter) error {
+			return c.Publish(ctx, counts)
+		}},
+		{name: "fetch others", call: func(ctx context.Context, c *RedisOnFlightCounter) error {
+			_, err := c.FetchOthers(ctx, onFlightPods)
+			return err
+		}},
+		{name: "withdraw", call: func(ctx context.Context, c *RedisOnFlightCounter) error {
+			return c.Withdraw(ctx)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := newStalledOnFlightCounter(t)
+			ctx, cancel := context.WithTimeout(context.Background(), onFlightRedisTimeout)
+			defer cancel()
+
+			start := time.Now()
+			assert.Error(t, tt.call(ctx, c))
+			assert.Less(t, time.Since(start), time.Second)
+		})
+	}
+}
+
+func TestRedisOnFlightCounterWithdrawDuringStalledPublish(t *testing.T) {
+	c, received := newStalledOnFlightCounter(t)
+	publishDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), onFlightRedisTimeout)
+		defer cancel()
+		publishDone <- c.Publish(ctx, map[types.NamespacedName]int64{onFlightPodA: 1})
+	}()
+	<-received
+
+	const withdrawBudget = time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), withdrawBudget)
+	defer cancel()
+	start := time.Now()
+	assert.Error(t, c.Withdraw(ctx))
+	assert.Less(t, time.Since(start), withdrawBudget+500*time.Millisecond)
+	assert.Error(t, <-publishDone)
 }
 
 func TestRedisOnFlightCounterNextPublishCorrectsFailedPublish(t *testing.T) {
