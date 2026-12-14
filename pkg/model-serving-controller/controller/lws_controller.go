@@ -236,6 +236,9 @@ func (c *LWSController) syncHandler(ctx context.Context, key string) error {
 		}
 		return err
 	}
+	if lws.DeletionTimestamp != nil {
+		return nil
+	}
 	if err := c.ensureLWSHeadlessService(ctx, lws); err != nil {
 		return err
 	}
