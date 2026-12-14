@@ -15,7 +15,7 @@
 import hashlib
 import logging
 import time
-from typing import Any, List, Optional, Dict, Tuple
+from typing import Any, List, Optional, Dict, Set, Tuple
 
 from kthena.runtime.events import (
     EventHandler, EventType, EventData, VLLMEventData,
@@ -461,6 +461,9 @@ class SGLangKVCacheEventHandler(EventHandler):
     # clear_all_blocks, e.g. SGLangKVCacheRedisManager or MemoryKVCacheManager.
     def __init__(self, kv_manager=None):
         self.kv_manager = kv_manager or SGLangKVCacheRedisManager()
+        # Engine hashes of salted blocks that were kept out of the index, so
+        # that their removal is not reported as a block that cannot be resolved.
+        self._salted_hashes: Set[int] = set()
 
     async def handle(self, event_data: EventData) -> None:
         if not event_data:
@@ -492,6 +495,15 @@ class SGLangKVCacheEventHandler(EventHandler):
             return
 
         block_event = event_data.sglang_event
+        if block_event.cache_salt is not None:
+            # SGLang reuses a salted block only for requests with the same
+            # salt. The standardized hash is computed from the tokens and the
+            # parent only, and the router does not match salts, so an indexed
+            # salted block would look reusable by any request with the same
+            # tokens. Keep it out of the index.
+            self._salted_hashes.update(block_event.block_hashes)
+            return
+
         await self.kv_manager.add_blocks(
             model_name=event_data.model_name,
             block_hashes=block_event.block_hashes,
@@ -505,13 +517,20 @@ class SGLangKVCacheEventHandler(EventHandler):
             return
 
         block_event = event_data.sglang_event
+        # Salted blocks were never indexed, so there is nothing to remove.
+        block_hashes = [h for h in block_event.block_hashes if h not in self._salted_hashes]
+        self._salted_hashes.difference_update(block_event.block_hashes)
+        if not block_hashes:
+            return
+
         await self.kv_manager.remove_blocks(
             model_name=event_data.model_name,
-            block_hashes=block_event.block_hashes,
+            block_hashes=block_hashes,
             pod_identifier=event_data.pod_identifier,
         )
 
     async def _handle_all_blocks_cleared(self, event_data: SGLangEventData) -> None:
+        self._salted_hashes.clear()
         await self.kv_manager.clear_all_blocks(
             model_name=event_data.model_name,
             pod_identifier=event_data.pod_identifier,

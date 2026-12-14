@@ -68,6 +68,7 @@ class MapBlockStored(msgspec.Struct, omit_defaults=True, gc=False, tag="BlockSto
     block_size: int = 0
     lora_id: Optional[int] = None
     medium: Optional[str] = None
+    cache_salt: Optional[str] = None
 
 class MapBlockRemoved(msgspec.Struct, omit_defaults=True, gc=False, tag="BlockRemoved"):
     block_hashes: list[int]
@@ -258,6 +259,8 @@ class SGLangZMQSubscriber:
                     block_size=event.block_size,
                     lora_id=event.lora_id,
                     medium=event.medium,
+                    # The array format has no cache_salt field.
+                    cache_salt=getattr(event, "cache_salt", None),
                 )
                 event_type = EventType.SGLANG_BLOCK_STORED
 

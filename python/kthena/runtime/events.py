@@ -76,6 +76,8 @@ class SGLangBlockStoredEvent:
     block_size: Optional[int] = None
     lora_id: Optional[int] = None
     medium: Optional[str] = None
+    # Engine cache namespace of the block. None means the block is not salted.
+    cache_salt: Optional[str] = None
 
 
 @dataclass
