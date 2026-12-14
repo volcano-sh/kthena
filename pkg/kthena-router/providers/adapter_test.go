@@ -25,6 +25,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -176,6 +177,60 @@ func TestOpenAIAdapterBuildRequestMergesStreamingUsageOption(t *testing.T) {
 	tokenUsageInjected, exists := c.Get(common.TokenUsageKey)
 	assert.True(t, exists)
 	assert.Equal(t, true, tokenUsageInjected)
+}
+
+func TestOpenAIAdapterBuildRequestInjectsStreamingUsageForNullOptions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	provider := &networkingv1alpha1.ExternalModelProvider{
+		Spec: networkingv1alpha1.ExternalModelProviderSpec{
+			ProviderType: networkingv1alpha1.OpenAI,
+			BaseURL:      "https://api.example.com",
+		},
+	}
+	adapter, err := NewAdapter(provider.Spec.ProviderType)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name          string
+		streamOptions interface{}
+		want          map[string]interface{}
+	}{
+		{
+			name:          "stream options is null",
+			streamOptions: nil,
+			want:          map[string]interface{}{"include_usage": true},
+		},
+		{
+			name: "include usage is null",
+			streamOptions: map[string]interface{}{
+				"include_usage": nil,
+				"vendor_option": "preserve-me",
+			},
+			want: map[string]interface{}{
+				"include_usage": true,
+				"vendor_option": "preserve-me",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			upstream, err := adapter.BuildRequest(c, req, provider, nil, map[string]interface{}{
+				"model":          "m",
+				"stream":         true,
+				"stream_options": tt.streamOptions,
+			})
+			require.NoError(t, err)
+
+			var got map[string]interface{}
+			require.NoError(t, json.NewDecoder(upstream.Body).Decode(&got))
+			assert.Equal(t, tt.want, got["stream_options"])
+			tokenUsageInjected, exists := c.Get(common.TokenUsageKey)
+			assert.True(t, exists)
+			assert.Equal(t, true, tokenUsageInjected)
+		})
+	}
 }
 
 func TestOpenAIAdapterBuildRequestPreservesInvalidStreamingUsageOptions(t *testing.T) {
