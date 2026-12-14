@@ -27,7 +27,6 @@ import (
 
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 
 	aiv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
@@ -309,11 +308,8 @@ func (m *PluginChainManager) buildAndCommit(key types.NamespacedName, profile *a
 	m.notifyStatusNotify(key)
 }
 
-// buildChain validates the profile's plugins and instantiates the chain.
-// Validation is re-run even though the webhook already checked the same
-// rules, guarding against webhook/binary version skew or objects written
-// while the webhook was down. On failure, already-constructed plugin
-// instances are closed so a rejected profile leaks nothing.
+// buildChain instantiates the profile's plugin chain. The webhook owns spec
+// validation.
 func (m *PluginChainManager) buildChain(profile *aiv1alpha1.SchedulerProfile) (chain *PluginChain, buildErr error) {
 	var filters []framework.FilterPlugin
 	var scores []framework.WeightedScorePlugin
@@ -329,31 +325,15 @@ func (m *PluginChainManager) buildChain(profile *aiv1alpha1.SchedulerProfile) (c
 	}()
 
 	argsByPlugin := make(map[string]runtime.RawExtension, len(profile.Spec.PluginConfig))
-	seenConfig := sets.New[string]()
-	for i, pc := range profile.Spec.PluginConfig {
-		if !plugins.IsKnownPlugin(pc.Name) {
-			return nil, fmt.Errorf("pluginConfig[%d]: unknown plugin %q", i, pc.Name)
-		}
-		if seenConfig.Has(pc.Name) {
-			return nil, fmt.Errorf("pluginConfig[%d]: duplicate plugin %q", i, pc.Name)
-		}
-		seenConfig.Insert(pc.Name)
-		if err := plugins.ValidatePluginArgs(pc.Name, pc.Args); err != nil {
-			return nil, fmt.Errorf("pluginConfig[%d] (%s): %w", i, pc.Name, err)
-		}
+	for _, pc := range profile.Spec.PluginConfig {
 		argsByPlugin[pc.Name] = pc.Args
 	}
 
-	seenFilters := sets.New[string]()
 	for i, name := range profile.Spec.Plugins.Filter {
 		meta, ok := plugins.GetPlugin(name)
 		if !ok || meta.NewFilter == nil {
 			return nil, fmt.Errorf("plugins.filter[%d]: plugin %q cannot be used as a filter", i, name)
 		}
-		if seenFilters.Has(name) {
-			return nil, fmt.Errorf("plugins.filter[%d]: duplicate plugin %q", i, name)
-		}
-		seenFilters.Insert(name)
 		pluginCtx := base
 		pluginCtx.Args = argsByPlugin[name]
 		f, err := meta.NewFilter(pluginCtx)
@@ -366,19 +346,10 @@ func (m *PluginChainManager) buildChain(profile *aiv1alpha1.SchedulerProfile) (c
 		filters = append(filters, f)
 	}
 
-	seenScores := sets.New[string]()
-	enabledScoreNames := make([]string, 0, len(profile.Spec.Plugins.Score))
 	for i, pw := range profile.Spec.Plugins.Score {
 		meta, ok := plugins.GetPlugin(pw.Name)
 		if !ok || meta.NewScore == nil {
 			return nil, fmt.Errorf("plugins.score[%d]: plugin %q cannot be used as a score plugin", i, pw.Name)
-		}
-		if seenScores.Has(pw.Name) {
-			return nil, fmt.Errorf("plugins.score[%d]: duplicate plugin %q", i, pw.Name)
-		}
-		seenScores.Insert(pw.Name)
-		if pw.Weight <= 0 {
-			return nil, fmt.Errorf("plugins.score[%d] (%s): weight must be greater than 0, got %d", i, pw.Name, pw.Weight)
 		}
 		pluginCtx := base
 		pluginCtx.Args = argsByPlugin[pw.Name]
@@ -393,11 +364,6 @@ func (m *PluginChainManager) buildChain(profile *aiv1alpha1.SchedulerProfile) (c
 			Plugin: sc,
 			Weight: int(pw.Weight),
 		})
-		enabledScoreNames = append(enabledScoreNames, pw.Name)
-	}
-
-	if err := plugins.ValidateScorePluginCombination(enabledScoreNames); err != nil {
-		return nil, fmt.Errorf("plugins.score: %w", err)
 	}
 
 	return &PluginChain{

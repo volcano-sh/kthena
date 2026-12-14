@@ -589,12 +589,16 @@ func (v *KthenaRouterValidator) HandleSchedulerProfile(w http.ResponseWriter, r 
 	}
 }
 
-// ValidateSchedulerProfile adapts the shared plugin validation to the
-// webhook's (allowed, reason) contract.
+// ValidateSchedulerProfile validates a SchedulerProfile: plugin names must be
+// known, pluginConfig entries must be unique, plugin args must be valid,
+// filter/score roles must match, score weights must be positive, and score
+// combination rules must hold.
 func ValidateSchedulerProfile(profile *networkingv1alpha1.SchedulerProfile) (bool, string) {
 	var allErrs field.ErrorList
 	specField := field.NewPath("spec")
 
+	// Validate pluginConfig: every entry must name a known plugin, appear
+	// once, and carry args the plugin accepts.
 	seenConfig := sets.New[string]()
 	for i, pc := range profile.Spec.PluginConfig {
 		pcField := specField.Child("pluginConfig").Index(i)
@@ -604,75 +608,72 @@ func ValidateSchedulerProfile(profile *networkingv1alpha1.SchedulerProfile) (boo
 		}
 		if seenConfig.Has(pc.Name) {
 			allErrs = append(allErrs, field.Duplicate(pcField.Child("name"), pc.Name))
-			continue
+		} else {
+			seenConfig.Insert(pc.Name)
 		}
-		seenConfig.Insert(pc.Name)
 
 		if err := plugins.ValidatePluginArgs(pc.Name, pc.Args); err != nil {
 			allErrs = append(allErrs, field.Invalid(pcField.Child("args"), string(pc.Args.Raw), err.Error()))
 		}
 	}
 
-	validatePluginNames := func(names []string, path *field.Path) {
-		seen := sets.New[string]()
-		for i, name := range names {
-			if !plugins.IsKnownPlugin(name) {
-				allErrs = append(allErrs, field.Invalid(path.Index(i), name, "unknown plugin name"))
-				continue
-			}
-			if seen.Has(name) {
-				allErrs = append(allErrs, field.Duplicate(path.Index(i), name))
-				continue
-			}
-			seen.Insert(name)
-		}
-	}
-
-	validatePluginNames(profile.Spec.Plugins.Filter, specField.Child("plugins", "filter"))
+	// Validate the filter list: known plugins, unique, and capable of
+	// serving as a filter.
+	filterField := specField.Child("plugins", "filter")
+	seenFilters := sets.New[string]()
 	for i, name := range profile.Spec.Plugins.Filter {
+		pluginField := filterField.Index(i)
 		if !plugins.IsKnownPlugin(name) {
+			allErrs = append(allErrs, field.Invalid(pluginField, name, "unknown plugin name"))
 			continue
+		}
+		if seenFilters.Has(name) {
+			allErrs = append(allErrs, field.Duplicate(pluginField, name))
+		} else {
+			seenFilters.Insert(name)
 		}
 		if !plugins.SupportsFilterRole(name) {
 			allErrs = append(allErrs, field.Invalid(
-				specField.Child("plugins", "filter").Index(i), name,
-				fmt.Sprintf("plugin %q cannot be used as a filter", name)))
+				pluginField, name, fmt.Sprintf("plugin %q cannot be used as a filter", name)))
 		}
 	}
-	scoreEnabledField := specField.Child("plugins", "score")
+
+	// Validate the score list: known plugins, unique, capable of serving as
+	// a score, and a positive weight.
+	scoreField := specField.Child("plugins", "score")
 	seenScores := sets.New[string]()
 	for i, pw := range profile.Spec.Plugins.Score {
-		pwField := scoreEnabledField.Index(i)
+		pluginField := scoreField.Index(i)
 		if !plugins.IsKnownPlugin(pw.Name) {
-			allErrs = append(allErrs, field.Invalid(pwField.Child("name"), pw.Name, "unknown plugin name"))
+			allErrs = append(allErrs, field.Invalid(pluginField.Child("name"), pw.Name, "unknown plugin name"))
 			continue
 		}
 		if seenScores.Has(pw.Name) {
-			allErrs = append(allErrs, field.Duplicate(pwField.Child("name"), pw.Name))
+			allErrs = append(allErrs, field.Duplicate(pluginField.Child("name"), pw.Name))
 			continue
 		}
 		seenScores.Insert(pw.Name)
 
 		if !plugins.SupportsScoreRole(pw.Name) {
-			allErrs = append(allErrs, field.Invalid(pwField.Child("name"), pw.Name,
+			allErrs = append(allErrs, field.Invalid(pluginField.Child("name"), pw.Name,
 				fmt.Sprintf("plugin %q cannot be used as a score plugin", pw.Name)))
 		}
-
 		if pw.Weight <= 0 {
-			allErrs = append(allErrs, field.Invalid(pwField.Child("weight"), pw.Weight, "must be greater than 0"))
+			allErrs = append(allErrs, field.Invalid(pluginField.Child("weight"), pw.Weight, "must be greater than 0"))
 		}
 	}
 
-	// Cross-plugin semantic rules (e.g. the random plugin must be the only
-	// score plugin) live in the scheduler package.
+	// Validate cross-plugin semantics: e.g. the random plugin must be the
+	// only score plugin.
 	enabledScoreNames := make([]string, 0, len(profile.Spec.Plugins.Score))
 	for _, pw := range profile.Spec.Plugins.Score {
 		enabledScoreNames = append(enabledScoreNames, pw.Name)
 	}
 	if err := plugins.ValidateScorePluginCombination(enabledScoreNames); err != nil {
-		allErrs = append(allErrs, field.Invalid(scoreEnabledField, enabledScoreNames, err.Error()))
+		allErrs = append(allErrs, field.Invalid(scoreField, enabledScoreNames, err.Error()))
 	}
 
+	// Render all collected errors into the admission response message.
 	if len(allErrs) > 0 {
 		var messages []string
 		for _, err := range allErrs {
