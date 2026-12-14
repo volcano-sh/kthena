@@ -14,10 +14,16 @@ limitations under the License.
 package utils
 
 import (
+	"bytes"
+	"encoding/json"
+	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/utils/ptr"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
@@ -66,6 +72,21 @@ func TestClassifyRevisionImpact(t *testing.T) {
 	})
 	legacy := target.DeepCopy()
 	legacy.Annotations = nil
+	unsupported := target.DeepCopy()
+	unsupported.Annotations[ControllerRevisionDataVersionAnnotation] = "v2"
+	withoutCount := target.DeepCopy()
+	withoutCount.Data.Raw = bytes.Replace(target.Data.Raw, []byte(`"workerReplicas":1,`), nil, 1)
+	require.True(t, json.Valid(withoutCount.Data.Raw))
+	nullCount := target.DeepCopy()
+	nullCount.Data.Raw = bytes.Replace(target.Data.Raw, []byte(`"workerReplicas":1`), []byte(`"workerReplicas":null`), 1)
+	withoutPlugins := target.DeepCopy()
+	withoutPlugins.Data.Raw = bytes.Replace(target.Data.Raw, []byte(`"plugins":[],`), nil, 1)
+	reordered := target.DeepCopy()
+	patch, err := decodeRevisionPatch(target.Data.Raw)
+	require.NoError(t, err)
+	slices.Reverse(patch.Spec.Template.Roles)
+	reordered.Data.Raw, err = json.Marshal(patch)
+	require.NoError(t, err)
 	broken := target.DeepCopy()
 	broken.Data.Raw = []byte("{")
 	duplicate := revision(revisionTestModelServing(base.Spec.Template.Roles[0], base.Spec.Template.Roles[0]))
@@ -95,7 +116,12 @@ func TestClassifyRevisionImpact(t *testing.T) {
 		{"added", live(fewer), ScaleUnchanged, group},
 		{"scheduler", live(scheduler), ScaleUnchanged, group},
 		{"plugin", live(plugins), ScaleUnchanged, group},
-		{"no downgrade", live(plugins, entry), ScaleUnchanged, group},
+		{"serving group impact dominates role impact", live(plugins, entry), ScaleUnchanged, group},
+		{"role order", live(reordered), ScaleUnchanged, RevisionImpact{Kind: ImpactNone}},
+		{"missing worker count", live(withoutCount), ScaleUnchanged, unknown},
+		{"null worker count", live(nullCount), ScaleUnchanged, unknown},
+		{"missing plugins", live(withoutPlugins), ScaleUnchanged, unknown},
+		{"unsupported version", live(unsupported), ScaleUnchanged, unknown},
 		{"no sources", nil, ScaleUnchanged, unknown},
 		{"missing", live(nil, entry), ScaleUnchanged, unknown},
 		{"missing worker", live(missingWorker), ScaleUnchanged, unknown},
@@ -105,11 +131,31 @@ func TestClassifyRevisionImpact(t *testing.T) {
 		{"unknown after group", live(plugins, broken), ScaleUnchanged, unknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, ClassifyRevisionImpact(tc.sources, target, tc.scale))
+			assert.Equal(t, tc.want, ClassifyRevisionImpact(tc.sources, target, tc.scale))
+			if len(tc.sources) > 1 {
+				reversed := slices.Clone(tc.sources)
+				slices.Reverse(reversed)
+				assert.Equal(t, tc.want, ClassifyRevisionImpact(reversed, target, tc.scale))
+			}
 		})
 	}
 	require.Equal(t, unknown, ClassifyRevisionImpact(live(entry), nil, ScaleUnchanged))
 	require.Equal(t, group, ClassifyRevisionImpact(live(target), fewer, ScaleUnchanged))
+	assert.Equal(t, unknown, ClassifyRevisionImpact(live(target), broken, ScaleUnchanged))
+	assert.Equal(t, unknown, ClassifyRevisionImpact(live(target), withoutCount, ScaleUnchanged))
+
+	t.Run("equivalent CPU quantities", func(t *testing.T) {
+		one := change(func(ms *workloadv1alpha1.ModelServing) {
+			ms.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Resources.Requests = corev1.ResourceList{
+				corev1.ResourceCPU: resource.MustParse("1"),
+			}
+		})
+		milli := one.DeepCopy()
+		milli.Data.Raw = bytes.Replace(one.Data.Raw, []byte(`"cpu":"1"`), []byte(`"cpu":"1000m"`), 1)
+		require.NotEqual(t, one.Data.Raw, milli.Data.Raw)
+		assert.Equal(t, RevisionImpact{Kind: ImpactNone}, ClassifyRevisionImpact(live(one), milli, ScaleUnchanged))
+	})
+
 	t.Run("effective rollout inputs", func(t *testing.T) {
 		ms := base.DeepCopy()
 		ms.Spec.Template.Roles[0].WorkerReplicas = 0
@@ -118,37 +164,52 @@ func TestClassifyRevisionImpact(t *testing.T) {
 			Name: "demo", Scope: &workloadv1alpha1.PluginScope{Target: workloadv1alpha1.PluginTargetWorker},
 		}}
 		before := revision(ms)
-		check := func(name string, changed *workloadv1alpha1.ModelServing, want RevisionImpact) {
+		check := func(name string, before, after *appsv1.ControllerRevision, want RevisionImpact) {
 			t.Run(name, func(t *testing.T) {
-				after := revision(changed)
 				require.NotEqual(t, before.Data.Raw, after.Data.Raw)
-				require.Equal(t, want, ClassifyRevisionImpact(live(before), after, ScaleUnchanged))
+				assert.Equal(t, want, ClassifyRevisionImpact(live(before), after, ScaleUnchanged))
 			})
 		}
 		unused := ms.DeepCopy()
 		unused.Spec.Template.Roles[1].WorkerTemplate.Spec.Containers[0].Image = "unused"
-		check("inactive worker", unused, RevisionImpact{Kind: ImpactNone})
+		check("inactive worker", before, revision(unused), RevisionImpact{Kind: ImpactNone})
 		unused.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "p:v2"
-		check("inactive worker and active entry", unused, prefill)
+		check("inactive worker and active entry", before, revision(unused), prefill)
 
 		noPlugin := ms.DeepCopy()
 		noPlugin.Spec.Plugins = nil
-		check("inactive plugin", noPlugin, RevisionImpact{Kind: ImpactNone})
+		check("inactive plugin", before, revision(noPlugin), group)
 		noPlugin.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "p:v2"
-		check("inactive plugin and active entry", noPlugin, prefill)
+		check("inactive plugin and active entry", before, revision(noPlugin), group)
 
 		activated := ms.DeepCopy()
 		activated.Spec.Template.Roles[0].WorkerReplicas = 1
-		check("worker activates existing plugin", activated, prefill)
-		before = revision(activated)
+		check("worker activates existing plugin", before, revision(activated), prefill)
+		withWorkers := revision(activated)
 		activated.Spec.Plugins = nil
-		check("active worker plugin", activated, group)
+		check("active worker plugin", withWorkers, revision(activated), group)
 
 		ms.Spec.Plugins = []workloadv1alpha1.PluginSpec{{Name: "headless-service", Type: workloadv1alpha1.PluginTypeBuiltIn}}
-		before = revision(ms)
+		headless := revision(ms)
 		ms.Spec.Template.Roles[0].WorkerTemplate.Spec.Containers[0].Image = "unused"
-		check("headless ignores inactive image", ms, RevisionImpact{Kind: ImpactNone})
+		check("headless ignores inactive image", headless, revision(ms), RevisionImpact{Kind: ImpactNone})
 		ms.Spec.Template.Roles[0].WorkerTemplate = nil
-		check("headless uses template presence", ms, prefill)
+		check("headless uses template presence", headless, revision(ms), prefill)
 	})
+}
+
+func TestProjectRevisionRolePreservesSnapshot(t *testing.T) {
+	ms := revisionTestModelServing(revisionTestRole("prefill", "p:v1"))
+	ms.Spec.Template.Roles[0].WorkerReplicas = 0
+	ms.Spec.Plugins = []workloadv1alpha1.PluginSpec{{
+		Name: "demo", Scope: &workloadv1alpha1.PluginScope{Roles: []string{"prefill"}},
+	}}
+	patch, err := buildRevisionPatch(ms)
+	require.NoError(t, err)
+	before, err := json.Marshal(patch)
+	require.NoError(t, err)
+	projectRevisionRole(patch, patch.Spec.Template.Roles[0])
+	after, err := json.Marshal(patch)
+	require.NoError(t, err)
+	assert.Equal(t, before, after)
 }
