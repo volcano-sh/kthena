@@ -138,6 +138,36 @@ func TestApplyDrain(t *testing.T) {
 	assert.Contains(t, runtime.Env, corev1.EnvVar{Name: "DRAIN_BUDGET_SECONDS", Value: "21"})
 }
 
+func TestDrainRuntimeDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		podContext *corev1.PodSecurityContext
+		wantUID    *int64
+	}{
+		{"image defaults to root", nil, ptr.To[int64](65532)},
+		{"non-root without UID", &corev1.PodSecurityContext{RunAsNonRoot: ptr.To(true)}, ptr.To[int64](65532)},
+		{"inherit explicit UID", &corev1.PodSecurityContext{RunAsNonRoot: ptr.To(true), RunAsUser: ptr.To[int64](1234)}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("KTHENA_RUNTIME_IMAGE", "")
+			pod := drainTestPod(true)
+			pod.Spec.SecurityContext = tc.podContext.DeepCopy()
+			require.NoError(t, ApplyDrain(pod, workloadv1alpha1.Role{}, msWithAnnotation("60s")))
+			require.Len(t, pod.Spec.InitContainers, 1)
+			runtime := pod.Spec.InitContainers[0]
+			assert.Empty(t, runtime.ImagePullPolicy, "leave image pull policy to Kubernetes defaulting")
+			assert.Equal(t, tc.podContext, pod.Spec.SecurityContext)
+			assert.Nil(t, pod.Spec.Containers[0].SecurityContext)
+			if tc.wantUID == nil {
+				assert.Nil(t, runtime.SecurityContext)
+			} else {
+				require.NotNil(t, runtime.SecurityContext)
+				assert.Equal(t, tc.wantUID, runtime.SecurityContext.RunAsUser)
+			}
+		})
+	}
+}
+
 func TestReuseDrainRuntime(t *testing.T) {
 	pod := drainTestPod(true)
 	pod.Spec.TerminationGracePeriodSeconds = ptr.To[int64](300)

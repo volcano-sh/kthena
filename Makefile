@@ -90,6 +90,10 @@ test-docs: ## Run documentation tests (type check and build)
 	cd docs/kthena && npm run build
 	cd docs/kthena && npm run test:i18n
 
+# Keep Kind's locally loaded images distinct from registry :latest pulls.
+# Export the same tag to both setup.sh and the Helm test framework.
+test-e2e test-e2e-controller-manager: export TAG := $(if $(filter latest,$(TAG)),e2e,$(TAG))
+
 .PHONY: test-e2e
 test-e2e: ## Run all e2e tests sequentially (legacy).
 	@command -v kind >/dev/null 2>&1 || { \

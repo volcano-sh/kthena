@@ -71,11 +71,12 @@ http {
     location = /stream {
       root /tmp;
       limit_rate 2k;
-      access_log /tmp/completed;
+      # A variable path is opened at log time, not when nginx starts.
+      access_log /tmp/completed-$status;
     }
     location = /metrics {
       set $running 1;
-      if (-s /tmp/completed) { set $running 0; }
+      if (-f /tmp/completed-200) { set $running 0; }
       access_log /dev/stdout scrape;
       return 200 "vllm:num_requests_running $running\nvllm:num_requests_waiting 0\n";
     }

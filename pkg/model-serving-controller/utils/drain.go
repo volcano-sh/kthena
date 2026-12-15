@@ -135,10 +135,16 @@ func drainRuntime(spec *corev1.PodSpec, metricsPort int32) (*corev1.Container, e
 	if image == "" {
 		image = "ghcr.io/volcano-sh/runtime:latest"
 	}
+	// The Runtime image defaults to root. Inherit an explicit Pod UID, otherwise
+	// use a numeric non-root UID so kubelet can enforce runAsNonRoot.
+	var securityContext *corev1.SecurityContext
+	if spec.SecurityContext == nil || spec.SecurityContext.RunAsUser == nil {
+		securityContext = &corev1.SecurityContext{RunAsUser: ptr.To[int64](65532)}
+	}
 	spec.InitContainers = append(spec.InitContainers, corev1.Container{
 		Name:            "runtime",
 		Image:           image,
-		ImagePullPolicy: corev1.PullIfNotPresent,
+		SecurityContext: securityContext,
 		RestartPolicy:   ptr.To(corev1.ContainerRestartPolicyAlways),
 		Ports:           []corev1.ContainerPort{{ContainerPort: drainPort}},
 		Args: []string{
