@@ -26,6 +26,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/volcano-sh/kthena/client-go/clientset/versioned"
+	networking "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/clientcmd"
@@ -504,14 +505,7 @@ func runGetModelRoutes(cmd *cobra.Command, args []string) error {
 
 	for _, route := range routes.Items {
 		age := time.Since(route.CreationTimestamp.Time).Truncate(time.Second)
-		model := route.Spec.ModelName
-		if model == "" {
-			if len(route.Spec.LoraAdapters) > 0 {
-				model = strings.Join(route.Spec.LoraAdapters, ",")
-			} else {
-				model = "<lora>"
-			}
-		}
+		model := modelRouteNames(route.Spec)
 		rules := len(route.Spec.Rules)
 		if getAllNamespaces {
 			fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\n", route.Namespace, route.Name, model, rules, age)
@@ -521,6 +515,20 @@ func runGetModelRoutes(cmd *cobra.Command, args []string) error {
 	}
 
 	return w.Flush()
+}
+
+func modelRouteNames(spec networking.ModelRouteSpec) string {
+	if len(spec.LoraAdapters) == 0 {
+		if spec.ModelName == "" {
+			return "<lora>"
+		}
+		return spec.ModelName
+	}
+	adapters := strings.Join(spec.LoraAdapters, ",")
+	if spec.ModelName == "" {
+		return adapters
+	}
+	return spec.ModelName + "," + adapters
 }
 
 func runGetModelServers(cmd *cobra.Command, args []string) error {
