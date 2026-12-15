@@ -16,6 +16,8 @@ scheduler:
     Filter:
       enabled:
         - least-request
+      disabled:
+        - lora-affinity
     Score:
       enabled:
         - name: least-request
@@ -26,3 +28,5 @@ scheduler:
           weight: 1
         - name: prefix-cache
           weight: 1
+sessionSticky:
+  backend: "memory"
