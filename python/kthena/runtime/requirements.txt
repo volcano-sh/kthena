@@ -7,4 +7,4 @@ typing-extensions==4.16.0
 redis==8.2.0
 msgpack==1.2.3
 msgspec==0.23.0
-pyzmq==25.1.2
+pyzmq==27.3.0
