@@ -47,6 +47,7 @@ func (alg *RecommendedInstancesAlgorithm) GetRecommendedInstances() (recommended
 	}
 	recommendedInstances = 0
 	skip = true
+	missingMetric := false
 	for name, target := range alg.MetricTargets {
 		externalMetric, ok := alg.ExternalMetrics[name]
 		if ok {
@@ -67,10 +68,17 @@ func (alg *RecommendedInstancesAlgorithm) GetRecommendedInstances() (recommended
 				alg.ReadyInstancesMetrics[name],
 			); ok {
 				updateRecommendation(&recommendedInstances, &skip, desired)
+			} else {
+				missingMetric = true
 			}
 		}
 	}
 	if !skip {
+		// An unavailable metric may call for more capacity. Keep scale-up
+		// recommendations, but wait for all metrics before scaling down.
+		if missingMetric {
+			recommendedInstances = max(recommendedInstances, alg.CurrentInstancesCount)
+		}
 		recommendedInstances = min(max(recommendedInstances, alg.MinInstances), alg.MaxInstances)
 	}
 	return recommendedInstances, skip
