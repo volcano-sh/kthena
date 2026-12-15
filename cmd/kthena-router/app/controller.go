@@ -174,7 +174,7 @@ func startControllers(store datastore.Store, stop <-chan struct{}, enableGateway
 		klog.Fatalf("Failed to sync informer caches")
 	}
 
-	controllers := []Controller{modelRouteController, externalModelProviderController, modelServerController, profileStatusController, schedulerProfileController}
+	controllers := []Controller{modelRouteController, externalModelProviderController, modelServerController, schedulerProfileController}
 
 	go func() {
 		if err := modelRouteController.Run(stop); err != nil {

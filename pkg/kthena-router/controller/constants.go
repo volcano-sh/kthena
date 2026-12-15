@@ -25,6 +25,9 @@ const (
 	// build voided by profile deletion still resolves.
 	profileResolutionPollInterval = time.Second
 
+	// statusUpdateTimeout bounds each ModelServer status write.
+	statusUpdateTimeout = 5 * time.Second
+
 	// DefaultGatewayClassName is the name of the default GatewayClass for kthena-router
 	DefaultGatewayClassName = "kthena-router"
 	// ControllerName is the controller name for kthena-router GatewayClass
