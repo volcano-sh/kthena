@@ -252,6 +252,41 @@ func TestValidateAutoscalingPolicy_DisaggregatedTarget(t *testing.T) {
 	assert.Contains(t, msg, "metricSources must be set on every non-fixed role when metrics are configured")
 }
 
+func TestValidateAutoscalingPolicy_ValueType(t *testing.T) {
+	validator := NewAutoscalingPolicyValidator()
+
+	prometheusPolicy := &registryv1.AutoscalingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "value-type", Namespace: "default"},
+		Spec: registryv1.AutoscalingPolicySpec{
+			Metrics: []registryv1.AutoscalingPolicyMetric{{
+				Name:        "gpu_utilization",
+				TargetValue: resource.MustParse("80"),
+				ValueType:   registryv1.AutoscalingPolicyMetricValueTypeAverage,
+			}},
+			HomogeneousTarget: &registryv1.HomogeneousTarget{
+				MinReplicas: 1,
+				MaxReplicas: 5,
+				Target: registryv1.Target{
+					TargetRef: corev1.ObjectReference{Kind: registryv1.ModelServingKind.Kind, Name: "model"},
+					MetricSources: map[string]registryv1.MetricSource{
+						"gpu_utilization": {Prometheus: &registryv1.PrometheusMetricSource{ServerURL: "http://prometheus:9090", Query: "avg(gpu)"}},
+					},
+				},
+			},
+		},
+	}
+	allowed, msg := validator.validateAutoscalingPolicy(prometheusPolicy)
+	assert.True(t, allowed, msg)
+
+	podPolicy := prometheusPolicy.DeepCopy()
+	podPolicy.Spec.HomogeneousTarget.Target.MetricSources["gpu_utilization"] = registryv1.MetricSource{
+		Pod: &registryv1.PodMetricSource{Name: "gpu_utilization", Port: 8000},
+	}
+	allowed, msg = validator.validateAutoscalingPolicy(podPolicy)
+	assert.False(t, allowed)
+	assert.Contains(t, msg, "valueType is only valid for Prometheus metric sources")
+}
+
 func TestValidateAutoscalingPolicy_MinMaxReplicas(t *testing.T) {
 	// minReplicas <= maxReplicas is enforced by CRD XValidation
 	// (autoscalingpolicy_types.go + generated CRD), not the webhook.

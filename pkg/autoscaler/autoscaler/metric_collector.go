@@ -107,6 +107,21 @@ func GetMetricTargets(autoscalePolicy *v1alpha1.AutoscalingPolicy) algorithm.Met
 	return metricTargets
 }
 
+// GetMetricValueTypes returns the explicit value type of each policy metric.
+// An empty value keeps the historical name-based aggregation.
+func GetMetricValueTypes(autoscalePolicy *v1alpha1.AutoscalingPolicy) map[string]v1alpha1.AutoscalingPolicyMetricValueType {
+	valueTypes := make(map[string]v1alpha1.AutoscalingPolicyMetricValueType)
+	if autoscalePolicy == nil {
+		return valueTypes
+	}
+	for _, metric := range autoscalePolicy.Spec.Metrics {
+		if metric.ValueType != "" {
+			valueTypes[metric.Name] = metric.ValueType
+		}
+	}
+	return valueTypes
+}
+
 func (collector *MetricCollector) UpdateMetrics(
 	ctx context.Context,
 	podLister listerv1.PodLister,

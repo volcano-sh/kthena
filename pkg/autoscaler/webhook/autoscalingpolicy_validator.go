@@ -202,6 +202,26 @@ func (v *AutoscalingPolicyValidator) validateMetrics(policy *registryv1.Autoscal
 			))
 		}
 
+		switch metric.ValueType {
+		case "", registryv1.AutoscalingPolicyMetricValueTypeTotal, registryv1.AutoscalingPolicyMetricValueTypeAverage:
+		default:
+			allErrs = append(allErrs, field.NotSupported(
+				metricPath.Child("valueType"),
+				metric.ValueType,
+				[]string{
+					string(registryv1.AutoscalingPolicyMetricValueTypeTotal),
+					string(registryv1.AutoscalingPolicyMetricValueTypeAverage),
+				},
+			))
+		}
+		if metric.ValueType != "" && metricUsesPodSource(policy, metric.Name) {
+			allErrs = append(allErrs, field.Invalid(
+				metricPath.Child("valueType"),
+				metric.ValueType,
+				"valueType is only valid for Prometheus metric sources; pod metrics are already averaged per Pod",
+			))
+		}
+
 		// Validate metric name uniqueness
 		if _, exists := metricNames[metric.Name]; exists {
 			allErrs = append(allErrs, field.Invalid(
@@ -214,6 +234,35 @@ func (v *AutoscalingPolicyValidator) validateMetrics(policy *registryv1.Autoscal
 	}
 
 	return allErrs
+}
+
+// metricUsesPodSource reports whether any target reads the named metric from a
+// Pod endpoint. Pod metrics already return an average per Pod, so valueType
+// would be ambiguous for them.
+func metricUsesPodSource(policy *registryv1.AutoscalingPolicy, metricName string) bool {
+	if policy == nil {
+		return false
+	}
+	if target := policy.Spec.HomogeneousTarget; target != nil {
+		if source, ok := target.Target.MetricSources[metricName]; ok && source.Pod != nil {
+			return true
+		}
+	}
+	if target := policy.Spec.HeterogeneousTarget; target != nil {
+		for _, param := range target.Params {
+			if source, ok := param.Target.MetricSources[metricName]; ok && source.Pod != nil {
+				return true
+			}
+		}
+	}
+	if target := policy.Spec.DisaggregatedTarget; target != nil {
+		for _, role := range target.Roles {
+			if source, ok := role.MetricSources[metricName]; ok && source.Pod != nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (v *AutoscalingPolicyValidator) validateDisaggregatedTarget(policy *registryv1.AutoscalingPolicy) field.ErrorList {

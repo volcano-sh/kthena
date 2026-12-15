@@ -50,9 +50,10 @@ type DisaggregatedAutoscaler struct {
 // DisaggregatedScalingMeta stores immutable policy-derived configuration used by
 // the scaler instance. A new scaler is created when the policy is edited or recreated.
 type DisaggregatedScalingMeta struct {
-	Config        *workload.DisaggregatedTarget
-	MetricTargets map[string]algorithm.Metrics
-	Namespace     string
+	Config           *workload.DisaggregatedTarget
+	MetricTargets    map[string]algorithm.Metrics
+	MetricValueTypes map[string]map[string]workload.AutoscalingPolicyMetricValueType
+	Namespace        string
 }
 
 // RoleScaleResult records both metric-derived and final replica decisions for
@@ -82,6 +83,7 @@ func NewDisaggregatedAutoscaler(policy *workload.AutoscalingPolicy) *Disaggregat
 		return nil
 	}
 	metricTargetsByRole := GetDisaggregatedMetricTargets(policy)
+	metricValueTypesByRole := GetDisaggregatedMetricValueTypes(policy)
 	collectors := make(map[string]*MetricCollector, len(policy.Spec.DisaggregatedTarget.Roles))
 	statuses := make(map[string]*Status, len(policy.Spec.DisaggregatedTarget.Roles))
 
@@ -96,9 +98,10 @@ func NewDisaggregatedAutoscaler(policy *workload.AutoscalingPolicy) *Disaggregat
 
 	return &DisaggregatedAutoscaler{
 		Meta: &DisaggregatedScalingMeta{
-			Config:        policy.Spec.DisaggregatedTarget,
-			MetricTargets: metricTargetsByRole,
-			Namespace:     policy.Namespace,
+			Config:           policy.Spec.DisaggregatedTarget,
+			MetricTargets:    metricTargetsByRole,
+			MetricValueTypes: metricValueTypesByRole,
+			Namespace:        policy.Namespace,
 		},
 		Collectors: collectors,
 		Statuses:   statuses,
@@ -174,13 +177,17 @@ func (autoscaler *DisaggregatedAutoscaler) Scale(ctx context.Context, podLister 
 		}
 
 		scaleResult := scaleOneTarget(scaleOneTargetInput{
-			Status:                        status,
-			Behavior:                      &policy.Spec.Behavior,
-			MinReplicas:                   roleParam.MinReplicas,
-			MaxReplicas:                   roleParam.MaxReplicas,
-			CurrentReplicas:               current,
+			Status:          status,
+			Behavior:        &policy.Spec.Behavior,
+			MinReplicas:     roleParam.MinReplicas,
+			MaxReplicas:     roleParam.MaxReplicas,
+			CurrentReplicas: current,
+			// Roles do not expose a per-role ready count yet; use the current
+			// role replicas so Average keeps the documented HPA-style math.
+			ReadyReplicas:                 current,
 			TolerancePercent:              policy.Spec.TolerancePercent,
 			MetricTargets:                 collector.MetricTargets,
+			MetricValueTypes:              autoscaler.Meta.MetricValueTypes[roleName],
 			UnreadyInstancesCountByMetric: unreadyInstancesCountByMetric,
 			ReadyInstancesMetrics:         readyInstancesMetrics,
 			ExternalMetrics:               externalMetrics,
@@ -262,6 +269,34 @@ func GetDisaggregatedMetricTargets(policy *workload.AutoscalingPolicy) map[strin
 		metricTargetsByRole[roleName] = metricTargets
 	}
 	return metricTargetsByRole
+}
+
+// GetDisaggregatedMetricValueTypes resolves the explicit value type of every
+// role metric. A role-level metric overrides the policy-level metric of the
+// same name, matching GetDisaggregatedMetricTargets.
+func GetDisaggregatedMetricValueTypes(policy *workload.AutoscalingPolicy) map[string]map[string]workload.AutoscalingPolicyMetricValueType {
+	valueTypesByRole := make(map[string]map[string]workload.AutoscalingPolicyMetricValueType)
+	if policy == nil || policy.Spec.DisaggregatedTarget == nil {
+		return valueTypesByRole
+	}
+	for roleName, roleParam := range policy.Spec.DisaggregatedTarget.Roles {
+		if isFixedRole(roleParam) {
+			valueTypesByRole[roleName] = map[string]workload.AutoscalingPolicyMetricValueType{}
+			continue
+		}
+		metrics := roleParam.Metrics
+		if len(metrics) == 0 {
+			metrics = policy.Spec.Metrics
+		}
+		valueTypes := make(map[string]workload.AutoscalingPolicyMetricValueType)
+		for _, metric := range metrics {
+			if metric.ValueType != "" {
+				valueTypes[metric.Name] = metric.ValueType
+			}
+		}
+		valueTypesByRole[roleName] = valueTypes
+	}
+	return valueTypesByRole
 }
 
 // isFixedRole reports whether a role is a capacity placeholder rather than an

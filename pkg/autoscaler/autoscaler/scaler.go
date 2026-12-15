@@ -64,7 +64,7 @@ func (autoscaler *Autoscaler) UpdateAutoscalePolicy(autoscalePolicy *workload.Au
 	autoscaler.Meta.Generations.AutoscalePolicyGeneration = autoscalePolicy.Generation
 }
 
-func (autoscaler *Autoscaler) Scale(ctx context.Context, podLister listerv1.PodLister, autoscalePolicy *workload.AutoscalingPolicy, currentInstancesCount int32) (int32, error) {
+func (autoscaler *Autoscaler) Scale(ctx context.Context, podLister listerv1.PodLister, autoscalePolicy *workload.AutoscalingPolicy, currentInstancesCount, readyInstancesCount int32) (int32, error) {
 	unreadyInstancesCountByMetric, readyInstancesMetrics, externalMetrics, err := autoscaler.Collector.UpdateMetrics(ctx, podLister, autoscaler.Meta.Config.Target.MetricSources)
 	if err != nil {
 		klog.Errorf("update metrics error: %v", err)
@@ -76,8 +76,10 @@ func (autoscaler *Autoscaler) Scale(ctx context.Context, podLister listerv1.PodL
 		MinReplicas:                   autoscaler.Meta.Config.MinReplicas,
 		MaxReplicas:                   autoscaler.Meta.Config.MaxReplicas,
 		CurrentReplicas:               currentInstancesCount,
+		ReadyReplicas:                 readyInstancesCount,
 		TolerancePercent:              autoscalePolicy.Spec.TolerancePercent,
 		MetricTargets:                 autoscaler.Collector.MetricTargets,
+		MetricValueTypes:              GetMetricValueTypes(autoscalePolicy),
 		UnreadyInstancesCountByMetric: unreadyInstancesCountByMetric,
 		ReadyInstancesMetrics:         readyInstancesMetrics,
 		ExternalMetrics:               externalMetrics,
@@ -98,8 +100,10 @@ type scaleOneTargetInput struct {
 	MinReplicas                   int32
 	MaxReplicas                   int32
 	CurrentReplicas               int32
+	ReadyReplicas                 int32
 	TolerancePercent              int32
 	MetricTargets                 algorithm.Metrics
+	MetricValueTypes              map[string]workload.AutoscalingPolicyMetricValueType
 	UnreadyInstancesCountByMetric map[string]int32
 	ReadyInstancesMetrics         map[string][]algorithm.Metrics
 	ExternalMetrics               algorithm.Metrics
@@ -121,8 +125,10 @@ func scaleOneTarget(input scaleOneTargetInput) scaleOneTargetResult {
 		MinInstances:                  input.MinReplicas,
 		MaxInstances:                  input.MaxReplicas,
 		CurrentInstancesCount:         input.CurrentReplicas,
+		ReadyInstancesCount:           input.ReadyReplicas,
 		Tolerance:                     float64(input.TolerancePercent) * 0.01,
 		MetricTargets:                 input.MetricTargets,
+		MetricValueTypes:              input.MetricValueTypes,
 		UnreadyInstancesCountByMetric: input.UnreadyInstancesCountByMetric,
 		ReadyInstancesMetrics:         input.ReadyInstancesMetrics,
 		ExternalMetrics:               input.ExternalMetrics,

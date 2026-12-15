@@ -384,6 +384,15 @@ spec:
                                   for the metric that triggers scaling operations.
                                 pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                                 x-kubernetes-int-or-string: true
+                              valueType:
+                                description: |-
+                                  ValueType describes what the Prometheus query returns. Total is the
+                                  default and keeps the previous behavior. Average multiplies the value by
+                                  the number of ready replicas before comparing it with TargetValue.
+                                enum:
+                                - Total
+                                - Average
+                                type: string
                             required:
                             - name
                             - targetValue
@@ -932,6 +941,15 @@ spec:
                         that triggers scaling operations.
                       pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                       x-kubernetes-int-or-string: true
+                    valueType:
+                      description: |-
+                        ValueType describes what the Prometheus query returns. Total is the
+                        default and keeps the previous behavior. Average multiplies the value by
+                        the number of ready replicas before comparing it with TargetValue.
+                      enum:
+                      - Total
+                      - Average
+                      type: string
                   required:
                   - name
                   - targetValue

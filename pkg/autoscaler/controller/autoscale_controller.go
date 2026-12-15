@@ -223,6 +223,26 @@ func (ac *AutoscaleController) getTargetReplicas(target *workload.Target, defaul
 	return 1, nil
 }
 
+// getTargetReadyReplicas returns the number of ready ServingGroups. Average
+// metrics are per-replica values, so scaling must use the ready count rather
+// than spec.replicas while new Pods are still starting.
+func (ac *AutoscaleController) getTargetReadyReplicas(target *workload.Target, defaultNamespace string) (int32, error) {
+	targetRef := target.TargetRef
+	namespaceScope := targetRef.Namespace
+	if namespaceScope == "" {
+		namespaceScope = defaultNamespace
+	}
+
+	if err := checkModelServingTargetRef(targetRef); err != nil {
+		return 0, err
+	}
+	instance, err := ac.modelServingLister.ModelServings(namespaceScope).Get(targetRef.Name)
+	if err != nil {
+		return 0, err
+	}
+	return instance.Status.AvailableReplicas, nil
+}
+
 func (ac *AutoscaleController) schedule(ctx context.Context, autoscalePolicy *workload.AutoscalingPolicy) error {
 	klog.V(2).Infof("start to process autoscaling policy %s", klog.KObj(autoscalePolicy))
 	if autoscalePolicy.Spec.HeterogeneousTarget != nil {
@@ -257,6 +277,7 @@ func (ac *AutoscaleController) doOptimize(ctx context.Context, autoscalePolicy *
 	}
 	// Fetch current replicas
 	replicasMap := make(map[string]int32, len(optimizer.Meta.Config.Params))
+	readyReplicasMap := make(map[string]int32, len(optimizer.Meta.Config.Params))
 	for _, param := range optimizer.Meta.Config.Params {
 		currentInstancesCount, err := ac.getTargetReplicas(&param.Target, autoscalePolicy.Namespace)
 		if err != nil {
@@ -265,10 +286,16 @@ func (ac *AutoscaleController) doOptimize(ctx context.Context, autoscalePolicy *
 		}
 		targetKey := autoscaler.HeterogeneousTargetKey(param.Target.TargetRef, autoscalePolicy.Namespace)
 		replicasMap[targetKey] = currentInstancesCount
+		readyInstancesCount, err := ac.getTargetReadyReplicas(&param.Target, autoscalePolicy.Namespace)
+		if err != nil {
+			klog.Errorf("failed to get ready replicas, err: %v", err)
+			return err
+		}
+		readyReplicasMap[targetKey] = readyInstancesCount
 	}
 
 	// Get recommended replicas
-	recommendedInstances, err := optimizer.Optimize(ctx, ac.podsLister, autoscalePolicy, replicasMap)
+	recommendedInstances, err := optimizer.Optimize(ctx, ac.podsLister, autoscalePolicy, replicasMap, readyReplicasMap)
 	if err != nil {
 		klog.Errorf("failed to do optimize, err: %v", err)
 		return err
@@ -305,9 +332,14 @@ func (ac *AutoscaleController) doScale(ctx context.Context, autoscalePolicy *wor
 		klog.Errorf("failed to get current replicas, err: %v", err)
 		return err
 	}
+	readyInstancesCount, err := ac.getTargetReadyReplicas(&target, autoscalePolicy.Namespace)
+	if err != nil {
+		klog.Errorf("failed to get ready replicas, err: %v", err)
+		return err
+	}
 	// Get recommended replicas
-	klog.InfoS("do homogeneous scaling for target", "targetRef", target.TargetRef, "currentInstancesCount", currentInstancesCount)
-	recommendedInstances, err := scaler.Scale(ctx, ac.podsLister, autoscalePolicy, currentInstancesCount)
+	klog.InfoS("do homogeneous scaling for target", "targetRef", target.TargetRef, "currentInstancesCount", currentInstancesCount, "readyInstancesCount", readyInstancesCount)
+	recommendedInstances, err := scaler.Scale(ctx, ac.podsLister, autoscalePolicy, currentInstancesCount, readyInstancesCount)
 	if err != nil {
 		klog.Errorf("failed to do homogeneous scaling for target %s, err: %v", target.TargetRef.Name, err)
 		return err

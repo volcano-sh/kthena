@@ -21,6 +21,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 )
 
 func TestGetRecommendedInstances(t *testing.T) {
@@ -474,6 +476,63 @@ func TestGetRecommendedInstances(t *testing.T) {
 			recommended, skip := tc.args.GetRecommendedInstances()
 			assert.Equal(tc.expectedRecommended, recommended)
 			assert.Equal(tc.expectedSkip, skip)
+		})
+	}
+}
+
+func TestGetDesiredInstancesForSingleExternalMetric_ValueType(t *testing.T) {
+	tests := []struct {
+		name      string
+		valueType v1alpha1.AutoscalingPolicyMetricValueType
+		current   int32
+		ready     int32
+		metric    float64
+		target    float64
+		want      int32
+	}{
+		{
+			name:      "average at target keeps current replicas",
+			valueType: v1alpha1.AutoscalingPolicyMetricValueTypeAverage,
+			current:   3,
+			ready:     3,
+			metric:    80,
+			target:    80,
+			want:      3,
+		},
+		{
+			name:      "average above target scales out",
+			valueType: v1alpha1.AutoscalingPolicyMetricValueTypeAverage,
+			current:   3,
+			ready:     3,
+			metric:    120,
+			target:    80,
+			want:      5,
+		},
+		{
+			name:      "total uses the query value directly",
+			valueType: v1alpha1.AutoscalingPolicyMetricValueTypeTotal,
+			current:   3,
+			ready:     3,
+			metric:    24,
+			target:    8,
+			want:      3,
+		},
+		{
+			name:      "unset keeps the historical total behavior",
+			valueType: "",
+			current:   3,
+			ready:     3,
+			metric:    24,
+			target:    8,
+			want:      3,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := getDesiredInstancesForSingleExternalMetric(
+				tt.current, tt.ready, 0, tt.target, tt.metric, tt.valueType)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }

@@ -20,6 +20,8 @@ import (
 	"math"
 
 	"k8s.io/klog/v2"
+
+	"github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 )
 
 type Metrics = map[string]float64
@@ -30,6 +32,11 @@ type RecommendedInstancesAlgorithm struct {
 	CurrentInstancesCount int32
 	Tolerance             float64
 	MetricTargets         Metrics
+	MetricValueTypes      map[string]v1alpha1.AutoscalingPolicyMetricValueType
+	// ReadyInstancesCount is the number of ready replicas. Average metrics use
+	// it to turn a per-replica value into a total before comparing with the
+	// target, the same way HPA does for a Value target.
+	ReadyInstancesCount int32
 	// UnreadyInstancesCountByMetric and ReadyInstancesMetrics are keyed by metric
 	// name and cover only the pods selected for that metric.
 	UnreadyInstancesCountByMetric map[string]int32
@@ -53,9 +60,11 @@ func (alg *RecommendedInstancesAlgorithm) GetRecommendedInstances() (recommended
 			updateRecommendation(&recommendedInstances, &skip,
 				getDesiredInstancesForSingleExternalMetric(
 					alg.CurrentInstancesCount,
+					alg.ReadyInstancesCount,
 					alg.Tolerance,
 					target,
 					externalMetric,
+					alg.MetricValueTypes[name],
 				))
 		} else {
 			if desired, ok := getDesiredInstancesForSingleInstanceMetric(
@@ -87,11 +96,23 @@ func updateRecommendation(recommendedInstances *int32, skip *bool, desired int32
 
 func getDesiredInstancesForSingleExternalMetric(
 	currentCount int32,
+	readyCount int32,
 	tolerance float64,
 	target float64,
 	metric float64,
+	valueType v1alpha1.AutoscalingPolicyMetricValueType,
 ) int32 {
 	desired := metric / target
+	if valueType == v1alpha1.AutoscalingPolicyMetricValueTypeAverage {
+		// The query already returns an average per ready replica. Comparing the
+		// average with the target keeps the tolerance stable while the total is
+		// what actually decides the replica count.
+		ratio := desired
+		if math.Abs(ratio-1.0) <= tolerance {
+			return currentCount
+		}
+		return getCeilDesiredInstances(desired * float64(readyCount))
+	}
 	ratio := desired / float64(currentCount)
 	if math.Abs(ratio-1.0) <= tolerance {
 		return currentCount

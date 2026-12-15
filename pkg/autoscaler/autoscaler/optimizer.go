@@ -36,12 +36,13 @@ type Optimizer struct {
 }
 
 type OptimizerMeta struct {
-	Config        *workload.HeterogeneousTarget
-	MetricTargets map[string]float64
-	ScalingOrder  []*ReplicaBlock
-	MinReplicas   int32
-	MaxReplicas   int32
-	Scope         Scope
+	Config           *workload.HeterogeneousTarget
+	MetricTargets    map[string]float64
+	MetricValueTypes map[string]workload.AutoscalingPolicyMetricValueType
+	ScalingOrder     []*ReplicaBlock
+	MinReplicas      int32
+	MaxReplicas      int32
+	Scope            Scope
 }
 
 type ReplicaBlock struct {
@@ -147,6 +148,7 @@ func NewOptimizer(autoscalePolicy *workload.AutoscalingPolicy) *Optimizer {
 
 	meta := NewOptimizerMeta(autoscalePolicy)
 	meta.MetricTargets = metricTargets
+	meta.MetricValueTypes = GetMetricValueTypes(autoscalePolicy)
 	return &Optimizer{
 		Meta:       meta,
 		Collectors: collectors,
@@ -163,13 +165,14 @@ func (optimizer *Optimizer) NeedUpdate(policy *workload.AutoscalingPolicy) bool 
 		optimizer.AutoscalePolicyGeneration != policy.Generation
 }
 
-func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.PodLister, autoscalePolicy *workload.AutoscalingPolicy, currentInstancesCounts map[string]int32) (map[string]int32, error) {
+func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.PodLister, autoscalePolicy *workload.AutoscalingPolicy, currentInstancesCounts, currentReadyInstancesCounts map[string]int32) (map[string]int32, error) {
 	unreadyInstancesCountByMetric := make(map[string]int32)
 	readyInstancesMetrics := make(map[string][]algorithm.Metrics)
 	// externalSamples accumulates per-backend (value, replicas) pairs for each
 	// external metric so that the correct aggregation can be applied afterwards.
 	externalSamples := make(map[string][]backendExternalSample)
 	instancesCountSum := int32(0)
+	readyInstancesCountSum := int32(0)
 	// Update all model serving instances' metrics
 	for _, param := range optimizer.Meta.Config.Params {
 		targetKey := HeterogeneousTargetKey(param.Target.TargetRef, autoscalePolicy.Namespace)
@@ -180,7 +183,9 @@ func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.Pod
 		}
 
 		backendReplicas := currentInstancesCounts[targetKey]
+		backendReadyReplicas := currentReadyInstancesCounts[targetKey]
 		instancesCountSum += backendReplicas
+		readyInstancesCountSum += backendReadyReplicas
 		currentUnreadyInstancesCountByMetric, currentReadyInstancesMetrics, currentExternalMetrics, err := collector.UpdateMetrics(ctx, podLister, param.Target.MetricSources)
 		if err != nil {
 			klog.Warningf("update metrics error: %v", err)
@@ -194,8 +199,9 @@ func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.Pod
 		}
 		for metricName, metricValue := range currentExternalMetrics {
 			externalSamples[metricName] = append(externalSamples[metricName], backendExternalSample{
-				value:    metricValue,
-				replicas: backendReplicas,
+				value:         metricValue,
+				replicas:      backendReplicas,
+				readyReplicas: backendReadyReplicas,
 			})
 		}
 	}
@@ -205,7 +211,7 @@ func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.Pod
 	// distort the result.
 	externalMetrics := make(algorithm.Metrics, len(externalSamples))
 	for name, samples := range externalSamples {
-		externalMetrics[name] = aggregateExternalSamples(name, samples)
+		externalMetrics[name] = aggregateExternalSamples(name, samples, optimizer.Meta.MetricValueTypes[name])
 	}
 	optimizer.Status.RecordInitialRecommendation(instancesCountSum)
 	// Get recommended replicas of all model serving instances
@@ -215,6 +221,8 @@ func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.Pod
 		CurrentInstancesCount:         instancesCountSum,
 		Tolerance:                     float64(autoscalePolicy.Spec.TolerancePercent) * 0.01,
 		MetricTargets:                 optimizer.Meta.MetricTargets,
+		MetricValueTypes:              optimizer.Meta.MetricValueTypes,
+		ReadyInstancesCount:           readyInstancesCountSum,
 		UnreadyInstancesCountByMetric: unreadyInstancesCountByMetric,
 		ReadyInstancesMetrics:         readyInstancesMetrics,
 		ExternalMetrics:               externalMetrics,
@@ -248,8 +256,9 @@ func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.Pod
 // backendExternalSample pairs an external metric value with the replica count
 // of the backend that reported it.
 type backendExternalSample struct {
-	value    float64
-	replicas int32
+	value         float64
+	replicas      int32
+	readyReplicas int32
 }
 
 // isRatioMetric reports whether name represents a ratio (bounded) metric that
@@ -277,8 +286,27 @@ func isRatioMetric(name string) bool {
 //
 // When all backend replica counts are zero the function falls back to a plain
 // unweighted average so that ratio metrics are never silently dropped.
-func aggregateExternalSamples(name string, samples []backendExternalSample) float64 {
-	if !isRatioMetric(name) {
+func aggregateExternalSamples(name string, samples []backendExternalSample, valueTypes ...workload.AutoscalingPolicyMetricValueType) float64 {
+	valueType := workload.AutoscalingPolicyMetricValueType("")
+	if len(valueTypes) > 0 {
+		valueType = valueTypes[0]
+	}
+	if valueType == workload.AutoscalingPolicyMetricValueTypeAverage {
+		// Average queries report a per-replica value. Weight by ready replicas
+		// so the result can be multiplied back by the ready count in the
+		// recommendation step.
+		weightedSum := 0.0
+		totalReady := int32(0)
+		for _, s := range samples {
+			weightedSum += s.value * float64(s.readyReplicas)
+			totalReady += s.readyReplicas
+		}
+		if totalReady == 0 {
+			return 0
+		}
+		return weightedSum / float64(totalReady)
+	}
+	if valueType == workload.AutoscalingPolicyMetricValueTypeTotal || !isRatioMetric(name) {
 		total := 0.0
 		for _, s := range samples {
 			total += s.value

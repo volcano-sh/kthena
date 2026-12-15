@@ -182,6 +182,22 @@ func TestAggregateExternalSamples_BackwardCompatAdditive(t *testing.T) {
 	assert.Equal(t, 60.0, got)
 }
 
+func TestAggregateExternalSamples_ExplicitValueType(t *testing.T) {
+	samples := []backendExternalSample{
+		{value: 80, replicas: 3, readyReplicas: 3},
+		{value: 80, replicas: 1, readyReplicas: 1},
+	}
+
+	assert.InDelta(t, 80.0,
+		aggregateExternalSamples("gpu_utilization", samples, workload.AutoscalingPolicyMetricValueTypeAverage), 1e-9)
+	assert.InDelta(t, 160.0,
+		aggregateExternalSamples("gpu_utilization", samples, workload.AutoscalingPolicyMetricValueTypeTotal), 1e-9)
+
+	noReady := []backendExternalSample{{value: 80, replicas: 3, readyReplicas: 0}}
+	assert.InDelta(t, 0.0,
+		aggregateExternalSamples("gpu_utilization", noReady, workload.AutoscalingPolicyMetricValueTypeAverage), 1e-9)
+}
+
 func makePolicy(uid string, namespace string, costExpansionRate int32, params []workload.HeterogeneousTargetParam) *workload.AutoscalingPolicy {
 	return &workload.AutoscalingPolicy{
 		ObjectMeta: metav1.ObjectMeta{
@@ -507,7 +523,7 @@ func TestOptimizeRecordsRawRecommendationInStabilizationWindows(t *testing.T) {
 	current := map[string]int32{targetKey: 10}
 
 	// High-demand cycle: recommendation matches the current 10 replicas.
-	replicas, err := optimizer.Optimize(context.Background(), podLister, policy, current)
+	replicas, err := optimizer.Optimize(context.Background(), podLister, policy, current, current)
 	require.NoError(t, err)
 	require.NotNil(t, replicas)
 	assert.Equal(t, int32(10), replicas[targetKey])
@@ -515,7 +531,7 @@ func TestOptimizeRecordsRawRecommendationInStabilizationWindows(t *testing.T) {
 	// Low-demand cycle: the stabilization window holds replicas at 10 while
 	// the recommendation windows must record the raw value 2.
 	metricValue.Store("20")
-	replicas, err = optimizer.Optimize(context.Background(), podLister, policy, current)
+	replicas, err = optimizer.Optimize(context.Background(), podLister, policy, current, current)
 	require.NoError(t, err)
 	require.NotNil(t, replicas)
 	assert.Equal(t, int32(10), replicas[targetKey],
@@ -548,7 +564,8 @@ func TestOptimizeHoldsScaleDownWithEmptyHistory(t *testing.T) {
 	podLister := corelister.NewPodLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
 	targetKey := HeterogeneousTargetKey(targetRef, policy.Namespace)
 
-	replicas, err := optimizer.Optimize(context.Background(), podLister, policy, map[string]int32{targetKey: 10})
+	current := map[string]int32{targetKey: 10}
+	replicas, err := optimizer.Optimize(context.Background(), podLister, policy, current, current)
 	require.NoError(t, err)
 	require.NotNil(t, replicas)
 	assert.Equal(t, int32(10), replicas[targetKey],

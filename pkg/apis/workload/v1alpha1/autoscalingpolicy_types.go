@@ -62,6 +62,18 @@ type AutoscalingPolicySpec struct {
 	DisaggregatedTarget *DisaggregatedTarget `json:"disaggregatedTarget,omitempty"`
 }
 
+// AutoscalingPolicyMetricValueType describes what a Prometheus query returns.
+type AutoscalingPolicyMetricValueType string
+
+const (
+	// AutoscalingPolicyMetricValueTypeTotal means the Prometheus query returns a
+	// total for the whole target, for example sum(vllm:num_requests_waiting).
+	AutoscalingPolicyMetricValueTypeTotal AutoscalingPolicyMetricValueType = "Total"
+	// AutoscalingPolicyMetricValueTypeAverage means the Prometheus query returns
+	// an average per ready replica, for example avg(DCGM_FI_DEV_GPU_UTIL).
+	AutoscalingPolicyMetricValueTypeAverage AutoscalingPolicyMetricValueType = "Average"
+)
+
 // AutoscalingPolicyMetric defines a metric and its target value for scaling decisions.
 type AutoscalingPolicyMetric struct {
 	// Name defines the metric key used by the scaling algorithm.
@@ -69,6 +81,12 @@ type AutoscalingPolicyMetric struct {
 	Name string `json:"name"`
 	// TargetValue defines the target value for the metric that triggers scaling operations.
 	TargetValue resource.Quantity `json:"targetValue"`
+	// ValueType describes what the Prometheus query returns. Total is the
+	// default and keeps the previous behavior. Average multiplies the value by
+	// the number of ready replicas before comparing it with TargetValue.
+	// +optional
+	// +kubebuilder:validation:Enum=Total;Average
+	ValueType AutoscalingPolicyMetricValueType `json:"valueType,omitempty"`
 }
 
 // AutoscalingPolicyBehavior defines the scaling behavior configuration for both scale up and scale down operations.
