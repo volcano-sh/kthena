@@ -214,8 +214,7 @@ func waitForKVCacheHashOwnership(t *testing.T, pod corev1.Pod, client *redis.Cli
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		observedMappings = make(map[string]string)
 		iter := client.Scan(ctx, 0, mappingPattern, 0).Iterator()
-		for iter.Next(ctx) {
-			mappingKey := iter.Val()
+		for mappingKey := range iter.Vals(ctx) {
 			standardHash, err := client.Get(ctx, mappingKey).Result()
 			if err != nil {
 				lastRedisErr = err
@@ -267,11 +266,8 @@ func waitForKVCacheOwnershipRemoved(t *testing.T, client *redis.Client, ownershi
 }
 
 func scanKVCacheKeys(ctx context.Context, client *redis.Client, pattern string) ([]string, error) {
-	var keys []string
 	iter := client.Scan(ctx, 0, pattern, 0).Iterator()
-	for iter.Next(ctx) {
-		keys = append(keys, iter.Val())
-	}
+	keys := slices.Collect(iter.Vals(ctx))
 	return keys, iter.Err()
 }
 
