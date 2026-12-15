@@ -309,3 +309,22 @@ func TestAllocatePortSkipsFrontendPort(t *testing.T) {
 	m.renderers["a"] = &renderer{model: "a", port: first}
 	assert.Equal(t, 8202, m.allocatePortLocked())
 }
+
+func TestAllocatePortLockedStopsAtPortLimit(t *testing.T) {
+	m := NewRendererManager(Config{Port: 8100, RendererBasePort: 65535})
+	port := m.allocatePortLocked()
+	assert.Equal(t, 65535, port)
+	m.renderers["first"] = &renderer{port: port}
+	assert.Zero(t, m.allocatePortLocked(), "no valid renderer port remains")
+}
+
+func TestSetModelsSkipsRendererWhenNoPortIsAvailable(t *testing.T) {
+	m := NewRendererManager(Config{
+		Port:             65535,
+		RendererBasePort: 65535,
+		MaxTokenizers:    1,
+		ModelTokenizers:  map[string]string{"served": "model-source"},
+	})
+	m.SetModels(map[string]struct{}{"served": {}})
+	assert.Empty(t, m.Snapshot())
+}

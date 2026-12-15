@@ -166,10 +166,16 @@ func (m *RendererManager) SetModels(models map[string]struct{}) {
 				m.config.MaxTokenizers, model)
 			continue
 		}
+		port := m.allocatePortLocked()
+		if port == 0 {
+			klog.Warningf("No renderer ports available in %d–%d, not loading model %s",
+				m.config.RendererBasePort, maxTCPPort, model)
+			continue
+		}
 		r := &renderer{
 			model:  model,
 			source: source,
-			port:   m.allocatePortLocked(),
+			port:   port,
 			status: StatusLoading,
 		}
 		m.renderers[model] = r
@@ -219,6 +225,7 @@ func (m *RendererManager) shutdown() {
 	m.renderers = make(map[string]*renderer)
 }
 
+// allocatePortLocked returns zero if no valid renderer port is available.
 func (m *RendererManager) allocatePortLocked() int {
 	used := make(map[int]struct{}, len(m.renderers)+1)
 	for _, r := range m.renderers {
@@ -229,13 +236,12 @@ func (m *RendererManager) allocatePortLocked() int {
 	if m.config.Port > 0 {
 		used[m.config.Port] = struct{}{}
 	}
-	port := m.config.RendererBasePort
-	for {
+	for port := m.config.RendererBasePort; port > 0 && port <= maxTCPPort; port++ {
 		if _, ok := used[port]; !ok {
 			return port
 		}
-		port++
 	}
+	return 0
 }
 
 // launch starts the renderer subprocess and waits for it to become healthy.
