@@ -50,6 +50,8 @@ import (
 
 const (
 	ConfigMapName = "model-booster-controller-config"
+	// ModelBoosterControllerDeprecationWarning is logged when the deprecated ModelBooster controller starts.
+	ModelBoosterControllerDeprecationWarning = "ModelBooster controller is deprecated as of Kthena v1.1 and will be removed no earlier than Kthena v1.5; migrate to ModelServing, ModelServer, and ModelRoute"
 )
 
 type ModelBoosterController struct {
@@ -81,6 +83,8 @@ type ModelBoosterController struct {
 func (mc *ModelBoosterController) Run(ctx context.Context, workers int) {
 	defer utilruntime.HandleCrash()
 	defer mc.workQueue.ShutDown()
+
+	klog.Warning(ModelBoosterControllerDeprecationWarning)
 
 	// start informers
 	go mc.modelsInformer.RunWithContext(ctx)
@@ -219,7 +223,7 @@ func (mc *ModelBoosterController) reconcile(ctx context.Context, namespaceAndNam
 		mc.setModelFailedCondition(ctx, model, err)
 		return err
 	}
-	modelServingActive, err := mc.isModelServingActive(model)
+	modelServingActive, err := mc.isModelServingActive(ctx, model)
 	if err != nil || !modelServingActive {
 		return err
 	}
@@ -230,19 +234,47 @@ func (mc *ModelBoosterController) reconcile(ctx context.Context, namespaceAndNam
 	return nil
 }
 
-// isModelServingActive returns true if all ModelServings are available.
-func (mc *ModelBoosterController) isModelServingActive(model *workload.ModelBooster) (bool, error) {
+// isOwnedByModelBooster reports whether obj has a controlling ownerReference pointing to model.
+func isOwnedByModelBooster(obj metav1.Object, model *workload.ModelBooster) bool {
+	return metav1.IsControlledBy(obj, model)
+}
+
+// getOwningModelBoosterName returns the owning ModelBooster name if obj is controlled by one.
+func getOwningModelBoosterName(obj metav1.Object) (string, bool) {
+	ownerRef := metav1.GetControllerOf(obj)
+	if ownerRef == nil || ownerRef.Kind != workload.ModelKind.Kind {
+		return "", false
+	}
+	return ownerRef.Name, true
+}
+
+// isModelServingActive returns true if all ModelServings owned by model are available.
+func (mc *ModelBoosterController) isModelServingActive(ctx context.Context, model *workload.ModelBooster) (bool, error) {
 	modelServings, err := mc.listModelServingsByLabel(model)
 	if err != nil {
 		return false, err
 	}
+	var ownedServings []*workload.ModelServing
+	for _, ms := range modelServings {
+		if isOwnedByModelBooster(ms, model) {
+			ownedServings = append(ownedServings, ms)
+		}
+	}
+	if len(ownedServings) == 0 {
+		expectedName := utils.GetBackendResourceName(model.Name, model.Spec.Backend.Name)
+		existing, getErr := mc.client.WorkloadV1alpha1().ModelServings(model.Namespace).Get(ctx, expectedName, metav1.GetOptions{})
+		if getErr == nil && !isOwnedByModelBooster(existing, model) {
+			klog.InfoS("Skipping readiness check for detached ModelServing", "ModelServing", klog.KObj(existing), "ModelBooster", klog.KObj(model))
+			return false, nil
+		}
+	}
 	// Ensure exactly one ModelServing exists for the single backend
-	if len(modelServings) != 1 {
-		klog.Infof("Number of ModelServings: %d, expected: %d", len(modelServings), 1)
+	if len(ownedServings) != 1 {
+		klog.Infof("Number of ModelServings: %d, expected: %d", len(ownedServings), 1)
 		return false, fmt.Errorf("ModelServing number not equal to backend number")
 	}
 	// Check if all ModelServings are available
-	for _, modelServing := range modelServings {
+	for _, modelServing := range ownedServings {
 		if !meta.IsStatusConditionPresentAndEqual(modelServing.Status.Conditions, string(workload.ModelServingAvailable), metav1.ConditionTrue) {
 			// requeue until all ModelServings are active
 			klog.InfoS("ModelServing is not available", "ModelServing", klog.KObj(modelServing))
@@ -429,9 +461,9 @@ func (mc *ModelBoosterController) triggerModel(old any, new any) {
 		klog.Error("failed to parse old ModelServing")
 		return
 	}
-	if len(modelServing.OwnerReferences) > 0 {
+	if ownerName, ok := getOwningModelBoosterName(modelServing); ok {
 		// Find the owner of modelServing and reconcile the owner to change its status
-		if model, err := mc.modelBoosterLister.ModelBoosters(modelServing.Namespace).Get(modelServing.OwnerReferences[0].Name); err == nil {
+		if model, err := mc.modelBoosterLister.ModelBoosters(modelServing.Namespace).Get(ownerName); err == nil {
 			mc.enqueueModelBooster(model)
 		}
 	}
@@ -461,8 +493,8 @@ func (mc *ModelBoosterController) deleteModelServing(obj any) {
 		return
 	}
 	klog.V(4).Infof("model serving: %s is deleted", klog.KObj(modelServing))
-	if len(modelServing.OwnerReferences) > 0 {
-		if model, err := mc.modelBoosterLister.ModelBoosters(modelServing.Namespace).Get(modelServing.OwnerReferences[0].Name); err == nil {
+	if ownerName, ok := getOwningModelBoosterName(modelServing); ok {
+		if model, err := mc.modelBoosterLister.ModelBoosters(modelServing.Namespace).Get(ownerName); err == nil {
 			mc.enqueueModelBooster(model)
 		}
 	}
@@ -481,8 +513,8 @@ func (mc *ModelBoosterController) deleteModelRoute(obj any) {
 		return
 	}
 	klog.V(4).Infof("model route: %s is deleted", klog.KObj(modelRoute))
-	if len(modelRoute.OwnerReferences) > 0 {
-		if model, err := mc.modelBoosterLister.ModelBoosters(modelRoute.Namespace).Get(modelRoute.OwnerReferences[0].Name); err == nil {
+	if ownerName, ok := getOwningModelBoosterName(modelRoute); ok {
+		if model, err := mc.modelBoosterLister.ModelBoosters(modelRoute.Namespace).Get(ownerName); err == nil {
 			mc.enqueueModelBooster(model)
 		}
 	}
@@ -501,8 +533,8 @@ func (mc *ModelBoosterController) deleteModelServer(obj any) {
 		return
 	}
 	klog.V(4).Infof("model server: %s is deleted", klog.KObj(modelServer))
-	if len(modelServer.OwnerReferences) > 0 {
-		if model, err := mc.modelBoosterLister.ModelBoosters(modelServer.Namespace).Get(modelServer.OwnerReferences[0].Name); err == nil {
+	if ownerName, ok := getOwningModelBoosterName(modelServer); ok {
+		if model, err := mc.modelBoosterLister.ModelBoosters(modelServer.Namespace).Get(ownerName); err == nil {
 			mc.enqueueModelBooster(model)
 		}
 	}

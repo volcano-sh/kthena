@@ -43,16 +43,30 @@ func (mc *ModelBoosterController) createOrUpdateModelServer(ctx context.Context,
 		modelServersToKeep[modelServer.Name] = struct{}{}
 		oldModelServer, err := mc.modelServersLister.ModelServers(modelServer.Namespace).Get(modelServer.Name)
 		if err != nil {
-			if apierrors.IsNotFound(err) {
-				klog.V(4).Infof("Create ModelBooster Server %s", modelServer.Name)
-				if _, err := mc.client.NetworkingV1alpha1().ModelServers(model.Namespace).Create(ctx, modelServer, metav1.CreateOptions{}); err != nil {
-					klog.Errorf("failed to create ModelServer %s: %v", klog.KObj(modelServer), err)
-					return err
-				}
-				continue
+			if !apierrors.IsNotFound(err) {
+				klog.Errorf("failed to get ModelServer %s: %v", klog.KObj(modelServer), err)
+				return err
 			}
-			klog.Errorf("failed to get ModelServer %s: %v", klog.KObj(modelServer), err)
-			return err
+			// Check live state before creating so detached resources without controller labels are never overwritten.
+			liveModelServer, getErr := mc.client.NetworkingV1alpha1().ModelServers(model.Namespace).Get(ctx, modelServer.Name, metav1.GetOptions{})
+			if getErr == nil {
+				oldModelServer = liveModelServer
+			} else if !apierrors.IsNotFound(getErr) {
+				klog.Errorf("failed to get live ModelServer %s: %v", klog.KObj(modelServer), getErr)
+				return getErr
+			}
+		}
+		if oldModelServer == nil {
+			klog.V(4).Infof("Create ModelBooster Server %s", modelServer.Name)
+			if _, err := mc.client.NetworkingV1alpha1().ModelServers(model.Namespace).Create(ctx, modelServer, metav1.CreateOptions{}); err != nil {
+				klog.Errorf("failed to create ModelServer %s: %v", klog.KObj(modelServer), err)
+				return err
+			}
+			continue
+		}
+		if !isOwnedByModelBooster(oldModelServer, model) {
+			klog.Warningf("Skipping update for ModelServer %s: not owned by ModelBooster %s", klog.KObj(oldModelServer), klog.KObj(model))
+			continue
 		}
 		if oldModelServer.Labels[utils.RevisionLabelKey] == modelServer.Labels[utils.RevisionLabelKey] {
 			klog.Infof("ModelBooster Server %s of model %s does not need to update", modelServer.Name, model.Name)
@@ -66,7 +80,7 @@ func (mc *ModelBoosterController) createOrUpdateModelServer(ctx context.Context,
 		klog.V(4).Infof("Updated ModelBooster Server %s for model %s", modelServer.Name, model.Name)
 	}
 	for _, existingModelServer := range existingModelServers {
-		if _, ok := modelServersToKeep[existingModelServer.Name]; !ok {
+		if _, ok := modelServersToKeep[existingModelServer.Name]; !ok && isOwnedByModelBooster(existingModelServer, model) {
 			if err := mc.client.NetworkingV1alpha1().ModelServers(model.Namespace).Delete(ctx, existingModelServer.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 				return err
 			}

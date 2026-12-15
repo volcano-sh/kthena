@@ -37,6 +37,10 @@ func (mc *ModelBoosterController) createOrUpdateModelRoute(ctx context.Context, 
 			// live object before issuing another Create request.
 			currentModelRoute, getErr := mc.client.NetworkingV1alpha1().ModelRoutes(model.Namespace).Get(ctx, modelRoute.Name, metav1.GetOptions{})
 			if getErr == nil {
+				if !isOwnedByModelBooster(currentModelRoute, model) {
+					klog.Warningf("Skipping update for ModelRoute %s: not owned by ModelBooster %s", klog.KObj(currentModelRoute), klog.KObj(model))
+					return nil
+				}
 				if currentModelRoute.DeletionTimestamp != nil {
 					return nil
 				}
@@ -60,6 +64,10 @@ func (mc *ModelBoosterController) createOrUpdateModelRoute(ctx context.Context, 
 		klog.Errorf("failed to get ModelRoute %s: %v", klog.KObj(modelRoute), err)
 		return err
 	}
+	if !isOwnedByModelBooster(oldModelRoute, model) {
+		klog.Warningf("Skipping update for ModelRoute %s: not owned by ModelBooster %s", klog.KObj(oldModelRoute), klog.KObj(model))
+		return nil
+	}
 	if oldModelRoute.Spec.ModelName != modelRoute.Spec.ModelName {
 		currentModelRoute, err := mc.client.NetworkingV1alpha1().ModelRoutes(model.Namespace).Get(ctx, modelRoute.Name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
@@ -70,6 +78,10 @@ func (mc *ModelBoosterController) createOrUpdateModelRoute(ctx context.Context, 
 		if err != nil {
 			klog.Errorf("failed to get ModelRoute %s before recreation: %v", klog.KObj(modelRoute), err)
 			return err
+		}
+		if !isOwnedByModelBooster(currentModelRoute, model) {
+			klog.Warningf("Skipping recreation for ModelRoute %s: not owned by ModelBooster %s", klog.KObj(currentModelRoute), klog.KObj(model))
+			return nil
 		}
 		if currentModelRoute.DeletionTimestamp != nil {
 			return nil

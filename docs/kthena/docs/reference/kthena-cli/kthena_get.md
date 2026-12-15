@@ -9,15 +9,15 @@ Display one or many resources
 
 Display one or many resources.
 
-You can get templates, models, model-servings, and autoscaling policies.
+You can get templates, model-servings, model-servers, model-routes, and autoscaling policies.
 
 Examples:
   kthena get templates
   kthena get template deepseek-r1-distill-llama-8b
   kthena get template deepseek-r1-distill-llama-8b -o yaml
-  kthena get model-boosters
-  kthena get model-boosters --all-namespaces
   kthena get model-servings -n production
+  kthena get model-servers --all-namespaces
+  kthena get model-routes --all-namespaces
 
 ### Options
 
@@ -32,7 +32,6 @@ Examples:
 
 * [kthena](kthena.md)	 - Kthena CLI for managing AI inference workloads
 * [kthena get autoscaling-policies](kthena_get_autoscaling-policies.md)	 - List autoscaling policies
-* [kthena get model-boosters](kthena_get_model-boosters.md)	 - List registered models
 * [kthena get model-routes](kthena_get_model-routes.md)	 - List model routes
 * [kthena get model-servers](kthena_get_model-servers.md)	 - List model servers
 * [kthena get model-servings](kthena_get_model-servings.md)	 - List model serving workloads

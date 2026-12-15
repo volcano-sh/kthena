@@ -56,6 +56,7 @@ const sidebars: SidebarsConfig = {
             'user-guide/lws-integration',
             'user-guide/modelserving-plugin-framework',
             'user-guide/modelserving-bootstrap-acceleration',
+            'user-guide/modelbooster-migration',
           ],
         },
         'user-guide/multi-node-inference',
@@ -202,7 +203,6 @@ const sidebars: SidebarsConfig = {
               },
               items: [
                 { type: 'doc', id: 'reference/kthena-cli/kthena_get_autoscaling-policies', label: 'Get autoscaling-policies' },
-                { type: 'doc', id: 'reference/kthena-cli/kthena_get_model-boosters', label: 'Get model-boosters' },
                 { type: 'doc', id: 'reference/kthena-cli/kthena_get_model-servings', label: 'Get model-servings' },
                 { type: 'doc', id: 'reference/kthena-cli/kthena_get_template', label: 'Get template' },
                 { type: 'doc', id: 'reference/kthena-cli/kthena_get_templates', label: 'Get templates' },
@@ -217,9 +217,19 @@ const sidebars: SidebarsConfig = {
               },
               items: [
                 { type: 'doc', id: 'reference/kthena-cli/kthena_describe_autoscaling-policy', label: 'Describe autoscaling-policy' },
-                { type: 'doc', id: 'reference/kthena-cli/kthena_describe_model-booster', label: 'Describe model-booster' },
                 { type: 'doc', id: 'reference/kthena-cli/kthena_describe_model-serving', label: 'Describe model-serving' },
                 { type: 'doc', id: 'reference/kthena-cli/kthena_describe_template', label: 'Describe template' },
+              ],
+            },
+            {
+              type: 'category',
+              label: 'Migrate',
+              link: {
+                type: 'doc',
+                id: 'reference/kthena-cli/kthena_migrate',
+              },
+              items: [
+                { type: 'doc', id: 'reference/kthena-cli/kthena_migrate_model-booster', label: 'Migrate model-booster' },
               ],
             },
           ],

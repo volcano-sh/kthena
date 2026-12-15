@@ -36,8 +36,9 @@ You can describe templates and other kthena resources.
 
 Examples:
   kthena describe template DeepSeek-R1-Distill-Qwen-32B
-  kthena describe model-booster my-model
   kthena describe model-serving my-serving
+  kthena describe model-server my-server
+  kthena describe model-route my-route
   kthena describe autoscaling-policy my-policy`,
 }
 
@@ -55,9 +56,13 @@ and the full template content.`,
 
 // describeModelBoosterCmd represents the describe model-booster command
 var describeModelBoosterCmd = &cobra.Command{
-	Use:   "model-booster [NAME]",
-	Short: "Show detailed information about a model booster",
+	Use:        "model-booster [NAME]",
+	Deprecated: describeModelBoosterDeprecatedMsg,
+	Short:      "Show detailed information about a ModelBooster (deprecated)",
 	Long: `Show detailed information about a specific ModelBooster resource in the cluster.
+
+ModelBooster is deprecated as of Kthena v1.1 and will be removed no earlier than Kthena v1.5.
+Use "kthena describe model-serving", "kthena describe model-server", and "kthena describe model-route" instead.
 
 This will display the model booster configuration, status, and resource details.`,
 	Args: cobra.ExactArgs(1),

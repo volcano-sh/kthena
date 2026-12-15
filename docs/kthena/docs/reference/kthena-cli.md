@@ -20,6 +20,7 @@ The Kthena CLI offers a set of subcommands for managing AI inference workloads:
 - **`kthena get`** – Display one or many resources (templates, model‑servings, autoscaling policies, etc.)
 - **`kthena create`** – Create resources from predefined manifests and templates
 - **`kthena describe`** – Show detailed information about a specific resource
+- **`kthena migrate`** – Migrate deprecated resources (such as `ModelBooster`) to their replacements
 
 Each subcommand supports additional resource‑specific operations. For a complete reference, see the dedicated documentation:
 
@@ -27,6 +28,7 @@ Each subcommand supports additional resource‑specific operations. For a comple
 - [kthena get](kthena-cli/kthena_get.md) – Display resources
 - [kthena create](kthena-cli/kthena_create.md) – Create resources
 - [kthena describe](kthena-cli/kthena_describe.md) – Describe resources
+- [kthena migrate](kthena-cli/kthena_migrate.md) – Migrate deprecated resources
 
 ### Installation
 
