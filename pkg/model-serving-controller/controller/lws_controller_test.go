@@ -629,6 +629,29 @@ func TestDeletedLWSHeadlessServiceIsRecreated(t *testing.T) {
 	assert.True(t, recreated.Spec.PublishNotReadyAddresses)
 }
 
+func TestLWSSyncHandlerSkipsDeletingLWS(t *testing.T) {
+	lws := &lwsv1.LeaderWorkerSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "sample",
+			Namespace:         "default",
+			UID:               "sample-uid",
+			DeletionTimestamp: ptr.To(metav1.Now()),
+			Finalizers:        []string{metav1.FinalizerDeleteDependents},
+		},
+	}
+	kubeClient := kubefake.NewSimpleClientset()
+	kthenaClient := kthenafake.NewSimpleClientset()
+	var lwsClient lwsclientset.Interface
+	lwsFactory := lwsinformers.NewSharedInformerFactory(lwsClient, 0)
+	controller, err := NewLWSController(kubeClient, kthenaClient, lwsClient, lwsFactory, kthenainformers.NewSharedInformerFactory(kthenaClient, 0))
+	require.NoError(t, err)
+	require.NoError(t, lwsFactory.Leaderworkerset().V1().LeaderWorkerSets().Informer().GetIndexer().Add(lws))
+
+	require.NoError(t, controller.syncHandler(context.Background(), "default/sample"))
+	assert.Empty(t, kubeClient.Actions())
+	assert.Empty(t, kthenaClient.Actions())
+}
+
 func TestBuildLWSStatus(t *testing.T) {
 	transitionTime := metav1.NewTime(time.Unix(100, 0))
 	lws := &lwsv1.LeaderWorkerSet{
