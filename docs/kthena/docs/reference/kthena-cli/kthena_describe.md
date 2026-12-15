@@ -9,13 +9,31 @@ Show detailed information about a specific resource
 
 Show detailed information about a specific resource.
 
-You can describe templates and other kthena resources.
+describe prints a short header (name, namespace, creation time, age) followed
+by the full resource as YAML. It resolves the namespace from -n/--namespace,
+then the kubeconfig context; it has no -A/--all-namespaces flag.
 
-Examples:
-  kthena describe template DeepSeek-R1-Distill-Qwen-32B
-  kthena describe model-booster my-model
+Supported resources:
+  template NAME          Show one bundled manifest template
+  model-serving          Describe a ModelServing (alias: ms)
+  model-server           Describe a ModelServer (alias: mserver)
+  model-route            Describe a ModelRoute (alias: mroute)
+  autoscaling-policy     Describe an AutoscalingPolicy (alias: asp)
+  model-booster          Describe a deprecated ModelBooster
+
+Unlike get, describe uses the singular resource name; the plural forms are
+not registered.
+
+### Examples
+
+```
+  kthena describe template deepseek-ai/DeepSeek-R1-Distill-Qwen-32B
   kthena describe model-serving my-serving
-  kthena describe autoscaling-policy my-policy
+  kthena describe model-server my-server
+  kthena describe model-route my-route
+  kthena describe asp my-policy
+  kthena describe model-serving my-serving -n production
+```
 
 ### Options
 
