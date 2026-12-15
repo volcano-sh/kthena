@@ -99,6 +99,19 @@ func TestDrainPluginOnPodCreate(t *testing.T) {
 		assert.NotNil(t, pod.Spec.Containers[0].Lifecycle.PreStop)
 	})
 
+	t.Run("warns instead of reserving a shared host port", func(t *testing.T) {
+		pod := drainTestPod()
+		pod.Spec.HostNetwork = true
+		before := pod.DeepCopy()
+		recorder := record.NewFakeRecorder(1)
+		require.NoError(t, plugin.OnPodCreate(context.Background(), &HookRequest{ModelServing: ms, Pod: pod, Recorder: recorder}))
+		assert.Equal(t, before, pod)
+		require.Len(t, recorder.Events, 1)
+		event := <-recorder.Events
+		assert.Contains(t, event, "Warning DrainSkipped")
+		assert.Contains(t, event, "hostNetwork")
+	})
+
 	t.Run("keeps a preStop hook declared earlier", func(t *testing.T) {
 		pod := drainTestPod()
 		existing := &corev1.LifecycleHandler{Exec: &corev1.ExecAction{Command: []string{"sleep", "5"}}}

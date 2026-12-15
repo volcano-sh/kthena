@@ -20,12 +20,15 @@ Notes:
 
 ## Graceful drain for ModelServing
 
-Set `modelserving.volcano.sh/drain-timeout: "300s"` on a ModelServing to wait for in-flight requests during graceful Pod deletion. The inference image does not need Python or a shell. Use Kubernetes with native sidecars enabled (on by default since 1.29, stable in 1.33) and a Runtime image matching the controller.
+Set `modelserving.volcano.sh/drain-timeout: "300s"` on a ModelServing to wait for in-flight requests during graceful Pod deletion. The inference image does not need Python or a shell. Use a Runtime image matching the controller.
+
+Drain requires Kubernetes native sidecars. On Kubernetes 1.28, enable the `SidecarContainers` feature gate on the control plane and every node. We recommend Kubernetes 1.29 or later, where the feature is enabled by default. Native sidecars are stable since 1.33.
 
 On new Pods, the controller selects the container declaring the `metrics` TCP port, falling back to the first declared TCP port. Name the port `metrics` in multi-container Pods. Pods without a TCP port are unchanged. The controller installs an HTTP `preStop` hook on that container, not on Runtime:
 
 - Without Runtime, the controller adds a native sidecar from `workload.controllerManager.runtimeImage` with `--drain-only`. It serves `/health` and `/drain` on port 8900 and polls `http://localhost:<port>/metrics` without starting Redis or KV event subscriptions.
 - To reuse Runtime, place `runtime` under `initContainers` with `restartPolicy: Always`. Declare exactly one TCP port matching `--port`, configure the engine URL and metrics path, and allow kubelet to reach the listener via the Pod IP. Its startup probe must not wait for the engine. Upgrade the Runtime image before enabling drain.
+- With `hostNetwork: true`, configure a native Runtime explicitly and choose a port unique on the node. The controller skips automatic injection to avoid port conflicts and reports `DrainSkipped`.
 - A regular `runtime` container can stop before the engine. Migrate it explicitly; the controller does not move it or overwrite an existing engine `preStop`. Check `DrainSkipped` Warning events on the ModelServing for conflicts.
 
 During deletion, Router withdraws the Pod while kubelet calls `GET /drain`. Runtime waits for all vLLM or SGLang running and waiting gauges to reach zero. Missing or invalid samples are retried. For disaggregated prefill, set `modelserving.volcano.sh/drain-kv-buffer` on the role's entry template to hold the engine for up to 30 additional seconds for KV transfers. Polling and this hold **share** the smaller of the drain timeout (minimum 60s) and 70% of `terminationGracePeriodSeconds`, rounded down. With the default 30s grace period this leaves only 21s for drain.

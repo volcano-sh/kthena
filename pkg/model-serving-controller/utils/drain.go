@@ -105,6 +105,23 @@ func drainTarget(containers []corev1.Container) (*corev1.Container, int32) {
 	return target, port
 }
 
+func drainSecurityContext(pod *corev1.PodSecurityContext) *corev1.SecurityContext {
+	sc := &corev1.SecurityContext{
+		AllowPrivilegeEscalation: ptr.To(false),
+		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+		RunAsNonRoot:             ptr.To(true),
+	}
+	// The Runtime image defaults to root. Inherit a non-root Pod UID and any
+	// restricted Pod seccomp profile instead of overriding them.
+	if pod == nil || ptr.Deref(pod.RunAsUser, 0) == 0 {
+		sc.RunAsUser = ptr.To[int64](65532)
+	}
+	if pod == nil || pod.SeccompProfile == nil || pod.SeccompProfile.Type == corev1.SeccompProfileTypeUnconfined {
+		sc.SeccompProfile = &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}
+	}
+	return sc
+}
+
 func drainRuntime(spec *corev1.PodSpec, metricsPort int32) (*corev1.Container, error) {
 	for _, c := range spec.Containers {
 		if c.Name == "runtime" {
@@ -122,6 +139,9 @@ func drainRuntime(spec *corev1.PodSpec, metricsPort int32) (*corev1.Container, e
 		}
 		return c, nil
 	}
+	if spec.HostNetwork {
+		return nil, fmt.Errorf("hostNetwork pods require an explicit native runtime with a node-unique port")
+	}
 	for _, containers := range [][]corev1.Container{spec.Containers, spec.InitContainers} {
 		for _, c := range containers {
 			for _, p := range c.Ports {
@@ -135,16 +155,10 @@ func drainRuntime(spec *corev1.PodSpec, metricsPort int32) (*corev1.Container, e
 	if image == "" {
 		image = "ghcr.io/volcano-sh/runtime:latest"
 	}
-	// The Runtime image defaults to root. Inherit an explicit Pod UID, otherwise
-	// use a numeric non-root UID so kubelet can enforce runAsNonRoot.
-	var securityContext *corev1.SecurityContext
-	if spec.SecurityContext == nil || spec.SecurityContext.RunAsUser == nil {
-		securityContext = &corev1.SecurityContext{RunAsUser: ptr.To[int64](65532)}
-	}
 	spec.InitContainers = append(spec.InitContainers, corev1.Container{
 		Name:            "runtime",
 		Image:           image,
-		SecurityContext: securityContext,
+		SecurityContext: drainSecurityContext(spec.SecurityContext),
 		RestartPolicy:   ptr.To(corev1.ContainerRestartPolicyAlways),
 		Ports:           []corev1.ContainerPort{{ContainerPort: drainPort}},
 		Args: []string{

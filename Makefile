@@ -93,6 +93,7 @@ test-docs: ## Run documentation tests (type check and build)
 # Keep Kind's locally loaded images distinct from registry :latest pulls.
 # Export the same tag to both setup.sh and the Helm test framework.
 test-e2e test-e2e-controller-manager: export TAG := $(if $(filter latest,$(TAG)),e2e,$(TAG))
+test-e2e test-e2e-router test-e2e-router-kvcache-aware: export E2E_RUNTIME_IMAGE = $(IMG_RUNTIME)
 
 .PHONY: test-e2e
 test-e2e: ## Run all e2e tests sequentially (legacy).

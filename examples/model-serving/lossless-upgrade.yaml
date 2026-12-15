@@ -2,7 +2,8 @@
 #
 # The annotation below enables the lossless drain: on deletion the router stops
 # dispatching new requests to the Pod and its HTTP preStop calls Kthena Runtime.
-# The injected native sidecar (Kubernetes 1.29+ by default) polls engine
+# On Kubernetes 1.28, enable SidecarContainers on the control plane and all
+# nodes (enabled by default since 1.29). The injected sidecar polls engine
 # metrics until in-flight reaches zero. Both the polling and the optional KV
 # buffer hold share the preStop budget min(drain-timeout, 70% of the Pod's
 # terminationGracePeriodSeconds) before SIGTERM is sent. Remove the annotation

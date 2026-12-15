@@ -139,14 +139,23 @@ func TestApplyDrain(t *testing.T) {
 }
 
 func TestDrainRuntimeDefaults(t *testing.T) {
+	defaultProfile := &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}
 	for _, tc := range []struct {
-		name       string
-		podContext *corev1.PodSecurityContext
-		wantUID    *int64
+		name        string
+		podContext  *corev1.PodSecurityContext
+		wantUID     *int64
+		wantProfile *corev1.SeccompProfile
 	}{
-		{"image defaults to root", nil, ptr.To[int64](65532)},
-		{"non-root without UID", &corev1.PodSecurityContext{RunAsNonRoot: ptr.To(true)}, ptr.To[int64](65532)},
-		{"inherit explicit UID", &corev1.PodSecurityContext{RunAsNonRoot: ptr.To(true), RunAsUser: ptr.To[int64](1234)}, nil},
+		{"image defaults to root", nil, ptr.To[int64](65532), defaultProfile},
+		{"non-root without UID", &corev1.PodSecurityContext{RunAsNonRoot: ptr.To(true)}, ptr.To[int64](65532), defaultProfile},
+		{"restricted pod", &corev1.PodSecurityContext{RunAsNonRoot: ptr.To(true), SeccompProfile: defaultProfile}, ptr.To[int64](65532), nil},
+		{"root pod", &corev1.PodSecurityContext{
+			RunAsUser: ptr.To[int64](0), SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeUnconfined},
+		}, ptr.To[int64](65532), defaultProfile},
+		{"inherit explicit UID and profile", &corev1.PodSecurityContext{
+			RunAsNonRoot: ptr.To(true), RunAsUser: ptr.To[int64](1234),
+			SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeLocalhost, LocalhostProfile: ptr.To("profiles/runtime.json")},
+		}, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("KTHENA_RUNTIME_IMAGE", "")
@@ -158,18 +167,20 @@ func TestDrainRuntimeDefaults(t *testing.T) {
 			assert.Empty(t, runtime.ImagePullPolicy, "leave image pull policy to Kubernetes defaulting")
 			assert.Equal(t, tc.podContext, pod.Spec.SecurityContext)
 			assert.Nil(t, pod.Spec.Containers[0].SecurityContext)
-			if tc.wantUID == nil {
-				assert.Nil(t, runtime.SecurityContext)
-			} else {
-				require.NotNil(t, runtime.SecurityContext)
-				assert.Equal(t, tc.wantUID, runtime.SecurityContext.RunAsUser)
-			}
+			sc := runtime.SecurityContext
+			require.NotNil(t, sc)
+			assert.Equal(t, tc.wantUID, sc.RunAsUser)
+			assert.Equal(t, ptr.To(true), sc.RunAsNonRoot)
+			assert.Equal(t, ptr.To(false), sc.AllowPrivilegeEscalation)
+			assert.Equal(t, &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}, sc.Capabilities)
+			assert.Equal(t, tc.wantProfile, sc.SeccompProfile)
 		})
 	}
 }
 
 func TestReuseDrainRuntime(t *testing.T) {
 	pod := drainTestPod(true)
+	pod.Spec.HostNetwork = true
 	pod.Spec.TerminationGracePeriodSeconds = ptr.To[int64](300)
 	pod.Spec.InitContainers = []corev1.Container{{
 		Name: "runtime", RestartPolicy: ptr.To(corev1.ContainerRestartPolicyAlways),
@@ -183,6 +194,7 @@ func TestReuseDrainRuntime(t *testing.T) {
 	require.NoError(t, ApplyDrain(pod, role, msWithAnnotation("60s")))
 	require.Len(t, pod.Spec.InitContainers, 1)
 	runtime := pod.Spec.InitContainers[0]
+	assert.Nil(t, runtime.SecurityContext, "do not change a user-supplied Runtime's security context")
 	assert.Equal(t, []string{"--port", "9100"}, runtime.Args)
 	assert.Contains(t, runtime.Env, corev1.EnvVar{Name: "KV_EVENT_SYNC_MODE", Value: "memory"})
 	assert.Contains(t, runtime.Env, corev1.EnvVar{Name: "DRAIN_BUDGET_SECONDS", Value: "60"})
