@@ -170,4 +170,5 @@ Service environment variables (advanced, set via `extraEnv`):
 - **Model stays in `loading`**: the renderer is starting and downloading tokenizer files from the model hub. For gated models, set `HF_TOKEN` via `extraEnv`; for air-gapped clusters, mount the tokenizer files and use a local path in `models`.
 - **Model shows `failed`**: check `lastError` in `/models` and the pod logs. Common causes: wrong tokenizer source in `models`, hub unreachable, renderer startup timeout, exhausted restart budget, or `maxTokenizers` reached (increase it or use standalone mode).
 - **Model missing from `/models`**: the served name has no entry in the `models` map; add one, otherwise the router keeps using engine-side tokenization for it.
+- **Logs report no renderer ports available**: lower `RENDERER_BASE_PORT` so the range up to 65535 has room for the renderers. The frontend port is reserved. Models without a renderer continue to use engine-side tokenization.
 - **Router never uses the service**: verify `tokenizerService.enabled: true` and a non-empty `endpoint` in the kvcache-aware plugin args, then restart the router.
