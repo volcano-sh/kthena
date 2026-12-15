@@ -133,7 +133,7 @@ jobs:
 
       - name: Docker Image Metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ needs.setup.outputs.repo_owner }}/${{ matrix.service }}
           tags: |
@@ -202,7 +202,7 @@ jobs:
 
       - name: Docker Image Metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ needs.setup.outputs.repo_owner }}/${{ matrix.service }}
           tags: |
