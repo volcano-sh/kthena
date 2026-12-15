@@ -9,7 +9,6 @@ rules:
       - modelroutes
       - externalmodelproviders
       - modelservers
-      - schedulerprofiles
     verbs:
       - create
       - delete
@@ -17,6 +16,14 @@ rules:
       - list
       - patch
       - update
+      - watch
+  - apiGroups:
+      - networking.serving.volcano.sh
+    resources:
+      - schedulerprofiles
+    verbs:
+      - get
+      - list
       - watch
   - apiGroups:
       - networking.serving.volcano.sh
