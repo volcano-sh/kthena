@@ -36,6 +36,8 @@ import (
 	"k8s.io/klog/v2"
 )
 
+const maxTCPPort = 65535
+
 // Config is the environment-based configuration of the tokenizer service.
 type Config struct {
 	// Host and Port the HTTP frontend binds to.
@@ -88,12 +90,12 @@ type Config struct {
 func ConfigFromEnv() Config {
 	return Config{
 		Host:                   envString("TOKENIZER_HOST", "0.0.0.0"),
-		Port:                   envPositiveInt("TOKENIZER_PORT", 8100),
+		Port:                   envPort("TOKENIZER_PORT", 8100),
 		ModelTokenizers:        envModelTokenizers(),
 		MaxTokenizers:          envPositiveInt("MAX_TOKENIZERS", 8),
 		WatchNamespace:         envString("WATCH_NAMESPACE", ""),
 		ResyncPeriod:           time.Duration(envInt("RESYNC_PERIOD_SECONDS", 300)) * time.Second,
-		RendererBasePort:       envPositiveInt("RENDERER_BASE_PORT", 8200),
+		RendererBasePort:       envPort("RENDERER_BASE_PORT", 8200),
 		RendererCommand:        envFields("VLLM_RENDER_COMMAND", "vllm launch render"),
 		RendererExtraArgs:      envFields("VLLM_RENDER_EXTRA_ARGS", ""),
 		RendererStartupTimeout: time.Duration(envPositiveInt("RENDERER_STARTUP_TIMEOUT_SECONDS", 600)) * time.Second,
@@ -125,7 +127,7 @@ func envInt(name string, def int) int {
 }
 
 // envPositiveInt is envInt for settings where zero or a negative value is
-// never meaningful (ports, the renderer cap, timeouts): such values would
+// never meaningful (the renderer cap and timeouts): such values would
 // silently disable the service, so they fall back to the default.
 func envPositiveInt(name string, def int) int {
 	n := envInt(name, def)
@@ -134,6 +136,15 @@ func envPositiveInt(name string, def int) int {
 		return def
 	}
 	return n
+}
+
+func envPort(name string, def int) int {
+	port := envInt(name, def)
+	if port < 1 || port > maxTCPPort {
+		klog.Warningf("Invalid %s value %d (must be in 1–%d), using default %d", name, port, maxTCPPort, def)
+		return def
+	}
+	return port
 }
 
 // envFields splits a command-style env var on whitespace (no quoting support).

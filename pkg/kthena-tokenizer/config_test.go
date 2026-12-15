@@ -79,3 +79,21 @@ func TestConfigFromEnvAllowsZeroRestarts(t *testing.T) {
 	t.Setenv("RENDERER_MAX_RESTARTS", "0")
 	assert.Equal(t, 0, ConfigFromEnv().RendererMaxRestarts)
 }
+
+func TestConfigFromEnvPortRange(t *testing.T) {
+	for _, tt := range []struct {
+		value              string
+		frontend, renderer int
+	}{
+		{value: "65535", frontend: 65535, renderer: 65535},
+		{value: "65536", frontend: 8100, renderer: 8200},
+	} {
+		t.Run(tt.value, func(t *testing.T) {
+			t.Setenv("TOKENIZER_PORT", tt.value)
+			t.Setenv("RENDERER_BASE_PORT", tt.value)
+			cfg := ConfigFromEnv()
+			assert.Equal(t, tt.frontend, cfg.Port)
+			assert.Equal(t, tt.renderer, cfg.RendererBasePort)
+		})
+	}
+}
