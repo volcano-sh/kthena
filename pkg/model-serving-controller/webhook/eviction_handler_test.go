@@ -36,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
+	testingclock "k8s.io/utils/clock/testing"
 
 	kthenafake "github.com/volcano-sh/kthena/client-go/clientset/versioned/fake"
 	kthenainformers "github.com/volcano-sh/kthena/client-go/informers/externalversions"
@@ -1135,6 +1136,9 @@ func TestEvictionHandlerTrackerTTL(t *testing.T) {
 	msInformer.Informer().GetStore().Add(ms)
 
 	handler := NewEvictionHandler(fakeKubeClient, fakeKthenaClient, podInformer.Lister(), msInformer.Lister(), time.Millisecond)
+	// A slow request must not let the 1ms TTL expire before the second eviction.
+	fakeClock := testingclock.NewFakeClock(time.Now())
+	handler.clock = fakeClock
 
 	resp1 := handleEvictionRequest(handler, "pod-g1")
 	assert.True(t, resp1.Allowed)
@@ -1142,7 +1146,7 @@ func TestEvictionHandlerTrackerTTL(t *testing.T) {
 	resp2 := handleEvictionRequest(handler, "pod-g2")
 	assert.False(t, resp2.Allowed)
 
-	time.Sleep(2 * time.Millisecond)
+	fakeClock.Step(2 * time.Millisecond)
 
 	resp3 := handleEvictionRequest(handler, "pod-g2")
 	assert.True(t, resp3.Allowed)
