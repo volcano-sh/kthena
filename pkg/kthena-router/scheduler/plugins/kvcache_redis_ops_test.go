@@ -79,7 +79,6 @@ func TestRedisGC_GCStaleFields(t *testing.T) {
 // through whose success closes it and resets the cooldown.
 func TestRedisBreaker_OpensAndProbeRecovers(t *testing.T) {
 	b := &redisBreaker{}
-	b.cooldown = time.Millisecond // shorten the cooldown for the test
 
 	if ok, probe := b.allowQuery(); !ok || probe {
 		t.Fatal("a fresh breaker must allow a normal (non-probe) query")
@@ -95,7 +94,7 @@ func TestRedisBreaker_OpensAndProbeRecovers(t *testing.T) {
 		t.Fatal("breaker must fail fast during the cooldown")
 	}
 
-	time.Sleep(5 * time.Millisecond) // let the cooldown expire
+	b.cooldownUntil = time.Now() // expire the cooldown without waiting for it
 
 	ok, probe := b.allowQuery()
 	if !ok || !probe {
@@ -118,7 +117,7 @@ func TestRedisBreaker_OpensAndProbeRecovers(t *testing.T) {
 func TestRedisBreaker_FailedProbeBacksOff(t *testing.T) {
 	b := &redisBreaker{}
 	b.unavailable = true
-	b.cooldown = time.Millisecond
+	b.cooldown = 10 * time.Second
 	b.cooldownUntil = time.Now() // already expired
 
 	ok, probe := b.allowQuery()
@@ -133,7 +132,7 @@ func TestRedisBreaker_FailedProbeBacksOff(t *testing.T) {
 	if !b.unavailable {
 		t.Fatal("breaker must stay open after a failed probe")
 	}
-	if b.cooldown != 2*time.Millisecond {
+	if b.cooldown != 20*time.Second {
 		t.Fatalf("cooldown must double after a failed probe, got %v", b.cooldown)
 	}
 	if b.probing {
