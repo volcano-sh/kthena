@@ -20,14 +20,17 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/volcano-sh/kthena/client-go/clientset/versioned"
+	networking "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/yaml"
 )
@@ -556,13 +559,35 @@ func runGetModelServers(cmd *cobra.Command, args []string) error {
 	for _, server := range servers.Items {
 		age := time.Since(server.CreationTimestamp.Time).Truncate(time.Second)
 		engine := string(server.Spec.InferenceEngine)
-		port := server.Spec.WorkloadPort.Port
+		ports := modelServerPorts(server.Spec)
 		if getAllNamespaces {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\n", server.Namespace, server.Name, engine, port, age)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", server.Namespace, server.Name, engine, ports, age)
 		} else {
-			fmt.Fprintf(w, "%s\t%s\t%d\t%s\n", server.Name, engine, port, age)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", server.Name, engine, ports, age)
 		}
 	}
 
 	return w.Flush()
+}
+
+func modelServerPorts(spec networking.ModelServerSpec) string {
+	defaultPort := spec.WorkloadPort.Port
+	if len(spec.Endpoints) == 0 {
+		return strconv.FormatInt(int64(defaultPort), 10)
+	}
+
+	ports := sets.New[int32]()
+	for _, endpoint := range spec.Endpoints {
+		port := defaultPort
+		if endpoint.Port != nil {
+			port = *endpoint.Port
+		}
+		ports.Insert(port)
+	}
+
+	formatted := make([]string, 0, len(ports))
+	for _, port := range sets.List(ports) {
+		formatted = append(formatted, strconv.FormatInt(int64(port), 10))
+	}
+	return strings.Join(formatted, ",")
 }
