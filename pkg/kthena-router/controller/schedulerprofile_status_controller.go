@@ -173,6 +173,16 @@ func (c *ProfileStatusController) processNextWorkItem() bool {
 	}
 
 	err := c.syncHandler(key)
+	if err != nil && c.workqueue.NumRequeues(key) >= maxRetries {
+		// A dropped key would never come back (no resync, the deletion
+		// notification was consumed): demote it to a slow sweep instead of
+		// giving up on it.
+		klog.V(2).Infof("demoting profileStatus %q to a slow sweep after %d failed retries: %v",
+			key, maxRetries, err)
+		c.workqueue.Forget(key)
+		c.workqueue.AddAfter(key, profileStatusSweepInterval)
+		return true
+	}
 	retryOrForget(c.workqueue, "profileStatus", key, err, klog.V(2).Infof)
 	return true
 }

@@ -34,5 +34,9 @@ const (
 	ControllerName = "volcano.sh/kthena-router"
 )
 
+// profileStatusSweepInterval is the cadence of the slow sweep a key is
+// demoted to after its fast retries are exhausted. Var so tests can shrink it.
+var profileStatusSweepInterval = time.Minute
+
 // this is the signal used to indicate that the controllers has reconciled all the initial resources.
 var initialSyncSignal = struct{}{}
