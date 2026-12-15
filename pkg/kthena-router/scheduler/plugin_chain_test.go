@@ -59,8 +59,12 @@ func validProfile(name string) *aiv1alpha1.SchedulerProfile {
 }
 
 func failedProfile(name string) *aiv1alpha1.SchedulerProfile {
+	// Construction fails on an unresolvable plugin reference; spec-rule
+	// problems are the webhook's job.
 	return newTestProfile(name, aiv1alpha1.SchedulerProfileSpec{
-		PluginConfig: []aiv1alpha1.PluginConfig{{Name: "no-such-plugin"}},
+		Plugins: aiv1alpha1.Plugins{
+			Filter: []string{"no-such-plugin"},
+		},
 	})
 }
 

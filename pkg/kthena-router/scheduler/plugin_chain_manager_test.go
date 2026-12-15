@@ -135,38 +135,15 @@ func TestPluginChainManager_BuildStatusReportsBuildError(t *testing.T) {
 	assert.Contains(t, buildErr.Error(), "no-such-plugin")
 }
 
+// Covers buildChain's own rejection of specs referencing plugins it cannot
+// construct (unknown plugins, wrong roles). Spec-rule validation lives in
+// the webhook.
 func TestPluginChainManager_BuildChainValidation(t *testing.T) {
 	tests := []struct {
 		name    string
 		spec    aiv1alpha1.SchedulerProfileSpec
 		wantErr string
 	}{
-		{
-			name: "unknown plugin in pluginConfig",
-			spec: aiv1alpha1.SchedulerProfileSpec{
-				PluginConfig: []aiv1alpha1.PluginConfig{{Name: "no-such-plugin"}},
-			},
-			wantErr: `unknown plugin "no-such-plugin"`,
-		},
-		{
-			name: "duplicate pluginConfig entry",
-			spec: aiv1alpha1.SchedulerProfileSpec{
-				PluginConfig: []aiv1alpha1.PluginConfig{
-					{Name: plugins.RandomPluginName},
-					{Name: plugins.RandomPluginName},
-				},
-			},
-			wantErr: `duplicate plugin "random"`,
-		},
-		{
-			name: "args for a plugin that takes none",
-			spec: aiv1alpha1.SchedulerProfileSpec{
-				PluginConfig: []aiv1alpha1.PluginConfig{
-					{Name: plugins.RandomPluginName, Args: runtime.RawExtension{Raw: []byte(`{"x": "1"}`)}},
-				},
-			},
-			wantErr: "takes no arguments",
-		},
 		{
 			name: "score-only plugin used as filter",
 			spec: aiv1alpha1.SchedulerProfileSpec{
@@ -186,15 +163,6 @@ func TestPluginChainManager_BuildChainValidation(t *testing.T) {
 			wantErr: "cannot be used as a filter",
 		},
 		{
-			name: "duplicate filter",
-			spec: aiv1alpha1.SchedulerProfileSpec{
-				Plugins: aiv1alpha1.Plugins{
-					Filter: []string{plugins.LeastRequestPluginName, plugins.LeastRequestPluginName},
-				},
-			},
-			wantErr: `duplicate plugin "least-request"`,
-		},
-		{
 			name: "filter-only plugin used as score",
 			spec: aiv1alpha1.SchedulerProfileSpec{
 				Plugins: aiv1alpha1.Plugins{
@@ -204,37 +172,13 @@ func TestPluginChainManager_BuildChainValidation(t *testing.T) {
 			wantErr: "cannot be used as a score plugin",
 		},
 		{
-			name: "duplicate score",
+			name: "unknown plugin as score",
 			spec: aiv1alpha1.SchedulerProfileSpec{
 				Plugins: aiv1alpha1.Plugins{
-					Score: []aiv1alpha1.PluginWithWeight{
-						{Name: plugins.GPUCacheUsagePluginName, Weight: 1},
-						{Name: plugins.GPUCacheUsagePluginName, Weight: 1},
-					},
+					Score: []aiv1alpha1.PluginWithWeight{{Name: "no-such-plugin", Weight: 1}},
 				},
 			},
-			wantErr: `duplicate plugin "gpu-usage"`,
-		},
-		{
-			name: "zero weight",
-			spec: aiv1alpha1.SchedulerProfileSpec{
-				Plugins: aiv1alpha1.Plugins{
-					Score: []aiv1alpha1.PluginWithWeight{{Name: plugins.GPUCacheUsagePluginName, Weight: 0}},
-				},
-			},
-			wantErr: "weight must be greater than 0",
-		},
-		{
-			name: "random combined with another score plugin",
-			spec: aiv1alpha1.SchedulerProfileSpec{
-				Plugins: aiv1alpha1.Plugins{
-					Score: []aiv1alpha1.PluginWithWeight{
-						{Name: plugins.RandomPluginName, Weight: 1},
-						{Name: plugins.GPUCacheUsagePluginName, Weight: 1},
-					},
-				},
-			},
-			wantErr: "must be the only score plugin",
+			wantErr: "cannot be used as a score plugin",
 		},
 	}
 
