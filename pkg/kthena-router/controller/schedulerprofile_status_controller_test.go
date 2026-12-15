@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -471,4 +472,42 @@ func TestProfileStatusController_FailedWriteIsRequeued(t *testing.T) {
 
 	assert.Equal(t, 1, controller.workqueue.NumRequeues(key),
 		"a failed write must requeue the key so the condition converges on retry")
+}
+
+// TestProfileStatusController_RecoversAfterRepeatedFailures verifies a write
+// survives more failures than the fast retry budget allows and still lands
+// via the slow sweep.
+func TestProfileStatusController_RecoversAfterRepeatedFailures(t *testing.T) {
+	controller, kthenaClient, store, chainManager, kthenaInformerFactory, _ := newProfileStatusTestController(t)
+
+	ms := newModelServerWithProfileRef("default", "ms", "p1")
+	require.NoError(t, kthenaInformerFactory.Networking().V1alpha1().ModelServers().Informer().GetIndexer().Add(ms))
+
+	store.AddOrUpdateModelServer(ms, nil)
+	store.AddOrUpdateSchedulerProfile(builtProfile("p1"))
+	waitForChainBuild(t, chainManager, types.NamespacedName{Namespace: "default", Name: "p1"})
+
+	// Fail more writes than the fast budget tolerates, then let writes
+	// succeed again.
+	const failedWrites = 10
+	var writes atomic.Int32
+	kthenaClient.PrependReactor("update", "modelservers", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+		if writes.Add(1) <= failedWrites {
+			return true, nil, apierrors.NewServiceUnavailable("apiserver unavailable")
+		}
+		return false, nil, nil
+	})
+
+	// Shrink the sweep interval so demotions fire within the test.
+	originalInterval := profileStatusSweepInterval
+	profileStatusSweepInterval = time.Millisecond
+	t.Cleanup(func() { profileStatusSweepInterval = originalInterval })
+
+	controller.workqueue.Add("default/ms")
+
+	for writes.Load() <= failedWrites && controller.processNextWorkItem() {
+	}
+
+	assert.Greater(t, writes.Load(), int32(failedWrites),
+		"the write must be retried past the fast budget, via the slow sweep, and eventually succeed")
 }
