@@ -69,6 +69,9 @@ type ProfileStatusController struct {
 
 	workqueue   workqueue.TypedRateLimitingInterface[any]
 	initialSync *atomic.Bool
+	// ctx bounds status writes; replaced by Run with a context that
+	// cancels on shutdown.
+	ctx context.Context
 }
 
 func NewProfileStatusController(
@@ -88,6 +91,7 @@ func NewProfileStatusController(
 		kthenaClient:           kthenaClient,
 		workqueue:              workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[any]()),
 		initialSync:            &atomic.Bool{},
+		ctx:                    context.Background(),
 	}
 
 	_, err := modelServerInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -111,6 +115,7 @@ func (c *ProfileStatusController) Run(stopCh <-chan struct{}) error {
 	if ok := cache.WaitForCacheSync(stopCh, c.modelServerSynced, c.schedulerProfileSynced); !ok {
 		return fmt.Errorf("failed to wait for caches to sync")
 	}
+	c.ctx = wait.ContextForChannel(stopCh)
 	c.workqueue.Add(initialSyncSignal)
 
 	go wait.Until(c.runWorker, time.Second, stopCh)
@@ -256,8 +261,10 @@ func (c *ProfileStatusController) reportSchedulerProfileCondition(ms *aiv1alpha1
 	} else {
 		klog.V(4).Infof("ModelServer %s/%s: SchedulerProfile resolved", ms.Namespace, ms.Name)
 	}
+	ctx, cancel := context.WithTimeout(c.ctx, statusUpdateTimeout)
+	defer cancel()
 	_, err := c.kthenaClient.NetworkingV1alpha1().ModelServers(ms.Namespace).
-		UpdateStatus(context.TODO(), updated, metav1.UpdateOptions{})
+		UpdateStatus(ctx, updated, metav1.UpdateOptions{})
 	if errors.IsNotFound(err) {
 		return nil // the ModelServer is gone;
 	}
@@ -277,8 +284,10 @@ func (c *ProfileStatusController) clearSchedulerProfileCondition(ms *aiv1alpha1.
 	}
 	updated := ms.DeepCopy()
 	apimeta.RemoveStatusCondition(&updated.Status.Conditions, aiv1alpha1.SchedulerProfileResolvedConditionType)
+	ctx, cancel := context.WithTimeout(c.ctx, statusUpdateTimeout)
+	defer cancel()
 	_, err := c.kthenaClient.NetworkingV1alpha1().ModelServers(ms.Namespace).
-		UpdateStatus(context.TODO(), updated, metav1.UpdateOptions{})
+		UpdateStatus(ctx, updated, metav1.UpdateOptions{})
 	if errors.IsNotFound(err) {
 		return nil
 	}
