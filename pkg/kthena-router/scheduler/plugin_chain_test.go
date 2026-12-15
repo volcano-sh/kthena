@@ -124,6 +124,21 @@ func testOwnedChain(scores []framework.WeightedScorePlugin, filters []framework.
 	}
 }
 
+// TestPluginChain_GlobalChainDrainsOnRetire verifies the global chain
+// (builtFrom nil) participates in the retire/drain lifecycle too: a replaced
+// global chain must stay open until its in-flight requests release it.
+func TestPluginChain_GlobalChainDrainsOnRetire(t *testing.T) {
+	spy := &closerSpy{}
+	chain := &PluginChain{scores: []framework.WeightedScorePlugin{{Plugin: spy}}}
+
+	chain.Acquire()
+	chain.retire()
+	assert.False(t, spy.closed.Load(), "must not close while requests are in flight")
+
+	chain.Release()
+	assert.True(t, spy.closed.Load(), "must close after the in-flight drain")
+}
+
 // TestPluginChain_CloseWaitsForInflightDrain verifies a replaced chain is
 // closed only after every in-flight request released it.
 func TestPluginChain_CloseWaitsForInflightDrain(t *testing.T) {

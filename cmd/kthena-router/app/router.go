@@ -63,6 +63,9 @@ func (s *Server) startRouter(ctx context.Context, router *router.Router, store d
 	// Start debug server on localhost
 	s.startDebugServer(ctx, store)
 
+	// Reload the global plugin chain when the router config file changes.
+	router.PluginChainManager().Configs.StartConfigReload(ctx, s.RouterConfigFile)
+
 	// Gateway API features are optional
 	if s.EnableGatewayAPI {
 		// Create listener manager for dynamic Gateway listener management

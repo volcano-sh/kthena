@@ -190,6 +190,17 @@ func TestAccessLogClaimMissing(t *testing.T) {
 	}
 }
 
+func TestSchedulerChainBuild(t *testing.T) {
+	m := DefaultMetrics
+	const scope, result = "metricstest_scope", "metricstest_result"
+
+	before := counterVal(t, &m.SchedulerChainBuildsTotal, scope, result)
+	m.RecordSchedulerChainBuild(scope, result)
+	if got := counterVal(t, &m.SchedulerChainBuildsTotal, scope, result) - before; got != 1 {
+		t.Errorf("chain build delta = %v, want 1", got)
+	}
+}
+
 func TestPrefixCacheEntriesProvider(t *testing.T) {
 	m := DefaultMetrics
 	unregister := m.RegisterPrefixCacheEntriesProvider(func() float64 { return 42 })
