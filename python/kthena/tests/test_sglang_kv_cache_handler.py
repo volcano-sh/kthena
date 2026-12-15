@@ -36,6 +36,7 @@ from kthena.runtime.kv_cache_manager import (
     MAPPING_KEY_TTL_SECONDS,
     compute_standardized_hash,
 )
+from kthena.runtime.memory_kv_manager import MemoryKVCacheManager
 from kthena.runtime.redis_client import RedisClient
 from kthena.runtime.sglang_zmq_subscriber import SGLangZMQSubscriber
 
@@ -514,3 +515,71 @@ async def test_block_removed_retries_a_failed_deletion_write():
     ]
     # The first attempt failed, the second one carried the same deletions.
     assert [pipeline.calls for pipeline in pipelines] == [expected, expected]
+
+
+def _map_stored(block_hash, cache_salt=None):
+    """A map-format BlockStored for one root block; the tokens never change."""
+    event = {
+        "type": "BlockStored",
+        "block_hashes": [block_hash],
+        "parent_block_hash": None,
+        "token_ids": list(range(16)),
+        "block_size": 16,
+        "lora_id": None,
+        "medium": "GPU",
+    }
+    if cache_salt is not None:
+        event["cache_salt"] = cache_salt
+    return event
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["redis", "memory"])
+async def test_salted_blocks_stay_out_of_the_index(mode, caplog):
+    """Same tokens under different salts give the same standardized hash.
+
+    The router cannot tell the salts apart, so a salted block must not be
+    indexed, and its removal must not touch the unsalted block.
+    """
+    pipeline = _FakePipeline()
+    if mode == "redis":
+        manager = SGLangKVCacheRedisManager(_make_redis_client(pipeline))
+    else:
+        manager = MemoryKVCacheManager()
+    handler = SGLangKVCacheEventHandler(manager)
+    subscriber = SGLangZMQSubscriber("pod-1", "qwen")
+    subscriber.event_publisher = EventPublisher()
+    for event_type in (EventType.SGLANG_BLOCK_STORED, EventType.SGLANG_BLOCK_REMOVED):
+        subscriber.event_publisher.subscribe(event_type, handler)
+
+    async def send(*events):
+        payload = msgspec.msgpack.encode([1.0, list(events), 0])
+        await subscriber._process_message(payload, "pod-1", "qwen")
+
+    def indexed():
+        """What the index holds for pod-1 after the events sent so far."""
+        if mode == "memory":
+            return set(manager._blocks.get("qwen", {}))
+        keys = set()
+        for call in pipeline.calls:
+            if call[0] == "hset":
+                keys.add(call[1])
+            elif call[0] == "hdel":
+                keys.discard(call[1])
+        return keys
+
+    await send(_map_stored(222, "tenant-a"), _map_stored(333, "tenant-b"))
+    assert indexed() == set()
+    assert manager.hash_mapping == {}
+
+    await send(_map_stored(111))
+    unsalted = indexed()
+    assert len(unsalted) == 1
+
+    with caplog.at_level(logging.WARNING, logger="kthena.runtime.kv_cache_manager"):
+        await send({"type": "BlockRemoved", "block_hashes": [222], "medium": "GPU"})
+    assert indexed() == unsalted
+    assert "Could not resolve" not in caplog.text
+
+    await send({"type": "BlockRemoved", "block_hashes": [111], "medium": "GPU"})
+    assert indexed() == set()

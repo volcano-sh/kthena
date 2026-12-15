@@ -204,3 +204,54 @@ async def test_process_message_decodes_and_dispatches():
     assert sub.event_publisher.publish.await_count == 2
     types = [c.args[0].event_type for c in sub.event_publisher.publish.await_args_list]
     assert types == [EventType.SGLANG_BLOCK_STORED, EventType.SGLANG_BLOCK_REMOVED]
+
+
+@pytest.mark.asyncio
+async def test_process_message_decodes_map_format():
+    # SGLang v0.5.20 and later: EventBatch is still an array, but each event
+    # is a tagged map, may carry fields the runtime does not read, and block
+    # hashes namespaced by a cache salt are signed int64.
+    raw_batch = [
+        7.0,
+        [
+            {
+                "type": "BlockStored",
+                "block_hashes": [11, -12],
+                "parent_block_hash": 10,
+                "token_ids": [1, 2, 3, 4],
+                "block_size": 2,
+                "lora_id": None,
+                "medium": "GPU",
+                "cache_salt": "salt",
+                "session_id": "s-1",
+                "lora_name": None,
+            },
+            {"type": "BlockRemoved", "block_hashes": [-12], "medium": "GPU"},
+            {"type": "AllBlocksCleared"},
+        ],
+        1,
+    ]
+    payload = msgspec.msgpack.encode(raw_batch)
+
+    sub = SGLangZMQSubscriber(pod_identifier="pod-x", model_name="qwen")
+    sub.event_publisher = AsyncMock()
+    await sub._process_message(payload, "pod-x", "qwen")
+
+    published = [c.args[0] for c in sub.event_publisher.publish.await_args_list]
+    assert [p.event_type for p in published] == [
+        EventType.SGLANG_BLOCK_STORED,
+        EventType.SGLANG_BLOCK_REMOVED,
+        EventType.SGLANG_ALL_BLOCKS_CLEARED,
+    ]
+    assert all(p.attn_dp_rank == 1 for p in published)
+
+    stored = published[0].sglang_event
+    assert stored.block_hashes == [11, -12]
+    assert stored.parent_block_hash == 10
+    assert stored.token_ids == [1, 2, 3, 4]
+    assert stored.block_size == 2
+    assert stored.medium == "GPU"
+    assert stored.cache_salt == "salt"
+
+    assert published[1].sglang_event.block_hashes == [-12]
+    assert isinstance(published[2].sglang_event, SGLangAllBlocksClearedEvent)
