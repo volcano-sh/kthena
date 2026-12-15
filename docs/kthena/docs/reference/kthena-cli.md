@@ -48,6 +48,12 @@ kthena create manifest --template Qwen/Qwen3-8B --name my-qwen --dry-run
 kthena get model-servings --all-namespaces
 ```
 
+With `--dry-run`, `kthena create manifest` writes the rendered YAML to standard output. Redirect it to a file to inspect it before applying it.
+
+```bash
+kthena create manifest --template Qwen/Qwen3-8B --name my-qwen --dry-run > my-qwen.yaml
+```
+
 For more detailed usage, refer to the subcommand documentation linked above.
 
 ## Integrating with kubectl‑ai
