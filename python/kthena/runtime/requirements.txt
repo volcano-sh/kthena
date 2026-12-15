@@ -1,5 +1,5 @@
 fastapi==0.167.0
-uvicorn[standard]==0.24.0
+uvicorn[standard]==0.56.0
 starlette==1.10.0
 prometheus-client==0.26.0
 httpx==0.29.0
