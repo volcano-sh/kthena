@@ -149,6 +149,12 @@ func TestModelRouteSglangPrefillDecodeDisaggregation(t *testing.T) {
 	TestModelRouteSglangPrefillDecodeDisaggregationShared(t, testCtx, testNamespace, false, "")
 }
 
+// TestModelRoutePrefillDecodeAdvanced verifies PD group pairing, retries on another
+// prefill/decode pair and the error returned once every pair has failed.
+func TestModelRoutePrefillDecodeAdvanced(t *testing.T) {
+	TestModelRoutePrefillDecodeAdvancedShared(t, testCtx, testNamespace, false, kthenaNamespace)
+}
+
 // TestModelRouteSubset tests ModelRoute with subset routing.
 // This test runs the shared test function without Gateway API (no ParentRefs).
 func TestModelRouteSubset(t *testing.T) {
