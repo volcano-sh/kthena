@@ -358,13 +358,15 @@ func TestProfileStatusController_ReferenceRemovedClearsCondition(t *testing.T) {
 	require.Len(t, got.Status.Conditions, 1)
 
 	// Remove the reference and re-report: the condition must disappear.
+	got.Spec.TrafficPolicy = nil
 	_, err = kthenaClient.NetworkingV1alpha1().ModelServers("default").Update(
-		context.Background(), newModelServerWithProfileRef("default", "ms", ""), metav1.UpdateOptions{})
+		context.Background(), got, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	got, err = kthenaClient.NetworkingV1alpha1().ModelServers("default").Get(
 		context.Background(), "ms", metav1.GetOptions{})
 	require.NoError(t, err)
-	controller.reportSchedulerProfileCondition(got)
+	require.Len(t, got.Status.Conditions, 1, "the spec update must preserve the condition")
+	require.NoError(t, controller.reportSchedulerProfileCondition(got))
 
 	got, err = kthenaClient.NetworkingV1alpha1().ModelServers("default").Get(
 		context.Background(), "ms", metav1.GetOptions{})
