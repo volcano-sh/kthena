@@ -549,12 +549,14 @@ func (r *roundTrips) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.P
 func TestListingReadsAPageInTwoRoundTrips(t *testing.T) {
 	_, store := newTestStore(t)
 	addFiles(t, store, "alice", PurposeBatch, 60)
-	// A connection that is already open keeps the handshake of a new one out of the count.
-	require.NoError(t, store.client.Ping(context.Background()).Err())
+	// Warm both the index read and the pipeline so connection handshakes aren't counted.
+	query := FileQuery{Tenant: "alice", Limit: 50}
+	_, _, err := store.ListFiles(t.Context(), query)
+	require.NoError(t, err)
 	trips := &roundTrips{}
 	store.client.AddHook(trips)
 
-	files, more, err := store.ListFiles(context.Background(), FileQuery{Tenant: "alice", Limit: 50})
+	files, more, err := store.ListFiles(t.Context(), query)
 	require.NoError(t, err)
 	require.Len(t, files, 50)
 	assert.True(t, more)

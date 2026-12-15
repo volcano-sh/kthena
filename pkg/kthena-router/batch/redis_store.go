@@ -229,17 +229,16 @@ func (s *RedisStore) ListFiles(ctx context.Context, query FileQuery) ([]*File, b
 
 // slice reads up to count index members that follow after in listing order.
 func (s *RedisStore) slice(ctx context.Context, index, after string, count int, ascending bool) ([]string, error) {
-	by := &redis.ZRangeBy{Min: "-", Max: "+", Count: int64(count)}
-	if ascending {
-		if after != "" {
-			by.Min = "(" + after
-		}
-		return s.client.ZRangeByLex(ctx, index, by).Result()
+	start, stop := "-", "+"
+	if !ascending {
+		start, stop = "+", "-"
 	}
 	if after != "" {
-		by.Max = "(" + after
+		start = "(" + after
 	}
-	return s.client.ZRevRangeByLex(ctx, index, by).Result()
+	return s.client.ZRangeArgs(ctx, redis.ZRangeArgs{
+		Key: index, Start: start, Stop: stop, ByLex: true, Rev: !ascending, Count: int64(count),
+	}).Result()
 }
 
 // getFiles reads the records of index members in one round trip, skipping any that are gone.
