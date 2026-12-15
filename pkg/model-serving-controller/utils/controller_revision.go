@@ -189,21 +189,6 @@ func decodeLegacyRevisionRoles(data []byte) ([]workloadv1alpha1.Role, error) {
 	return roles, nil
 }
 
-// ModelServingAtRevision rebuilds ms with the revisioned fields recorded in cr.
-// A ControllerRevision written before v1 revision data records only the Roles.
-func ModelServingAtRevision(ms *workloadv1alpha1.ModelServing, cr *appsv1.ControllerRevision) (*workloadv1alpha1.ModelServing, error) {
-	if cr != nil && cr.Annotations[ControllerRevisionDataVersionAnnotation] == ControllerRevisionDataVersionV1 {
-		return ApplyRevision(ms, cr)
-	}
-	roles, err := GetRolesFromControllerRevision(cr)
-	if err != nil {
-		return nil, err
-	}
-	result := ms.DeepCopy()
-	result.Spec.Template.Roles = roles
-	return result, nil
-}
-
 // CleanupOldControllerRevisions deletes old ControllerRevisions that are no longer in use.
 // Status names current/update revisions; active mixed units may reference additional snapshots.
 // Preserve status, store and live Pod references, including mixed Role revisions.
@@ -294,27 +279,17 @@ func CleanupOldControllerRevisions(
 
 // An unfinished patch can still target B after the desired revision advances to
 // C while the Pod label remains A. Decode only its history reference here: the
-// inplace package depends on utils. Keep current and legacy completion semantics
-// aligned with inplace.StateOf; completed patch records do not pin old history.
+// inplace package depends on utils. Keep the decoding aligned with
+// inplace.GetState; completed patch records do not pin old history.
 func unfinishedInPlaceRevision(pod *corev1.Pod) string {
 	var state struct {
-		Revision       string `json:"revision"`
-		TargetRevision string `json:"targetRevision"`
-		Version        int    `json:"version"`
-		Phase          string `json:"phase"`
-		Done           bool   `json:"done"`
+		Revision string `json:"revision"`
+		Done     bool   `json:"done"`
 	}
-	if err := json.Unmarshal([]byte(pod.Annotations[workloadv1alpha1.InPlaceUpdateStateAnnotationKey]), &state); err != nil {
+	if err := json.Unmarshal([]byte(pod.Annotations[workloadv1alpha1.InPlaceUpdateStateAnnotationKey]), &state); err != nil || state.Done {
 		return ""
 	}
-	if state.Version != 0 || state.Phase != "" {
-		if state.Phase != "Done" {
-			return state.TargetRevision
-		}
-	} else if !state.Done {
-		return state.Revision
-	}
-	return ""
+	return state.Revision
 }
 
 // controlledByModelServing requires the complete controller identity, not just labels.

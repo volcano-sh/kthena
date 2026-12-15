@@ -112,7 +112,7 @@ func waitForInPlaceUpdated(t *testing.T, ctx context.Context, kubeClient *kubern
 			if !updated[pod.Labels[workload.RoleLabelKey]] {
 				continue
 			}
-			state := inplace.StateOf(pod)
+			state := inplace.GetState(pod)
 			if !utils.IsPodReady(*pod) || pod.Spec.Containers[0].Image != image || state == nil || !state.Done || inplace.InProgress(pod) {
 				return false
 			}
@@ -318,7 +318,7 @@ func TestModelServingInPlaceUpdateRole(t *testing.T) {
 		default:
 			assert.Equal(t, nginxImage, pod.Spec.Containers[0].Image, "unchanged role must keep its image")
 			assert.Equal(t, int32(0), pod.Status.ContainerStatuses[0].RestartCount, "unchanged role %s must not restart", name)
-			assert.Nil(t, inplace.StateOf(&pod), "unchanged role %s must not be touched", name)
+			assert.Nil(t, inplace.GetState(&pod), "unchanged role %s must not be touched", name)
 		}
 	}
 	assertRevisionsConverged(t, ctx, kubeClient, ms.Name, "prefill")
@@ -374,7 +374,7 @@ func TestModelServingInPlaceUpdateFallsBackToRecreate(t *testing.T) {
 			for name, pod := range listPodsByName(t, ctx, kubeClient, ms.Name) {
 				if before[name].role == updatedRole {
 					assert.NotEqual(t, before[name].uid, pod.UID, "pod %s should have been recreated", name)
-					assert.Nil(t, inplace.StateOf(&pod), "a recreated pod has no in-place state")
+					assert.Nil(t, inplace.GetState(&pod), "a recreated pod has no in-place state")
 				}
 			}
 		})

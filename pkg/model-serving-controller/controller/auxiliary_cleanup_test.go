@@ -350,7 +350,7 @@ func TestSparseOrphanCleanupRequiresStableSurvivingCapacity(t *testing.T) {
 					pod.Status.Conditions[0].Status = corev1.ConditionFalse
 				case "in-place":
 					pod.Annotations = map[string]string{workload.InPlaceUpdateStateAnnotationKey: `{"revision":"target","patched":{"main":{"image":"next"}}}`}
-					require.True(t, inplace.Updating(pod), "fixture must be logically unavailable despite stale Ready")
+					require.True(t, inplace.IsUpdating(pod), "fixture must be logically unavailable despite stale Ready")
 				case "foreign-pod":
 					pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(ms, workload.ModelServingKind)}
 					pod.OwnerReferences[0].UID = "foreign"

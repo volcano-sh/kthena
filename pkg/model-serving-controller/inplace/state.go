@@ -20,7 +20,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/distribution/reference"
@@ -33,19 +35,20 @@ import (
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
 
-// State is stored in one Pod annotation. It is written in the same PATCH that
-// changes the images, so a restarted controller can always tell an expected
-// container restart from a crash, and can resume an unfinished update.
+// State is the in-place update record kept in the Pod's inplace-update-state
+// annotation. It is written in the same PATCH as the new images, so a restarted
+// controller can resume an unfinished update and tell the expected container
+// restart from a crash.
 type State struct {
-	// Revision is the ModelServing revision the Pod is being updated to.
+	// Revision is the ModelServing revision the Pod is updated to.
 	Revision string `json:"revision"`
-	// StartedAt is used for the progress deadline.
+	// StartedAt is when the images were patched. progressDeadlineSeconds counts from it.
 	StartedAt metav1.Time `json:"startedAt"`
-	// Patched holds, per container patched by the unfinished update, the target
-	// image and the container that was running before the patch.
+	// Patched holds, per container whose image the update changes, the target image
+	// and the container instance that ran before the patch. It is nil once Done.
 	Patched map[string]PatchedContainer `json:"patched,omitempty"`
-	// Expected is the restart count each container may have because of in-place
-	// updates. It accumulates over updates; anything above it is a crash.
+	// Expected is the restart count of each container caused by in-place updates. It
+	// accumulates over updates; a restart beyond it is a crash.
 	Expected map[string]int32 `json:"expected,omitempty"`
 	// Done is set together with the revision label flip.
 	Done bool `json:"done,omitempty"`
@@ -53,147 +56,94 @@ type State struct {
 
 // PatchedContainer identifies the container instance an image patch replaces.
 type PatchedContainer struct {
+	// Image is the target image.
 	Image string `json:"image"`
-	// PrevImage is the spec image of PrevContainerID before the patch, preserved
-	// across retargets so a rapid revert is recognized even when the container
-	// runtime reports a digest in ContainerStatus.Image.
-	PrevImage string `json:"prevImage,omitempty"`
-	// PrevContainerID and PrevImageID are empty when the container never started
-	// or when a rapid revert matched the still-running pre-patch container.
+	// PrevContainerID and PrevImageID describe the instance that ran before the
+	// patch. They are empty when the container had not started yet.
 	PrevContainerID string `json:"prevContainerID,omitempty"`
 	PrevImageID     string `json:"prevImageID,omitempty"`
-	// TargetImageID, when set, identifies the known image ID for Image (for
-	// example the pre-patch container's ImageID on a rapid revert) so ranTarget
-	// does not rely solely on runtime image-name formatting.
-	TargetImageID string `json:"targetImageID,omitempty"`
-	// Reverted marks a rapid revert back to the still-running pre-patch
-	// container before kubelet reported a new ContainerID. Complete retains
-	// Expected restarts for reverted containers because kubelet may still have
-	// the earlier image-change restart(s) in flight.
-	Reverted bool `json:"reverted,omitempty"`
 }
 
-// StateOf returns the Pod's in-place update state, or nil when there is none.
-// Annotations written by the earlier state machine (versioned, with a phase) are
-// migrated, so a controller upgrade keeps finished and unfinished updates intact.
-func StateOf(pod *corev1.Pod) *State {
+// GetState returns the in-place update state of pod, or nil when it has none.
+// Fields that earlier releases recorded for in-place retargets are ignored.
+func GetState(pod *corev1.Pod) *State {
 	raw, ok := pod.Annotations[workloadv1alpha1.InPlaceUpdateStateAnnotationKey]
 	if !ok {
 		return nil
 	}
-	var probe struct {
-		Version int    `json:"version"`
-		Phase   string `json:"phase"`
-	}
-	if err := json.Unmarshal([]byte(raw), &probe); err != nil {
-		return nil
-	}
-	if probe.Version != 0 || probe.Phase != "" {
-		return migrateLegacyState(raw)
-	}
 	state := &State{}
-	if err := json.Unmarshal([]byte(raw), state); err != nil {
+	if err := json.Unmarshal([]byte(raw), state); err != nil || state.Revision == "" {
 		return nil
 	}
 	return state
 }
 
-// legacyState is the annotation schema of the earlier in-place update implementation.
-type legacyState struct {
-	TargetRevision string      `json:"targetRevision"`
-	Phase          string      `json:"phase"`
-	StartedAt      metav1.Time `json:"startedAt"`
-	// Baseline holds restart counts at patch time, or after completion once the phase is Done.
-	Baseline map[string]struct {
-		ContainerID  string `json:"containerID,omitempty"`
-		RestartCount int32  `json:"restartCount"`
-	} `json:"baseline,omitempty"`
-	// Patched holds the containers the last patch changed; ImageID is the one before the patch.
-	Patched map[string]struct {
-		Image   string `json:"image"`
-		ImageID string `json:"imageID,omitempty"`
-	} `json:"patched,omitempty"`
-}
-
-func migrateLegacyState(raw string) *State {
-	legacy := &legacyState{}
-	if err := json.Unmarshal([]byte(raw), legacy); err != nil {
-		return nil
-	}
-	state := &State{
-		Revision:  legacy.TargetRevision,
-		StartedAt: legacy.StartedAt,
-		Done:      legacy.Phase == "Done",
-		Expected:  map[string]int32{},
-	}
-	for name, baseline := range legacy.Baseline {
-		state.Expected[name] = baseline.RestartCount
-	}
-	if state.Done {
-		return state
-	}
-	state.Patched = map[string]PatchedContainer{}
-	for name, patched := range legacy.Patched {
-		// The restart of a patched container is expected on top of its baseline.
-		state.Expected[name] = legacy.Baseline[name].RestartCount + 1
-		state.Patched[name] = PatchedContainer{
-			Image:           patched.Image,
-			PrevContainerID: legacy.Baseline[name].ContainerID,
-			PrevImageID:     patched.ImageID,
-		}
-	}
-	return state
-}
-
-// InProgress reports whether an in-place update was started on the Pod and not yet finished.
+// InProgress reports whether pod has an in-place update whose revision label has not flipped yet.
 func InProgress(pod *corev1.Pod) bool {
-	return StateOf(pod).InProgress()
+	return GetState(pod).InProgress()
 }
 
-// Completed reports whether every patched container runs a new container instance
-// with the target image and the Pod is Ready again.
-func Completed(pod *corev1.Pod) bool {
-	return StateOf(pod).Completed(pod)
+// IsFinished reports whether the in-place update of pod finished and can be completed.
+func IsFinished(pod *corev1.Pod) bool {
+	return GetState(pod).Finished(pod)
 }
 
-// OnTarget is the package-level form of State.OnTarget.
-func OnTarget(pod *corev1.Pod) bool {
-	return StateOf(pod).OnTarget(pod)
+// IsUpdating reports whether pod is being updated in place and has not finished yet.
+func IsUpdating(pod *corev1.Pod) bool {
+	return GetState(pod).Updating(pod)
 }
 
-// Updating reports whether the Pod is mid-update: started, but not yet Completed.
-func Updating(pod *corev1.Pod) bool {
-	return StateOf(pod).Updating(pod)
+// HasUnexpectedRestart reports a container restart that no in-place update caused.
+func HasUnexpectedRestart(pod *corev1.Pod) bool {
+	return GetState(pod).HasUnexpectedRestart(pod)
 }
 
-// UnexpectedRestart reports a restart not caused by an in-place update.
-func UnexpectedRestart(pod *corev1.Pod) bool {
-	return StateOf(pod).UnexpectedRestart(pod)
+// TracksGeneration reports whether the cluster reports which Pod spec kubelet has
+// observed: the API server sets metadata.generation (Kubernetes 1.33+) and kubelet
+// sets status.observedGeneration (PodObservedGenerationTracking, on by default since
+// 1.34). In-place updates need both to know that kubelet received new images. The
+// API server creates every Pod without status.observedGeneration, so the answer is
+// only meaningful once AcknowledgedByKubelet.
+func TracksGeneration(pod *corev1.Pod) bool {
+	return pod.Generation > 0 && pod.Status.ObservedGeneration > 0
 }
 
-// The methods below take a State decoded once by StateOf, so a caller that needs
-// several predicates for one Pod parses the annotation a single time. They are
-// safe on a nil State, which stands for a Pod without in-place update state.
+// AcknowledgedByKubelet reports whether kubelet has reported status for the Pod. It
+// sets status.startTime in the same status update that first reports
+// status.observedGeneration.
+func AcknowledgedByKubelet(pod *corev1.Pod) bool {
+	return pod.Status.StartTime != nil
+}
 
-// InProgress is the method form of the package-level InProgress.
+// The methods below are safe on a nil State, which stands for a Pod without
+// in-place update state.
+
+// InProgress reports whether the update was started and its revision label has not flipped yet.
 func (s *State) InProgress() bool {
 	return s != nil && !s.Done
 }
 
-// Completed compares container IDs and images, instead of counting restarts. That
-// rejects both the stale Ready condition kept until kubelet notices the patch and
-// a crash of the old container, and it also covers a container that never started
-// before (restart count stays 0).
-func (s *State) Completed(pod *corev1.Pod) bool {
-	// A crash on top of the update restart must go through recovery first.
-	return s.OnTarget(pod) && !s.UnexpectedRestart(pod)
+// Finished reports ImagesUpdated without a crash on top of the expected restart: a
+// crash must go through recovery first.
+func (s *State) Finished(pod *corev1.Pod) bool {
+	return s.ImagesUpdated(pod) && !s.HasUnexpectedRestart(pod)
 }
 
-// OnTarget is Completed without the crash check: every patched container runs its target
-// image in a fresh instance and the Pod is Ready. It lets recoveryPolicy None, which never
-// restarts a crashed Pod, finish an update whose containers recovered by themselves.
-func (s *State) OnTarget(pod *corev1.Pod) bool {
-	if !s.InProgress() || !utils.IsPodRunningAndReady(pod) {
+// ImagesUpdated reports whether kubelet observed the latest spec, every patched
+// container runs its target image in a new container instance, and the Pod is
+// Ready. It ignores crashes, so recoveryPolicy None, which never restarts a crashed
+// Pod, can finish an update whose containers recovered by themselves.
+//
+// Kubelet reports a generation as observed before it restarts the containers, so
+// the generation only proves that the new images reached kubelet, and the
+// container instance check proves that kubelet acted on them. Together they reject
+// a stale Ready condition and a crash of the old container. A Pod that reports no
+// observed generation was patched by an earlier release on a cluster without
+// generation tracking, where new updates fall back to recreation; its update
+// finishes on the container instance check alone, as it would have before.
+func (s *State) ImagesUpdated(pod *corev1.Pod) bool {
+	observed := pod.Status.ObservedGeneration
+	if !s.InProgress() || (observed > 0 && observed < pod.Generation) || !utils.IsPodRunningAndReady(pod) {
 		return false
 	}
 	for name, patched := range s.Patched {
@@ -202,34 +152,36 @@ func (s *State) OnTarget(pod *corev1.Pod) bool {
 		if !specRequests(pod, name, patched.Image) {
 			return false
 		}
-		if status := containerStatus(pod, name); status == nil || !ranTarget(status, patched) {
+		if status := containerStatus(pod, name); status == nil || !runsNewImage(status, patched) {
 			return false
 		}
 	}
 	return true
 }
 
-// ranTarget reports whether the current container instance was started after the patch
-// and runs the target image.
-func ranTarget(status *corev1.ContainerStatus, patched PatchedContainer) bool {
+// runsNewImage reports whether the container instance in status replaced the one
+// that ran before the patch and runs the target image. The image ID is the
+// fallback for runtimes that report a digest or another tag instead of the image
+// name of the spec. Without a previous ID (the container never started) it proves nothing.
+func runsNewImage(status *corev1.ContainerStatus, patched PatchedContainer) bool {
 	if status.ContainerID == "" || status.ContainerID == patched.PrevContainerID {
 		return false
 	}
-	if patched.TargetImageID != "" && status.ImageID == patched.TargetImageID {
+	if sameImage(status.Image, patched.Image) {
 		return true
 	}
-	return sameImage(status.Image, patched.Image) || imageIDChanged(status.ImageID, patched.PrevImageID)
+	return status.ImageID != "" && patched.PrevImageID != "" && status.ImageID != patched.PrevImageID
 }
 
-// Updating is the method form of the package-level Updating.
+// Updating reports an update that has started and not finished.
 func (s *State) Updating(pod *corev1.Pod) bool {
-	return s.InProgress() && !s.Completed(pod)
+	return s.InProgress() && !s.Finished(pod)
 }
 
-// UnexpectedRestart replaces a plain "container restarted" check. Restarts
-// caused by an in-place update are expected and must not trigger recovery;
+// HasUnexpectedRestart replaces a plain "container restarted" check. The restarts
+// counted in Expected are caused by in-place updates and must not trigger recovery;
 // any restart beyond them is a crash, also while an update is in progress.
-func (s *State) UnexpectedRestart(pod *corev1.Pod) bool {
+func (s *State) HasUnexpectedRestart(pod *corev1.Pod) bool {
 	if pod.Status.Phase != corev1.PodRunning && pod.Status.Phase != corev1.PodPending {
 		return false
 	}
@@ -245,33 +197,22 @@ func (s *State) UnexpectedRestart(pod *corev1.Pod) bool {
 		}
 	}
 	for _, status := range pod.Status.ContainerStatuses {
-		expected := int32(0)
-		if s != nil {
-			expected = s.Expected[status.Name]
-		}
-		if status.RestartCount > expected {
-			return true
-		}
-		// The allowance is used up, but by a crash of the old container instead of the
-		// update restart when the new instance does not run the target image.
-		if patched, ok := s.patchedContainer(status.Name); ok && status.RestartCount == expected &&
-			status.ContainerID != patched.PrevContainerID && status.ContainerID != "" && !ranTarget(&status, patched) {
+		if status.RestartCount > s.expectedRestarts(status.Name) {
 			return true
 		}
 	}
 	return false
 }
 
-func (s *State) patchedContainer(name string) (PatchedContainer, bool) {
-	if !s.InProgress() {
-		return PatchedContainer{}, false
+func (s *State) expectedRestarts(name string) int32 {
+	if s == nil {
+		return 0
 	}
-	patched, ok := s.Patched[name]
-	return patched, ok
+	return s.Expected[name]
 }
 
-// TargetImages returns the images the Pod's containers should run in ms.
-func TargetImages(ms *workloadv1alpha1.ModelServing, pod *corev1.Pod) map[string]string {
+// TemplateImages returns the images the Pod's containers should run in ms.
+func TemplateImages(ms *workloadv1alpha1.ModelServing, pod *corev1.Pod) map[string]string {
 	role := findRole(ms, pod.Labels[workloadv1alpha1.RoleLabelKey])
 	if role == nil {
 		return nil
@@ -287,32 +228,27 @@ func TargetImages(ms *workloadv1alpha1.ModelServing, pod *corev1.Pod) map[string
 	return images
 }
 
-// ImagesToPatch selects, out of the target images, the containers that really have to
-// change: those the update patched before, and those still running the image of the
-// source template. A container whose live image matches neither was rewritten after
-// creation (for example by a webhook). It is left alone when the template does not
-// change it, and reported as drift otherwise, because overwriting it would be a guess.
-func ImagesToPatch(pod *corev1.Pod, target, source map[string]string) (images map[string]string, drift []string) {
-	prior := StateOf(pod)
+// ChangedImages returns the target images of the containers that still run the
+// image of their source template, which an update has to patch. A container whose
+// live image matches neither template was rewritten after creation, for example by
+// a webhook. It is left alone when the template does not change it, and reported as
+// drift otherwise, because overwriting it would be a guess.
+func ChangedImages(pod *corev1.Pod, target, source map[string]string) (images map[string]string, drift []string) {
 	images = map[string]string{}
 	for _, container := range pod.Spec.Containers {
 		want, ok := target[container.Name]
 		if !ok {
 			continue
 		}
-		earlier, patchedBefore := prior.patchedContainer(container.Name)
 		src, known := source[container.Name]
-		if want == container.Image {
+		switch {
+		case container.Image == want:
 			// Already at the target without an update of ours: the runtime may still run the
 			// old image and nothing would verify the switch, so it is not trusted.
-			if known && src != want && !patchedBefore {
+			if known && src != want {
 				drift = append(drift, container.Name)
 			}
-			continue
-		}
-		switch {
-		// An earlier patch only proves ownership while the live image is still what it wrote.
-		case (patchedBefore && container.Image == earlier.Image) || (known && container.Image == src):
+		case known && container.Image == src:
 			images[container.Name] = want
 		case known && src == want:
 		default:
@@ -336,7 +272,7 @@ func specRequests(pod *corev1.Pod, name, image string) bool {
 // does not have, for example after admission renamed them. Such a Pod cannot be patched.
 func MissingContainers(ms *workloadv1alpha1.ModelServing, pod *corev1.Pod) []string {
 	var missing []string
-	for name := range TargetImages(ms, pod) {
+	for name := range TemplateImages(ms, pod) {
 		found := false
 		for _, container := range pod.Spec.Containers {
 			if container.Name == name {
@@ -362,15 +298,31 @@ func containerStatus(pod *corev1.Pod, name string) *corev1.ContainerStatus {
 }
 
 // sameImage compares image references after normalization, because the runtime
-// reports "docker.io/library/nginx:latest" for a spec that says "nginx".
+// reports "docker.io/library/nginx:latest" for a spec that says "nginx". A bare
+// digest reported by a runtime also matches a digest-pinned spec image with the
+// same digest.
 func sameImage(a, b string) bool {
-	return normalizeImage(a) == normalizeImage(b)
+	if normalizeImage(a) == normalizeImage(b) {
+		return true
+	}
+	if strings.HasPrefix(a, "sha256:") && imageDigest(b) == a {
+		return true
+	}
+	return strings.HasPrefix(b, "sha256:") && imageDigest(a) == b
 }
 
-// imageIDChanged is the fallback for runtimes that report a digest instead of the image
-// name. Without a known previous ID (the container never started) it proves nothing.
-func imageIDChanged(current, previous string) bool {
-	return current != "" && previous != "" && current != previous
+// imageDigest extracts a digest from either a bare "sha256:..." or a digested
+// reference "repo@sha256:...", or returns "" for tagged/unparsed names.
+func imageDigest(image string) string {
+	if strings.HasPrefix(image, "sha256:") {
+		return image
+	}
+	if named, err := reference.ParseNormalizedNamed(image); err == nil {
+		if digested, ok := named.(reference.Digested); ok {
+			return digested.Digest().String()
+		}
+	}
+	return ""
 }
 
 func normalizeImage(image string) string {
@@ -385,62 +337,37 @@ func normalizeImage(image string) string {
 	return reference.TagNameOnly(named).String()
 }
 
-// Start patches the images of pod and records the update state atomically.
-// It is a no-op when the Pod is already being updated to revision. The
-// resourceVersion precondition makes a concurrent double start conflict.
-func Start(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, images map[string]string, revision string, now time.Time) (bool, error) {
-	prior := StateOf(pod)
-	if prior.InProgress() && prior.Revision == revision {
-		return false, nil
+// UpdateImages patches the images of pod and records the update state in the same
+// request. It returns false without a request when pod is already being updated to
+// revision. An unfinished update to another revision is never redirected: its
+// expected restarts and container instances would no longer be verifiable. The
+// resourceVersion precondition makes a concurrent second start conflict.
+func UpdateImages(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, images map[string]string, revision string, now time.Time) (bool, error) {
+	prior := GetState(pod)
+	if prior.InProgress() {
+		if prior.Revision == revision {
+			return false, nil
+		}
+		return false, fmt.Errorf("pod %s/%s is still being updated in place to revision %s", pod.Namespace, pod.Name, prior.Revision)
 	}
 	state := State{Revision: revision, StartedAt: metav1.NewTime(now), Patched: map[string]PatchedContainer{}, Expected: map[string]int32{}}
 	if prior != nil {
-		for name, count := range prior.Expected {
-			state.Expected[name] = count
-		}
-		if !prior.Done {
-			// Containers patched earlier must still be verified when the target is retargeted.
-			for name, patched := range prior.Patched {
-				state.Patched[name] = patched
-			}
-		}
+		maps.Copy(state.Expected, prior.Expected)
 	}
-	containers := make([]map[string]string, 0, len(pod.Spec.Containers))
+	var containers []map[string]string
 	for _, container := range pod.Spec.Containers {
 		image, ok := images[container.Name]
 		if !ok || image == container.Image {
 			continue
 		}
 		patched := PatchedContainer{Image: image}
-		status := containerStatus(pod, container.Name)
-		if status != nil {
+		if status := containerStatus(pod, container.Name); status != nil {
 			patched.PrevContainerID, patched.PrevImageID = status.ContainerID, status.ImageID
-			prevImage := container.Image
-			earlier, hadEarlier := prior.patchedContainer(container.Name)
-			sameRunningInstance := hadEarlier && earlier.PrevContainerID != "" && earlier.PrevContainerID == status.ContainerID
-			if sameRunningInstance && earlier.PrevImage != "" {
-				// The container has not been replaced since the earlier patch, so its
-				// running image is still the original pre-patch image, not the spec's
-				// intermediate target.
-				prevImage = earlier.PrevImage
-			}
-			patched.PrevImage = prevImage
-			if sameRunningInstance && (sameImage(status.Image, image) || (prevImage != "" && sameImage(prevImage, image))) {
-				// Patched back before kubelet replaced the container for the earlier patch: the
-				// running instance already has the image, and kubelet may keep it. Retain its
-				// ImageID as TargetImageID (for digest-reporting runtimes) and mark Reverted so
-				// Complete keeps the Expected restart allowance for delayed kubelet updates.
-				patched.PrevContainerID, patched.PrevImageID = "", ""
-				patched.TargetImageID = status.ImageID
-				patched.Reverted = true
-			}
-		}
-		state.Patched[container.Name] = patched
-		// Restarts that happened before the patch stay behind the baseline; only the update restart is added.
-		if status != nil && status.RestartCount > state.Expected[container.Name] {
-			state.Expected[container.Name] = status.RestartCount
+			// Restarts before the patch stay behind the baseline; only the update restart is added.
+			state.Expected[container.Name] = max(state.Expected[container.Name], status.RestartCount)
 		}
 		state.Expected[container.Name]++
+		state.Patched[container.Name] = patched
 		containers = append(containers, map[string]string{"name": container.Name, "image": image})
 	}
 	raw, err := json.Marshal(state)
@@ -458,23 +385,18 @@ func Start(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, im
 	return true, applyPatch(ctx, client, pod, patch)
 }
 
-// Complete flips the revision label (and role template hash when roleHash is
-// non-empty) and marks the state done. It must only run once every Pod of the
-// update unit is Completed, so a unit never carries mixed revisions.
-func Complete(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, revision, roleHash string) error {
-	state := StateOf(pod)
+// CompleteUpdate flips the revision label of pod (and its Role template hash when
+// roleHash is set) and marks the update done. Run it only once every Pod of the
+// update unit has finished, so a unit never carries mixed revisions.
+func CompleteUpdate(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, revision, roleHash string) error {
+	state := GetState(pod)
 	if state == nil {
 		state = &State{Revision: revision, StartedAt: metav1.Now()}
 	}
 	state.Done = true
-	// Drop allowances the update did not use (first start, coalesced patches),
-	// otherwise a later real crash would hide behind them. Keep allowances for
-	// rapid reverts where kubelet's status update for the in-flight image change
-	// may still be delayed.
-	for name, patched := range state.Patched {
-		if patched.Reverted {
-			continue
-		}
+	// Drop restart allowances the update did not use, for example for a container
+	// that had not started before the patch, so a later crash cannot hide behind them.
+	for name := range state.Patched {
 		if status := containerStatus(pod, name); status != nil && status.RestartCount < state.Expected[name] {
 			state.Expected[name] = status.RestartCount
 		}

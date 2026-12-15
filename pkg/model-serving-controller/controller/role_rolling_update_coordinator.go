@@ -455,18 +455,6 @@ func isCoordinatedRole(ms *workloadv1alpha1.ModelServing, roleName string) bool 
 	return false
 }
 
-func roleTemplateChanged(oldRoles map[string]workloadv1alpha1.Role, role workloadv1alpha1.Role) bool {
-	oldRole, existed := oldRoles[role.Name]
-	if !existed {
-		return false
-	}
-	left := &workloadv1alpha1.ModelServing{Spec: workloadv1alpha1.ModelServingSpec{Template: workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{oldRole}}}}
-	right := left.DeepCopy()
-	right.Spec.Template.Roles[0] = role
-	equal, err := utils.EqualRoleRevisions("", "", left, right, role.Name)
-	return err != nil || !equal
-}
-
 func (c *ModelServingController) roleSpecsFromRevisionInRound(ctx context.Context,
 	ms *workloadv1alpha1.ModelServing,
 	revision string,
@@ -1177,15 +1165,4 @@ func unreadyDependencyClosure(
 	}
 	visit(roleName)
 	return result
-}
-
-func (c *ModelServingController) stableRolePopulation(ms *workloadv1alpha1.ModelServing, group string, role workloadv1alpha1.Role, previousDesired int, instances []datastore.Role, terminating map[int]templateComparison) (*roleStablePopulation, error) {
-	return c.stableRolePopulationInRound(context.Background(), ms, group, role, previousDesired, instances, terminating)
-}
-
-func (c *ModelServingController) roleSpecsFromRevision(
-	ms *workloadv1alpha1.ModelServing,
-	revision string,
-) (map[string]workloadv1alpha1.Role, error) {
-	return c.roleSpecsFromRevisionInRound(context.Background(), ms, revision)
 }

@@ -333,7 +333,7 @@ func TestModelServingBootstrapRollingUpdateAndInPlaceFallback(t *testing.T) {
 
 	assert.NotEqual(t, v1Snapshots[v2SeedPod.Name].uid, v2SeedPod.UID,
 		"Pod %s should be recreated rather than updated in place", v2SeedPod.Name)
-	assert.Nil(t, inplace.StateOf(&v2SeedPod), "Recreated Pod must not carry in-place update state")
+	assert.Nil(t, inplace.GetState(&v2SeedPod), "Recreated Pod must not carry in-place update state")
 	assert.False(t, inplace.InProgress(&v2SeedPod), "Recreated Pod must not be marked in-place updating")
 
 	v2RoleHash := v2SeedPod.Labels[workload.RoleTemplateHashLabelKey]

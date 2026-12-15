@@ -158,20 +158,6 @@ func RoleRevisionHash(ms *workloadv1alpha1.ModelServing, roleName string) (strin
 	return RevisionDataHash(data, nil), nil
 }
 
-// RoleRevisionHashFromRevisionData derives the same Role identity directly
-// from canonical ControllerRevision data without reconstructing a workload.
-func RoleRevisionHashFromRevisionData(data []byte, roleName string) (string, error) {
-	patch, err := decodeRevisionPatch(data)
-	if err != nil {
-		return "", err
-	}
-	roleData, err := buildRoleRevisionDataFromPatch(patch, roleName)
-	if err != nil {
-		return "", err
-	}
-	return RevisionDataHash(roleData, nil), nil
-}
-
 func pluginAppliesToRole(plugin workloadv1alpha1.PluginSpec, role modelServingRevisionRole) bool {
 	if plugin.Scope == nil {
 		return true

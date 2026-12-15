@@ -79,8 +79,8 @@ func TestModelServingCoordinatedInPlaceProgress(t *testing.T) {
 			if r.ordinal(pod) != 3 {
 				continue
 			}
-			state := inplace.StateOf(&pod)
-			if state == nil || !state.InProgress() || state.Revision != r.revision || !inplace.Updating(&pod) ||
+			state := inplace.GetState(&pod)
+			if state == nil || !state.InProgress() || state.Revision != r.revision || !inplace.IsUpdating(&pod) ||
 				controllerutils.ObjectRevision(&pod) != r.sourceRevision || !r.runtimeOnTarget(pod) {
 				return false, nil
 			}
@@ -358,7 +358,7 @@ func (r *coordinatedInPlaceE2E) snapshotInPlace() (*coordinatedInPlaceSnapshot, 
 				if !exists || pod.Labels[workload.RoleLabelKey] != role || pod.Labels[workload.RoleIDKey] != controllerutils.GenerateRoleID(role, ordinal) {
 					return nil, fmt.Errorf("missing or misidentified member %s", name)
 				}
-				state := inplace.StateOf(&pod)
+				state := inplace.GetState(&pod)
 				switch pod.Spec.Containers[0].Image {
 				case nginxImage:
 					if controllerutils.ObjectRevision(&pod) != r.sourceRevision || state != nil {

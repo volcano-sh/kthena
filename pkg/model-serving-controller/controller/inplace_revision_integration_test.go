@@ -87,7 +87,7 @@ func (f *inPlaceHistoryFixture) pods(t *testing.T) []corev1.Pod {
 func (f *inPlaceHistoryFixture) runPatchedContainers(t *testing.T) {
 	t.Helper()
 	for _, pod := range f.pods(t) {
-		if !inplace.StateOf(&pod).InProgress() {
+		if !inplace.GetState(&pod).InProgress() {
 			continue
 		}
 		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
@@ -96,7 +96,7 @@ func (f *inPlaceHistoryFixture) runPatchedContainers(t *testing.T) {
 		}}
 		updated, err := f.c.kubeClientSet.CoreV1().Pods(pod.Namespace).UpdateStatus(context.Background(), &pod, metav1.UpdateOptions{})
 		require.NoError(t, err)
-		require.True(t, inplace.Completed(updated))
+		require.True(t, inplace.IsFinished(updated))
 		require.NoError(t, f.c.podsInformer.GetIndexer().Update(updated))
 	}
 }
@@ -157,7 +157,7 @@ func TestInPlaceIntegrationUnknownSourceDoesNotBlockIndependentBudget(t *testing
 						if utils.ObjectRevision(&pod) != "old" || (phase == "expired-partial" && pod.Name != utils.GeneratePodName(f.group, "decode-0", 0)) {
 							continue
 						}
-						_, err := inplace.Start(context.Background(), f.c.kubeClientSet, &pod, map[string]string{"main": "image:v2"}, "target-alias", startedAt)
+						_, err := inplace.UpdateImages(context.Background(), f.c.kubeClientSet, &pod, map[string]string{"main": "image:v2"}, "target-alias", startedAt)
 						require.NoError(t, err)
 					}
 					f.runPatchedContainers(t)
@@ -202,14 +202,21 @@ func TestInPlaceIntegrationUnknownSourceDoesNotBlockIndependentBudget(t *testing
 					for _, pod := range f.pods(t) {
 						require.Equal(t, f.uids[pod.Name], pod.UID)
 						if before, found := unknown[pod.Name]; found {
+							if phase == "completed" {
+								// Completing needs only the target template, so a finished
+								// unit leaves its unknown source revision behind.
+								require.Equal(t, "target-alias", utils.ObjectRevision(&pod))
+								require.False(t, inplace.InProgress(&pod))
+								continue
+							}
 							require.Equal(t, before.Labels, pod.Labels)
-							require.Equal(t, before.Annotations, pod.Annotations, "unknown source prevents completion, retargeting and deadline recovery")
+							require.Equal(t, before.Annotations, pod.Annotations, "unknown source prevents patching the rest of the unit and deadline recovery")
 							continue
 						}
 						// The known unit has a worker, and its recovery policy recreates it as a whole
 						// when a container restarts, so it is recreated instead of updated in place.
 						knownLeft++
-						require.Nil(t, inplace.StateOf(&pod))
+						require.Nil(t, inplace.GetState(&pod))
 						require.Equal(t, "image:v1", pod.Spec.Containers[0].Image)
 					}
 					if unavailable == 2 {
@@ -219,9 +226,13 @@ func TestInPlaceIntegrationUnknownSourceDoesNotBlockIndependentBudget(t *testing
 					}
 					roles, err := f.c.store.GetRoleList(utils.GetNamespaceName(f.current), f.group, "decode")
 					require.NoError(t, err)
+					wantRevision := "old"
+					if phase == "completed" {
+						wantRevision = "target-alias"
+					}
 					for _, role := range roles {
 						if role.Name == "decode-0" {
-							require.Equal(t, "old", role.Revision)
+							require.Equal(t, wantRevision, role.Revision)
 							if strategy == workloadv1alpha1.RoleRollingUpdate {
 								require.Equal(t, datastore.RoleCreating, role.Status, "an unverified in-place Role must not grant Ready credit")
 							}
@@ -247,11 +258,11 @@ func TestInPlaceIntegrationUnknownRoleDoesNotAdvanceGroupIdentity(t *testing.T) 
 	require.NoError(t, f.c.modelServingsInformer.GetIndexer().Update(f.current))
 	for _, pod := range f.pods(t) {
 		if utils.ObjectRevision(&pod) == "old" {
-			_, err := inplace.Start(context.Background(), f.c.kubeClientSet, &pod, map[string]string{"main": "image:v2"}, "target-alias", time.Now())
+			_, err := inplace.UpdateImages(context.Background(), f.c.kubeClientSet, &pod, map[string]string{"main": "image:v2"}, "target-alias", time.Now())
 			require.NoError(t, err)
 		}
 	}
-	f.runPatchedContainers(t)
+	// Kubelet has not restarted the patched containers yet, so decode-0 is still on "old".
 	oldCR, err := utils.GetControllerRevision(context.Background(), f.c.kubeClientSet, f.old, "old")
 	require.NoError(t, err)
 	require.NoError(t, f.c.kubeClientSet.AppsV1().ControllerRevisions(oldCR.Namespace).Delete(context.Background(), oldCR.Name, metav1.DeleteOptions{}))
@@ -300,7 +311,7 @@ func TestInPlaceIntegrationUsesResolvedHistoryAcrossRestart(t *testing.T) {
 					require.Equal(t, "retained-target-identity", resolved)
 				}
 				for _, pod := range f.pods(t) {
-					state := inplace.StateOf(&pod)
+					state := inplace.GetState(&pod)
 					require.NotNil(t, state)
 					require.Equal(t, resolved, state.Revision, "Start must use the persisted identity chosen by desiredRevision")
 					require.Equal(t, "old", utils.ObjectRevision(&pod))
@@ -327,8 +338,8 @@ func TestInPlaceIntegrationUsesResolvedHistoryAcrossRestart(t *testing.T) {
 					require.Equal(t, f.uids[pod.Name], pod.UID)
 					require.Equal(t, resolved, utils.ObjectRevision(&pod))
 					require.Equal(t, expectedHash, utils.ObjectRoleTemplateHash(&pod), "completion uses the same Role identity as ordinary creation")
-					require.Equal(t, resolved, inplace.StateOf(&pod).Revision)
-					require.True(t, inplace.StateOf(&pod).Done)
+					require.Equal(t, resolved, inplace.GetState(&pod).Revision)
+					require.True(t, inplace.GetState(&pod).Done)
 				}
 				if identity == "hash-collision" {
 					cr, err := utils.GetControllerRevision(context.Background(), f.c.kubeClientSet, f.current, raw)
@@ -355,14 +366,14 @@ func TestInPlaceIntegrationRequiresObservedWholeUnit(t *testing.T) {
 						require.NoError(t, f.c.podsInformer.GetIndexer().Delete(pod))
 						continue
 					}
-					_, err := inplace.Start(context.Background(), f.c.kubeClientSet, pod, map[string]string{"main": "image:v2"}, "target-alias", time.Now())
+					_, err := inplace.UpdateImages(context.Background(), f.c.kubeClientSet, pod, map[string]string{"main": "image:v2"}, "target-alias", time.Now())
 					require.NoError(t, err)
 				}
 				f.runPatchedContainers(t) // Only the entry is patched; worker stays API-only.
 				if phase == "repair" {
 					entry, err := f.c.kubeClientSet.CoreV1().Pods(f.current.Namespace).Get(context.Background(), utils.GeneratePodName(f.group, "decode-0", 0), metav1.GetOptions{})
 					require.NoError(t, err)
-					require.NoError(t, inplace.Complete(context.Background(), f.c.kubeClientSet, entry, "target-alias", ""))
+					require.NoError(t, inplace.CompleteUpdate(context.Background(), f.c.kubeClientSet, entry, "target-alias", ""))
 					entry, err = f.c.kubeClientSet.CoreV1().Pods(f.current.Namespace).Get(context.Background(), entry.Name, metav1.GetOptions{})
 					require.NoError(t, err)
 					require.NoError(t, f.c.podsInformer.GetIndexer().Update(entry))
@@ -373,7 +384,7 @@ func TestInPlaceIntegrationRequiresObservedWholeUnit(t *testing.T) {
 				require.NoError(t, err)
 				if phase == "complete" {
 					require.Equal(t, "old", utils.ObjectRevision(entry), "informer lag must not flip the only observed member")
-					require.False(t, inplace.StateOf(entry).Done)
+					require.False(t, inplace.GetState(entry).Done)
 				}
 				worker, err := f.c.kubeClientSet.CoreV1().Pods(f.current.Namespace).Get(context.Background(), utils.GeneratePodName(f.group, "decode-0", 1), metav1.GetOptions{})
 				require.NoError(t, err)
@@ -382,15 +393,15 @@ func TestInPlaceIntegrationRequiresObservedWholeUnit(t *testing.T) {
 				f.sync(t)
 				worker, err = f.c.kubeClientSet.CoreV1().Pods(f.current.Namespace).Get(context.Background(), worker.Name, metav1.GetOptions{})
 				require.NoError(t, err)
-				require.NotNil(t, inplace.StateOf(worker), "the late historical worker must join the same in-place update")
-				require.Equal(t, "target-alias", inplace.StateOf(worker).Revision)
+				require.NotNil(t, inplace.GetState(worker), "the late historical worker must join the same in-place update")
+				require.Equal(t, "target-alias", inplace.GetState(worker).Revision)
 				f.runPatchedContainers(t)
 				f.sync(t)
 				f.requireUnitRevision(t, "target-alias")
 				for _, pod := range f.pods(t) {
 					require.Equal(t, f.uids[pod.Name], pod.UID)
 					require.Equal(t, "target-alias", utils.ObjectRevision(&pod))
-					require.True(t, inplace.StateOf(&pod).Done)
+					require.True(t, inplace.GetState(&pod).Done)
 				}
 			})
 		}
@@ -406,13 +417,13 @@ func TestInPlaceIntegrationRejectsSubstituteMembers(t *testing.T) {
 					recordTestRevision(t, f.c.kubeClientSet, f.current, "target-alias")
 					entry, err := f.c.kubeClientSet.CoreV1().Pods(f.current.Namespace).Get(context.Background(), utils.GeneratePodName(f.group, "decode-0", 0), metav1.GetOptions{})
 					require.NoError(t, err)
-					_, err = inplace.Start(context.Background(), f.c.kubeClientSet, entry, map[string]string{"main": "image:v2"}, "target-alias", time.Now())
+					_, err = inplace.UpdateImages(context.Background(), f.c.kubeClientSet, entry, map[string]string{"main": "image:v2"}, "target-alias", time.Now())
 					require.NoError(t, err)
 					f.runPatchedContainers(t)
 					entry, err = f.c.kubeClientSet.CoreV1().Pods(f.current.Namespace).Get(context.Background(), entry.Name, metav1.GetOptions{})
 					require.NoError(t, err)
 					if phase == "repair" {
-						require.NoError(t, inplace.Complete(context.Background(), f.c.kubeClientSet, entry, "target-alias", ""))
+						require.NoError(t, inplace.CompleteUpdate(context.Background(), f.c.kubeClientSet, entry, "target-alias", ""))
 						entry, err = f.c.kubeClientSet.CoreV1().Pods(f.current.Namespace).Get(context.Background(), entry.Name, metav1.GetOptions{})
 						require.NoError(t, err)
 						require.NoError(t, f.c.podsInformer.GetIndexer().Update(entry))
@@ -456,7 +467,7 @@ func TestInPlaceIntegrationRejectsSubstituteMembers(t *testing.T) {
 	}
 }
 
-func TestInPlaceIntegrationCanonicalRoleRevertPatchesAbandonedImageBack(t *testing.T) {
+func TestInPlaceIntegrationCanonicalRoleRevertCompletesThenUpdatesBack(t *testing.T) {
 	c := newAppliedHistoryController(t)
 	old := appliedHistoryWorkload(workloadv1alpha1.RoleRollingUpdate, "image:v1", 1)
 	old.Spec.RecoveryPolicy = workloadv1alpha1.NoneRestartPolicy
@@ -487,7 +498,7 @@ func TestInPlaceIntegrationCanonicalRoleRevertPatchesAbandonedImageBack(t *testi
 		canonicalHash, err := utils.RoleRevisionHash(old, "decode")
 		require.NoError(t, err)
 		require.Equal(t, canonicalHash, utils.ObjectRoleTemplateHash(&pod))
-		_, err = inplace.Start(context.Background(), c.kubeClientSet, &pod, map[string]string{"main": "image:v2"}, "middle", time.Now())
+		_, err = inplace.UpdateImages(context.Background(), c.kubeClientSet, &pod, map[string]string{"main": "image:v2"}, "middle", time.Now())
 		require.NoError(t, err)
 	}
 	f.runPatchedContainers(t)
@@ -496,6 +507,16 @@ func TestInPlaceIntegrationCanonicalRoleRevertPatchesAbandonedImageBack(t *testi
 	require.NoError(t, c.modelServingsInformer.GetIndexer().Add(reverted))
 	client := c.kubeClientSet.(*kubefake.Clientset)
 	client.ClearActions()
+	// The finished update completes on its own target first; the next round updates the
+	// Role back to the reverted template in place, like any other outdated Role.
+	f.sync(t)
+	for _, pod := range f.pods(t) {
+		if utils.GetRoleName(&pod) == "decode" {
+			require.Equal(t, "middle", utils.ObjectRevision(&pod))
+			require.False(t, inplace.InProgress(&pod))
+		}
+		require.NoError(t, c.podsInformer.GetIndexer().Update(pod.DeepCopy()))
+	}
 	f.sync(t)
 	require.NotEqual(t, datastore.RoleDeleting, c.store.GetRoleStatus(utils.GetNamespaceName(reverted), group, "decode", "decode-0"), "a semantic Role revert is an ordinary in-place update")
 	for _, action := range client.Actions() {
@@ -511,8 +532,8 @@ func TestInPlaceIntegrationCanonicalRoleRevertPatchesAbandonedImageBack(t *testi
 		decodePods++
 		require.Equal(t, types.UID("original-"+pod.Name), pod.UID)
 		require.Equal(t, "image:v1", pod.Spec.Containers[0].Image, "the abandoned image is patched back")
-		require.Equal(t, resolved, inplace.StateOf(&pod).Revision)
-		require.Equal(t, "old", utils.ObjectRevision(&pod))
+		require.Equal(t, resolved, inplace.GetState(&pod).Revision)
+		require.Equal(t, "middle", utils.ObjectRevision(&pod))
 	}
 	require.Equal(t, 2, decodePods)
 }
@@ -570,7 +591,7 @@ func TestInPlaceIntegrationUsesTrustedSchedulerAndPluginHistory(t *testing.T) {
 					for i := range pods.Items {
 						pod := &pods.Items[i]
 						pod.UID = types.UID("created-" + pod.Name)
-						pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}
+						pod.Status = corev1.PodStatus{ObservedGeneration: pod.Generation, Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}
 						updated, err := c.kubeClientSet.CoreV1().Pods(old.Namespace).Update(context.Background(), pod, metav1.UpdateOptions{})
 						require.NoError(t, err)
 						require.NoError(t, c.podsInformer.GetIndexer().Add(updated))
@@ -588,7 +609,7 @@ func TestInPlaceIntegrationUsesTrustedSchedulerAndPluginHistory(t *testing.T) {
 					_, err = c.modelServingClient.WorkloadV1alpha1().ModelServings(current.Namespace).Create(context.Background(), current, metav1.CreateOptions{})
 					require.NoError(t, err)
 					require.NoError(t, c.modelServingsInformer.GetIndexer().Add(current))
-					require.True(t, c.updatesInPlace(current), "fixture plugin supports in-place; fallback must be a semantic eligibility decision")
+					require.True(t, c.inPlaceAllowed(current, ""), "fixture plugin supports in-place; fallback must be a semantic eligibility decision")
 					client := c.kubeClientSet.(*kubefake.Clientset)
 					client.ClearActions()
 					require.NoError(t, c.syncModelServing(context.Background(), namespacedKey(current.Namespace, current.Name)))
@@ -608,8 +629,8 @@ func TestInPlaceIntegrationUsesTrustedSchedulerAndPluginHistory(t *testing.T) {
 					require.Equal(t, !imageOnly, decodeDeleted, "only recorded scheduler or applicable plugin changes select decode for recreation")
 					if imageOnly {
 						require.NoError(t, getErr)
-						require.NotNil(t, inplace.StateOf(decode), "an image-only update must retain the existing Role instance")
-						require.True(t, inplace.StateOf(decode).InProgress())
+						require.NotNil(t, inplace.GetState(decode), "an image-only update must retain the existing Role instance")
+						require.True(t, inplace.GetState(decode).InProgress())
 						require.NotEqual(t, datastore.RoleDeleting, c.store.GetRoleStatus(utils.GetNamespaceName(current), group, "decode", "decode-0"))
 					} else {
 						require.True(t, apierrors.IsNotFound(getErr), "recreated members must be removed from the API")

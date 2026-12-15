@@ -58,11 +58,23 @@ func TestRoleTemplateChangedExcludesUnchangedAndNewRoles(t *testing.T) {
 	require.NoError(t, err)
 
 	controller := &ModelServingController{kubeClientSet: kubeClient}
-	oldRoleByName, err := controller.roleSpecsFromRevision(ms, "old-revision")
+	oldRoleByName, err := controller.roleSpecsFromRevisionInRound(context.Background(), ms, "old-revision")
 	require.NoError(t, err)
 	assert.True(t, roleTemplateChanged(oldRoleByName, ms.Spec.Template.Roles[0]))
 	assert.False(t, roleTemplateChanged(oldRoleByName, ms.Spec.Template.Roles[1]))
 	assert.False(t, roleTemplateChanged(oldRoleByName, ms.Spec.Template.Roles[2]))
+}
+
+func roleTemplateChanged(oldRoles map[string]workloadv1alpha1.Role, role workloadv1alpha1.Role) bool {
+	oldRole, existed := oldRoles[role.Name]
+	if !existed {
+		return false
+	}
+	left := &workloadv1alpha1.ModelServing{Spec: workloadv1alpha1.ModelServingSpec{Template: workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{oldRole}}}}
+	right := left.DeepCopy()
+	right.Spec.Template.Roles[0] = role
+	equal, err := utils.EqualRoleRevisions("", "", left, right, role.Name)
+	return err != nil || !equal
 }
 
 func TestPersistCoordinatedRoleRevisionRefreshesReplicaBaseline(t *testing.T) {
@@ -98,7 +110,7 @@ func TestPersistCoordinatedRoleRevisionRefreshesReplicaBaseline(t *testing.T) {
 	assert.Equal(t, initialData, string(controllerRevision.Data.Raw), "the immutable template snapshot must not change")
 	assert.Equal(t, int64(1), controllerRevision.Revision)
 
-	rolesByName, err := controller.roleSpecsFromRevision(ms, revision)
+	rolesByName, err := controller.roleSpecsFromRevisionInRound(context.Background(), ms, revision)
 	require.NoError(t, err)
 	require.Contains(t, rolesByName, "a")
 	require.NotNil(t, rolesByName["a"].Replicas)
@@ -416,7 +428,7 @@ func TestStableRolePopulationIncludesObservedExpansion(t *testing.T) {
 			}
 			ms := &workloadv1alpha1.ModelServing{Spec: workloadv1alpha1.ModelServingSpec{Template: workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{role}}}}
 			c := &ModelServingController{}
-			population, err := c.stableRolePopulation(ms, "expansion-0", role, 5, instances, tt.terminating)
+			population, err := c.stableRolePopulationInRound(context.Background(), ms, "expansion-0", role, 5, instances, tt.terminating)
 			require.NoError(t, err)
 			require.NotNil(t, population)
 			assert.Equal(t, tt.count, population.countFrom(0))
@@ -456,7 +468,7 @@ func TestStableRoleExpansionDistinguishesAdoptedAndTemporarySurge(t *testing.T) 
 		require.NoError(t, c.podsInformer.GetIndexer().Add(pod))
 		instances = append(instances, datastore.Role{Name: id, Status: datastore.RoleRunning})
 	}
-	population, err := c.stableRolePopulation(ms, group, role, 5, instances, nil)
+	population, err := c.stableRolePopulationInRound(context.Background(), ms, group, role, 5, instances, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 6, population.countFrom(0))
 	assert.True(t, population.contains(5), "an adopted formal expansion member participates")
@@ -490,7 +502,7 @@ func TestCoordinatedRoleExpansionIgnoresIncompleteUnselectedRole(t *testing.T) {
 		expanded.Spec.Template.Roles[i].Replicas = ptr.To[int32](10)
 	}
 	require.NoError(t, c.persistCoordinatedRoleRevision(ctx, expanded, utils.ModelServingRevision(expanded)))
-	historical, err := c.roleSpecsFromRevision(expanded, completed)
+	historical, err := c.roleSpecsFromRevisionInRound(context.Background(), expanded, completed)
 	require.NoError(t, err)
 	require.Equal(t, int32(5), *historical["decode"].Replicas, "global completed baseline remains unchanged")
 	key, group := utils.GetNamespaceName(expanded), "independent-expansion-0"
@@ -648,7 +660,7 @@ func TestCoordinatedRoleSelectionCountsStartedReplicasOutsideEffectiveRange(t *t
 
 	recordDifferentRevision(t, controller, ms, "old-revision")
 	recordTestRevision(t, controller.kubeClientSet, ms, "target-revision")
-	selected, hasOutdated, err := controller.rolesToDeleteForRoleRollingUpdate(ms, datastore.ServingGroup{
+	selected, hasOutdated, err := controller.rolesToDeleteForRoleRollingUpdateInRound(context.Background(), ms, datastore.ServingGroup{
 		Name: "test-ms-0", Revision: "old-revision", Status: datastore.ServingGroupRunning,
 	}, plan)
 	require.NoError(t, err)
@@ -1056,7 +1068,7 @@ func TestRoleRolloutAvailabilityAndOrderedCandidates(t *testing.T) {
 			}
 			groups, err := c.store.GetServingGroupByModelServing(key)
 			require.NoError(t, err)
-			selected, _, err := c.rolesToDeleteForRoleRollingUpdate(ms, groups[0], policy)
+			selected, _, err := c.rolesToDeleteForRoleRollingUpdateInRound(context.Background(), ms, groups[0], policy)
 			require.NoError(t, err)
 			var names []string
 			for _, candidate := range selected {
@@ -1068,7 +1080,7 @@ func TestRoleRolloutAvailabilityAndOrderedCandidates(t *testing.T) {
 			for _, candidate := range selected {
 				require.NoError(t, c.store.UpdateRoleStatus(key, "role-budget-0", candidate.roleName, candidate.roleID, datastore.RoleDeleting))
 			}
-			selected, _, err = c.rolesToDeleteForRoleRollingUpdate(ms, groups[0], policy)
+			selected, _, err = c.rolesToDeleteForRoleRollingUpdateInRound(context.Background(), ms, groups[0], policy)
 			require.NoError(t, err)
 			require.Empty(t, selected)
 		})

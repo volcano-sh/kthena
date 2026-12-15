@@ -113,16 +113,33 @@ It does not express atomic scheduling of arbitrary heterogeneous resource sets.
 
 With `updateMethod: InPlace`, an outdated *update unit* (a whole ServingGroup,
 or one Role instance with `RoleRollingUpdate`) is moved to the desired revision
-by patching the container images of its Pods. Three revisions matter for a
-member Pod: its *source* (the revision it was created from, kept in its revision
-label), its *target* (the revision an unfinished update patched it for, kept in
-the `inplace-update-state` annotation), and the *desired* revision of the spec.
-The annotation is the only record of progress, so every step below only reads
-Pod state and resumes after a controller restart.
+by patching the container images of its Pods. Two revisions matter for a member
+Pod: its *source* (the revision it was created from, kept in its revision label)
+and its *target* (the revision an unfinished update patched it for, kept in the
+`inplace-update-state` annotation). The annotation is the only record of
+progress, so every step below only reads Pod state and resumes after a
+controller restart.
+
+Progress is proven with Pod generation tracking: the API server increments
+`metadata.generation` on every Pod spec change, and kubelet reports the
+generation it acted on in `status.observedGeneration`. A member has *finished*
+its update when kubelet observed the patched generation, every patched container
+runs its target image in a new container instance (its container ID changed, and
+its image or image ID matches), the Pod is Ready, and no container restarted
+more often than the update expects. The generation alone is not enough, because
+kubelet reports a generation as observed before it restarts the containers; the
+container instance check proves that kubelet acted on it. A cluster that does
+not report `status.observedGeneration` (before Kubernetes 1.34, or with the
+`PodObservedGenerationTracking` feature gate disabled) cannot prove progress, so
+new updates of its units recreate them; updates an earlier release started there
+still finish on the container instance check alone. The API server creates every
+Pod without `status.observedGeneration`, so a Pod kubelet has not acknowledged
+yet (no `status.startTime`), such as one recovery just recreated, makes the
+start wait instead of concluding that the cluster lacks generation tracking.
 
 Every rolling update round runs two parts, in this order:
 
-1. **Drive** (`completeInPlaceUpdates`) moves every unit with an unfinished update on,
+1. **Drive** (`syncInPlaceUpdates`) moves every unit with an unfinished update on,
    regardless of `maxUnavailable` and `partition`: the unit already holds its
    budget.
 2. **Start** (`updateServingGroup`, `updateRole`) replaces deleting a unit the
@@ -148,52 +165,49 @@ sequenceDiagram
     participant API as Pods (API server)
     participant K as kubelet
     R->>D: unfinished units, desired revision
-    D->>API: patch pending members / recover overdue members
+    D->>API: patch pending members / recover overdue members / recreate abandoned units
     D->>API: all members finished: flip revision label + role hash at once
     R->>S: outdated units within maxUnavailable and partition
     S->>API: PATCH images + inplace-update-state (one request per Pod)
-    API-->>K: image changed
-    K->>API: container restarted on the new image, Pod Ready
+    API-->>K: image changed, metadata.generation incremented
+    K->>API: status.observedGeneration, container restarted on the new image, Pod Ready
     API-->>R: Pod event, next round completes the unit
 ```
 
-The rollout selects a unit when its source revision differs from the desired
-one. Drive therefore picks the *goal* of a unit as follows: it is the desired
-revision when some member is already patched for it (a member left behind joins
-the update), or when the desired revision is a member's source (the spec was
-reverted; the rollout sees the unit as current and never selects it again).
-Otherwise the unit finishes the update it is in and keeps that revision until the
-rollout selects it again, just like a recreated unit keeps the revision it was
-created with. Drive then classifies the members against the goal and acts on the
-first matching rule:
+Drive works on the *target* of a unit: the revision of its unfinished update,
+or, once no member is mid-update, the revision an interrupted completion
+already flipped some members to. It acts on the first matching rule:
 
 | Unit state | Action |
 |---|---|
 | A member is terminating | Wait until it is gone |
-| No member is mid-update, but an interrupted Complete left members on different revisions | Update the unit to the desired revision if a member runs it; otherwise the rollout does |
-| No member is mid-update | Repair the store record of an update whose last response was lost |
-| A member's source history is unknown | Pause the unit |
-| Members are pending, goal is desired | Patch them; recover the unit if patching cannot go on past the deadline |
-| Members are pending, goal is stale | Leave it to the rollout; recover the whole unit at the deadline |
-| Patched members have not finished | Wait; members that miss `progressDeadlineSeconds` go to the recovery policy |
-| Every member finished | Flip all members to the goal at once |
+| Members are mid-update to different revisions (only units an earlier release redirected) | Recreate the unit, emitting `InPlaceUpdateFallback` |
+| The update completed and the store records it | Nothing |
+| The desired revision moved away from the target, every member finished | Flip all members to the target; the rollout updates the unit again from there |
+| The desired revision moved away from the target, a member did not finish | Recreate the unit, emitting `InPlaceUpdateFallback` |
+| A member still has to be patched for the target | Patch it, unless a patched member is overdue and the recovery policy recreates the unit anyway |
+| A patched member has not finished | Wait; members that miss `progressDeadlineSeconds` since their own patch go to the recovery policy |
+| Every member finished | Flip all members to the target at once |
 
-A pending member is one that still has to be patched for the goal: it was never
-patched, was recreated by recovery, or is patched for another revision. Members
-are never patched towards a stale target: if that target's image is broken,
-recovery would recreate members on the source revision and patch them again,
-forever. Completion requires observing every expected member of the unit, so an
-informer delay cannot advance the unit's revision while a historical worker is
-still missing. In-place updates use the same resolved revision identities and
-effective Role comparisons as recreation, including scheduler and applicable
-plugin inputs.
+An unfinished update is never redirected to another revision: the restarts and
+container instances it expects would no longer be verifiable, and a broken image
+could keep a unit patching forever. Its unit is already unavailable, so
+recreating it costs no further budget. A member still has to be patched when an
+earlier start stopped halfway, or when recovery recreated it on its old
+revision. Completion requires observing every expected member of the unit, so an
+informer delay cannot advance the unit's revision while a member is still
+missing. Completion needs only the target template, so it also works when the
+source history is gone; starting an update compares the source template, so a
+unit whose source history cannot be resolved is paused. In-place updates use the
+same resolved revision identities and effective Role comparisons as recreation,
+including scheduler and applicable plugin inputs.
 
 The spec may change at any time, also between the requests of one step: Start
 and completion patch Pods one by one, and any request can fail. Every decision is
 therefore taken again from Pod state in each round, and once the spec stops
-changing every unit converges: the goal rule moves an unfinished unit either to
-the desired revision or to the target it is in, and the rollout then selects it
-again if it is still outdated. Three details keep a unit from stalling on the way:
+changing every unit converges: an unfinished unit either finishes on its target
+or is recreated, and the rollout then selects it again if it is still outdated.
+Three details keep a unit from stalling on the way:
 
 - Completion may flip only some members before a request fails, and the spec may
   change before the retry. The unit then carries two revisions while it is
@@ -206,16 +220,14 @@ again if it is still outdated. Three details keep a unit from stalling on the wa
   for as long as the Pod terminates, which has no bound on a lost node.
 - A member that completion did not flip may be lost before the retry. It is then
   recreated on the revision the store records, and no member is mid-update any
-  more. When some member runs the desired revision, for example after the spec
-  was reverted to the stored one, the rollout sees the unit as current, so the
-  drive updates the unit to the desired revision itself. The unit already counts
-  as unavailable, because its Role is incomplete on the stored revision.
-- Drive compares a member's source with the desired revision as the rollout
-  does: a ServingGroup unit semantically by its whole template, a Role unit by
-  its own Role. A unit whose source is equivalent to the desired revision under
-  another name is current for the rollout, so the drive must patch it back
-  itself, rather than finish an abandoned update that the rollout would then
-  undo with a second restart.
+  more. The members already flipped still name the target, so the drive patches
+  the recreated member for it while the target is desired, and recreates the unit
+  otherwise. The unit already counts as unavailable, because its Role is
+  incomplete on the stored revision.
+- Drive compares the target with the desired revision as the rollout does: a
+  ServingGroup unit semantically by its whole template, a Role unit by its own
+  Role. A target that is equivalent to the desired revision under another name is
+  therefore finished, not recreated.
 
 ## Example
 

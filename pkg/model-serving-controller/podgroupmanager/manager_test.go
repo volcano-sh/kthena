@@ -38,8 +38,6 @@ import (
 	volcanoschedulerlister "volcano.sh/apis/pkg/client/listers/scheduling/v1beta1"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
-	"github.com/volcano-sh/kthena/pkg/model-serving-controller/datastore"
-	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
 
 // client-go v0.35 enables the WatchListClient feature by default, and an informer only falls back to
@@ -808,80 +806,6 @@ func TestHasPodGroupChanged(t *testing.T) {
 		result := hasPodGroupChanged(current, updated)
 		assert.False(t, result, "Expected no change when all fields are nil/empty")
 	})
-}
-
-func TestCalculateRequiredRoleNames(t *testing.T) {
-	tests := []struct {
-		name             string
-		expectedReplicas int
-		existRoleList    []datastore.Role
-		roleName         string
-		expectedResult   []datastore.Role
-	}{
-		{
-			name:             "scale up from zero",
-			expectedReplicas: 3,
-			existRoleList:    []datastore.Role{},
-			roleName:         "test-role",
-			expectedResult: []datastore.Role{
-				{Name: utils.GenerateRoleID("test-role", 0)},
-				{Name: utils.GenerateRoleID("test-role", 1)},
-				{Name: utils.GenerateRoleID("test-role", 2)},
-			},
-		},
-		{
-			name:             "scale up from existing roles",
-			expectedReplicas: 5,
-			existRoleList: []datastore.Role{
-				{Name: utils.GenerateRoleID("test-role", 0)},
-				{Name: utils.GenerateRoleID("test-role", 1)},
-			},
-			roleName: "test-role",
-			expectedResult: []datastore.Role{
-				{Name: utils.GenerateRoleID("test-role", 0)},
-				{Name: utils.GenerateRoleID("test-role", 1)},
-				{Name: utils.GenerateRoleID("test-role", 2)},
-				{Name: utils.GenerateRoleID("test-role", 3)},
-				{Name: utils.GenerateRoleID("test-role", 4)},
-			},
-		},
-		{
-			name:             "scale up with gap in indices",
-			expectedReplicas: 4,
-			existRoleList: []datastore.Role{
-				{Name: utils.GenerateRoleID("test-role", 0)},
-				{Name: utils.GenerateRoleID("test-role", 2)},
-			},
-			roleName: "test-role",
-			expectedResult: []datastore.Role{
-				{Name: utils.GenerateRoleID("test-role", 0)},
-				{Name: utils.GenerateRoleID("test-role", 2)},
-				{Name: utils.GenerateRoleID("test-role", 3)},
-				{Name: utils.GenerateRoleID("test-role", 4)},
-			},
-		},
-		{
-			name:             "scale up, exist role index is larger than expectedReplicas",
-			expectedReplicas: 3,
-			existRoleList: []datastore.Role{
-				{Name: utils.GenerateRoleID("test-role", 10)},
-				{Name: utils.GenerateRoleID("test-role", 11)},
-			},
-			roleName: "test-role",
-			expectedResult: []datastore.Role{
-				{Name: utils.GenerateRoleID("test-role", 10)},
-				{Name: utils.GenerateRoleID("test-role", 11)},
-				{Name: utils.GenerateRoleID("test-role", 12)},
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := calculateRequiredRoleNames(tt.expectedReplicas, tt.existRoleList, tt.roleName)
-			assert.Equal(t, tt.expectedResult, result)
-		})
-	}
 }
 
 func TestAppendSubGroupPolicy(t *testing.T) {

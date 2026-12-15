@@ -154,7 +154,7 @@ func (c *ModelServingController) stableCapacityFillsOrphanSlot(ctx context.Conte
 	for i := range list.Items {
 		pod := &list.Items[i]
 		owner := metav1.GetControllerOf(pod)
-		if owner != nil && owner.APIVersion == workload.SchemeGroupVersion.String() && owner.Kind == workload.ModelServingKind.Kind && owner.Name == ms.Name && owner.UID == ms.UID && pod.DeletionTimestamp == nil && utils.IsPodRunningAndReady(pod) && !inplace.Updating(pod) {
+		if owner != nil && owner.APIVersion == workload.SchemeGroupVersion.String() && owner.Kind == workload.ModelServingKind.Kind && owner.Name == ms.Name && owner.UID == ms.UID && pod.DeletionTimestamp == nil && utils.IsPodRunningAndReady(pod) && !inplace.IsUpdating(pod) {
 			pods[pod.Name] = pod
 		}
 	}
@@ -221,7 +221,7 @@ func (c *ModelServingController) forgetGroupCleanup(uid types.UID, group string)
 	for _, records := range []*sync.Map{&c.roleCleanups, &c.podDeletions} {
 		records.Range(func(key, _ any) bool {
 			k := key.(auxiliaryCleanupKey)
-			if k.uid == uid && k.group == group {
+			if k.uid == uid && (group == "" || k.group == group) {
 				records.Delete(key)
 			}
 			return true

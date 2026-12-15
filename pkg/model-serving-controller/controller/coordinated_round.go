@@ -166,7 +166,7 @@ func (c *ModelServingController) coordinatedInPlaceStarted(ctx context.Context, 
 		return false
 	}
 	for _, pod := range pods {
-		state := inplace.StateOf(pod)
+		state := inplace.GetState(pod)
 		if pod.DeletionTimestamp == nil && state.InProgress() && state.Revision == c.revisionTarget(ctx, ms) {
 			return true
 		}

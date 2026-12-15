@@ -22,14 +22,16 @@ The rollout still respects `maxUnavailable` and `partition`. With `RoleRollingUp
 
 Pods must use `restartPolicy: Always` (the default), and containers must not set their own `restartPolicy` or `restartPolicyRules`. Otherwise kubelet would not restart the container after the image changes.
 
+The cluster must report Pod generation tracking: Kubernetes 1.34 or later, where the `PodObservedGenerationTracking` feature gate is enabled by default (it is generally available since 1.35). Kthena relies on `status.observedGeneration` to tell that kubelet acted on the new images. On older clusters, units are recreated instead (see [Fallback to Recreate](#fallback-to-recreate)); in-place updates that an earlier Kthena release started there still finish after an upgrade.
+
 ## How It Works
 
 Pods that move to the new revision together form an *update unit*: a whole `ServingGroup` with `ServingGroupRollingUpdate`, or one Role instance (entry Pod plus workers) with `RoleRollingUpdate`. The rollout selects outdated units within `maxUnavailable` and `partition`, and each selected unit goes through these steps:
 
 1. **Check.** If anything other than regular-container images changed, or `recoveryPolicy` restarts a changed Pod together with other Pods, the unit is recreated instead (see [Fallback to Recreate](#fallback-to-recreate)).
-2. **Patch.** Kthena patches the images on every Pod of the unit and records progress in the `modelserving.volcano.sh/inplace-update-state` Pod annotation. The unit now uses one slot of `maxUnavailable`.
-3. **Restart.** Kubelet restarts each changed container with the new image. This one restart is expected and does not trigger `recoveryPolicy`.
-4. **Complete.** Once every Pod in the unit is Ready on the new image, Kthena switches the `modelserving.volcano.sh/revision` label of all its Pods at once, and the rollout moves on to the next unit.
+2. **Patch.** Kthena patches the images on every Pod of the unit and records progress in the `modelserving.volcano.sh/inplace-update-state` Pod annotation. The API server increments the Pod's `metadata.generation`. The unit now uses one slot of `maxUnavailable`.
+3. **Restart.** Kubelet reports the new generation in `status.observedGeneration` and restarts each changed container with the new image. This one restart is expected and does not trigger `recoveryPolicy`.
+4. **Complete.** Once every Pod in the unit reports the new generation, runs the new image in a new container, and is Ready, Kthena switches the `modelserving.volcano.sh/revision` label of all its Pods at once, and the rollout moves on to the next unit.
 
 ```mermaid
 stateDiagram-v2
@@ -38,6 +40,7 @@ stateDiagram-v2
     [*] --> Recreated: selected, cannot update in place
     Patched --> Completed: all Pods Ready on the new images
     Patched --> Recovered: progressDeadlineSeconds passed
+    Patched --> Recreated: spec changed before all Pods finished
     Completed --> [*]
     Recovered --> [*]: as recoveryPolicy says
     Recreated --> [*]
@@ -96,6 +99,7 @@ For `RoleRollingUpdate`, see [`role-inplace-update.yaml`](https://github.com/vol
 
 - The change is not image-only. Examples include init container or sidecar images, commands, env, resources, probes, volumes, Pod labels or annotations, `workerReplicas`, `schedulerName`, `spec.plugins`, and added or removed containers.
 - A Pod or container restart policy prevents kubelet from restarting the container.
+- The Pod does not report `status.observedGeneration`, because the cluster runs Kubernetes 1.33 or earlier, or the `PodObservedGenerationTracking` feature gate is disabled.
 - The live Pod differs from its template, for example because a webhook renamed a container or rewrote an image.
 - `recoveryPolicy` restarts a changed Pod together with other Pods (see [Recovery Policy and Multi-Pod Roles](#recovery-policy-and-multi-pod-roles)).
 
@@ -110,7 +114,7 @@ With a single `ServingGroup` and a single Role replica, an in-place update makes
 
 ## Failure Handling
 
-If a unit is not Ready on the new image within `progressDeadlineSeconds`, Kthena emits a `Warning` event `InPlaceUpdateTimeout` and handles the unfinished Pods according to `recoveryPolicy`:
+If a Pod is not Ready on the new image within `progressDeadlineSeconds` of its patch, Kthena emits a `Warning` event `InPlaceUpdateTimeout` and handles the Pod according to `recoveryPolicy`:
 
 | `recoveryPolicy` | Result |
 |---|---|
@@ -124,16 +128,15 @@ A crash beyond the expected restart, such as a crash loop on the new image, is h
 
 ## Changing the Spec During an Update
 
-The latest spec always wins. A unit that is being updated in place when you change the spec again is handled like this:
+The latest spec always wins. An update that has started is never redirected to other images, because the restarts it expects could no longer be verified. A unit that is being updated in place when you change the spec again is handled like this:
 
-| You change the spec to | What happens to the unit |
+| You change | What happens to the unit |
 |---|---|
-| Another image-only change | The rollout patches the unit again, to the new images, when it selects it within `maxUnavailable` and `partition`. |
-| The revision the unit came from (a revert) | The unit is patched back to its old images in place right away. The rollout does not need to select it. |
-| A change beyond container images | The rollout recreates the unit when it selects it. |
-| `updateMethod: Recreate` | The rollout recreates the unit when it selects it. |
+| Its template (a new image, a revert, or any other change) before every Pod of the unit finished | The unit is recreated right away, and an `InPlaceUpdateFallback` event says so. The unit is already unavailable, so this uses no further `maxUnavailable`. |
+| Its template after every Pod of the unit finished | The unit completes on the revision it was updated to. The rollout then updates it again like any other outdated unit, in place when only images differ. |
+| `updateMethod` to `Recreate` | The rollout recreates the unit when it selects it. |
 
-A unit the rollout does not select yet, for example one protected by `partition`, finishes the update it is in and keeps that revision until the rollout updates it, just like a recreated unit keeps the revision it was created with.
+A unit the rollout does not select yet, for example one protected by `partition`, keeps the revision it completed on until the rollout updates it, just like a recreated unit keeps the revision it was created with.
 
 ## Observability
 

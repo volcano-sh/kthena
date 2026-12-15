@@ -331,8 +331,8 @@ func TestBootstrapServingGroupRollingUpdateAndInPlaceFallback(t *testing.T) {
 	c := h.controller
 	key := utils.GetNamespaceName(ms)
 
-	// Managed modelexpress plugin does not support InPlaceUpdatePlugin, so updatesInPlace falls back to recreate.
-	assert.False(t, c.updatesInPlace(ms))
+	// Managed modelexpress plugin does not support InPlaceUpdatePlugin, so the rollout falls back to recreate.
+	assert.False(t, c.inPlaceAllowed(ms, ""))
 
 	// Converge v1 fleet to Ready.
 	h.sync(ms)

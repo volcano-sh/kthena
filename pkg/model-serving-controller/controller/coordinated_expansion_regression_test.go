@@ -59,7 +59,7 @@ func TestCoordinatedExpansionCountsFormalStartsAgainstLaterReplacement(t *testin
 			_, err := f.controller.modelServingClient.WorkloadV1alpha1().ModelServings(f.ms.Namespace).Update(context.Background(), f.ms, metav1.UpdateOptions{})
 			require.NoError(t, err)
 			require.NoError(t, f.controller.modelServingsInformer.GetIndexer().Update(f.ms))
-			historical, err := f.controller.roleSpecsFromRevision(f.ms, f.oldRev)
+			historical, err := f.controller.roleSpecsFromRevisionInRound(context.Background(), f.ms, f.oldRev)
 			require.NoError(t, err)
 			for _, role := range historical {
 				require.EqualValues(t, 4, *role.Replicas)
@@ -241,7 +241,7 @@ func TestCoordinatedExpansionCountsFormalStartsAgainstLaterReplacement(t *testin
 				if method == api.InPlaceUpdateMethod && ordinal == 3 {
 					require.Equal(t, "img:v2", actual.Spec.Containers[0].Image)
 					require.True(t, inplace.InProgress(actual))
-					require.Equal(t, f.newRev, inplace.StateOf(actual).Revision)
+					require.Equal(t, f.newRev, inplace.GetState(actual).Revision)
 				} else {
 					require.Equal(t, previous.Spec.Containers[0].Image, actual.Spec.Containers[0].Image)
 					require.False(t, inplace.InProgress(actual))

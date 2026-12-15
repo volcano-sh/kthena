@@ -32,9 +32,11 @@ import (
 )
 
 // Rolling updates separate three concerns:
-//  1. In-place drive (inplace_*.go): completeInPlaceUpdates runs first so
-//     finished in-place units release budget in the same round; updateServingGroup
-//     and updateRole handle in-place patching vs Recreate for each selected unit.
+//  1. In-place (inplace_*.go): syncInPlaceUpdates first drives the units already
+//     updating in place, so finished units release budget in the same round;
+//     updateServingGroup and updateRole then patch or recreate each selected unit.
+//     These are the only in-place Pod writes. Replica sync only predicts their
+//     decision (rolloutRecreatesUnit, surge_rollout.go) to provision maxSurge.
 //  2. Strategy dispatch (this file): ServingGroupRollingUpdate and
 //     RoleRollingUpdate run in independent paths with no shared state.
 //  3. Role coordination (role_rolling_update_coordinator.go): hooks into the
@@ -55,38 +57,38 @@ func isRoleRollingUpdate(ms *workloadv1alpha1.ModelServing) bool {
 }
 
 // manageRollingUpdateWithPolicy drives one rolling update round:
-//  1. Advance unfinished in-place updates (and refresh coordinated policy if needed).
-//  2. Dispatch to RoleRollingUpdate or ServingGroupRollingUpdate.
+//  1. Advance the units already updating in place, which hold their budget.
+//  2. Dispatch to RoleRollingUpdate or ServingGroupRollingUpdate to select more units.
 func (c *ModelServingController) manageRollingUpdateWithPolicy(ctx context.Context, ms *workloadv1alpha1.ModelServing, revision string, rolloutPolicy *roleRolloutPolicy) error {
-	ctx = withInPlaceRound(ctx)
-	if err := c.completeInPlaceUpdates(ctx, ms, revision); err != nil {
+	ctx = withPodWrites(ctx)
+	if err := c.syncInPlaceUpdates(ctx, ms, revision); err != nil {
 		return err
 	}
-	if roleCoordination(ms) != nil && (ms.Spec.RolloutStrategy.UpdateMethod == workloadv1alpha1.InPlaceUpdateMethod || roundOf(ctx).hasWrites()) {
-		var err error
-		if ctx, rolloutPolicy, err = c.refreshCoordinatedPolicy(ctx, ms, revision); err != nil {
-			return err
-		}
-	}
-
-	servingGroups, err := c.store.GetServingGroupByModelServing(utils.GetNamespaceName(ms))
-	if err != nil && !errors.Is(err, datastore.ErrServingGroupNotFound) {
-		return fmt.Errorf("cannot get ServingGroupList from store, err:%w", err)
-	}
-
 	switch {
 	case isRoleRollingUpdate(ms):
-		return c.reconcileRoleRollingUpdate(ctx, ms, servingGroups, revision, rolloutPolicy)
+		return c.reconcileRoleRollingUpdate(ctx, ms, revision, rolloutPolicy)
 	case servingGroupRollout(ms):
-		return c.reconcileServingGroupRollingUpdate(ctx, ms, servingGroups, revision)
+		return c.reconcileServingGroupRollingUpdate(ctx, ms, revision)
 	default:
 		return nil
 	}
 }
 
+func (c *ModelServingController) rolloutServingGroups(ms *workloadv1alpha1.ModelServing) ([]datastore.ServingGroup, error) {
+	servingGroups, err := c.store.GetServingGroupByModelServing(utils.GetNamespaceName(ms))
+	if err != nil && !errors.Is(err, datastore.ErrServingGroupNotFound) {
+		return nil, fmt.Errorf("cannot get ServingGroupList from store, err:%w", err)
+	}
+	return servingGroups, nil
+}
+
 // --- ServingGroupRollingUpdate ---
 
-func (c *ModelServingController) reconcileServingGroupRollingUpdate(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroups []datastore.ServingGroup, revision string) error {
+func (c *ModelServingController) reconcileServingGroupRollingUpdate(ctx context.Context, ms *workloadv1alpha1.ModelServing, revision string) error {
+	servingGroups, err := c.rolloutServingGroups(ms)
+	if err != nil {
+		return err
+	}
 	partition, _, _ := c.getPartition(modelServingPartition(ms), modelServingReplicas(ms))
 	var notRunningOutdated, runningOutdated []datastore.ServingGroup
 	newUnavailable := 0
@@ -159,7 +161,18 @@ func (c *ModelServingController) deleteOutdatedServingGroups(ctx context.Context
 
 // --- RoleRollingUpdate ---
 
-func (c *ModelServingController) reconcileRoleRollingUpdate(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroups []datastore.ServingGroup, revision string, rolloutPolicy *roleRolloutPolicy) error {
+func (c *ModelServingController) reconcileRoleRollingUpdate(ctx context.Context, ms *workloadv1alpha1.ModelServing, revision string, rolloutPolicy *roleRolloutPolicy) error {
+	if roleCoordination(ms) != nil && (ms.Spec.RolloutStrategy.UpdateMethod == workloadv1alpha1.InPlaceUpdateMethod || len(podWritesOf(ctx)) > 0) {
+		// The in-place drive may have changed Role availability; plan from the live state.
+		var err error
+		if ctx, rolloutPolicy, err = c.refreshCoordinatedPolicy(ctx, ms, revision); err != nil {
+			return err
+		}
+	}
+	servingGroups, err := c.rolloutServingGroups(ms)
+	if err != nil {
+		return err
+	}
 	partition, _, _ := c.getPartition(modelServingPartition(ms), modelServingReplicas(ms))
 	groups := make([]datastore.ServingGroup, 0, len(servingGroups))
 	for _, sg := range servingGroups {
@@ -221,10 +234,6 @@ func (c *ModelServingController) deleteOutdatedRoles(ctx context.Context, ms *wo
 		updateCount++
 	}
 	return updateCount, nil
-}
-
-func (c *ModelServingController) rolesToDeleteForRoleRollingUpdate(ms *workloadv1alpha1.ModelServing, sg datastore.ServingGroup, groupPolicy *roleRolloutGroupPolicy) ([]roleToDelete, bool, error) {
-	return c.rolesToDeleteForRoleRollingUpdateInRound(context.Background(), ms, sg, groupPolicy)
 }
 
 func (c *ModelServingController) rolesToDeleteForRoleRollingUpdateInRound(ctx context.Context, ms *workloadv1alpha1.ModelServing, sg datastore.ServingGroup, groupPolicy *roleRolloutGroupPolicy) ([]roleToDelete, bool, error) {
@@ -310,10 +319,6 @@ func (c *ModelServingController) planRoleRollout(ctx context.Context, ms *worklo
 		return selected, hasOutdated, err
 	}
 	return selectBudgetedRolesToDelete(roleSpec.Name, outdatedRoles, budget, false), hasOutdated, nil
-}
-
-func (c *ModelServingController) outdatedRoles(ms *workloadv1alpha1.ModelServing, sg datastore.ServingGroup, roleSpec workloadv1alpha1.Role, roleList []datastore.Role) ([]datastore.Role, int) {
-	return c.outdatedRolesInRound(context.Background(), ms, sg, roleSpec, roleList)
 }
 
 func (c *ModelServingController) outdatedRolesInRound(ctx context.Context, ms *workloadv1alpha1.ModelServing, sg datastore.ServingGroup, roleSpec workloadv1alpha1.Role, roleList []datastore.Role) ([]datastore.Role, int) {

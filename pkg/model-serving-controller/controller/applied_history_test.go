@@ -42,7 +42,9 @@ import (
 
 func newAppliedHistoryController(t *testing.T) *ModelServingController {
 	t.Helper()
-	c, err := NewModelServingController(kubefake.NewSimpleClientset(), kthenafake.NewSimpleClientset(), nil, apiextfake.NewSimpleClientset())
+	kubeClient := kubefake.NewSimpleClientset()
+	trackPodGeneration(kubeClient)
+	c, err := NewModelServingController(kubeClient, kthenafake.NewSimpleClientset(), nil, apiextfake.NewSimpleClientset())
 	require.NoError(t, err)
 	return c
 }
@@ -79,9 +81,9 @@ func seedAppliedRole(t *testing.T, c *ModelServingController, ms *workloadv1alph
 		}
 		pod.UID = types.UID("original-" + pod.Name)
 		pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}
-		_, err = c.kubeClientSet.CoreV1().Pods(ms.Namespace).Create(context.Background(), pod, metav1.CreateOptions{})
+		created, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Create(context.Background(), pod, metav1.CreateOptions{})
 		require.NoError(t, err)
-		require.NoError(t, c.podsInformer.GetIndexer().Add(pod))
+		require.NoError(t, c.podsInformer.GetIndexer().Add(created))
 		uids[pod.Name] = pod.UID
 	}
 	return uids
