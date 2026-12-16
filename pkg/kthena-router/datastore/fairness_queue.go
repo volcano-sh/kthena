@@ -385,19 +385,51 @@ func (pq *RequestPriorityQueue) popNonBlocking() *Request {
 
 		// Skip cancelled/timed-out requests
 		if req.isCancelled() {
-			pq.metricRecordCancelled(req)
+			pq.metricDecSize(req.ModelName, req.UserID)
+			pq.metricRecordDuration(req.ModelName, req.UserID, time.Since(req.RequestTime))
+			pq.metricIncCancelled(req.ModelName, req.UserID)
 			pq.mu.Unlock()
 			continue
 		}
 
-		// Bounded priority refresh for fairness mode; reinsert and retry if
-		// another queued request now outranks req.
-		if pq.refreshPriorityLocked(req, &refreshRetries) {
-			pq.mu.Unlock()
-			continue
+		// Bounded priority refresh: re-evaluate root priority at dequeue time
+		if pq.tokenTracker != nil && pq.config.MaxPriorityRefreshRetries > 0 {
+			newPri, err := CalculateFairnessPriority(
+				pq.tokenTracker,
+				req.UserID,
+				req.ModelName,
+				pq.config.TokenWeight,
+				pq.config.RequestNumWeight,
+			)
+			if err == nil && newPri != req.Priority {
+				req.Priority = newPri
+				// Check if this request should still be dequeued
+				if len(pq.heap) > 0 && newPri > pq.heap[0].Priority {
+					refreshRetries++
+					if pq.metrics != nil {
+						pq.metrics.IncFairnessQueuePriorityRefresh(req.ModelName)
+					}
+					if refreshRetries >= pq.config.MaxPriorityRefreshRetries {
+						heap.Push(pq, req)
+						if pq.shouldRebuildLocked() {
+							pq.rebuildHeap()
+							if pq.metrics != nil {
+								pq.metrics.IncFairnessQueueHeapRebuild(req.ModelName)
+							}
+						}
+						refreshRetries = 0
+						pq.mu.Unlock()
+						continue
+					}
+					// Reinsert with updated priority and retry
+					heap.Push(pq, req)
+					pq.mu.Unlock()
+					continue
+				}
+			}
 		}
 
-		// Update queue size metrics and record queue duration
+		// Update fairness queue size metrics and record queue duration
 		pq.metricDecSize(req.ModelName, req.UserID)
 		pq.metricRecordDuration(req.ModelName, req.UserID, time.Since(req.RequestTime))
 		pq.metricIncDequeue(req.ModelName, req.UserID)
@@ -405,56 +437,6 @@ func (pq *RequestPriorityQueue) popNonBlocking() *Request {
 		pq.mu.Unlock()
 		return req
 	}
-}
-
-// refreshPriorityLocked re-evaluates req's fairness priority at dequeue time.
-// Caller must hold pq.mu. It returns true when req was reinserted into pq.heap
-// and the caller should retry popping from the top of the heap.
-func (pq *RequestPriorityQueue) refreshPriorityLocked(req *Request, refreshRetries *int) bool {
-	// Session-boost orders by session recency and arrival time, not Priority.
-	if pq.sessionBoost || pq.tokenTracker == nil || pq.config.MaxPriorityRefreshRetries <= 0 {
-		return false
-	}
-
-	newPri, err := CalculateFairnessPriority(
-		pq.tokenTracker,
-		req.UserID,
-		req.ModelName,
-		pq.config.TokenWeight,
-		pq.config.RequestNumWeight,
-	)
-	if err != nil || newPri == req.Priority {
-		return false
-	}
-
-	req.Priority = newPri
-	if len(pq.heap) == 0 || newPri <= pq.heap[0].Priority {
-		return false
-	}
-
-	*refreshRetries++
-	if pq.metrics != nil {
-		pq.metrics.IncFairnessQueuePriorityRefresh(req.ModelName)
-	}
-	heap.Push(pq, req)
-	if *refreshRetries >= pq.config.MaxPriorityRefreshRetries {
-		if pq.shouldRebuildLocked() {
-			pq.rebuildHeap()
-			if pq.metrics != nil {
-				pq.metrics.IncFairnessQueueHeapRebuild(req.ModelName)
-			}
-		}
-		*refreshRetries = 0
-	}
-	return true
-}
-
-// metricRecordCancelled updates queue size, wait duration, and cancelled counters
-// for a request removed from the heap due to cancellation or timeout.
-func (pq *RequestPriorityQueue) metricRecordCancelled(req *Request) {
-	pq.metricDecSize(req.ModelName, req.UserID)
-	pq.metricRecordDuration(req.ModelName, req.UserID, time.Since(req.RequestTime))
-	pq.metricIncCancelled(req.ModelName, req.UserID)
 }
 
 // popWhenAvailable blocks until an item is available or the context is done, then pops one item.

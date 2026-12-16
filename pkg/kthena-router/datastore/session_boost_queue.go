@@ -325,7 +325,9 @@ func (pq *RequestPriorityQueue) drainCancelledLocked() int {
 	kept := pq.heap[:0]
 	for _, req := range pq.heap {
 		if req.isCancelled() {
-			pq.metricRecordCancelled(req)
+			pq.metricDecSize(req.ModelName, req.UserID)
+			pq.metricRecordDuration(req.ModelName, req.UserID, time.Since(req.RequestTime))
+			pq.metricIncCancelled(req.ModelName, req.UserID)
 			continue
 		}
 		kept = append(kept, req)
