@@ -152,7 +152,7 @@ Different session keys get independent bindings. Omitting the session key disabl
 Confirm stickiness as follows:
 
 - **Aggregated ModelServers**: compare `selected_pod` in router access logs across requests that share the session key.
-- **PD-disaggregated ModelServers**: `selected_pod` is empty because PD scheduling does not set `BestPods`. With `backend: redis`, inspect the binding (`pod` / `prefillPod` hash fields) for the mapping key; otherwise use higher-verbosity router logs.
+- **PD-disaggregated ModelServers**: compare `selected_pod` (decode pod) and `selected_prefill_pod` (prefill pod) in router access logs. With `backend: redis`, you can also inspect the binding (`pod` / `prefillPod` hash fields) for the mapping key.
 
 After the bound Pod (or either side of a PD pair) becomes unselectable, the next request with the same key rebinds and the store is updated.
 
