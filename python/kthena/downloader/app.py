@@ -28,6 +28,8 @@ def load_config(config_str: str = None) -> dict:
     if config_str:
         try:
             config = json.loads(config_str)
+            if not isinstance(config, dict):
+                raise ValueError("Downloader configuration must be a JSON object.")
             logger.info("Loaded configuration from JSON string.")
         except json.JSONDecodeError as e:
             logger.error(f"Error parsing configuration JSON: {e}")
