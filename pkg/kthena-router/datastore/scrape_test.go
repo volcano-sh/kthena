@@ -113,19 +113,72 @@ func TestRunDoesNotWaitForSlowPod(t *testing.T) {
 	s.metricsScrapeInterval = 10 * time.Millisecond
 	ms := createTestModelServer("default", "ms", aiv1alpha1.VLLM)
 	s.AddOrUpdateModelServer(ms, sets.New[types.NamespacedName]())
-	for _, name := range []string{"slow", "fast"} {
-		require.NoError(t, s.AddOrUpdatePod(readyTestPod(name), []*aiv1alpha1.ModelServer{ms}))
-	}
+	require.NoError(t, s.AddOrUpdatePod(readyTestPod("fast"), []*aiv1alpha1.ModelServer{ms}))
 	waitForPodScrape(t, s, readyTestPod("fast"))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s.Run(ctx)
+	require.Eventually(t, s.HasSynced, 5*time.Second, time.Millisecond)
+	require.NoError(t, s.AddOrUpdatePod(readyTestPod("slow"), []*aiv1alpha1.ModelServer{ms}))
 
 	// The fast pod keeps being scraped while the slow pod's first scrape is stuck.
-	require.Eventually(t, func() bool { return fast.metricsCalls.Load() >= 5 }, 5*time.Second, time.Millisecond)
+	calls := fast.metricsCalls.Load()
+	require.Eventually(t, func() bool { return fast.metricsCalls.Load() >= calls+5 }, 5*time.Second, time.Millisecond)
 	// The slow pod is skipped rather than scraped again while its scrape runs.
 	assert.Equal(t, int64(1), inspector.metricsCalls.Load())
+}
+
+func TestRunInitialSyncWaitsForFirstScrapes(t *testing.T) {
+	release := make(chan struct{})
+	inspector := slowPodInspector(sets.New("slow"), release)
+	s := newStore(inspector)
+	s.metricsScrapeInterval = 10 * time.Millisecond
+	ms := createTestModelServer("default", "ms", aiv1alpha1.TensorRTLLM)
+	s.AddOrUpdateModelServer(ms, sets.New[types.NamespacedName]())
+	// The pod is added before Run, so its first scrape is still running when
+	// the loop's first round starts.
+	require.NoError(t, s.AddOrUpdatePod(readyTestPod("slow"), []*aiv1alpha1.ModelServer{ms}))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.Run(ctx)
+	require.Never(t, s.HasSynced, 200*time.Millisecond, time.Millisecond)
+
+	close(release)
+	require.Eventually(t, s.HasSynced, 5*time.Second, time.Millisecond)
+	info := s.GetPodInfo(types.NamespacedName{Namespace: "default", Name: "slow"})
+	assert.InDelta(t, 1.0, info.GetRequestRunningNum(), 1e-9)
+	assert.True(t, info.Contains("base-model"))
+}
+
+func TestRunSkipsPodsWhenScrapeSlotsAreFull(t *testing.T) {
+	inspector := &fakePodRuntimeInspector{}
+	s := newStore(inspector)
+	s.metricsScrapeInterval = 10 * time.Millisecond
+	s.scrapeSlotsOnce.Do(func() { s.scrapeSlots = make(chan struct{}, 1) })
+	ms := createTestModelServer("default", "ms", aiv1alpha1.VLLM)
+	s.AddOrUpdateModelServer(ms, sets.New[types.NamespacedName]())
+	pod := readyTestPod("pod")
+	require.NoError(t, s.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{ms}))
+	waitForPodScrape(t, s, pod)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.Run(ctx)
+	require.Eventually(t, s.HasSynced, 5*time.Second, time.Millisecond)
+
+	// Take the only slot, as 100 slow scrapes would, and let a few rounds pass.
+	s.scrapeSlots <- struct{}{}
+	time.Sleep(5 * s.metricsScrapeInterval)
+	// A round that finds no free slot skips the pod rather than waiting with
+	// the pod marked as being scraped.
+	info := s.GetPodInfo(utils.GetNamespaceName(pod))
+	require.Eventually(t, func() bool { return !info.scraping.Load() }, time.Second, time.Millisecond)
+
+	calls := inspector.metricsCalls.Load()
+	<-s.scrapeSlots
+	require.Eventually(t, func() bool { return inspector.metricsCalls.Load() > calls }, 5*time.Second, time.Millisecond)
 }
 
 // routingInspector sends the pod named "slow" to slow and every other pod to fast.
