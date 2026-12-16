@@ -392,6 +392,10 @@ type PodInfo struct {
 	// scraping is set while a scrape of this pod's metrics and models runs, so
 	// that a slow pod is skipped rather than scraped twice at once.
 	scraping atomic.Bool
+	// firstScrapeDone is closed when the first scrape of a pod added by
+	// AddOrUpdatePod finishes, so that the scrape loop's first round can wait
+	// for it.
+	firstScrapeDone chan struct{}
 
 	mutex sync.RWMutex // Protects concurrent access to Pod, engine, metrics, models and modelServer fields
 	// Protected fields - use accessor methods for thread-safe access
@@ -676,18 +680,37 @@ func (s *store) Run(ctx context.Context) {
 		slots := s.getScrapeSlots()
 		for {
 			var wg sync.WaitGroup
+			initial := !s.initialSynced.Load()
+			var firstScrapes []chan struct{}
 			s.pods.Range(func(key, value any) bool {
 				p, ok := value.(*PodInfo)
-				// A pod whose last scrape has not finished is skipped this round, so
-				// that a slow engine delays only its own metrics.
-				if !ok || !p.scraping.CompareAndSwap(false, true) {
+				if !ok {
 					return true
 				}
-				select {
-				case <-ctx.Done():
-					p.scraping.Store(false)
-					return false
-				case slots <- struct{}{}:
+				// A pod whose last scrape has not finished is skipped this round, so
+				// that a slow engine delays only its own metrics.
+				if !p.scraping.CompareAndSwap(false, true) {
+					if initial && p.firstScrapeDone != nil {
+						firstScrapes = append(firstScrapes, p.firstScrapeDone)
+					}
+					return true
+				}
+				if initial {
+					select {
+					case <-ctx.Done():
+						p.scraping.Store(false)
+						return false
+					case slots <- struct{}{}:
+					}
+				} else {
+					// When every slot is taken the pod is skipped until a later
+					// round, so that the loop doesn't stop for the slowest scrapes.
+					select {
+					case slots <- struct{}{}:
+					default:
+						p.scraping.Store(false)
+						return true
+					}
 				}
 				wg.Add(1)
 				go func(pod *PodInfo) {
@@ -698,10 +721,18 @@ func (s *store) Run(ctx context.Context) {
 				}(p)
 				return true
 			})
-			// Only the first round is waited for, so that HasSynced still means
-			// every pod known at startup has been scraped once.
-			if !s.initialSynced.Load() {
+			// Only the first round is waited for, including the first scrapes that
+			// AddOrUpdatePod started, so that HasSynced still means every pod known
+			// at startup has been scraped once.
+			if initial {
 				wg.Wait()
+				for _, done := range firstScrapes {
+					select {
+					case <-ctx.Done():
+						return
+					case <-done:
+					}
+				}
 				s.initialSynced.Store(true)
 			}
 			select {
@@ -1520,11 +1551,15 @@ func (s *store) AddOrUpdatePod(pod *corev1.Pod, modelServers []*aiv1alpha1.Model
 
 	// New pod — create PodInfo and fetch initial metrics.
 	newPodInfo := &PodInfo{
-		Pod:         pod,
-		engine:      engine,
-		modelServer: newModelServers,
-		models:      sets.New[string](),
+		Pod:             pod,
+		engine:          engine,
+		modelServer:     newModelServers,
+		models:          sets.New[string](),
+		firstScrapeDone: make(chan struct{}),
 	}
+	// The flag is set before the pod is published, so that the scrape loop
+	// skips it instead of scraping it alongside its first scrape below.
+	newPodInfo.scraping.Store(true)
 	s.pods.Store(podName, newPodInfo)
 	s.triggerCallbacks("Pod", EventData{
 		EventType: EventAdd,
@@ -1532,8 +1567,8 @@ func (s *store) AddOrUpdatePod(pod *corev1.Pod, modelServers []*aiv1alpha1.Model
 	})
 	// The first scrape runs in the background, so that the controller can add
 	// the next pod without waiting for this one's engine to answer.
-	newPodInfo.scraping.Store(true)
 	go func() {
+		defer close(newPodInfo.firstScrapeDone)
 		slots := s.getScrapeSlots()
 		slots <- struct{}{}
 		defer func() { <-slots }()
