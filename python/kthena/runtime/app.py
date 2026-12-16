@@ -508,6 +508,9 @@ async def load_lora_adapter(request: Request, background_tasks: BackgroundTasks)
         body = await request.json()
         # Extract parameters
         lora_name = body.get("lora_name")
+        if not isinstance(lora_name, str) or not lora_name:
+            raise HTTPException(status_code=400, detail="lora_name must be a non-empty string")
+
         lora_path = body.get("output_dir")
         source = body.get("source")
         output_dir = body.get("output_dir")
