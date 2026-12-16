@@ -490,6 +490,20 @@ def main() -> None:
         raise
 
 
+def _validate_download_options(body: dict) -> None:
+    for field in ("source", "output_dir"):
+        if field in body and (not isinstance(body[field], str) or not body[field]):
+            raise HTTPException(status_code=400, detail=f"{field} must be a non-empty string")
+
+    if "max_workers" in body:
+        workers = body["max_workers"]
+        if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+            raise HTTPException(status_code=400, detail="max_workers must be a positive integer")
+
+    if "async_download" in body and not isinstance(body["async_download"], bool):
+        raise HTTPException(status_code=400, detail="async_download must be a boolean")
+
+
 @router.post("/v1/load_lora_adapter", tags=["LoRA"])
 async def load_lora_adapter(request: Request, background_tasks: BackgroundTasks) -> JSONResponse:
     """
@@ -511,6 +525,7 @@ async def load_lora_adapter(request: Request, background_tasks: BackgroundTasks)
         if not isinstance(lora_name, str) or not lora_name:
             raise HTTPException(status_code=400, detail="lora_name must be a non-empty string")
 
+        _validate_download_options(body)
         lora_path = body.get("output_dir")
         source = body.get("source")
         output_dir = body.get("output_dir")
@@ -634,14 +649,15 @@ async def download_model_endpoint(request: Request, background_tasks: Background
         # Validate required parameters
         source = body.get("source")
         output_dir = body.get("output_dir")
-        config = load_config(body.get("config", {}))
-        max_workers = body.get("max_workers", 8)
-        async_download = body.get("async_download", False)
-
         if not source:
             raise HTTPException(status_code=400, detail="Missing required parameter: source")
         if not output_dir:
             raise HTTPException(status_code=400, detail="Missing required parameter: output_dir")
+
+        _validate_download_options(body)
+        config = load_config(body.get("config", {}))
+        max_workers = body.get("max_workers", 8)
+        async_download = body.get("async_download", False)
 
         logger.info(f"Starting model download from {source} to {output_dir}")
 
