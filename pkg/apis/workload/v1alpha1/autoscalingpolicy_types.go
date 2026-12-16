@@ -69,7 +69,31 @@ type AutoscalingPolicyMetric struct {
 	Name string `json:"name"`
 	// TargetValue defines the target value for the metric that triggers scaling operations.
 	TargetValue resource.Quantity `json:"targetValue"`
+	// TargetType defines how the value returned by a Prometheus query is compared with TargetValue.
+	// It has the same meaning as the target type of an external metric in HorizontalPodAutoscaler.
+	// 'AverageValue' divides the value by the number of replicas first. Use it when the query returns
+	// the total of all replicas, e.g. "sum(vllm:num_requests_waiting{service="my-model"})".
+	// 'Value' compares the value as it is. Use it when the query returns the average per replica,
+	// e.g. "avg(DCGM_FI_DEV_GPU_UTIL{service="my-model"})". That average can be as old as the last
+	// scrape, so set scaleUp.stablePolicy.stabilizationWindow longer than the scrape interval.
+	// Otherwise a scale-up can overshoot.
+	// When omitted, it works like 'AverageValue'. For a heterogeneousTarget, metrics whose name ends
+	// with _utilization, _usage, _ratio, _percent or _saturation are averaged across the targets first.
+	// A metric with a pod source is always averaged per pod, so 'Value' can't be set for it.
+	// +optional
+	TargetType MetricTargetType `json:"targetType,omitempty"`
 }
+
+// MetricTargetType defines how the value of an external metric is compared with the target value.
+// +kubebuilder:validation:Enum=Value;AverageValue
+type MetricTargetType string
+
+const (
+	// ValueMetricType compares the value as it is.
+	ValueMetricType MetricTargetType = "Value"
+	// AverageValueMetricType divides the value by the number of replicas first.
+	AverageValueMetricType MetricTargetType = "AverageValue"
+)
 
 // AutoscalingPolicyBehavior defines the scaling behavior configuration for both scale up and scale down operations.
 type AutoscalingPolicyBehavior struct {
@@ -342,6 +366,7 @@ type PrometheusMetricSource struct {
 	ServerURL string `json:"serverURL"`
 	// Query is a PromQL instant-query expression. It must evaluate to a single
 	// scalar or a one-element vector, e.g. "avg(rate(vllm:request_latency[1m]))".
+	// Set targetType on the metric to tell whether the query returns a total or an average.
 	// More Query details refer to https://prometheus.io/docs/prometheus/latest/querying/basics
 	// +kubebuilder:validation:MinLength=1
 	Query string `json:"query"`

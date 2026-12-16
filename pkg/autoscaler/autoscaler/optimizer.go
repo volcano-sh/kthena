@@ -163,13 +163,15 @@ func (optimizer *Optimizer) NeedUpdate(policy *workload.AutoscalingPolicy) bool 
 		optimizer.AutoscalePolicyGeneration != policy.Generation
 }
 
-func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.PodLister, autoscalePolicy *workload.AutoscalingPolicy, currentInstancesCounts map[string]int32) (map[string]int32, error) {
+func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.PodLister, autoscalePolicy *workload.AutoscalingPolicy, currentInstancesCounts, readyInstancesCounts map[string]int32) (map[string]int32, error) {
 	unreadyInstancesCountByMetric := make(map[string]int32)
 	readyInstancesMetrics := make(map[string][]algorithm.Metrics)
 	// externalSamples accumulates per-backend (value, replicas) pairs for each
 	// external metric so that the correct aggregation can be applied afterwards.
 	externalSamples := make(map[string][]backendExternalSample)
+	metricTargetTypes := GetMetricTargetTypes(autoscalePolicy.Spec.Metrics)
 	instancesCountSum := int32(0)
+	readyInstancesCountSum := int32(0)
 	// Update all model serving instances' metrics
 	for _, param := range optimizer.Meta.Config.Params {
 		targetKey := HeterogeneousTargetKey(param.Target.TargetRef, autoscalePolicy.Namespace)
@@ -181,6 +183,8 @@ func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.Pod
 
 		backendReplicas := currentInstancesCounts[targetKey]
 		instancesCountSum += backendReplicas
+		backendReadyReplicas := readyInstancesCounts[targetKey]
+		readyInstancesCountSum += backendReadyReplicas
 		currentUnreadyInstancesCountByMetric, currentReadyInstancesMetrics, currentExternalMetrics, err := collector.UpdateMetrics(ctx, podLister, param.Target.MetricSources)
 		if err != nil {
 			klog.Warningf("update metrics error: %v", err)
@@ -193,9 +197,13 @@ func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.Pod
 			readyInstancesMetrics[metricName] = append(readyInstancesMetrics[metricName], metrics...)
 		}
 		for metricName, metricValue := range currentExternalMetrics {
+			replicas := backendReplicas
+			if metricTargetTypes[metricName] == workload.ValueMetricType {
+				replicas = backendReadyReplicas
+			}
 			externalSamples[metricName] = append(externalSamples[metricName], backendExternalSample{
 				value:    metricValue,
-				replicas: backendReplicas,
+				replicas: replicas,
 			})
 		}
 	}
@@ -205,7 +213,12 @@ func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.Pod
 	// distort the result.
 	externalMetrics := make(algorithm.Metrics, len(externalSamples))
 	for name, samples := range externalSamples {
-		externalMetrics[name] = aggregateExternalSamples(name, samples)
+		if metricTargetTypes[name] == workload.ValueMetricType && sumReplicas(samples) < readyInstancesCountSum {
+			// The average says nothing about the ready replicas of a backend that did not report it.
+			klog.Warningf("skip metric %s of type Value because some backends did not report it", name)
+			continue
+		}
+		externalMetrics[name] = aggregateExternalSamples(name, metricTargetTypes[name], samples)
 	}
 	optimizer.Status.RecordInitialRecommendation(instancesCountSum)
 	// Get recommended replicas of all model serving instances
@@ -218,6 +231,8 @@ func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.Pod
 		UnreadyInstancesCountByMetric: unreadyInstancesCountByMetric,
 		ReadyInstancesMetrics:         readyInstancesMetrics,
 		ExternalMetrics:               externalMetrics,
+		MetricTargetTypes:             metricTargetTypes,
+		ReadyInstancesCount:           float64(readyInstancesCountSum),
 	}
 	recommendedInstances, skip := instancesAlgorithm.GetRecommendedInstances()
 	if skip {
@@ -275,10 +290,13 @@ func isRatioMetric(name string) bool {
 //     Σ(value_i × replicas_i) / Σ(replicas_i), matching Kubernetes HPA
 //     semantics for cross-instance metric aggregation.
 //
+// targetType says which one applies: AverageValue sums and Value averages.
+// When it is not set, the metric name decides.
+//
 // When all backend replica counts are zero the function falls back to a plain
 // unweighted average so that ratio metrics are never silently dropped.
-func aggregateExternalSamples(name string, samples []backendExternalSample) float64 {
-	if !isRatioMetric(name) {
+func aggregateExternalSamples(name string, targetType workload.MetricTargetType, samples []backendExternalSample) float64 {
+	if targetType == workload.AverageValueMetricType || (targetType == "" && !isRatioMetric(name)) {
 		total := 0.0
 		for _, s := range samples {
 			total += s.value
@@ -288,11 +306,10 @@ func aggregateExternalSamples(name string, samples []backendExternalSample) floa
 
 	// Weighted average: Σ(value_i × replicas_i) / Σ(replicas_i)
 	weightedSum := 0.0
-	totalReplicas := int32(0)
 	for _, s := range samples {
 		weightedSum += s.value * float64(s.replicas)
-		totalReplicas += s.replicas
 	}
+	totalReplicas := sumReplicas(samples)
 	if totalReplicas == 0 {
 		// Replica counts are unavailable; fall back to unweighted average so
 		// the metric still influences scaling decisions.
@@ -303,4 +320,12 @@ func aggregateExternalSamples(name string, samples []backendExternalSample) floa
 		return sum / float64(len(samples))
 	}
 	return weightedSum / float64(totalReplicas)
+}
+
+func sumReplicas(samples []backendExternalSample) int32 {
+	total := int32(0)
+	for _, s := range samples {
+		total += s.replicas
+	}
+	return total
 }

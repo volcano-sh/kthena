@@ -107,6 +107,17 @@ func GetMetricTargets(autoscalePolicy *v1alpha1.AutoscalingPolicy) algorithm.Met
 	return metricTargets
 }
 
+// GetMetricTargetTypes returns the target type of each metric that sets one.
+func GetMetricTargetTypes(metrics []v1alpha1.AutoscalingPolicyMetric) map[string]v1alpha1.MetricTargetType {
+	targetTypes := make(map[string]v1alpha1.MetricTargetType)
+	for _, metric := range metrics {
+		if metric.TargetType != "" {
+			targetTypes[metric.Name] = metric.TargetType
+		}
+	}
+	return targetTypes
+}
+
 func (collector *MetricCollector) UpdateMetrics(
 	ctx context.Context,
 	podLister listerv1.PodLister,

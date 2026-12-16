@@ -126,7 +126,7 @@ func (autoscaler *DisaggregatedAutoscaler) NeedUpdate(policy *workload.Autoscali
 // DesiredReplicas in the returned role results is the metric-derived value before
 // ratio enforcement, while FinalReplicas is the value that should be patched to
 // ModelServing.spec.template.roles[*].replicas.
-func (autoscaler *DisaggregatedAutoscaler) Scale(ctx context.Context, podLister listerv1.PodLister, policy *workload.AutoscalingPolicy, currentReplicas map[string]int32) (*DisaggregatedScaleResult, error) {
+func (autoscaler *DisaggregatedAutoscaler) Scale(ctx context.Context, podLister listerv1.PodLister, policy *workload.AutoscalingPolicy, currentReplicas map[string]int32, readyReplicas map[string]float64) (*DisaggregatedScaleResult, error) {
 	if autoscaler == nil || autoscaler.Meta == nil || autoscaler.Meta.Config == nil {
 		return nil, fmt.Errorf("scaler is not properly initialized")
 	}
@@ -179,11 +179,13 @@ func (autoscaler *DisaggregatedAutoscaler) Scale(ctx context.Context, podLister 
 			MinReplicas:                   roleParam.MinReplicas,
 			MaxReplicas:                   roleParam.MaxReplicas,
 			CurrentReplicas:               current,
+			ReadyReplicas:                 readyReplicas[roleName],
 			TolerancePercent:              policy.Spec.TolerancePercent,
 			MetricTargets:                 collector.MetricTargets,
 			UnreadyInstancesCountByMetric: unreadyInstancesCountByMetric,
 			ReadyInstancesMetrics:         readyInstancesMetrics,
 			ExternalMetrics:               externalMetrics,
+			MetricTargetTypes:             GetMetricTargetTypes(effectiveRoleMetrics(policy, roleParam)),
 		})
 		if scaleResult.Skip {
 			klog.InfoS("skip disaggregated scaling because role metrics are unavailable", "role", roleName)
@@ -251,17 +253,21 @@ func GetDisaggregatedMetricTargets(policy *workload.AutoscalingPolicy) map[strin
 			metricTargetsByRole[roleName] = algorithm.Metrics{}
 			continue
 		}
-		metrics := roleParam.Metrics
-		if len(metrics) == 0 {
-			metrics = policy.Spec.Metrics
-		}
 		metricTargets := algorithm.Metrics{}
-		for _, metric := range metrics {
+		for _, metric := range effectiveRoleMetrics(policy, roleParam) {
 			metricTargets[metric.Name] = metric.TargetValue.AsFloat64Slow()
 		}
 		metricTargetsByRole[roleName] = metricTargets
 	}
 	return metricTargetsByRole
+}
+
+// effectiveRoleMetrics returns the metrics of a role, or spec.metrics when the role has none.
+func effectiveRoleMetrics(policy *workload.AutoscalingPolicy, roleParam workload.RoleScalingParam) []workload.AutoscalingPolicyMetric {
+	if len(roleParam.Metrics) == 0 {
+		return policy.Spec.Metrics
+	}
+	return roleParam.Metrics
 }
 
 // isFixedRole reports whether a role is a capacity placeholder rather than an

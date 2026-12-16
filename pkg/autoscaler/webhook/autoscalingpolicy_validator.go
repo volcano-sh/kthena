@@ -99,6 +99,17 @@ func (v *AutoscalingPolicyValidator) validateAutoscalingPolicy(policy *registryv
 		}
 	}
 
+	if target := policy.Spec.HomogeneousTarget; target != nil {
+		allErrs = append(allErrs, validateMetricTargetTypes(policy.Spec.Metrics, target.Target.MetricSources,
+			field.NewPath("spec", "homogeneousTarget", "target", "metricSources"))...)
+	}
+	if target := policy.Spec.HeterogeneousTarget; target != nil {
+		for idx, param := range target.Params {
+			allErrs = append(allErrs, validateMetricTargetTypes(policy.Spec.Metrics, param.Target.MetricSources,
+				field.NewPath("spec", "heterogeneousTarget", "params").Index(idx).Child("target", "metricSources"))...)
+		}
+	}
+
 	// Validate disaggregated target role-level metric and ratio configuration.
 	allErrs = append(allErrs, v.validateDisaggregatedTarget(policy)...)
 
@@ -216,6 +227,21 @@ func (v *AutoscalingPolicyValidator) validateMetrics(policy *registryv1.Autoscal
 	return allErrs
 }
 
+// validateMetricTargetTypes rejects the target type Value on a metric with a pod source. Pod
+// metrics are always averaged per Pod. HorizontalPodAutoscaler has the same rule.
+func validateMetricTargetTypes(metrics []registryv1.AutoscalingPolicyMetric, metricSources map[string]registryv1.MetricSource, path *field.Path) field.ErrorList {
+	var allErrs field.ErrorList
+	for _, metric := range metrics {
+		if metric.TargetType == registryv1.ValueMetricType && metricSources[metric.Name].Pod != nil {
+			allErrs = append(allErrs, field.Forbidden(
+				path.Key(metric.Name).Child("pod"),
+				fmt.Sprintf("metric %s sets targetType Value, which is only supported for a prometheus source", metric.Name),
+			))
+		}
+	}
+	return allErrs
+}
+
 func (v *AutoscalingPolicyValidator) validateDisaggregatedTarget(policy *registryv1.AutoscalingPolicy) field.ErrorList {
 	var allErrs field.ErrorList
 	target := policy.Spec.DisaggregatedTarget
@@ -267,6 +293,11 @@ func (v *AutoscalingPolicyValidator) validateDisaggregatedTarget(policy *registr
 					allErrs = append(allErrs, field.Invalid(rolePath.Child("metricSources").Key(sourceKey), sourceKey, "metricSources key must match an effective metric name"))
 				}
 			}
+			effectiveMetrics := roleParam.Metrics
+			if len(effectiveMetrics) == 0 {
+				effectiveMetrics = policy.Spec.Metrics
+			}
+			allErrs = append(allErrs, validateMetricTargetTypes(effectiveMetrics, roleParam.MetricSources, rolePath.Child("metricSources"))...)
 		}
 	}
 

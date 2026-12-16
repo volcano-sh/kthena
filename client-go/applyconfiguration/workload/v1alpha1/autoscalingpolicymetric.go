@@ -19,6 +19,7 @@ limitations under the License.
 package v1alpha1
 
 import (
+	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	resource "k8s.io/apimachinery/pkg/api/resource"
 )
 
@@ -31,6 +32,18 @@ type AutoscalingPolicyMetricApplyConfiguration struct {
 	Name *string `json:"name,omitempty"`
 	// TargetValue defines the target value for the metric that triggers scaling operations.
 	TargetValue *resource.Quantity `json:"targetValue,omitempty"`
+	// TargetType defines how the value returned by a Prometheus query is compared with TargetValue.
+	// It has the same meaning as the target type of an external metric in HorizontalPodAutoscaler.
+	// 'AverageValue' divides the value by the number of replicas first. Use it when the query returns
+	// the total of all replicas, e.g. "sum(vllm:num_requests_waiting{service="my-model"})".
+	// 'Value' compares the value as it is. Use it when the query returns the average per replica,
+	// e.g. "avg(DCGM_FI_DEV_GPU_UTIL{service="my-model"})". That average can be as old as the last
+	// scrape, so set scaleUp.stablePolicy.stabilizationWindow longer than the scrape interval.
+	// Otherwise a scale-up can overshoot.
+	// When omitted, it works like 'AverageValue'. For a heterogeneousTarget, metrics whose name ends
+	// with _utilization, _usage, _ratio, _percent or _saturation are averaged across the targets first.
+	// A metric with a pod source is always averaged per pod, so 'Value' can't be set for it.
+	TargetType *workloadv1alpha1.MetricTargetType `json:"targetType,omitempty"`
 }
 
 // AutoscalingPolicyMetricApplyConfiguration constructs a declarative configuration of the AutoscalingPolicyMetric type for use with
@@ -52,5 +65,13 @@ func (b *AutoscalingPolicyMetricApplyConfiguration) WithName(value string) *Auto
 // If called multiple times, the TargetValue field is set to the value of the last call.
 func (b *AutoscalingPolicyMetricApplyConfiguration) WithTargetValue(value resource.Quantity) *AutoscalingPolicyMetricApplyConfiguration {
 	b.TargetValue = &value
+	return b
+}
+
+// WithTargetType sets the TargetType field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the TargetType field is set to the value of the last call.
+func (b *AutoscalingPolicyMetricApplyConfiguration) WithTargetType(value workloadv1alpha1.MetricTargetType) *AutoscalingPolicyMetricApplyConfiguration {
+	b.TargetType = &value
 	return b
 }

@@ -414,6 +414,190 @@ func TestHeterogeneousSameNameTargetsAcrossNamespaces(t *testing.T) {
 	}
 }
 
+func TestGetReadyRoleReplicasWithZeroServingGroups(t *testing.T) {
+	pods := []*corev1.Pod{readyPod("ns", "decode-0", "", map[string]string{workload.RoleLabelKey: "decode"})}
+	ac := &AutoscaleController{podsLister: fakePodLister{podsByNs: map[string][]*corev1.Pod{"ns": pods}}}
+	ms := &workload.ModelServing{ObjectMeta: metav1.ObjectMeta{Name: "ms-a", Namespace: "ns"}, Spec: workload.ModelServingSpec{Replicas: ptrInt32(0)}}
+	got, err := ac.getReadyRoleReplicas(ms)
+	if err != nil {
+		t.Fatalf("getReadyRoleReplicas error: %v", err)
+	}
+	if got["decode"] != 1 {
+		t.Fatalf("got %v ready decode replicas, want 1", got["decode"])
+	}
+}
+
+// The ModelServings ms-a and ms-b start with 3 replicas and their decode role with 3 replicas.
+// The fake Prometheus returns the query itself as the value.
+func TestScheduleWithMetricTargetType(t *testing.T) {
+	ns := "ns"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"status":"success","data":{"resultType":"scalar","result":[1700000000,"%s"]}}`, r.FormValue("query"))
+	}))
+	defer srv.Close()
+
+	valueMetric := func(target string) []workload.AutoscalingPolicyMetric {
+		return []workload.AutoscalingPolicyMetric{{Name: "load", TargetValue: resource.MustParse(target), TargetType: workload.ValueMetricType}}
+	}
+	sources := func(metric, value string) map[string]workload.MetricSource {
+		return map[string]workload.MetricSource{metric: {Prometheus: &workload.PrometheusMetricSource{ServerURL: srv.URL, Query: value}}}
+	}
+	homogeneous := func(sources map[string]workload.MetricSource) *workload.HomogeneousTarget {
+		return &workload.HomogeneousTarget{
+			Target:      workload.Target{TargetRef: corev1.ObjectReference{Name: "ms-a"}, MetricSources: sources},
+			MinReplicas: 1, MaxReplicas: 10,
+		}
+	}
+	heterogeneous := func(sourcesA, sourcesB map[string]workload.MetricSource) *workload.HeterogeneousTarget {
+		return &workload.HeterogeneousTarget{CostExpansionRatePercent: 100, Params: []workload.HeterogeneousTargetParam{
+			{Target: workload.Target{TargetRef: corev1.ObjectReference{Name: "ms-a"}, MetricSources: sourcesA}, Cost: 1, MinReplicas: 1, MaxReplicas: 10},
+			{Target: workload.Target{TargetRef: corev1.ObjectReference{Name: "ms-b"}, MetricSources: sourcesB}, Cost: 1, MinReplicas: 1, MaxReplicas: 10},
+		}}
+	}
+	disaggregated := func(role workload.RoleScalingParam) *workload.DisaggregatedTarget {
+		role.MinReplicas, role.MaxReplicas = 1, 10
+		return &workload.DisaggregatedTarget{
+			TargetRef: corev1.ObjectReference{Name: "ms-a"},
+			Roles:     map[string]workload.RoleScalingParam{"decode": role},
+		}
+	}
+
+	tests := []struct {
+		name  string
+		spec  workload.AutoscalingPolicySpec
+		ready map[string]int32
+		want  int32
+	}{
+		{
+			name:  "homogeneous Value counts ready replicas only",
+			spec:  workload.AutoscalingPolicySpec{Metrics: valueMetric("80"), HomogeneousTarget: homogeneous(sources("load", "160"))},
+			ready: map[string]int32{"ms-a": 2},
+			want:  4,
+		},
+		{
+			name: "homogeneous without target type",
+			spec: workload.AutoscalingPolicySpec{
+				Metrics:           []workload.AutoscalingPolicyMetric{{Name: "load", TargetValue: resource.MustParse("80")}},
+				HomogeneousTarget: homogeneous(sources("load", "160")),
+			},
+			ready: map[string]int32{"ms-a": 2},
+			want:  2,
+		},
+		{
+			// (1*320 + 3*80) / 80
+			name:  "heterogeneous Value is weighted by ready replicas",
+			spec:  workload.AutoscalingPolicySpec{Metrics: valueMetric("80"), HeterogeneousTarget: heterogeneous(sources("load", "320"), sources("load", "80"))},
+			ready: map[string]int32{"ms-a": 1, "ms-b": 3},
+			want:  7,
+		},
+		{
+			name:  "heterogeneous Value without a sample of a ready backend",
+			spec:  workload.AutoscalingPolicySpec{Metrics: valueMetric("80"), HeterogeneousTarget: heterogeneous(sources("load", "40"), sources("load", "no value"))},
+			ready: map[string]int32{"ms-a": 3, "ms-b": 3},
+			want:  6,
+		},
+		{
+			// 3*240 / 80
+			name:  "heterogeneous Value without a sample of a backend that is not ready",
+			spec:  workload.AutoscalingPolicySpec{Metrics: valueMetric("80"), HeterogeneousTarget: heterogeneous(sources("load", "240"), sources("load", "no value"))},
+			ready: map[string]int32{"ms-a": 3},
+			want:  9,
+		},
+		{
+			name: "heterogeneous without target type and without a sample of a ready backend",
+			spec: workload.AutoscalingPolicySpec{
+				Metrics:             []workload.AutoscalingPolicyMetric{{Name: "load", TargetValue: resource.MustParse("80")}},
+				HeterogeneousTarget: heterogeneous(sources("load", "240"), sources("load", "no value")),
+			},
+			ready: map[string]int32{"ms-a": 3, "ms-b": 3},
+			want:  3,
+		},
+		{
+			// (1.8 + 1.8) / 0.75
+			name: "heterogeneous AverageValue with a ratio-like name",
+			spec: workload.AutoscalingPolicySpec{
+				Metrics:             []workload.AutoscalingPolicyMetric{{Name: "cache_usage", TargetValue: resource.MustParse("0.75"), TargetType: workload.AverageValueMetricType}},
+				HeterogeneousTarget: heterogeneous(sources("cache_usage", "1.8"), sources("cache_usage", "1.8")),
+			},
+			ready: map[string]int32{"ms-a": 3, "ms-b": 3},
+			want:  5,
+		},
+		{
+			// 6 ready decode Pods in 3 ServingGroups are 2 replicas.
+			name:  "role Value with inherited metrics",
+			spec:  workload.AutoscalingPolicySpec{Metrics: valueMetric("80"), DisaggregatedTarget: disaggregated(workload.RoleScalingParam{MetricSources: sources("load", "160")})},
+			ready: map[string]int32{"decode": 6},
+			want:  4,
+		},
+		{
+			name:  "role Value with role metrics",
+			spec:  workload.AutoscalingPolicySpec{DisaggregatedTarget: disaggregated(workload.RoleScalingParam{Metrics: valueMetric("80"), MetricSources: sources("load", "160")})},
+			ready: map[string]int32{"decode": 6},
+			want:  4,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := clientfake.NewSimpleClientset()
+			indexer := newModelServingIndexer()
+			for _, name := range []string{"ms-a", "ms-b"} {
+				ms := &workload.ModelServing{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+					Spec: workload.ModelServingSpec{
+						Replicas: ptrInt32(3),
+						Template: workload.ServingGroup{Roles: []workload.Role{{Name: "decode", Replicas: ptrInt32(3)}}},
+					},
+					Status: workload.ModelServingStatus{AvailableReplicas: tt.ready[name]},
+				}
+				_ = client.Tracker().Add(ms)
+				_ = indexer.Add(ms)
+			}
+			roleLabels := map[string]string{workload.RoleLabelKey: "decode"}
+			notReady := readyPod(ns, "decode-not-ready", "", roleLabels)
+			notReady.Status.Conditions = nil
+			pods := []*corev1.Pod{notReady}
+			for i := range tt.ready["decode"] {
+				pods = append(pods, readyPod(ns, fmt.Sprintf("decode-%d", i), "", roleLabels))
+			}
+
+			policy := &workload.AutoscalingPolicy{ObjectMeta: metav1.ObjectMeta{Name: "ap", Namespace: ns}, Spec: tt.spec}
+			policy.Spec.Behavior.ScaleUp.PanicPolicy.PanicThresholdPercent = ptrInt32(1000)
+			_ = client.Tracker().Add(policy)
+			ac := &AutoscaleController{
+				client:                 client,
+				modelServingLister:     workloadLister.NewModelServingLister(indexer),
+				podsLister:             fakePodLister{podsByNs: map[string][]*corev1.Pod{ns: pods}},
+				scalerMap:              map[string]*autoscalerAutoscaler{},
+				optimizerMap:           map[string]*autoscalerOptimizer{},
+				disaggregatedScalerMap: map[string]*autoscaler.DisaggregatedAutoscaler{},
+			}
+			if err := ac.schedule(context.Background(), policy); err != nil {
+				t.Fatalf("schedule error: %v", err)
+			}
+
+			replicas := map[string]int32{}
+			for _, name := range []string{"ms-a", "ms-b"} {
+				ms, err := client.WorkloadV1alpha1().ModelServings(ns).Get(context.Background(), name, metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("get ModelServing %s: %v", name, err)
+				}
+				replicas[name] = *ms.Spec.Replicas
+				if tt.spec.DisaggregatedTarget != nil {
+					replicas[name] = *ms.Spec.Template.Roles[0].Replicas
+				}
+			}
+			got := replicas["ms-a"]
+			if tt.spec.HeterogeneousTarget != nil {
+				got += replicas["ms-b"]
+			}
+			if got != tt.want {
+				t.Fatalf("got %d replicas, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
 func httpHandlerWithBody(body string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(body)) })
 }

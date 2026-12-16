@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 )
 
 func TestGetRecommendedInstances(t *testing.T) {
@@ -30,6 +31,8 @@ func TestGetRecommendedInstances(t *testing.T) {
 		expectedRecommended int32
 		expectedSkip        bool
 	}
+
+	valueMetric := map[string]workload.MetricTargetType{"a": workload.ValueMetricType}
 
 	testcases := []TestCase{
 		{
@@ -465,6 +468,126 @@ func TestGetRecommendedInstances(t *testing.T) {
 			},
 			expectedRecommended: int32(1),
 			expectedSkip:        false,
+		},
+		{
+			name: "givenValueExternalMetricAtTarget_thenKeepInstances",
+			args: RecommendedInstancesAlgorithm{
+				MinInstances:          int32(1),
+				MaxInstances:          int32(100),
+				CurrentInstancesCount: int32(3),
+				ReadyInstancesCount:   3,
+				Tolerance:             0.0,
+				MetricTargets:         Metrics{"a": 80.0},
+				ExternalMetrics:       Metrics{"a": 80.0},
+				MetricTargetTypes:     valueMetric,
+			},
+			expectedRecommended: int32(3),
+			expectedSkip:        false,
+		},
+		{
+			name: "givenValueExternalMetricAboveTarget_thenScaleUpAllInstances",
+			args: RecommendedInstancesAlgorithm{
+				MinInstances:          int32(1),
+				MaxInstances:          int32(100),
+				CurrentInstancesCount: int32(3),
+				ReadyInstancesCount:   3,
+				Tolerance:             0.0,
+				MetricTargets:         Metrics{"a": 80.0},
+				ExternalMetrics:       Metrics{"a": 120.0},
+				MetricTargetTypes:     valueMetric,
+			},
+			expectedRecommended: int32(5),
+			expectedSkip:        false,
+		},
+		{
+			name: "givenValueExternalMetricWithinTolerance_thenKeepInstances",
+			args: RecommendedInstancesAlgorithm{
+				MinInstances:          int32(1),
+				MaxInstances:          int32(100),
+				CurrentInstancesCount: int32(10),
+				ReadyInstancesCount:   10,
+				Tolerance:             0.1,
+				MetricTargets:         Metrics{"a": 80.0},
+				ExternalMetrics:       Metrics{"a": 87.0},
+				MetricTargetTypes:     valueMetric,
+			},
+			expectedRecommended: int32(10),
+			expectedSkip:        false,
+		},
+		{
+			name: "givenValueExternalMetricAndUnreadyInstances_thenDoNotCountUnreadyInstances",
+			args: RecommendedInstancesAlgorithm{
+				MinInstances:          int32(1),
+				MaxInstances:          int32(100),
+				CurrentInstancesCount: int32(5),
+				ReadyInstancesCount:   3,
+				Tolerance:             0.0,
+				MetricTargets:         Metrics{"a": 80.0},
+				ExternalMetrics:       Metrics{"a": 160.0},
+				MetricTargetTypes:     valueMetric,
+			},
+			expectedRecommended: int32(6),
+			expectedSkip:        false,
+		},
+		{
+			name: "givenValueExternalMetricAboveTargetAndFewReadyInstances_thenDoNotScaleDown",
+			args: RecommendedInstancesAlgorithm{
+				MinInstances:          int32(1),
+				MaxInstances:          int32(100),
+				CurrentInstancesCount: int32(10),
+				ReadyInstancesCount:   5,
+				Tolerance:             0.0,
+				MetricTargets:         Metrics{"a": 80.0},
+				ExternalMetrics:       Metrics{"a": 100.0},
+				MetricTargetTypes:     valueMetric,
+			},
+			expectedRecommended: int32(10),
+			expectedSkip:        false,
+		},
+		{
+			name: "givenValueExternalMetricBelowTargetAndMoreReadyInstances_thenDoNotScaleUp",
+			args: RecommendedInstancesAlgorithm{
+				MinInstances:          int32(1),
+				MaxInstances:          int32(100),
+				CurrentInstancesCount: int32(5),
+				ReadyInstancesCount:   10,
+				Tolerance:             0.0,
+				MetricTargets:         Metrics{"a": 80.0},
+				ExternalMetrics:       Metrics{"a": 72.0},
+				MetricTargetTypes:     valueMetric,
+			},
+			expectedRecommended: int32(5),
+			expectedSkip:        false,
+		},
+		{
+			name: "givenValueExternalMetricAndFractionalReadyInstances_thenRoundUpOnce",
+			args: RecommendedInstancesAlgorithm{
+				MinInstances:          int32(1),
+				MaxInstances:          int32(100),
+				CurrentInstancesCount: int32(2),
+				ReadyInstancesCount:   1.5,
+				Tolerance:             0.0,
+				MetricTargets:         Metrics{"a": 80.0},
+				ExternalMetrics:       Metrics{"a": 128.0},
+				MetricTargetTypes:     valueMetric,
+			},
+			expectedRecommended: int32(3),
+			expectedSkip:        false,
+		},
+		{
+			name: "givenValueExternalMetricWithoutReadyInstances_thenSkip",
+			args: RecommendedInstancesAlgorithm{
+				MinInstances:          int32(1),
+				MaxInstances:          int32(100),
+				CurrentInstancesCount: int32(3),
+				ReadyInstancesCount:   0,
+				Tolerance:             0.0,
+				MetricTargets:         Metrics{"a": 80.0},
+				ExternalMetrics:       Metrics{"a": 120.0},
+				MetricTargetTypes:     valueMetric,
+			},
+			expectedRecommended: int32(0),
+			expectedSkip:        true,
 		},
 	}
 

@@ -124,7 +124,7 @@ func TestDisaggregatedAutoscalerScale_FixedSingleRoleWithoutMetrics(t *testing.T
 	}
 	scaler := NewDisaggregatedAutoscaler(policy)
 
-	result, err := scaler.Scale(context.Background(), nil, policy, map[string]int32{"decode": 5})
+	result, err := scaler.Scale(context.Background(), nil, policy, map[string]int32{"decode": 5}, nil)
 	if err != nil {
 		t.Fatalf("Scale error: %v", err)
 	}

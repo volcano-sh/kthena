@@ -58,7 +58,7 @@ Introduce a `MetricSource` discriminated union on **`Target.metricSources`** onl
 - **`AutoscalingPolicy`** defines *what* to scale on (metric name, threshold, behaviour) — it is reusable across different targets and has no metric-source knowledge.
 - **`AutoscalingPolicyBinding` / `Target`** defines *how* to fetch each metric for that specific deployment via `metricSources` (`Pod` or `Prometheus`).
 
-The scaling algorithm (`RecommendedInstancesAlgorithm`) already has a split between `ReadyInstancesMetrics` (pod-source, per-instance) and `ExternalMetrics` (single aggregate value). Prometheus-sourced metrics are populated into `ExternalMetrics` since they return a single scalar value, not a per-pod value. The existing `getDesiredInstancesForSingleExternalMetric` function then handles them without changes.
+The scaling algorithm (`RecommendedInstancesAlgorithm`) already has a split between `ReadyInstancesMetrics` (pod-source, per-instance) and `ExternalMetrics` (single aggregate value). Prometheus-sourced metrics are populated into `ExternalMetrics` since they return a single scalar value, not a per-pod value. The existing `getDesiredInstancesForSingleExternalMetric` function then handles them without changes. It reads the value as a total over all replicas. A query that returns an average per replica needs `targetType: Value` on the metric, and the autoscaler then multiplies the average by the number of ready replicas.
 
 #### User Stories
 
@@ -114,7 +114,7 @@ spec:
 
 ##### Story 2 — Heterogeneous targets with per-deployment GPU utilisation
 
-A user runs a `HeterogeneousTarget` binding covering an H100 deployment and an A100 deployment. DCGM exports `DCGM_FI_DEV_GPU_UTIL` per node; Prometheus aggregates these per serving instance. The user wants the optimizer to see each deployment's GPU utilisation separately.
+A user runs a `HeterogeneousTarget` binding covering an H100 deployment and an A100 deployment. DCGM exports `DCGM_FI_DEV_GPU_UTIL` per node; Prometheus aggregates these per serving instance. The user wants the optimizer to see each deployment's GPU utilisation separately. The queries return an average per replica, so `gpu-util-policy` sets `targetType: Value` on `gpu_utilization`.
 
 ```yaml
 apiVersion: workload.serving.volcano.sh/v1alpha1

@@ -64,7 +64,7 @@ func (autoscaler *Autoscaler) UpdateAutoscalePolicy(autoscalePolicy *workload.Au
 	autoscaler.Meta.Generations.AutoscalePolicyGeneration = autoscalePolicy.Generation
 }
 
-func (autoscaler *Autoscaler) Scale(ctx context.Context, podLister listerv1.PodLister, autoscalePolicy *workload.AutoscalingPolicy, currentInstancesCount int32) (int32, error) {
+func (autoscaler *Autoscaler) Scale(ctx context.Context, podLister listerv1.PodLister, autoscalePolicy *workload.AutoscalingPolicy, currentInstancesCount, readyInstancesCount int32) (int32, error) {
 	unreadyInstancesCountByMetric, readyInstancesMetrics, externalMetrics, err := autoscaler.Collector.UpdateMetrics(ctx, podLister, autoscaler.Meta.Config.Target.MetricSources)
 	if err != nil {
 		klog.Errorf("update metrics error: %v", err)
@@ -76,11 +76,13 @@ func (autoscaler *Autoscaler) Scale(ctx context.Context, podLister listerv1.PodL
 		MinReplicas:                   autoscaler.Meta.Config.MinReplicas,
 		MaxReplicas:                   autoscaler.Meta.Config.MaxReplicas,
 		CurrentReplicas:               currentInstancesCount,
+		ReadyReplicas:                 float64(readyInstancesCount),
 		TolerancePercent:              autoscalePolicy.Spec.TolerancePercent,
 		MetricTargets:                 autoscaler.Collector.MetricTargets,
 		UnreadyInstancesCountByMetric: unreadyInstancesCountByMetric,
 		ReadyInstancesMetrics:         readyInstancesMetrics,
 		ExternalMetrics:               externalMetrics,
+		MetricTargetTypes:             GetMetricTargetTypes(autoscalePolicy.Spec.Metrics),
 	})
 	if result.Skip {
 		klog.InfoS("skip recommended instances")
@@ -98,11 +100,13 @@ type scaleOneTargetInput struct {
 	MinReplicas                   int32
 	MaxReplicas                   int32
 	CurrentReplicas               int32
+	ReadyReplicas                 float64
 	TolerancePercent              int32
 	MetricTargets                 algorithm.Metrics
 	UnreadyInstancesCountByMetric map[string]int32
 	ReadyInstancesMetrics         map[string][]algorithm.Metrics
 	ExternalMetrics               algorithm.Metrics
+	MetricTargetTypes             map[string]workload.MetricTargetType
 }
 
 type scaleOneTargetResult struct {
@@ -126,6 +130,8 @@ func scaleOneTarget(input scaleOneTargetInput) scaleOneTargetResult {
 		UnreadyInstancesCountByMetric: input.UnreadyInstancesCountByMetric,
 		ReadyInstancesMetrics:         input.ReadyInstancesMetrics,
 		ExternalMetrics:               input.ExternalMetrics,
+		MetricTargetTypes:             input.MetricTargetTypes,
+		ReadyInstancesCount:           input.ReadyReplicas,
 	}
 	recommendedReplicas, skip := instancesAlgorithm.GetRecommendedInstances()
 	if skip {

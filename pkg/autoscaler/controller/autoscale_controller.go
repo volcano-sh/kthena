@@ -30,6 +30,7 @@ import (
 	workloadLister "github.com/volcano-sh/kthena/client-go/listers/workload/v1alpha1"
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/autoscaler/util"
+	inferControllerUtils "github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -202,7 +203,8 @@ func (ac *AutoscaleController) updateTargetReplicas(ctx context.Context, target 
 	return err
 }
 
-func (ac *AutoscaleController) getTargetReplicas(target *workload.Target, defaultNamespace string) (int32, error) {
+// getTargetReplicas returns the replicas in the spec of the target and its ready replicas.
+func (ac *AutoscaleController) getTargetReplicas(target *workload.Target, defaultNamespace string) (replicas, readyReplicas int32, err error) {
 	targetRef := target.TargetRef
 	namespaceScope := targetRef.Namespace
 	if namespaceScope == "" {
@@ -210,17 +212,21 @@ func (ac *AutoscaleController) getTargetReplicas(target *workload.Target, defaul
 	}
 
 	if err := checkModelServingTargetRef(targetRef); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	instance, err := ac.modelServingLister.ModelServings(namespaceScope).Get(targetRef.Name)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	if instance.Spec.Replicas != nil {
-		return *instance.Spec.Replicas, nil
+	return getModelServingReplicas(instance), instance.Status.AvailableReplicas, nil
+}
+
+func getModelServingReplicas(modelServing *workload.ModelServing) int32 {
+	if modelServing.Spec.Replicas != nil {
+		return *modelServing.Spec.Replicas
 	}
 	// ModelServing.spec.replicas defaults to 1; treat unset as 1 for backward compatibility.
-	return 1, nil
+	return 1
 }
 
 func (ac *AutoscaleController) schedule(ctx context.Context, autoscalePolicy *workload.AutoscalingPolicy) error {
@@ -257,18 +263,20 @@ func (ac *AutoscaleController) doOptimize(ctx context.Context, autoscalePolicy *
 	}
 	// Fetch current replicas
 	replicasMap := make(map[string]int32, len(optimizer.Meta.Config.Params))
+	readyReplicasMap := make(map[string]int32, len(optimizer.Meta.Config.Params))
 	for _, param := range optimizer.Meta.Config.Params {
-		currentInstancesCount, err := ac.getTargetReplicas(&param.Target, autoscalePolicy.Namespace)
+		currentInstancesCount, readyInstancesCount, err := ac.getTargetReplicas(&param.Target, autoscalePolicy.Namespace)
 		if err != nil {
 			klog.Errorf("failed to get current replicas, err: %v", err)
 			return err
 		}
 		targetKey := autoscaler.HeterogeneousTargetKey(param.Target.TargetRef, autoscalePolicy.Namespace)
 		replicasMap[targetKey] = currentInstancesCount
+		readyReplicasMap[targetKey] = readyInstancesCount
 	}
 
 	// Get recommended replicas
-	recommendedInstances, err := optimizer.Optimize(ctx, ac.podsLister, autoscalePolicy, replicasMap)
+	recommendedInstances, err := optimizer.Optimize(ctx, ac.podsLister, autoscalePolicy, replicasMap, readyReplicasMap)
 	if err != nil {
 		klog.Errorf("failed to do optimize, err: %v", err)
 		return err
@@ -300,14 +308,14 @@ func (ac *AutoscaleController) doScale(ctx context.Context, autoscalePolicy *wor
 		klog.Infof("asp: %s changed, create new scaler", autoscalePolicy.Name)
 	}
 	// Fetch current replicas
-	currentInstancesCount, err := ac.getTargetReplicas(&target, autoscalePolicy.Namespace)
+	currentInstancesCount, readyInstancesCount, err := ac.getTargetReplicas(&target, autoscalePolicy.Namespace)
 	if err != nil {
 		klog.Errorf("failed to get current replicas, err: %v", err)
 		return err
 	}
 	// Get recommended replicas
 	klog.InfoS("do homogeneous scaling for target", "targetRef", target.TargetRef, "currentInstancesCount", currentInstancesCount)
-	recommendedInstances, err := scaler.Scale(ctx, ac.podsLister, autoscalePolicy, currentInstancesCount)
+	recommendedInstances, err := scaler.Scale(ctx, ac.podsLister, autoscalePolicy, currentInstancesCount, readyInstancesCount)
 	if err != nil {
 		klog.Errorf("failed to do homogeneous scaling for target %s, err: %v", target.TargetRef.Name, err)
 		return err
@@ -348,6 +356,10 @@ func (ac *AutoscaleController) doDisaggregatedScale(ctx context.Context, autosca
 		return err
 	}
 	currentReplicas, err := getCurrentRoleReplicas(modelServing, target.Roles)
+	var readyReplicas map[string]float64
+	if err == nil {
+		readyReplicas, err = ac.getReadyRoleReplicas(modelServing)
+	}
 	if err != nil {
 		if err := ac.updateDisaggregatedPolicyStatus(ctx, autoscalePolicy, nil, err, false); err != nil {
 			klog.Warningf("failed to update disaggregated autoscaling policy status %s/%s: %v", autoscalePolicy.Namespace, autoscalePolicy.Name, err)
@@ -355,7 +367,7 @@ func (ac *AutoscaleController) doDisaggregatedScale(ctx context.Context, autosca
 		return err
 	}
 
-	result, err := disaggregatedScaler.Scale(ctx, ac.podsLister, autoscalePolicy, currentReplicas)
+	result, err := disaggregatedScaler.Scale(ctx, ac.podsLister, autoscalePolicy, currentReplicas, readyReplicas)
 	if err != nil {
 		if err := ac.updateDisaggregatedPolicyStatus(ctx, autoscalePolicy, nil, err, true); err != nil {
 			klog.Warningf("failed to update disaggregated autoscaling policy status %s/%s: %v", autoscalePolicy.Namespace, autoscalePolicy.Name, err)
@@ -445,6 +457,31 @@ func getCurrentRoleReplicas(modelServing *workload.ModelServing, roleParams map[
 		}
 	}
 	return roleReplicas, nil
+}
+
+// getReadyRoleReplicas returns the ready replicas of each role, counted by the ready entry Pods.
+// The replicas of a role are set per ServingGroup, so this is the average over the ServingGroups.
+func (ac *AutoscaleController) getReadyRoleReplicas(modelServing *workload.ModelServing) (map[string]float64, error) {
+	pods, err := ac.podsLister.Pods(modelServing.Namespace).List(labels.SelectorFromSet(labels.Set{
+		workload.ModelServingNameLabelKey: modelServing.Name,
+		workload.EntryLabelKey:            util.Entry,
+	}))
+	if err != nil {
+		return nil, err
+	}
+
+	readyReplicas := make(map[string]float64)
+	for _, pod := range pods {
+		if inferControllerUtils.IsPodRunningAndReady(pod) {
+			readyReplicas[pod.Labels[workload.RoleLabelKey]]++
+		}
+	}
+	// spec.replicas can be 0 while the last Pods are still terminating.
+	servingGroups := max(getModelServingReplicas(modelServing), 1)
+	for roleName := range readyReplicas {
+		readyReplicas[roleName] /= float64(servingGroups)
+	}
+	return readyReplicas, nil
 }
 
 // jsonPatchOperation is the minimal JSON Patch operation used to update only
