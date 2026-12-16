@@ -3781,7 +3781,8 @@ func TestRouter_HandlerFunc_ListModels(t *testing.T) {
 	modelRoute2 := &aiv1alpha1.ModelRoute{
 		ObjectMeta: v1.ObjectMeta{Name: "mr-2", Namespace: "default"},
 		Spec: aiv1alpha1.ModelRouteSpec{
-			ModelName: "model-beta",
+			ModelName:    "model-beta",
+			LoraAdapters: []string{"model-alpha", "model-gamma"},
 			Rules: []*aiv1alpha1.Rule{
 				{TargetModels: []*aiv1alpha1.TargetModel{{ModelServerName: "ms-1"}}},
 			},
@@ -3812,9 +3813,12 @@ func TestRouter_HandlerFunc_ListModels(t *testing.T) {
 	err := json.Unmarshal(w.Body.Bytes(), &resp)
 	assert.NoError(t, err)
 	assert.Equal(t, "list", resp.Object)
-	assert.Len(t, resp.Data, 2)
-	assert.Equal(t, "model-alpha", resp.Data[0].ID)
-	assert.Equal(t, "model-beta", resp.Data[1].ID)
+	ids := make([]string, 0, len(resp.Data))
+	for _, model := range resp.Data {
+		ids = append(ids, model.ID)
+	}
+	assert.Equal(t, []string{"model-alpha", "model-beta", "model-gamma"}, ids)
+	require.NotEmpty(t, resp.Data)
 	assert.Equal(t, "model", resp.Data[0].Object)
 	assert.Equal(t, "kthena", resp.Data[0].OwnedBy)
 }
