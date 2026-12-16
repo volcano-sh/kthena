@@ -84,7 +84,7 @@ func TestAggregateExternalSamples_Additive(t *testing.T) {
 		{value: 100, replicas: 3},
 		{value: 200, replicas: 1},
 	}
-	got := aggregateExternalSamples("queue_length", samples)
+	got := aggregateExternalSamples("queue_length", "", samples)
 	assert.Equal(t, 300.0, got, "additive metrics must be summed")
 }
 
@@ -94,7 +94,7 @@ func TestAggregateExternalSamples_AdditiveRateNotAverage(t *testing.T) {
 		{value: 50, replicas: 2},
 		{value: 70, replicas: 2},
 	}
-	got := aggregateExternalSamples("request_rate", samples)
+	got := aggregateExternalSamples("request_rate", "", samples)
 	assert.Equal(t, 120.0, got)
 }
 
@@ -106,7 +106,7 @@ func TestAggregateExternalSamples_RatioWeightedAverage(t *testing.T) {
 		{value: 60, replicas: 3},
 		{value: 70, replicas: 1},
 	}
-	got := aggregateExternalSamples("gpu_utilization", samples)
+	got := aggregateExternalSamples("gpu_utilization", "", samples)
 	assert.InDelta(t, 62.5, got, 1e-9)
 }
 
@@ -117,7 +117,7 @@ func TestAggregateExternalSamples_RatioEqualReplicas(t *testing.T) {
 		{value: 60, replicas: 2},
 		{value: 70, replicas: 2},
 	}
-	got := aggregateExternalSamples("memory_utilization", samples)
+	got := aggregateExternalSamples("memory_utilization", "", samples)
 	assert.InDelta(t, 65.0, got, 1e-9)
 }
 
@@ -129,7 +129,7 @@ func TestAggregateExternalSamples_RatioHeterogeneousWeights(t *testing.T) {
 		{value: 60, replicas: 4},
 		{value: 70, replicas: 6},
 	}
-	got := aggregateExternalSamples("gpu_utilization", samples)
+	got := aggregateExternalSamples("gpu_utilization", "", samples)
 	assert.InDelta(t, 66.0, got, 1e-9)
 	assert.Less(t, got, 100.0, "ratio metric must never exceed 100%%")
 }
@@ -141,7 +141,7 @@ func TestAggregateExternalSamples_RatioZeroReplicasFallback(t *testing.T) {
 		{value: 60, replicas: 0},
 		{value: 80, replicas: 0},
 	}
-	got := aggregateExternalSamples("cache_usage", samples)
+	got := aggregateExternalSamples("cache_usage", "", samples)
 	assert.InDelta(t, 70.0, got, 1e-9)
 }
 
@@ -153,19 +153,19 @@ func TestAggregateExternalSamples_RatioOneBackendZeroReplicas(t *testing.T) {
 		{value: 60, replicas: 0},
 		{value: 80, replicas: 5},
 	}
-	got := aggregateExternalSamples("gpu_utilization", samples)
+	got := aggregateExternalSamples("gpu_utilization", "", samples)
 	assert.InDelta(t, 80.0, got, 1e-9)
 }
 
 func TestAggregateExternalSamples_SingleBackendAdditive(t *testing.T) {
 	samples := []backendExternalSample{{value: 42, replicas: 3}}
-	got := aggregateExternalSamples("pending_requests", samples)
+	got := aggregateExternalSamples("pending_requests", "", samples)
 	assert.Equal(t, 42.0, got)
 }
 
 func TestAggregateExternalSamples_SingleBackendRatio(t *testing.T) {
 	samples := []backendExternalSample{{value: 75, replicas: 2}}
-	got := aggregateExternalSamples("gpu_utilization", samples)
+	got := aggregateExternalSamples("gpu_utilization", "", samples)
 	assert.InDelta(t, 75.0, got, 1e-9)
 }
 
@@ -178,8 +178,17 @@ func TestAggregateExternalSamples_BackwardCompatAdditive(t *testing.T) {
 		{value: 20, replicas: 4},
 		{value: 30, replicas: 2},
 	}
-	got := aggregateExternalSamples("queue_length", samples)
+	got := aggregateExternalSamples("queue_length", "", samples)
 	assert.Equal(t, 60.0, got)
+}
+
+func TestAggregateExternalSamples_TargetTypeOverridesName(t *testing.T) {
+	samples := []backendExternalSample{
+		{value: 1, replicas: 3},
+		{value: 2, replicas: 1},
+	}
+	assert.Equal(t, 3.0, aggregateExternalSamples("gpu_cache_usage", workload.AverageValueMetricType, samples))
+	assert.Equal(t, 1.25, aggregateExternalSamples("queue_length", workload.ValueMetricType, samples))
 }
 
 func makePolicy(uid string, namespace string, costExpansionRate int32, params []workload.HeterogeneousTargetParam) *workload.AutoscalingPolicy {
@@ -507,7 +516,7 @@ func TestOptimizeRecordsRawRecommendationInStabilizationWindows(t *testing.T) {
 	current := map[string]int32{targetKey: 10}
 
 	// High-demand cycle: recommendation matches the current 10 replicas.
-	replicas, err := optimizer.Optimize(context.Background(), podLister, policy, current)
+	replicas, err := optimizer.Optimize(context.Background(), podLister, policy, current, current)
 	require.NoError(t, err)
 	require.NotNil(t, replicas)
 	assert.Equal(t, int32(10), replicas[targetKey])
@@ -515,7 +524,7 @@ func TestOptimizeRecordsRawRecommendationInStabilizationWindows(t *testing.T) {
 	// Low-demand cycle: the stabilization window holds replicas at 10 while
 	// the recommendation windows must record the raw value 2.
 	metricValue.Store("20")
-	replicas, err = optimizer.Optimize(context.Background(), podLister, policy, current)
+	replicas, err = optimizer.Optimize(context.Background(), podLister, policy, current, current)
 	require.NoError(t, err)
 	require.NotNil(t, replicas)
 	assert.Equal(t, int32(10), replicas[targetKey],
@@ -548,7 +557,7 @@ func TestOptimizeHoldsScaleDownWithEmptyHistory(t *testing.T) {
 	podLister := corelister.NewPodLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
 	targetKey := HeterogeneousTargetKey(targetRef, policy.Namespace)
 
-	replicas, err := optimizer.Optimize(context.Background(), podLister, policy, map[string]int32{targetKey: 10})
+	replicas, err := optimizer.Optimize(context.Background(), podLister, policy, map[string]int32{targetKey: 10}, nil)
 	require.NoError(t, err)
 	require.NotNil(t, replicas)
 	assert.Equal(t, int32(10), replicas[targetKey],

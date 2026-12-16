@@ -23,6 +23,14 @@ The [`AutoscalingPolicy`](../reference/crd/workload.serving.volcano.sh.md#autosc
 - **name**: Name of the metric to monitor (e.g., `kthena:num_requests_waiting`). The values under `metricSources` are keyed by this name.
 - **targetValue**: Target value for the specified metric, serving as the scaling threshold
   - *Example*: Setting `targetValue: 10.0` for `kthena:num_requests_waiting` means the autoscaler aims to maintain no more than 10 waiting requests per instance
+- **targetType**: How the result of a `Prometheus` query is compared with `targetValue`. The types work like the ones of an external metric in the Kubernetes HorizontalPodAutoscaler.
+  - `AverageValue`: For a query that returns the total of all replicas, like `sum(vllm:num_requests_waiting{service="my-model"})`. The autoscaler needs `total / targetValue` replicas.
+  - `Value`: For a query that returns the average per replica, like `avg(DCGM_FI_DEV_GPU_UTIL{service="my-model"})`. The autoscaler multiplies `average / targetValue` by the number of ready replicas. With no ready replica the metric is skipped, so a policy with `minReplicas: 0` also needs an `AverageValue` metric to scale up from 0. A metric with a `Pod` source can't use `Value`, because pod metrics are always averaged per pod.
+  - If you don't set it, it works like `AverageValue`. A heterogeneous target first averages the values of its backends if the metric name ends with `_utilization`, `_usage`, `_ratio`, `_percent` or `_saturation`.
+
+:::note
+An average from Prometheus can be as old as the last scrape, but the ready replicas are counted now. Right after a scale-up, the old high average is multiplied by the new number of replicas, and the autoscaler can scale up again. With `Value`, set `scaleUp.stablePolicy.stabilizationWindow` (default `0s`) longer than the scrape interval plus the range of any `rate(...)` in the query. Panic mode ignores this window, so leave `panicModeHold` unset. A `sum(...)` with `AverageValue` is not multiplied by the replicas and overshoots much less, so use it if you can.
+:::
 
 When a direct pod scrape yields `NaN`, `+Inf`, or `-Inf` for a configured metric, the autoscaler treats that pod's value for that metric as missing. It applies the existing missing-data behavior to the recommendation and can still use finite values from the other pods.
 

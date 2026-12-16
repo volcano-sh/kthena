@@ -87,6 +87,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `name` _string_ | Name defines the metric key used by the scaling algorithm. |  | MinLength: 1 <br /> |
 | `targetValue` _[Quantity](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#quantity-resource-api)_ | TargetValue defines the target value for the metric that triggers scaling operations. |  |  |
+| `targetType` _[MetricTargetType](#metrictargettype)_ | TargetType defines how the value returned by a Prometheus query is compared with TargetValue.<br />It has the same meaning as the target type of an external metric in HorizontalPodAutoscaler.<br />'AverageValue' divides the value by the number of replicas first. Use it when the query returns<br />the total of all replicas, e.g. "sum(vllm:num_requests_waiting\{service="my-model"\})".<br />'Value' compares the value as it is. Use it when the query returns the average per replica,<br />e.g. "avg(DCGM_FI_DEV_GPU_UTIL\{service="my-model"\})". That average can be as old as the last<br />scrape, so set scaleUp.stablePolicy.stabilizationWindow longer than the scrape interval.<br />Otherwise a scale-up can overshoot.<br />When omitted, it works like 'AverageValue'. For a heterogeneousTarget, metrics whose name ends<br />with _utilization, _usage, _ratio, _percent or _saturation are averaged across the targets first.<br />A metric with a pod source is always averaged per pod, so 'Value' can't be set for it. |  | Enum: [Value AverageValue] <br /> |
 
 
 #### AutoscalingPolicyPanicPolicy
@@ -453,6 +454,24 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `pod` _[PodMetricSource](#podmetricsource)_ | Pod configures direct pod endpoint scraping. |  |  |
 | `prometheus` _[PrometheusMetricSource](#prometheusmetricsource)_ | Prometheus configures an external Prometheus server as the metric source. |  |  |
+
+
+#### MetricTargetType
+
+_Underlying type:_ _string_
+
+MetricTargetType defines how the value of an external metric is compared with the target value.
+
+_Validation:_
+- Enum: [Value AverageValue]
+
+_Appears in:_
+- [AutoscalingPolicyMetric](#autoscalingpolicymetric)
+
+| Field | Description |
+| --- | --- |
+| `Value` | ValueMetricType compares the value as it is.<br /> |
+| `AverageValue` | AverageValueMetricType divides the value by the number of replicas first.<br /> |
 
 
 #### ModelBackend
@@ -933,7 +952,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `serverURL` _string_ | ServerURL is the base URL of the Prometheus HTTP API server.<br />Example: "http://prometheus.monitoring.svc:9090". |  | Format: uri <br />MinLength: 1 <br /> |
-| `query` _string_ | Query is a PromQL instant-query expression. It must evaluate to a single<br />scalar or a one-element vector, e.g. "avg(rate(vllm:request_latency[1m]))".<br />More Query details refer to https://prometheus.io/docs/prometheus/latest/querying/basics |  | MinLength: 1 <br /> |
+| `query` _string_ | Query is a PromQL instant-query expression. It must evaluate to a single<br />scalar or a one-element vector, e.g. "avg(rate(vllm:request_latency[1m]))".<br />Set targetType on the metric to tell whether the query returns a total or an average.<br />More Query details refer to https://prometheus.io/docs/prometheus/latest/querying/basics |  | MinLength: 1 <br /> |
 | `auth` _[PrometheusAuth](#prometheusauth)_ | Auth holds optional authentication configuration for the Prometheus server. |  |  |
 
 

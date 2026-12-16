@@ -252,6 +252,93 @@ func TestValidateAutoscalingPolicy_DisaggregatedTarget(t *testing.T) {
 	assert.Contains(t, msg, "metricSources must be set on every non-fixed role when metrics are configured")
 }
 
+func TestValidateAutoscalingPolicy_MetricTargetType(t *testing.T) {
+	prometheusSource := registryv1.MetricSource{Prometheus: &registryv1.PrometheusMetricSource{ServerURL: "http://prometheus.default.svc:9090", Query: "avg(load)"}}
+	podSource := registryv1.MetricSource{Pod: &registryv1.PodMetricSource{Name: "load"}}
+	newTarget := func(source registryv1.MetricSource) registryv1.Target {
+		return registryv1.Target{
+			TargetRef:     corev1.ObjectReference{Kind: registryv1.ModelServingKind.Kind, Name: "model"},
+			MetricSources: map[string]registryv1.MetricSource{"load": source},
+		}
+	}
+
+	tests := []struct {
+		name     string
+		newSpec  func(metrics []registryv1.AutoscalingPolicyMetric, source registryv1.MetricSource) registryv1.AutoscalingPolicySpec
+		wantPath string
+	}{
+		{
+			name: "homogeneous target",
+			newSpec: func(metrics []registryv1.AutoscalingPolicyMetric, source registryv1.MetricSource) registryv1.AutoscalingPolicySpec {
+				return registryv1.AutoscalingPolicySpec{
+					Metrics:           metrics,
+					HomogeneousTarget: &registryv1.HomogeneousTarget{Target: newTarget(source), MinReplicas: 1, MaxReplicas: 2},
+				}
+			},
+			wantPath: "spec.homogeneousTarget.target.metricSources[load].pod",
+		},
+		{
+			name: "one backend of a heterogeneous target",
+			newSpec: func(metrics []registryv1.AutoscalingPolicyMetric, source registryv1.MetricSource) registryv1.AutoscalingPolicySpec {
+				return registryv1.AutoscalingPolicySpec{
+					Metrics: metrics,
+					HeterogeneousTarget: &registryv1.HeterogeneousTarget{Params: []registryv1.HeterogeneousTargetParam{
+						{Target: newTarget(prometheusSource), MinReplicas: 1, MaxReplicas: 2},
+						{Target: newTarget(source), MinReplicas: 1, MaxReplicas: 2},
+					}},
+				}
+			},
+			wantPath: "spec.heterogeneousTarget.params[1].target.metricSources[load].pod",
+		},
+		{
+			name: "role metrics",
+			newSpec: func(metrics []registryv1.AutoscalingPolicyMetric, source registryv1.MetricSource) registryv1.AutoscalingPolicySpec {
+				return registryv1.AutoscalingPolicySpec{DisaggregatedTarget: &registryv1.DisaggregatedTarget{
+					TargetRef: newTarget(source).TargetRef,
+					Roles: map[string]registryv1.RoleScalingParam{
+						"decode": {MinReplicas: 1, MaxReplicas: 2, Metrics: metrics, MetricSources: newTarget(source).MetricSources},
+					},
+				}}
+			},
+			wantPath: "spec.disaggregatedTarget.roles[decode].metricSources[load].pod",
+		},
+		{
+			name: "role with inherited metrics",
+			newSpec: func(metrics []registryv1.AutoscalingPolicyMetric, source registryv1.MetricSource) registryv1.AutoscalingPolicySpec {
+				return registryv1.AutoscalingPolicySpec{
+					Metrics: metrics,
+					DisaggregatedTarget: &registryv1.DisaggregatedTarget{
+						TargetRef: newTarget(source).TargetRef,
+						Roles: map[string]registryv1.RoleScalingParam{
+							"decode": {MinReplicas: 1, MaxReplicas: 2, MetricSources: newTarget(source).MetricSources},
+						},
+					},
+				}
+			},
+			wantPath: "spec.disaggregatedTarget.roles[decode].metricSources[load].pod",
+		},
+	}
+	validator := NewAutoscalingPolicyValidator()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			validate := func(targetType registryv1.MetricTargetType, source registryv1.MetricSource) (bool, string) {
+				metrics := []registryv1.AutoscalingPolicyMetric{{Name: "load", TargetValue: resource.MustParse("80"), TargetType: targetType}}
+				return validator.validateAutoscalingPolicy(&registryv1.AutoscalingPolicy{Spec: tt.newSpec(metrics, source)})
+			}
+
+			allowed, msg := validate(registryv1.ValueMetricType, prometheusSource)
+			assert.True(t, allowed, msg)
+
+			allowed, msg = validate(registryv1.AverageValueMetricType, podSource)
+			assert.True(t, allowed, msg)
+
+			allowed, msg = validate(registryv1.ValueMetricType, podSource)
+			assert.False(t, allowed)
+			assert.Contains(t, msg, tt.wantPath)
+		})
+	}
+}
+
 func TestValidateAutoscalingPolicy_MinMaxReplicas(t *testing.T) {
 	// minReplicas <= maxReplicas is enforced by CRD XValidation
 	// (autoscalingpolicy_types.go + generated CRD), not the webhook.

@@ -41,6 +41,7 @@ type PrometheusMetricSourceApplyConfiguration struct {
 	ServerURL *string `json:"serverURL,omitempty"`
 	// Query is a PromQL instant-query expression. It must evaluate to a single
 	// scalar or a one-element vector, e.g. "avg(rate(vllm:request_latency[1m]))".
+	// Set targetType on the metric to tell whether the query returns a total or an average.
 	// More Query details refer to https://prometheus.io/docs/prometheus/latest/querying/basics
 	Query *string `json:"query,omitempty"`
 	// Auth holds optional authentication configuration for the Prometheus server.

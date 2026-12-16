@@ -72,6 +72,78 @@ func TestAutoscalingPolicyLifecycle(t *testing.T) {
 	}, 2*time.Minute, 3*time.Second, "AutoscalingPolicy should be deleted")
 }
 
+// TestAutoscalingPolicyValueTargetType checks that a metric with the target type Value is compared
+// as it is: 2 replicas at twice the target need 4. With AverageValue the same value would keep
+// 2 replicas.
+func TestAutoscalingPolicyValueTargetType(t *testing.T) {
+	ctx, kthenaClient, kubeClient := setupControllerManagerE2ETest(t)
+
+	const name = "autoscale-value"
+	const prometheusName = name + "-prometheus"
+	labels := map[string]string{"app": prometheusName}
+	_, err := kubeClient.CoreV1().Pods(testNamespace).Create(ctx, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: prometheusName, Labels: labels},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name:  "prometheus",
+			Image: nginxImage,
+			Command: []string{"sh", "-c", `cat > /etc/nginx/conf.d/default.conf <<'EOF'
+server {
+  listen 80;
+  location = /api/v1/query {
+    default_type application/json;
+    return 200 '{"status":"success","data":{"resultType":"scalar","result":[0,"200"]}}';
+  }
+}
+EOF
+exec nginx -g 'daemon off;'`},
+		}}},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err, "create fake Prometheus Pod")
+	_, err = kubeClient.CoreV1().Services(testNamespace).Create(ctx, &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: prometheusName},
+		Spec:       corev1.ServiceSpec{Selector: labels, Ports: []corev1.ServicePort{{Port: 80}}},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err, "create fake Prometheus Service")
+	t.Cleanup(func() {
+		cleanupCtx := context.Background()
+		_ = kubeClient.CoreV1().Services(testNamespace).Delete(cleanupCtx, prometheusName, metav1.DeleteOptions{})
+		_ = kubeClient.CoreV1().Pods(testNamespace).Delete(cleanupCtx, prometheusName, metav1.DeleteOptions{})
+	})
+
+	ms := createBasicModelServing(name, 2, 0)
+	createAndWaitForModelServing(t, ctx, kthenaClient, ms)
+
+	_, err = kthenaClient.WorkloadV1alpha1().AutoscalingPolicies(testNamespace).Create(ctx, &workload.AutoscalingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: workload.AutoscalingPolicySpec{
+			Metrics: []workload.AutoscalingPolicyMetric{{
+				Name:        "gpu_utilization",
+				TargetValue: resource.MustParse("100"),
+				TargetType:  workload.ValueMetricType,
+			}},
+			HomogeneousTarget: &workload.HomogeneousTarget{
+				Target: workload.Target{
+					TargetRef: corev1.ObjectReference{Kind: workload.ModelServingKind.Kind, Name: ms.Name},
+					MetricSources: map[string]workload.MetricSource{
+						"gpu_utilization": {Prometheus: &workload.PrometheusMetricSource{
+							ServerURL: "http://" + prometheusName + "." + testNamespace + ".svc",
+							Query:     "avg(DCGM_FI_DEV_GPU_UTIL)",
+						}},
+					},
+				},
+				MinReplicas: 1,
+				MaxReplicas: 4,
+			},
+		},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err, "create AutoscalingPolicy")
+	t.Cleanup(func() {
+		_ = kthenaClient.WorkloadV1alpha1().AutoscalingPolicies(testNamespace).Delete(context.Background(), name, metav1.DeleteOptions{})
+	})
+
+	utils.WaitForModelServingSpecReplicas(t, ctx, kthenaClient, testNamespace, ms.Name, 4, 3*time.Minute)
+}
+
 func createAutoscalingPolicyWithNegativeTarget() *workload.AutoscalingPolicy {
 	return &workload.AutoscalingPolicy{
 		ObjectMeta: metav1.ObjectMeta{

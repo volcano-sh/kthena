@@ -19,6 +19,7 @@ package algorithm
 import (
 	"math"
 
+	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	"k8s.io/klog/v2"
 )
 
@@ -35,6 +36,11 @@ type RecommendedInstancesAlgorithm struct {
 	UnreadyInstancesCountByMetric map[string]int32
 	ReadyInstancesMetrics         map[string][]Metrics
 	ExternalMetrics               Metrics
+	// MetricTargetTypes tells how an external metric is compared with its target.
+	MetricTargetTypes map[string]workload.MetricTargetType
+	// ReadyInstancesCount is the number of instances behind an external metric of type Value.
+	// It can be a fraction for a role, whose replicas are set per ServingGroup.
+	ReadyInstancesCount float64
 }
 
 func (alg *RecommendedInstancesAlgorithm) GetRecommendedInstances() (recommendedInstances int32, skip bool) {
@@ -49,7 +55,19 @@ func (alg *RecommendedInstancesAlgorithm) GetRecommendedInstances() (recommended
 	skip = true
 	for name, target := range alg.MetricTargets {
 		externalMetric, ok := alg.ExternalMetrics[name]
-		if ok {
+		if ok && alg.MetricTargetTypes[name] == workload.ValueMetricType {
+			if desired, ok := getDesiredInstancesForValueExternalMetric(
+				alg.CurrentInstancesCount,
+				alg.ReadyInstancesCount,
+				alg.Tolerance,
+				target,
+				externalMetric,
+			); ok {
+				updateRecommendation(&recommendedInstances, &skip, desired)
+			} else {
+				klog.InfoS("skip metric of type Value because no instance is ready", "metric", name)
+			}
+		} else if ok {
 			updateRecommendation(&recommendedInstances, &skip,
 				getDesiredInstancesForSingleExternalMetric(
 					alg.CurrentInstancesCount,
@@ -97,6 +115,31 @@ func getDesiredInstancesForSingleExternalMetric(
 		return currentCount
 	}
 	return getCeilDesiredInstances(desired)
+}
+
+// getDesiredInstancesForValueExternalMetric multiplies the ratio by the ready instances, because
+// instances that are not ready yet are not part of the average that the query returns.
+func getDesiredInstancesForValueExternalMetric(
+	currentCount int32,
+	readyCount float64,
+	tolerance float64,
+	target float64,
+	metric float64,
+) (desired int32, ok bool) {
+	if readyCount == 0 {
+		return 0, false
+	}
+	ratio := metric / target
+	if math.Abs(ratio-1.0) <= tolerance {
+		return currentCount, true
+	}
+	desired = getCeilDesiredInstances(ratio * readyCount)
+	// Same as for instance metrics: don't scale against the direction of the ratio.
+	if (getDirection(ratio) < 0 && desired > currentCount) ||
+		(getDirection(ratio) > 0 && desired < currentCount) {
+		return currentCount, true
+	}
+	return desired, true
 }
 
 func getDesiredInstancesForSingleInstanceMetric(

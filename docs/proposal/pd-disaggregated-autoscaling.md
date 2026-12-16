@@ -422,6 +422,7 @@ spec:
         metrics:                           # this role's own metrics override spec.metrics
           - name: gpu_kv_cache_usage_percent
             targetValue: "80"
+            targetType: Value              # the query returns an average per replica
         metricSources:
           gpu_kv_cache_usage_percent:
             prometheus:
