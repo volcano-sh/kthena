@@ -101,6 +101,14 @@ func SetRequestRouting(c *gin.Context, modelRoute, modelServer, selectedPod stri
 	}
 }
 
+// SetSelectedPods records the pod(s) of the current upstream attempt in the
+// access log context. prefillPod is empty for aggregated backends.
+func SetSelectedPods(c *gin.Context, pod, prefillPod string) {
+	if ctx := GetAccessLogContext(c); ctx != nil {
+		ctx.SetSelectedPods(pod, prefillPod)
+	}
+}
+
 // SetBackendInfo sets destination-neutral backend information in the access log context.
 func SetBackendInfo(c *gin.Context, backendType, backendName, upstreamModel string) {
 	if ctx := GetAccessLogContext(c); ctx != nil {

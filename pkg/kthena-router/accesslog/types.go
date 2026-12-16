@@ -39,6 +39,10 @@ type AccessLogEntry struct {
 	SelectedPod string `json:"selected_pod,omitempty"`
 	RequestID   string `json:"request_id,omitempty"`
 
+	// SelectedPrefillPod is the prefill pod of the PD-disaggregated pair that
+	// handled the request; empty for aggregated backends.
+	SelectedPrefillPod string `json:"selected_prefill_pod,omitempty"`
+
 	// Destination-neutral upstream information.
 	BackendType        string `json:"backend_type,omitempty"`
 	BackendName        string `json:"backend_name,omitempty"`
@@ -94,6 +98,10 @@ type AccessLogContext struct {
 	HTTPRoute     string
 	InferencePool string
 
+	// SelectedPrefillPod is the prefill pod of the latest PD-disaggregated
+	// attempt; SelectedPod then holds its decode pod.
+	SelectedPrefillPod string
+
 	BackendType        string
 	BackendName        string
 	UpstreamModel      string
@@ -146,6 +154,13 @@ func (ctx *AccessLogContext) SetModelRouting(modelRoute string, modelServer stri
 	ctx.ModelRoute = modelRoute
 	ctx.ModelServer = modelServer
 	ctx.SelectedPod = selectedPod
+}
+
+// SetSelectedPods records the pod(s) of the current upstream attempt.
+// prefillPod is empty for aggregated backends.
+func (ctx *AccessLogContext) SetSelectedPods(pod, prefillPod string) {
+	ctx.SelectedPod = pod
+	ctx.SelectedPrefillPod = prefillPod
 }
 
 // SetBackendInfo sets destination-neutral backend information.
@@ -268,6 +283,7 @@ func (ctx *AccessLogContext) ToAccessLogEntry(statusCode int) *AccessLogEntry {
 		ModelRoute:                 ctx.ModelRoute,
 		ModelServer:                modelServerName,
 		SelectedPod:                ctx.SelectedPod,
+		SelectedPrefillPod:         ctx.SelectedPrefillPod,
 		RequestID:                  ctx.RequestID,
 		BackendType:                ctx.BackendType,
 		BackendName:                ctx.BackendName,

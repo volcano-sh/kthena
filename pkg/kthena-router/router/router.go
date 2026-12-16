@@ -1238,6 +1238,7 @@ func (r *Router) proxy(
 		accesslog.SetUpstreamInfo(c, 0, i+1)
 		pod := ctx.BestPods[i]
 		podObj := pod.GetPod()
+		accesslog.SetSelectedPods(c, podObj.Name, "")
 		podName := types.NamespacedName{Namespace: podObj.Namespace, Name: podObj.Name}
 
 		// Track this request as in-flight to the chosen pod.
@@ -1861,6 +1862,7 @@ func (r *Router) proxyToPDDisaggregated(
 		prefillPod := ctx.PrefillPods[i].GetPod()
 		decodePod := ctx.DecodePods[i].GetPod()
 		accesslog.SetUpstreamInfo(c, 0, i+1)
+		accesslog.SetSelectedPods(c, decodePod.Name, prefillPod.Name)
 
 		// Build addresses for prefill and decode pods
 		prefillAddr := net.JoinHostPort(prefillPod.Status.PodIP, strconv.Itoa(int(utils.EndpointPort(prefillPod, port))))

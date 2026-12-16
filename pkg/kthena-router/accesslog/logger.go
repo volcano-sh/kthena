@@ -189,7 +189,7 @@ func needsQuoting(value string) bool {
 // formatText formats the entry as structured text
 func (l *accessLoggerImpl) formatText(entry *AccessLogEntry) (string, error) {
 	// Format: [timestamp] "METHOD /path PROTOCOL" status_code [error=type:message]
-	// model_name=name model_route=route model_server=server selected_pod=pod request_id=id tokens=input/output
+	// model_name=name model_route=route model_server=server selected_pod=pod selected_prefill_pod=pod request_id=id tokens=input/output
 	// timings=total(req+upstream+resp)ms
 
 	timestamp := entry.Timestamp.Format(time.RFC3339Nano)
@@ -211,6 +211,7 @@ func (l *accessLoggerImpl) formatText(entry *AccessLogEntry) (string, error) {
 	writeTextField(&line, "model_route", entry.ModelRoute)
 	writeTextField(&line, "model_server", entry.ModelServer)
 	writeTextField(&line, "selected_pod", entry.SelectedPod)
+	writeTextField(&line, "selected_prefill_pod", entry.SelectedPrefillPod)
 	writeTextField(&line, "request_id", entry.RequestID)
 	writeTextField(&line, "backend_type", entry.BackendType)
 	writeTextField(&line, "backend_name", entry.BackendName)
