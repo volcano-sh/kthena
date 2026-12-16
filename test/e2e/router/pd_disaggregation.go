@@ -76,9 +76,12 @@ const (
 
 var (
 	// pdSuccessLogPattern matches the V(4) router log emitted after a prefill/decode pair served a request.
-	pdSuccessLogPattern = regexp.MustCompile(`kv connector run successful for prefill pod (\S+), decode pod (\S+),`)
+	pdSuccessLogPattern = regexp.MustCompile(`kv connector run successful for prefill pod (?P<prefill>\S+), decode pod (?P<decode>\S+),`)
 	// pdFailureLogPattern matches the router error log emitted when a prefill/decode pair failed.
-	pdFailureLogPattern = regexp.MustCompile(`proxy failed for prefill pod (\S+), decode pod (\S+):`)
+	pdFailureLogPattern = regexp.MustCompile(`proxy failed for prefill pod (?P<prefill>\S+), decode pod (?P<decode>\S+):`)
+	// pdAccessLogPattern matches the router access log of a successful chat request and captures
+	// the pair it reports.
+	pdAccessLogPattern = regexp.MustCompile(`"POST /v1/chat/completions HTTP/1\.1" 200 .*selected_pod=(?P<decode>\S+) selected_prefill_pod=(?P<prefill>\S+)`)
 	// pdInjectedFailureArgs make the simulator fail every inference request with HTTP 503.
 	pdInjectedFailureArgs = []string{"--failure-injection-rate=100", "--failure-types=server_error"}
 	// pdDecodeFailures makes the decode simulator fail every request with HTTP 503.
@@ -221,6 +224,7 @@ func TestModelRoutePrefillDecodeAdvancedShared(t *testing.T, testCtx *routercont
 
 			pairs := logs.waitForPairs(t, start, pdSuccessLogPattern, healthyPods, pdBatchRequests)
 			require.Len(t, pairs, pdBatchRequests, "expected exactly one served pair per request")
+			logs.requireAccessLogPairs(t, start, healthyPods, pairs)
 			for _, pair := range pairs {
 				pods.requireSameGroup(t, pair)
 				decodeGroups[pods.group(pair.decode)]++
@@ -247,6 +251,8 @@ func TestModelRoutePrefillDecodeAdvancedShared(t *testing.T, testCtx *routercont
 
 			served := logs.waitForPairs(t, start, pdSuccessLogPattern, poolPods, pdBatchRequests)
 			require.Len(t, served, pdBatchRequests, "expected exactly one served pair per request")
+			// After a retry the access log must report the pair that served the request.
+			logs.requireAccessLogPairs(t, start, poolPods, served)
 			for _, pair := range served {
 				require.Equal(t, healthy, pods.servingOf(pair.decode), "the faulty decode pod must not serve requests: %+v", pair)
 				pods.requireSameGroup(t, pair)
@@ -446,8 +452,13 @@ func (l pdRouterLogs) pairs(start time.Time, pattern *regexp.Regexp, decodePods 
 		if err != nil || !written.After(start) {
 			continue
 		}
-		if match := pattern.FindStringSubmatch(message); match != nil && decodePods[match[2]] {
-			pairs = append(pairs, pdPair{prefill: match[1], decode: match[2]})
+		match := pattern.FindStringSubmatch(message)
+		if match == nil {
+			continue
+		}
+		pair := pdPair{prefill: match[pattern.SubexpIndex("prefill")], decode: match[pattern.SubexpIndex("decode")]}
+		if decodePods[pair.decode] {
+			pairs = append(pairs, pair)
 		}
 	}
 	return pairs, nil
@@ -465,6 +476,14 @@ func (l pdRouterLogs) waitForPairs(t *testing.T, start time.Time, pattern *regex
 		assert.GreaterOrEqual(c, len(pairs), minPairs, "router log lines matching %q", pattern)
 	}, pdLogWaitPeriod, time.Second)
 	return pairs
+}
+
+// requireAccessLogPairs requires the access logs written after start to report exactly the
+// served pairs, one per request.
+func (l pdRouterLogs) requireAccessLogPairs(t *testing.T, start time.Time, decodePods map[string]bool, served []pdPair) {
+	t.Helper()
+	logged := l.waitForPairs(t, start, pdAccessLogPattern, decodePods, len(served))
+	require.ElementsMatch(t, served, logged, "access log pairs differ from the pairs that served the requests")
 }
 
 // waitForPDChatStatus waits until the route is programmed and a request returns the expected
