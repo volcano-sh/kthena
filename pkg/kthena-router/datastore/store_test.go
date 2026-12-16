@@ -4176,6 +4176,7 @@ func TestStoreSessionBoost_CancelledOnlyQueueRespectsBackpressure(t *testing.T) 
 	val, ok := s.requestWaitingQueue.Load("llama")
 	assert.True(t, ok, "store.Enqueue must register the session-boost queue")
 	q := val.(*RequestPriorityQueue)
+	assert.NotNil(t, q.backendChecker, "store.Enqueue must wire a non-nil backendChecker in session-boost mode")
 	t.Cleanup(q.Close)
 
 	// Wait until req1's arrival notification has been consumed while pod-1 is busy.

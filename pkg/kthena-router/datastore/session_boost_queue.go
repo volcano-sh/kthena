@@ -375,7 +375,7 @@ func (pq *RequestPriorityQueue) tryBackpressureDequeue(_ context.Context) {
 			return
 		}
 
-		if pq.backendChecker != nil && !pq.backendChecker() {
+		if !pq.backendChecker() {
 			pq.mu.Lock()
 			drained := pq.drainCancelledLocked()
 			queueLen := len(pq.heap)

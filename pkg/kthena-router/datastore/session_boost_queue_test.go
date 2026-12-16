@@ -989,7 +989,7 @@ func TestSessionBoostQueue_CancelledOnlyHeapDoesNotBypassBackpressure(t *testing
 
 func TestSessionBoostQueue_PopNonBlocking(t *testing.T) {
 	cfg := sessionBoostConfig()
-	q := newSessionBoostQueue(cfg, nil)
+	q := newSessionBoostQueue(cfg, func() bool { return true })
 	defer q.Close()
 
 	// Empty heap returns nil immediately without blocking.
@@ -1020,30 +1020,5 @@ func TestSessionBoostQueue_PopNonBlocking(t *testing.T) {
 	got := q.popNonBlocking()
 	if got == nil || got.UserID != "live" {
 		t.Fatalf("expected live request, got %v", got)
-	}
-}
-
-func TestSessionBoostQueue_TryBackpressureDequeue_NilBackendChecker(t *testing.T) {
-	cfg := sessionBoostConfig()
-	cfg.InflightPerPod = 2
-	q := newSessionBoostQueue(cfg, nil)
-	defer q.Close()
-
-	req := &Request{
-		UserID:      "u1",
-		ModelName:   "m",
-		RequestTime: time.Now(),
-		NotifyChan:  make(chan struct{}),
-	}
-	if err := q.PushRequest(req); err != nil {
-		t.Fatalf("PushRequest failed: %v", err)
-	}
-
-	q.tryBackpressureDequeue(context.Background())
-
-	select {
-	case <-req.NotifyChan:
-	default:
-		t.Fatal("expected request to be admitted when backendChecker is nil")
 	}
 }
