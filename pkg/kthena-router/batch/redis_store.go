@@ -107,8 +107,8 @@ func (s *RedisStore) indexTime(createdAt int64) int64 {
 }
 
 // indexMember sorts by write time and then ID, so a page can start after any record, even a deleted one.
-func indexMember(file *File) string {
-	return fmt.Sprintf("%020d:%s", file.IndexedAt, file.ID)
+func indexMember(indexedAt int64, id string) string {
+	return fmt.Sprintf("%020d:%s", indexedAt, id)
 }
 
 // fileRecord fills in what the store sets on a new file and returns its index member followed by its fields.
@@ -120,7 +120,7 @@ func (s *RedisStore) fileRecord(file *File) []any {
 		file.CreatedAt = s.now().Unix()
 	}
 	file.IndexedAt = s.indexTime(file.CreatedAt)
-	return append([]any{indexMember(file)}, file.toHash()...)
+	return append([]any{indexMember(file.IndexedAt, file.ID)}, file.toHash()...)
 }
 
 // CreateFile stores a file record and indexes it for its tenant in one step.
@@ -173,7 +173,7 @@ func (s *RedisStore) DeleteFile(ctx context.Context, id string) (bool, error) {
 		return false, err
 	}
 	keys := []string{s.fileKey(id), s.fileRefsKey(id), s.fileIndexKey(file.Tenant)}
-	res, err := deleteFileScript.Run(ctx, s.client, keys, indexMember(file)).Text()
+	res, err := deleteFileScript.Run(ctx, s.client, keys, indexMember(file.IndexedAt, file.ID)).Text()
 	if err != nil {
 		return false, err
 	}
@@ -195,32 +195,39 @@ func (s *RedisStore) ListFiles(ctx context.Context, query FileQuery) ([]*File, b
 		if cursor.Tenant != query.Tenant {
 			return nil, false, ErrNotFound
 		}
-		after = indexMember(cursor)
+		after = indexMember(cursor.IndexedAt, cursor.ID)
 	}
-	limit := min(max(query.Limit, 1), maxPageSize)
-	files := make([]*File, 0, min(limit, listScan))
-	// One more than the page tells whether more files follow.
+	return readPage(ctx, s, index, after, query.Limit, query.Ascending, s.getFiles, func(file *File) bool {
+		return !file.Deleted && !file.expired(query.Now) && (query.Purpose == "" || file.Purpose == query.Purpose)
+	})
+}
+
+// readPage reads the index past after until limit records pass keep, and tells if more follow.
+func readPage[T any](ctx context.Context, s *RedisStore, index, after string, limit int, ascending bool, get func(context.Context, []string) ([]T, error), keep func(T) bool) ([]T, bool, error) {
+	limit = min(max(limit, 1), maxPageSize)
+	page := make([]T, 0, min(limit, listScan))
+	// One more than the page tells whether more records follow.
 	want := limit + 1
 	for {
-		members, err := s.slice(ctx, index, after, want, query.Ascending)
+		members, err := s.slice(ctx, index, after, want, ascending)
 		if err != nil {
 			return nil, false, err
 		}
-		found, err := s.getFiles(ctx, members)
+		found, err := get(ctx, members)
 		if err != nil {
 			return nil, false, err
 		}
-		for _, file := range found {
-			if file.Deleted || file.expired(query.Now) || (query.Purpose != "" && file.Purpose != query.Purpose) {
+		for _, record := range found {
+			if !keep(record) {
 				continue
 			}
-			if len(files) == limit {
-				return files, true, nil
+			if len(page) == limit {
+				return page, true, nil
 			}
-			files = append(files, file)
+			page = append(page, record)
 		}
 		if len(members) < want {
-			return files, false, nil
+			return page, false, nil
 		}
 		after = members[len(members)-1]
 		want = max(want, listScan)

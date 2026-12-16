@@ -7,7 +7,7 @@ if fence ~= ARGV[1] then
   return 'NOT_OWNER'
 end
 local status = redis.call('HGET', KEYS[1], 'status')
-if status ~= 'validating' and status ~= 'in_progress' then
+if status ~= 'validating' and status ~= 'in_progress' and status ~= 'cancelling' then
   return 'STATUS_CHANGED'
 end
 local score = redis.call('HGET', KEYS[1], 'created_at')

@@ -86,7 +86,7 @@ func (s Status) terminal() bool {
 // stampField is the batch object field that records when the batch entered this status.
 func (s Status) stampField() string {
 	switch s {
-	case StatusInProgress, StatusFinalizing, StatusCompleted:
+	case StatusInProgress, StatusFinalizing, StatusCompleted, StatusFailed, StatusExpired, StatusCancelling, StatusCancelled:
 		return string(s) + "_at"
 	}
 	return ""
@@ -97,6 +97,9 @@ var ErrNotOwner = errors.New("batch: this run no longer owns the batch")
 
 // ErrStatusChanged means the batch is not in the status this run expected.
 var ErrStatusChanged = errors.New("batch: the batch status changed")
+
+// ErrExpired means the batch's window is over, so it cannot complete.
+var ErrExpired = errors.New("batch: the batch's completion window is over")
 
 // Lease is one run's claim on a batch; every claim gets a new random fence.
 type Lease struct {
@@ -126,6 +129,11 @@ type Job struct {
 	InProgressAt     int64
 	FinalizingAt     int64
 	CompletedAt      int64
+	CancellingAt     int64
+	CancelledAt      int64
+	ExpiredAt        int64
+	// IndexedAt is the write time in microseconds that orders the listing.
+	IndexedAt int64
 	// Holder and Fence name the run that owns the batch; every write of that run checks the fence.
 	Holder string
 	Fence  string
