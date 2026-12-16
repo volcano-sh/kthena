@@ -169,7 +169,7 @@ func TestIsReservedFieldName(t *testing.T) {
 	// options that are off by default.
 	reserved := []string{
 		"timestamp", "method", "path", "protocol", "status_code", "error",
-		"model_name", "model_route", "model_server", "selected_pod", "request_id",
+		"model_name", "model_route", "model_server", "selected_pod", "selected_prefill_pod", "request_id",
 		"backend_type", "backend_name", "upstream_model", "upstream_status_code",
 		"upstream_attempts", "error_origin", "gateway", "http_route", "inference_pool",
 		"input_tokens", "upstream_input_tokens", "cached_input_tokens", "output_tokens",
