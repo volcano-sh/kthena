@@ -24,6 +24,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
@@ -212,9 +213,8 @@ func TestParseRouterConfigRejectsDuplicatePluginFields(t *testing.T) {
 			if err := os.WriteFile(path, []byte("scheduler:\n  pluginConfig:\n"+tc.entry), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := ParseRouterConfig(path); err == nil || !strings.Contains(err.Error(), "duplicate plugin configuration field "+strconv.Quote(tc.field)) {
-				t.Fatalf("expected duplicate %q error, got %v", tc.field, err)
-			}
+			_, err := ParseRouterConfig(path)
+			assert.ErrorContains(t, err, "duplicate plugin configuration field "+strconv.Quote(tc.field))
 		})
 	}
 }
