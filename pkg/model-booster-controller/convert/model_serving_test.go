@@ -19,6 +19,9 @@ package convert
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -29,6 +32,8 @@ import (
 	"github.com/volcano-sh/kthena/pkg/model-booster-controller/env"
 	msplugins "github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins"
 	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/utils/ptr"
 )
 
@@ -715,6 +720,153 @@ func TestBuildCacheVolume(t *testing.T) {
 				assert.NoError(t, err)
 			}
 			assert.Equal(t, tt.expected, got)
+		})
+	}
+}
+
+func TestBuildCommandsMultiNodeRayWithConnectorInstall(t *testing.T) {
+	tests := []struct {
+		name           string
+		kvConnector    string
+		wantInstallCmd string
+	}{
+		{
+			name:           "MooncakeConnector",
+			kvConnector:    "MooncakeConnector",
+			wantInstallCmd: "pip install mooncake-transfer-engine",
+		},
+		{
+			name:           "NixlConnector",
+			kvConnector:    "NixlConnector",
+			wantInstallCmd: "PIP_DISABLE_PIP_VERSION_CHECK=1 pip install -U --no-cache-dir nixl",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			model := loadYaml[workload.ModelBooster](t, "testdata/input/model.yaml")
+			model.Spec.Backend.Workers[0].Pods = 2
+			model.Spec.Backend.Workers[0].Resources.Limits = corev1.ResourceList{
+				"nvidia.com/gpu": resource.MustParse("1"),
+			}
+			kvConfig := fmt.Sprintf(`{"kv_connector":%q,"kv_role":"kv_both"}`, tt.kvConnector)
+			rawConfig, err := json.Marshal(map[string]string{
+				"kv-transfer-config": kvConfig,
+			})
+			require.NoError(t, err)
+			model.Spec.Backend.Workers[0].Config = apiextensionsv1.JSON{Raw: rawConfig}
+
+			serving, err := BuildModelServing(model)
+			require.NoError(t, err)
+
+			var engine *corev1.Container
+			for i := range serving.Spec.Template.Roles[0].EntryTemplate.Spec.Containers {
+				c := &serving.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[i]
+				if c.Name == "engine" {
+					engine = c
+					break
+				}
+			}
+			require.NotNil(t, engine)
+			require.Len(t, engine.Command, 3)
+			assert.Equal(t, "bash", engine.Command[0])
+			assert.Equal(t, "-c", engine.Command[1])
+			assert.NotContains(t, engine.Command[2], "bash -c")
+			assert.True(t, strings.HasPrefix(engine.Command[2], tt.wantInstallCmd+" && chmod u+x "+VllmMultiNodeServingScriptPath+" && "))
+			assert.Contains(t, engine.Command[2], "--kv-transfer-config '"+kvConfig+"'")
+			assert.Contains(t, engine.Command[2], "--distributed_executor_backend ray")
+		})
+	}
+}
+
+func TestBuildCommandsShellQuoting(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+
+	tests := []struct {
+		name      string
+		model     func() *workload.ModelBooster
+		container string
+		wantArgs  []string
+	}{
+		{
+			name: "PD MooncakeConnector preserves JSON argument",
+			model: func() *workload.ModelBooster {
+				return loadYaml[workload.ModelBooster](t, "testdata/input/pd-disaggregated-model-mooncake.yaml")
+			},
+			container: "vllm",
+			wantArgs: []string{
+				"--kv-transfer-config",
+				`{"kv_connector":"MooncakeConnector","kv_role":"kv_producer"}`,
+			},
+		},
+		{
+			name: "multinode Ray with multiline NixlConnector and single quote in arg",
+			model: func() *workload.ModelBooster {
+				m := loadYaml[workload.ModelBooster](t, "testdata/input/model.yaml")
+				m.Spec.Backend.Workers[0].Pods = 2
+				m.Spec.Backend.Workers[0].Resources.Limits = corev1.ResourceList{
+					"nvidia.com/gpu": resource.MustParse("1"),
+				}
+				rawConfig, err := json.Marshal(map[string]string{
+					"kv-transfer-config": "{\n  \"kv_connector\": \"NixlConnector\",\n  \"kv_role\": \"kv_both\"\n}",
+					"served-model-name":  "it's a model",
+				})
+				require.NoError(t, err)
+				m.Spec.Backend.Workers[0].Config = apiextensionsv1.JSON{Raw: rawConfig}
+				return m
+			},
+			container: "engine",
+			wantArgs: []string{
+				"--kv-transfer-config",
+				"{\n  \"kv_connector\": \"NixlConnector\",\n  \"kv_role\": \"kv_both\"\n}",
+				"--served-model-name",
+				"it's a model",
+				"--distributed_executor_backend",
+				"ray",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			serving, err := BuildModelServing(tt.model())
+			require.NoError(t, err)
+
+			var cmd []string
+			for _, c := range serving.Spec.Template.Roles[0].EntryTemplate.Spec.Containers {
+				if c.Name == tt.container {
+					cmd = c.Command
+					break
+				}
+			}
+			require.Len(t, cmd, 3)
+
+			workDir := t.TempDir()
+			scriptPath := filepath.Join(workDir, VllmMultiNodeServingScriptPath)
+			require.NoError(t, os.MkdirAll(filepath.Dir(scriptPath), 0o755))
+			require.NoError(t, os.WriteFile(scriptPath, []byte("#!/usr/bin/env bash\nexit 0\n"), 0o644))
+
+			stub := fmt.Sprintf("pip() { return 0; }; python3() { printf '%%s\\0' \"$@\"; }; %s", cmd[2])
+			bashCmd := exec.Command("bash", "-c", stub)
+			bashCmd.Dir = workDir
+			out, err := bashCmd.CombinedOutput()
+			require.NoError(t, err, "bash failed with output: %s", string(out))
+
+			parts := strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00")
+			for i := 0; i < len(tt.wantArgs); i += 2 {
+				idx := -1
+				for j, arg := range parts {
+					if arg == tt.wantArgs[i] {
+						idx = j
+						break
+					}
+				}
+				require.GreaterOrEqual(t, idx, 0, "missing flag %s in %q", tt.wantArgs[i], parts)
+				require.Less(t, idx+1, len(parts), "missing value for %s in %q", tt.wantArgs[i], parts)
+				assert.Equal(t, tt.wantArgs[i+1], parts[idx+1])
+			}
 		})
 	}
 }

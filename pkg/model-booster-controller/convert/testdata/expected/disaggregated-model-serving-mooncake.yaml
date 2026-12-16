@@ -102,7 +102,7 @@ spec:
                     --model /cache/568a486051fd302c338d84946c4f3d48 \
                     --disable-frontend-multiprocessing \
                     --gpu-memory-utilization 0.99 \
-                    --kv-transfer-config {\"kv_connector\":\"MooncakeConnector\",\"kv_role\":\"kv_producer\"} \
+                    --kv-transfer-config '{\"kv_connector\":\"MooncakeConnector\",\"kv_role\":\"kv_producer\"}' \
                     --max-model-len 2048 \
                     --quantization ascend \
                     --served-model-name ds-r1-qwen-7b-pd \
@@ -274,7 +274,7 @@ spec:
                     --model /cache/568a486051fd302c338d84946c4f3d48 \
                     --disable-frontend-multiprocessing \
                     --gpu-memory-utilization 0.95 \
-                    --kv-transfer-config {\"kv_connector\":\"MooncakeConnector\",\"kv_role\":\"kv_consumer\"} \
+                    --kv-transfer-config '{\"kv_connector\":\"MooncakeConnector\",\"kv_role\":\"kv_consumer\"}' \
                     --max-model-len 1024 \
                     --quantization ascend \
                     --served-model-name ds-r1-qwen-7b-pd \

@@ -378,24 +378,69 @@ func buildCommands(backend *workload.ModelBackend, workerConfig *apiextensionsv1
 	workersMap map[workload.ModelWorkerType]*workload.ModelWorker) ([]string, error) {
 	commands := []string{"python3", "-m", "vllm.entrypoints.openai.api_server", "--model", modelDownloadPath}
 	args, err := utils.ConvertVLLMArgsFromJson(workerConfig)
-	commands = append(commands, args...)
-	if workersMap[workload.ModelWorkerTypeServer] != nil && workersMap[workload.ModelWorkerTypeServer].Pods > 1 {
-		commands = append(commands, "--distributed_executor_backend", "ray")
-		commands = []string{"bash", "-c", fmt.Sprintf("chmod u+x %s && %s leader --ray_cluster_size=%d --num-gpus=%d && %s", VllmMultiNodeServingScriptPath, VllmMultiNodeServingScriptPath, workersMap[workload.ModelWorkerTypeServer].Pods, utils.GetDeviceNum(workersMap[workload.ModelWorkerTypeServer]), strings.Join(commands, " "))}
+	if err != nil {
+		return nil, err
 	}
+	commands = append(commands, args...)
 
+	var setupSteps []string
 	// vllm image does not have mooncake-transfer-engine or nixl installed by default
 	// so we need to install them if GPU is requested
 	kvConnector := getKvConnectorFromConfig(workerConfig)
 	if hasGPU(workersMap) && !env.GetEnvValueOrDefault[bool](backend, env.SkipEngineDependencyInstall, false) {
-		if kvConnector == "MooncakeConnector" {
-			commands = []string{"bash", "-c", "pip install mooncake-transfer-engine && " + strings.Join(commands, " ")}
-		} else if kvConnector == "NixlConnector" {
-			commands = []string{"bash", "-c", "PIP_DISABLE_PIP_VERSION_CHECK=1 pip install -U --no-cache-dir nixl && " + strings.Join(commands, " ")}
+		switch kvConnector {
+		case "MooncakeConnector":
+			setupSteps = append(setupSteps, "pip install mooncake-transfer-engine")
+		case "NixlConnector":
+			setupSteps = append(setupSteps, "PIP_DISABLE_PIP_VERSION_CHECK=1 pip install -U --no-cache-dir nixl")
 		}
 	}
 
-	return commands, err
+	if server := workersMap[workload.ModelWorkerTypeServer]; server != nil && server.Pods > 1 {
+		commands = append(commands, "--distributed_executor_backend", "ray")
+		setupSteps = append(setupSteps, fmt.Sprintf(
+			"chmod u+x %s && %s leader --ray_cluster_size=%d --num-gpus=%d",
+			VllmMultiNodeServingScriptPath,
+			VllmMultiNodeServingScriptPath,
+			server.Pods,
+			utils.GetDeviceNum(server),
+		))
+	}
+
+	if len(setupSteps) > 0 {
+		// Quote each argv token once so JSON flags, spaces, and newlines survive bash -c intact.
+		script := strings.Join(setupSteps, " && ") + " && " + shellJoin(commands)
+		return []string{"bash", "-c", script}, nil
+	}
+
+	return commands, nil
+}
+
+func shellJoin(args []string) string {
+	quoted := make([]string, len(args))
+	for i, arg := range args {
+		quoted[i] = shellQuote(arg)
+	}
+	return strings.Join(quoted, " ")
+}
+
+func shellQuote(arg string) string {
+	if arg == "" {
+		return "''"
+	}
+	for i := 0; i < len(arg); i++ {
+		if !isShellSafeByte(arg[i]) {
+			return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
+		}
+	}
+	return arg
+}
+
+func isShellSafeByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') ||
+		strings.IndexByte("_@%+=:,./-", b) >= 0
 }
 
 // hasGPU returns true if any worker in the map requests GPU resources (nvidia.com/gpu).
