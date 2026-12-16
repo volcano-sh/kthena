@@ -145,23 +145,38 @@ func (v *AutoscalingPolicyValidator) validateTarget(policy *registryv1.Autoscali
 		return allErrs
 	}
 
-	switch {
-	case policy.Spec.HomogeneousTarget != nil:
-		allErrs = append(allErrs, validateTargetRef(
-			&policy.Spec.HomogeneousTarget.Target.TargetRef,
-			specPath.Child("homogeneousTarget").Child("target").Child("targetRef"))...)
-	case policy.Spec.HeterogeneousTarget != nil:
-		for idx, param := range policy.Spec.HeterogeneousTarget.Params {
-			allErrs = append(allErrs, validateTargetRef(
-				&param.Target.TargetRef,
-				specPath.Child("heterogeneousTarget").Child("params").Index(idx).Child("target").Child("targetRef"))...)
-		}
-	case policy.Spec.DisaggregatedTarget != nil:
-		allErrs = append(allErrs, validateTargetRef(
+	if policy.Spec.DisaggregatedTarget != nil {
+		return validateTargetRef(
 			&policy.Spec.DisaggregatedTarget.TargetRef,
-			specPath.Child("disaggregatedTarget").Child("targetRef"))...)
+			specPath.Child("disaggregatedTarget").Child("targetRef"))
 	}
 
+	metricNames := make(map[string]struct{}, len(policy.Spec.Metrics))
+	for _, metric := range policy.Spec.Metrics {
+		metricNames[metric.Name] = struct{}{}
+	}
+	if target := policy.Spec.HomogeneousTarget; target != nil {
+		path := specPath.Child("homogeneousTarget", "target")
+		allErrs = append(allErrs, validateTargetRef(&target.Target.TargetRef, path.Child("targetRef"))...)
+		allErrs = append(allErrs, validateMetricSourceKeys(target.Target.MetricSources, metricNames, path.Child("metricSources"))...)
+	} else {
+		for idx, param := range policy.Spec.HeterogeneousTarget.Params {
+			path := specPath.Child("heterogeneousTarget", "params").Index(idx).Child("target")
+			allErrs = append(allErrs, validateTargetRef(&param.Target.TargetRef, path.Child("targetRef"))...)
+			allErrs = append(allErrs, validateMetricSourceKeys(param.Target.MetricSources, metricNames, path.Child("metricSources"))...)
+		}
+	}
+
+	return allErrs
+}
+
+func validateMetricSourceKeys(sources map[string]registryv1.MetricSource, metricNames map[string]struct{}, path *field.Path) field.ErrorList {
+	var allErrs field.ErrorList
+	for key := range sources {
+		if _, exists := metricNames[key]; !exists {
+			allErrs = append(allErrs, field.Invalid(path.Key(key), key, "metricSources key must match an effective metric name"))
+		}
+	}
 	return allErrs
 }
 
@@ -262,11 +277,7 @@ func (v *AutoscalingPolicyValidator) validateDisaggregatedTarget(policy *registr
 				allErrs = append(allErrs, field.Invalid(rolePath.Child("metricSources"), len(roleParam.MetricSources), "metricSources must be set on every non-fixed role when metrics are configured"))
 				continue
 			}
-			for sourceKey := range roleParam.MetricSources {
-				if _, exists := effectiveMetricNames[sourceKey]; !exists {
-					allErrs = append(allErrs, field.Invalid(rolePath.Child("metricSources").Key(sourceKey), sourceKey, "metricSources key must match an effective metric name"))
-				}
-			}
+			allErrs = append(allErrs, validateMetricSourceKeys(roleParam.MetricSources, effectiveMetricNames, rolePath.Child("metricSources"))...)
 		}
 	}
 
