@@ -19,6 +19,7 @@ package filesource
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -169,6 +170,34 @@ func TestSourceKeepsLastGoodSnapshotOnParseError(t *testing.T) {
 	writeManifest(t, dir, "broken.yaml", "apiVersion: networking.serving.volcano.sh/v1alpha1\nkind: ModelRoute\nmetadata:\n  name: broken\nspec:\n  rules: [\n")
 	require.Error(t, source.sync())
 	assert.NotNil(t, store.GetModelRoute("default/demo"))
+}
+
+func TestSourceKeepsLastGoodSnapshotOnDuplicateResource(t *testing.T) {
+	for _, sameFile := range []bool{false, true} {
+		name := "across files"
+		if sameFile {
+			name = "within one file"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeManifest(t, dir, "server.yaml", modelServerManifest)
+			source, store := newTestSource(t, dir)
+			require.NoError(t, source.sync())
+
+			duplicate := strings.Replace(modelServerManifest, "10.0.0.1", "10.0.0.9", 1)
+			if sameFile {
+				writeManifest(t, dir, "server.yaml", modelServerManifest+"---\n"+duplicate)
+			} else {
+				writeManifest(t, dir, "z-duplicate.yaml", duplicate)
+			}
+
+			assert.ErrorContains(t, source.sync(), "duplicate ModelServer default/demo-server")
+			key := types.NamespacedName{Namespace: "default", Name: "demo-server:vllm-0"}
+			pod := store.GetPodInfo(key)
+			require.NotNil(t, pod)
+			assert.Equal(t, "10.0.0.1", pod.GetPod().Status.PodIP)
+		})
+	}
 }
 
 func TestSourceRejectsResourceWithoutName(t *testing.T) {
