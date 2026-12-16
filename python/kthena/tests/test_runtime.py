@@ -93,6 +93,27 @@ def _make_args():
     )
 
 
+@pytest.mark.parametrize("async_download", [False, True])
+@pytest.mark.parametrize("fields", [{}, {"lora_name": None}, {"lora_name": ""}, {"lora_name": ["sql"]}])
+def test_load_lora_adapter_rejects_invalid_name_before_download(monkeypatch, async_download, fields):
+    def unexpected_download(*args, **kwargs):
+        pytest.fail("Invalid adapter names must not start a download")
+
+    monkeypatch.setattr(runtime_app, "download_model", unexpected_download)
+    client = TestClient(create_application(_make_args()))
+    body = {
+        "source": "s3://bucket/lora-sql",
+        "output_dir": "/tmp/lora",
+        "async_download": async_download,
+        **fields,
+    }
+
+    response = client.post("/v1/load_lora_adapter", json=body)
+
+    assert response.status_code == 400
+    assert "lora_name" in response.json()["detail"]
+
+
 def test_load_lora_adapter_success(monkeypatch):
     # Arrange: create app and inject fake async client and downloader
     app = create_application(_make_args())
