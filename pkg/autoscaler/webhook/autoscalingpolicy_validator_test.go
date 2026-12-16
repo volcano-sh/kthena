@@ -448,8 +448,8 @@ func TestAutoscalingPolicyValidator_Handle_MetricSourceKeys(t *testing.T) {
 		name, sourceKey, wantError string
 		heterogeneous              bool
 	}{
-		{name: "homogeneous typo", sourceKey: "queu", wantError: "spec.homogeneousTarget.target.metricSources[queu]"},
-		{name: "heterogeneous typo", sourceKey: "queu", wantError: "spec.heterogeneousTarget.params[0].target.metricSources[queu]", heterogeneous: true},
+		{name: "homogeneous unmatched source", sourceKey: "backlog", wantError: "spec.homogeneousTarget.target.metricSources[backlog]"},
+		{name: "heterogeneous unmatched source", sourceKey: "backlog", wantError: "spec.heterogeneousTarget.params[0].target.metricSources[backlog]", heterogeneous: true},
 		{name: "matching source", sourceKey: "queue"},
 		{name: "omitted source"},
 	} {
