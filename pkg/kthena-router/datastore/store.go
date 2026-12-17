@@ -2591,7 +2591,7 @@ func (s *store) GetModelNames() []string {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	return names
+	return slices.Compact(names)
 }
 
 // HasModel reports whether a base model or LoRA adapter is registered.
