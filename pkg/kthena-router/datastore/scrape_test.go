@@ -19,6 +19,7 @@ package datastore
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -107,26 +108,38 @@ func TestAddOrUpdatePodDoesNotWaitForFirstScrape(t *testing.T) {
 func TestRunDoesNotWaitForSlowPod(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
-	inspector := slowPodInspector(sets.New("slow"), release)
+	// The slow pod's first two scrapes finish, so that the pod is in the store
+	// and the first round ends. Every later scrape of it blocks.
+	slow := &fakePodRuntimeInspector{}
+	slow.metricsFn = func(_ string, _ *corev1.Pod, _ uint32, _ map[string]*dto.Histogram) (map[string]float64, map[string]*dto.Histogram) {
+		if slow.metricsCalls.Load() > 2 {
+			<-release
+		}
+		return map[string]float64{utils.RequestRunningNum: 1}, map[string]*dto.Histogram{}
+	}
 	fast := &fakePodRuntimeInspector{}
-	s := newStore(&routingInspector{slow: inspector, fast: fast})
+	s := newStore(&routingInspector{slow: slow, fast: fast})
 	s.metricsScrapeInterval = 10 * time.Millisecond
 	ms := createTestModelServer("default", "ms", aiv1alpha1.VLLM)
 	s.AddOrUpdateModelServer(ms, sets.New[types.NamespacedName]())
-	require.NoError(t, s.AddOrUpdatePod(readyTestPod("fast"), []*aiv1alpha1.ModelServer{ms}))
-	waitForPodScrape(t, s, readyTestPod("fast"))
+	for _, name := range []string{"slow", "fast"} {
+		pod := readyTestPod(name)
+		require.NoError(t, s.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{ms}))
+		waitForPodScrape(t, s, pod)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s.Run(ctx)
 	require.Eventually(t, s.HasSynced, 5*time.Second, time.Millisecond)
-	require.NoError(t, s.AddOrUpdatePod(readyTestPod("slow"), []*aiv1alpha1.ModelServer{ms}))
+	// Wait until a scrape started by the loop is stuck on the slow pod.
+	require.Eventually(t, func() bool { return slow.metricsCalls.Load() == 3 }, 5*time.Second, time.Millisecond)
 
-	// The fast pod keeps being scraped while the slow pod's first scrape is stuck.
+	// The fast pod keeps being scraped while the slow pod's scrape is stuck.
 	calls := fast.metricsCalls.Load()
 	require.Eventually(t, func() bool { return fast.metricsCalls.Load() >= calls+5 }, 5*time.Second, time.Millisecond)
 	// The slow pod is skipped rather than scraped again while its scrape runs.
-	assert.Equal(t, int64(1), inspector.metricsCalls.Load())
+	assert.Equal(t, int64(3), slow.metricsCalls.Load())
 }
 
 func TestRunInitialSyncWaitsForFirstScrapes(t *testing.T) {
@@ -179,6 +192,95 @@ func TestRunSkipsPodsWhenScrapeSlotsAreFull(t *testing.T) {
 	calls := inspector.metricsCalls.Load()
 	<-s.scrapeSlots
 	require.Eventually(t, func() bool { return inspector.metricsCalls.Load() > calls }, 5*time.Second, time.Millisecond)
+}
+
+func TestRunRefreshesEveryPodWhenPodsOutnumberSlots(t *testing.T) {
+	var mu sync.Mutex
+	calls := map[string]int{}
+	inspector := &fakePodRuntimeInspector{
+		metricsFn: func(_ string, pod *corev1.Pod, _ uint32, _ map[string]*dto.Histogram) (map[string]float64, map[string]*dto.Histogram) {
+			mu.Lock()
+			calls[pod.Name]++
+			mu.Unlock()
+			// Each scrape outlasts several rounds, so the only slot is nearly
+			// always taken.
+			time.Sleep(20 * time.Millisecond)
+			return map[string]float64{utils.RequestRunningNum: 1}, map[string]*dto.Histogram{}
+		},
+	}
+	s := newStore(inspector)
+	s.metricsScrapeInterval = 5 * time.Millisecond
+	s.scrapeSlotsOnce.Do(func() { s.scrapeSlots = make(chan struct{}, 1) })
+	ms := createTestModelServer("default", "ms", aiv1alpha1.VLLM)
+	s.AddOrUpdateModelServer(ms, sets.New[types.NamespacedName]())
+	names := []string{"pod-0", "pod-1", "pod-2", "pod-3"}
+	for _, name := range names {
+		pod := readyTestPod(name)
+		require.NoError(t, s.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{ms}))
+		waitForPodScrape(t, s, pod)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.Run(ctx)
+	require.Eventually(t, s.HasSynced, 5*time.Second, time.Millisecond)
+	mu.Lock()
+	clear(calls)
+	mu.Unlock()
+
+	// Every pod keeps being refreshed, not only the pods visited first.
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, name := range names {
+			if calls[name] < 3 {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, 5*time.Millisecond)
+}
+
+func TestAddOrUpdatePodFirstScrapeWaitsForSlot(t *testing.T) {
+	inspector := &fakePodRuntimeInspector{}
+	s := newStore(inspector)
+	s.scrapeSlotsOnce.Do(func() { s.scrapeSlots = make(chan struct{}, 1) })
+	ms := createTestModelServer("default", "ms", aiv1alpha1.VLLM)
+	s.AddOrUpdateModelServer(ms, sets.New[types.NamespacedName]())
+
+	// With the only slot taken, the first scrape of a new pod waits for it.
+	s.scrapeSlots <- struct{}{}
+	pod := readyTestPod("pod")
+	require.NoError(t, s.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{ms}))
+	require.Never(t, func() bool { return inspector.metricsCalls.Load() > 0 }, 100*time.Millisecond, time.Millisecond)
+
+	<-s.scrapeSlots
+	waitForPodScrape(t, s, pod)
+	assert.Equal(t, int64(1), inspector.metricsCalls.Load())
+}
+
+func TestAddOrUpdatePodSkipsFirstScrapeOfRemovedPod(t *testing.T) {
+	inspector := &fakePodRuntimeInspector{}
+	s := newStore(inspector)
+	s.scrapeSlotsOnce.Do(func() { s.scrapeSlots = make(chan struct{}, 1) })
+	ms := createTestModelServer("default", "ms", aiv1alpha1.VLLM)
+	s.AddOrUpdateModelServer(ms, sets.New[types.NamespacedName]())
+
+	s.scrapeSlots <- struct{}{}
+	pod := readyTestPod("pod")
+	require.NoError(t, s.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{ms}))
+	info := s.GetPodInfo(utils.GetNamespaceName(pod))
+	require.NoError(t, s.DeletePod(utils.GetNamespaceName(pod)))
+
+	// The pod left the store while its first scrape waited for a slot, so the
+	// scrape is dropped.
+	<-s.scrapeSlots
+	select {
+	case <-info.firstScrapeDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first scrape of the removed pod did not finish")
+	}
+	assert.Equal(t, int64(0), inspector.metricsCalls.Load())
 }
 
 // routingInspector sends the pod named "slow" to slow and every other pod to fast.
