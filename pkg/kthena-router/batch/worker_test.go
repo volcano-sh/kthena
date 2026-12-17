@@ -60,8 +60,8 @@ func startService(t *testing.T, service *Service) (context.CancelFunc, <-chan st
 	return cancel, done
 }
 
-// queueBatch stores input as alice's file and creates batch_<name> on it.
-func queueBatch(t *testing.T, store *RedisStore, files *FSStore, name, input string) string {
+// queueBatch stores input as alice's file and queues batch_<name> on it, with any changes applied.
+func queueBatch(t *testing.T, store *RedisStore, files *FSStore, name, input string, changes ...func(*Job)) string {
 	t.Helper()
 	ctx := context.Background()
 	tenant := tenantID("", "alice")
@@ -70,6 +70,9 @@ func queueBatch(t *testing.T, store *RedisStore, files *FSStore, name, input str
 	require.NoError(t, err)
 	require.NoError(t, store.CreateFile(ctx, &File{ID: fileID, Tenant: tenant, Purpose: PurposeBatch, Status: FileProcessed, Bytes: written, CreatedAt: 1000}))
 	job := newJob("batch_"+name, tenant, fileID)
+	for _, change := range changes {
+		change(job)
+	}
 	require.NoError(t, store.CreateJob(ctx, job))
 	return job.ID
 }
@@ -732,7 +735,7 @@ func (s *countedTakeovers) Takeover(ctx context.Context) (int, error) {
 }
 
 func TestAQueuedBatchExpiresWhileEveryRunnerIsBusy(t *testing.T) {
-	mini, store := newTestStore(t)
+	_, store := newTestStore(t)
 	files, _ := newTestFileStore(t)
 	busy := []string{queueBatch(t, store, files, "1", chat("a")), queueBatch(t, store, files, "2", chat("b"))}
 	startService(t, newWorkerService(store, files, &fakeModel{answer: hang}, "pod-a"))
@@ -740,8 +743,7 @@ func TestAQueuedBatchExpiresWhileEveryRunnerIsBusy(t *testing.T) {
 		return statusOf(t, store, busy[0]) == StatusInProgress && statusOf(t, store, busy[1]) == StatusInProgress
 	}
 	require.Eventually(t, running, eventually, time.Millisecond)
-	waiting := queueBatch(t, store, files, "3", chat("c"))
-	mini.HSet(store.jobKey(waiting), "expires_at", "1")
+	waiting := queueBatch(t, store, files, "3", chat("c"), func(job *Job) { job.ExpiresAt = 1 })
 
 	require.Eventually(t, func() bool { return statusOf(t, store, waiting) == StatusExpired }, eventually, 5*time.Millisecond, "no runner is free to reach it")
 	assert.True(t, running(), "both runners are still on their batches")

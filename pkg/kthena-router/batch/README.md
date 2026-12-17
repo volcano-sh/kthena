@@ -65,7 +65,8 @@ later closes it again until a check passes.
    batch goes on after its pod died, after its run could not reach Redis for a whole lease and stopped,
    and after its run failed. A failed run saves its answers and then leaves the batch to this scan, so an
    outage of a few seconds does not use up its attempts. The same scan expires the queued batches that
-   never ran and are past their window, the oldest 100 at a time.
+   never ran and are past their window, 100 at a time. It finds them in an index of their own, so batches
+   that ran and wait in the queue cannot hold them up.
 9. Every claim counts as an attempt. A hand-back at shutdown gives the attempt back, and a checkpoint
    with a new line done sets the count to zero. After 5 runs in a row without progress
    (`worker.maxAttempts`), the next run gives the batch up instead of sending lines: every line not
@@ -101,8 +102,9 @@ in on, so it would skip the namespace check that requests through a Gateway get.
 
 - Records are in Redis under the prefix `kthena:batch:{b}:`: files under `file:`, batches under `job:`, the
   queue of waiting batches under `queue`, the running batches under `active`, each with the time its
-  lease ends, and the checkpoint of a batch under `ckpt:`. Each tenant has an index for listing its files
-  and one for its batches.
+  lease ends, the queued batches that never ran under `unstarted`, each with the end of its window, and
+  the checkpoint of a batch under `ckpt:`. Each tenant has an index for listing its files and one for its
+  batches.
   The records cannot be rebuilt from the volume, so Redis must keep its data, with AOF and
   `maxmemory-policy noeviction` as the proposal says. A Redis that loses them lists no files, while
   the bytes stay on the volume until the cleanup.

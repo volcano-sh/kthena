@@ -10,6 +10,8 @@ for _ = 1, tonumber(ARGV[4]) do
   if #item == 0 then
     return false
   end
+  -- A batch a runner reaches starts or ends now, so it leaves the expiry index KEYS[4].
+  redis.call('ZREM', KEYS[4], item[1])
   local job = ARGV[1] .. 'job:' .. item[1]
   local found = redis.call('HMGET', job, 'status', 'expires_at', 'input_file_id')
   local status = found[1]

@@ -203,6 +203,15 @@ func queueJob(t *testing.T, store *RedisStore, id string, createdAt int64) strin
 	return id
 }
 
+// queueJobEnding queues alice's batch id, whose window ends at expiresAt on Redis's clock.
+func queueJobEnding(t *testing.T, store *RedisStore, id string, createdAt, expiresAt int64) string {
+	t.Helper()
+	job := newJob(id, "alice", addInput(t, store, "alice"))
+	job.CreatedAt, job.ExpiresAt = createdAt, expiresAt
+	require.NoError(t, store.CreateJob(context.Background(), job))
+	return id
+}
+
 func TestClaimTakesTheOldestQueuedBatch(t *testing.T) {
 	mini, store := newTestStore(t)
 	ctx := context.Background()
@@ -269,7 +278,7 @@ func TestARetriedClaimReturnsTheSameBatch(t *testing.T) {
 	queueJob(t, store, "batch_1", 1000)
 	queueJob(t, store, "batch_2", 2000)
 	claim := func() any {
-		res, err := claimJobScript.Run(ctx, store.client, []string{store.queueKey(), store.claimedKey("f00d"), store.activeKey()}, store.prefix, "pod-a", "f00d", claimScan, testLease.Milliseconds()).Result()
+		res, err := claimJobScript.Run(ctx, store.client, []string{store.queueKey(), store.claimedKey("f00d"), store.activeKey(), store.unstartedKey()}, store.prefix, "pod-a", "f00d", claimScan, testLease.Milliseconds()).Result()
 		require.NoError(t, err)
 		return res
 	}
@@ -1245,20 +1254,18 @@ func TestTransitionFailsABatchWithItsErrors(t *testing.T) {
 func TestTakeoverExpiresQueuedBatchesPastTheirWindow(t *testing.T) {
 	mini, store := newTestStore(t)
 	ctx := context.Background()
-	mini.SetTime(time.Unix(5000, 0))
+	mini.SetTime(time.Unix(4000, 0))
 	// batch_1 ran and was handed back, so only a run may end it, with its result files.
-	queueJob(t, store, "batch_1", 1000)
+	queueJobEnding(t, store, "batch_1", 1000, 5000)
 	lease, err := store.Claim(ctx, "pod-a", newFence(), testLease)
 	require.NoError(t, err)
 	require.NotNil(t, lease)
 	require.NoError(t, store.Release(ctx, lease))
-	for i, expires := range []string{"5000", "5000", "5001", "0"} {
-		id := "batch_" + strconv.Itoa(i+1)
-		if i > 0 {
-			queueJob(t, store, id, int64(1000+i))
-		}
-		mini.HSet(store.jobKey(id), "expires_at", expires)
-	}
+	queueJobEnding(t, store, "batch_2", 1001, 5000)
+	queueJobEnding(t, store, "batch_3", 1002, 5001)
+	queueJobEnding(t, store, "batch_4", 1003, 0)
+	queueJobEnding(t, store, "batch_5", 1004, 4999)
+	mini.SetTime(time.Unix(5000, 0))
 
 	taken, err := store.Takeover(ctx)
 	require.NoError(t, err)
@@ -1267,6 +1274,7 @@ func TestTakeoverExpiresQueuedBatchesPastTheirWindow(t *testing.T) {
 	want := map[string]Status{
 		"batch_1": StatusInProgress,
 		"batch_2": StatusExpired,
+		"batch_5": StatusExpired,
 		// One second is left of its window.
 		"batch_3": StatusValidating,
 		// A batch without a window never expires.
@@ -1287,4 +1295,102 @@ func TestTakeoverExpiresQueuedBatchesPastTheirWindow(t *testing.T) {
 	held, err := mini.SMembers(store.fileRefsKey(expired.InputFileID))
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"batch_1", "batch_3", "batch_4"}, held, "and lets go of its input")
+	unstarted, err := mini.ZMembers(store.unstartedKey())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"batch_3"}, unstarted, "only a batch that never ran and can still expire is left to scan")
+}
+
+func TestTakeoverExpiresAQueuedBatchBehindAHundredThatRan(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	mini.SetTime(time.Unix(4000, 0))
+	// A hundred batches that ran were handed back, and wait at the front of the queue.
+	var leases []*Lease
+	for i := range 100 {
+		queueJobEnding(t, store, "batch_ran_"+strconv.Itoa(i), int64(1000+i), 9000)
+		lease, err := store.Claim(ctx, "pod-a", newFence(), testLease)
+		require.NoError(t, err)
+		require.NotNil(t, lease)
+		leases = append(leases, lease)
+	}
+	for _, lease := range leases {
+		require.NoError(t, store.Release(ctx, lease))
+	}
+	late := queueJobEnding(t, store, "batch_late", 2000, 5000)
+	mini.SetTime(time.Unix(5000, 0))
+
+	// No runner is free, so only the scan can end it, however often the scan runs.
+	for range 3 {
+		_, err := store.Takeover(ctx)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, StatusExpired, statusOf(t, store, late))
+	queued, err := mini.ZMembers(store.queueKey())
+	require.NoError(t, err)
+	assert.Len(t, queued, 100, "it left the queue, and the batches that ran wait for a runner")
+	assert.NotContains(t, queued, late)
+	held, err := mini.SIsMember(store.fileRefsKey("file-input-alice"), late)
+	require.NoError(t, err)
+	assert.False(t, held, "it lets go of its input")
+	assert.Equal(t, StatusInProgress, statusOf(t, store, "batch_ran_0"))
+}
+
+func TestAnExpiryEntryOfABatchThatStartedIsDropped(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	mini.SetTime(time.Unix(4000, 0))
+	queueJobEnding(t, store, "batch_1", 1000, 5000)
+	lease, err := store.Claim(ctx, "pod-a", newFence(), time.Hour)
+	require.NoError(t, err)
+	require.NotNil(t, lease)
+	// A replica of an older build started it and left it in the expiry index.
+	_, err = mini.ZAdd(store.unstartedKey(), 5000, "batch_1")
+	require.NoError(t, err)
+	mini.SetTime(time.Unix(5000, 0))
+
+	_, err = store.Takeover(ctx)
+	require.NoError(t, err)
+	job, err := store.GetJob(ctx, "batch_1")
+	require.NoError(t, err)
+	assert.Equal(t, StatusInProgress, job.Status, "only its run may end a batch that started")
+	assert.Equal(t, lease.Fence, job.Fence)
+	assert.False(t, mini.Exists(store.unstartedKey()), "the stale entry is gone")
+}
+
+func TestABatchThatStartsOrEndsLeavesTheExpiryIndex(t *testing.T) {
+	cases := []struct {
+		name string
+		end  func(t *testing.T, mini *miniredis.Miniredis, store *RedisStore)
+		want Status
+	}{
+		{"started", func(t *testing.T, _ *miniredis.Miniredis, store *RedisStore) {
+			lease, err := store.Claim(context.Background(), "pod-a", newFence(), testLease)
+			require.NoError(t, err)
+			require.NotNil(t, lease)
+		}, StatusInProgress},
+		{"expired when a runner reached it", func(t *testing.T, mini *miniredis.Miniredis, store *RedisStore) {
+			mini.SetTime(time.Unix(5000, 0))
+			lease, err := store.Claim(context.Background(), "pod-a", newFence(), testLease)
+			require.NoError(t, err)
+			require.Nil(t, lease)
+		}, StatusExpired},
+		{"cancelled while queued", func(t *testing.T, _ *miniredis.Miniredis, store *RedisStore) {
+			_, err := store.CancelJob(context.Background(), "alice", "batch_1")
+			require.NoError(t, err)
+		}, StatusCancelled},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mini, store := newTestStore(t)
+			mini.SetTime(time.Unix(4000, 0))
+			queueJobEnding(t, store, "batch_1", 1000, 5000)
+			score, err := mini.ZScore(store.unstartedKey(), "batch_1")
+			require.NoError(t, err, "a new batch is in the expiry index")
+			require.Equal(t, float64(5000), score, "by the end of its window")
+
+			tc.end(t, mini, store)
+			assert.Equal(t, tc.want, statusOf(t, store, "batch_1"))
+			assert.False(t, mini.Exists(store.unstartedKey()), "the scan has nothing left to do for it")
+		})
+	}
 }

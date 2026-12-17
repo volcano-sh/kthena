@@ -46,6 +46,7 @@ const claimScan = 100
 func (s *RedisStore) jobKey(id string) string        { return s.prefix + "job:" + id }
 func (s *RedisStore) queueKey() string               { return s.prefix + "queue" }
 func (s *RedisStore) activeKey() string              { return s.prefix + "active" }
+func (s *RedisStore) unstartedKey() string           { return s.prefix + "unstarted" }
 func (s *RedisStore) checkpointKey(id string) string { return s.prefix + "ckpt:" + id }
 func (s *RedisStore) claimedKey(fence string) string { return s.prefix + "claimed:" + fence }
 
@@ -62,7 +63,7 @@ func newFence() string {
 
 // Claim takes the oldest queued batch; a call with the same fence, also a retry, returns the batch that fence already took.
 func (s *RedisStore) Claim(ctx context.Context, holder, fence string, ttl time.Duration) (*Lease, error) {
-	id, err := claimJobScript.Run(ctx, s.client, []string{s.queueKey(), s.claimedKey(fence), s.activeKey()}, s.prefix, holder, fence, claimScan, ttl.Milliseconds()).Text()
+	id, err := claimJobScript.Run(ctx, s.client, []string{s.queueKey(), s.claimedKey(fence), s.activeKey(), s.unstartedKey()}, s.prefix, holder, fence, claimScan, ttl.Milliseconds()).Text()
 	if errors.Is(err, redis.Nil) {
 		return nil, nil
 	}
@@ -80,7 +81,7 @@ func (s *RedisStore) Renew(ctx context.Context, lease *Lease, ttl time.Duration)
 
 // Takeover requeues the batches whose run stopped renewing, and a retry finds them queued.
 func (s *RedisStore) Takeover(ctx context.Context) (int, error) {
-	return takeoverJobScript.Run(ctx, s.client, []string{s.activeKey(), s.queueKey()}, s.prefix).Int()
+	return takeoverJobScript.Run(ctx, s.client, []string{s.activeKey(), s.queueKey(), s.unstartedKey()}, s.prefix).Int()
 }
 
 // GetCheckpoint reads the last checkpoint, which is empty for a batch that never saved one.
@@ -156,7 +157,7 @@ func (s *RedisStore) Release(ctx context.Context, lease *Lease) error {
 
 // CancelJob cancels a tenant's batch and returns its new status, and a retry changes nothing.
 func (s *RedisStore) CancelJob(ctx context.Context, tenant, id string) (Status, error) {
-	res, err := cancelJobScript.Run(ctx, s.client, []string{s.jobKey(id), s.queueKey()}, tenant, id, s.prefix).Text()
+	res, err := cancelJobScript.Run(ctx, s.client, []string{s.jobKey(id), s.queueKey(), s.unstartedKey()}, tenant, id, s.prefix).Text()
 	if err != nil {
 		return "", err
 	}
@@ -194,8 +195,8 @@ func (s *RedisStore) CreateJob(ctx context.Context, job *Job) error {
 	if err != nil {
 		return err
 	}
-	keys := []string{s.fileKey(job.InputFileID), s.fileRefsKey(job.InputFileID), s.jobKey(job.ID), s.queueKey(), s.batchIndexKey(job.Tenant)}
-	args := append([]any{job.Tenant, job.ID, job.CreatedAt, indexMember(job.IndexedAt, job.ID)}, fields...)
+	keys := []string{s.fileKey(job.InputFileID), s.fileRefsKey(job.InputFileID), s.jobKey(job.ID), s.queueKey(), s.batchIndexKey(job.Tenant), s.unstartedKey()}
+	args := append([]any{job.Tenant, job.ID, job.CreatedAt, indexMember(job.IndexedAt, job.ID), job.ExpiresAt}, fields...)
 	res, err := createJobScript.Run(ctx, s.client, keys, args...).Text()
 	if err != nil {
 		return err

@@ -432,6 +432,7 @@ a custom prefix must keep a hash tag, or they fail on Redis Cluster.
 | `file:<id>` | file record: tenant, filename, purpose, status, bytes, expiry |
 | `queue` | claimable batches, scored by enqueue time |
 | `active` | claimed batches, scored by when their lease ends, for takeover |
+| `unstarted` | queued batches that never ran, scored by when their window ends, for the expiry scan |
 | `ckpt:<id>` | resumable progress: valid bytes per segment, done lines, counts, usage |
 | `fileref:<id>` | batches still needing a file, so a delete keeps its bytes |
 | `idx:batches:<tenant>`, `idx:files:<tenant>` | a tenant's batches and files, for listing |
