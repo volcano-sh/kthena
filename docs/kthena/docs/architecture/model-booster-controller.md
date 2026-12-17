@@ -32,6 +32,7 @@ the controller performs the following steps:
     - The controller then monitors the status of the `ModelServing` resources. Once all `ModelServing` resources are
       `Available`, the `Active` condition on the `ModelBooster` is set to `true`.
     - If any error occurs during the process, set the `Failed` condition to true and provide an error message.
+      Once a later sync of the related resources succeeds, the `Failed` condition is set back to false.
 
 The `OwnerReference` is set to the `ModelBooster` CR for all the created resources, so that when the `ModelBooster` CR is deleted, all
 the related resources will be deleted as well.

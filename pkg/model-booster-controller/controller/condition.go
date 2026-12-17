@@ -30,6 +30,7 @@ const (
 	ModelActiveReason     = "ModelAvailable"
 	ModelProcessingReason = "ModelProcessing"
 	ModelFailedReason     = "ModelAbnormal"
+	ModelSyncedReason     = "ModelSynced"
 )
 
 // setModelInitCondition sets model condition to initialized
@@ -61,6 +62,17 @@ func (mc *ModelBoosterController) setModelFailedCondition(ctx context.Context, m
 	if err := mc.updateModelBoosterStatus(ctx, model); err != nil {
 		klog.Errorf("update ModelBooster status failed: %v", err)
 	}
+}
+
+// clearModelFailedCondition sets the Failed condition to false once a sync succeeds again
+func (mc *ModelBoosterController) clearModelFailedCondition(ctx context.Context, model *workloadv1alpha1.ModelBooster) error {
+	meta.SetStatusCondition(&model.Status.Conditions, newCondition(string(workloadv1alpha1.ModelStatusConditionTypeFailed),
+		metav1.ConditionFalse, ModelSyncedReason, "ModelBooster resources are synced"))
+	if err := mc.updateModelBoosterStatus(ctx, model); err != nil {
+		klog.Errorf("update ModelBooster status failed: %v", err)
+		return err
+	}
+	return nil
 }
 
 // setModelActiveCondition sets ModelBooster conditions to active

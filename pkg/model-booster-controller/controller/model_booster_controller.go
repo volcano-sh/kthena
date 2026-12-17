@@ -219,6 +219,12 @@ func (mc *ModelBoosterController) reconcile(ctx context.Context, namespaceAndNam
 		mc.setModelFailedCondition(ctx, model, err)
 		return err
 	}
+	// The resources are synced, so a failure from an earlier sync no longer applies.
+	if meta.IsStatusConditionTrue(model.Status.Conditions, string(workload.ModelStatusConditionTypeFailed)) {
+		if err := mc.clearModelFailedCondition(ctx, model); err != nil {
+			return err
+		}
+	}
 	modelServingActive, err := mc.isModelServingActive(model)
 	if err != nil || !modelServingActive {
 		return err
