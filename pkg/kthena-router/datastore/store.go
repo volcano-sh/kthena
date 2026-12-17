@@ -685,15 +685,15 @@ func (s *store) Run(ctx context.Context) {
 		ticker := time.NewTicker(s.metricsScrapeInterval)
 		defer ticker.Stop()
 		slots := s.getScrapeSlots()
+		// Pods that found no free slot are tried first in the next round, so
+		// that the pods sync.Map visits first can't take every freed slot.
+		var skipped []skippedPod
 		for {
 			var wg sync.WaitGroup
 			initial := !s.initialSynced.Load()
 			var firstScrapes []chan struct{}
-			s.pods.Range(func(key, value any) bool {
-				p, ok := value.(*PodInfo)
-				if !ok {
-					return true
-				}
+			var nextSkipped []skippedPod
+			scrape := func(key any, p *PodInfo) bool {
 				// A pod whose last scrape has not finished is skipped this round, so
 				// that a slow engine delays only its own metrics.
 				if !p.scraping.CompareAndSwap(false, true) {
@@ -716,6 +716,7 @@ func (s *store) Run(ctx context.Context) {
 					case slots <- struct{}{}:
 					default:
 						p.scraping.Store(false)
+						nextSkipped = append(nextSkipped, skippedPod{key: key, pod: p})
 						return true
 					}
 				}
@@ -727,7 +728,26 @@ func (s *store) Run(ctx context.Context) {
 					s.scrapePod(pod)
 				}(p)
 				return true
+			}
+			tried := make(map[*PodInfo]struct{}, len(skipped))
+			for _, sp := range skipped {
+				tried[sp.pod] = struct{}{}
+				// A pod removed or replaced since it was skipped is left out.
+				if current, ok := s.pods.Load(sp.key); ok && current == sp.pod {
+					scrape(sp.key, sp.pod)
+				}
+			}
+			s.pods.Range(func(key, value any) bool {
+				p, ok := value.(*PodInfo)
+				if !ok {
+					return true
+				}
+				if _, ok := tried[p]; ok {
+					return true
+				}
+				return scrape(key, p)
 			})
+			skipped = nextSkipped
 			// Only the first round is waited for, including the first scrapes that
 			// AddOrUpdatePod started, so that HasSynced still means every pod known
 			// at startup has been scraped once.
@@ -749,6 +769,12 @@ func (s *store) Run(ctx context.Context) {
 			}
 		}
 	}()
+}
+
+// skippedPod is a pod that the scrape loop skipped because no slot was free.
+type skippedPod struct {
+	key any
+	pod *PodInfo
 }
 
 // publishOnFlightCounts publishes this router's on-flight counts to Redis every
@@ -1649,6 +1675,10 @@ func (s *store) AddOrUpdatePod(pod *corev1.Pod, modelServers []*aiv1alpha1.Model
 		slots <- struct{}{}
 		defer func() { <-slots }()
 		defer newPodInfo.scraping.Store(false)
+		// A pod removed or replaced while waiting for a slot is not scraped.
+		if current, ok := s.pods.Load(podName); !ok || current != newPodInfo {
+			return
+		}
 		s.scrapePod(newPodInfo)
 	}()
 
@@ -1665,11 +1695,12 @@ func (s *store) getScrapeSlots() chan struct{} {
 
 // scrapePod refreshes a pod's metrics and models.
 func (s *store) scrapePod(pod *PodInfo) {
-	metricsUpdated := s.updatePodMetrics(pod)
-	modelsUpdated := s.updatePodModels(pod)
-	// Recheck once both are in: the pod only counts toward a model's capacity
-	// after its models are known.
-	if metricsUpdated || modelsUpdated {
+	// Held requests are rechecked as soon as the metrics are in, so that a slow
+	// /v1/models answer doesn't delay them.
+	if s.updatePodMetrics(pod) {
+		s.recheckSessionBoostQueues()
+	}
+	if s.updatePodModels(pod) {
 		s.recheckSessionBoostQueues()
 	}
 }
