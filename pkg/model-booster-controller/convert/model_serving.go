@@ -355,6 +355,7 @@ func buildVllmModelServing(model *workload.ModelBooster) (*workload.ModelServing
 		"ENGINE_SERVER_RESOURCES":            workersMap[workload.ModelWorkerTypeServer].Resources,
 		"ENGINE_SERVER_IMAGE":                workersMap[workload.ModelWorkerTypeServer].Image,
 		"ENGINE_SERVER_COMMAND":              commands,
+		"ENGINE_WORKER_COMMAND":              buildWorkerCommands(backend, &backend.Workers[0].Config, workersMap),
 		"WORKER_REPLICAS":                    workerReplicas,
 		"SCHEDULER_NAME":                     backend.SchedulerName,
 		"RUNTIME_CLASS_NAME":                 backend.RuntimeClassName,
@@ -384,16 +385,8 @@ func buildCommands(backend *workload.ModelBackend, workerConfig *apiextensionsv1
 	commands = append(commands, args...)
 
 	var setupSteps []string
-	// vllm image does not have mooncake-transfer-engine or nixl installed by default
-	// so we need to install them if GPU is requested
-	kvConnector := getKvConnectorFromConfig(workerConfig)
-	if hasGPU(workersMap) && !env.GetEnvValueOrDefault[bool](backend, env.SkipEngineDependencyInstall, false) {
-		switch kvConnector {
-		case "MooncakeConnector":
-			setupSteps = append(setupSteps, "pip install mooncake-transfer-engine")
-		case "NixlConnector":
-			setupSteps = append(setupSteps, "PIP_DISABLE_PIP_VERSION_CHECK=1 pip install -U --no-cache-dir nixl")
-		}
+	if installStep := connectorInstallStep(backend, workerConfig, workersMap); installStep != "" {
+		setupSteps = append(setupSteps, installStep)
 	}
 
 	if server := workersMap[workload.ModelWorkerTypeServer]; server != nil && server.Pods > 1 {
@@ -408,39 +401,44 @@ func buildCommands(backend *workload.ModelBackend, workerConfig *apiextensionsv1
 	}
 
 	if len(setupSteps) > 0 {
-		// Quote each argv token once so JSON flags, spaces, and newlines survive bash -c intact.
-		script := strings.Join(setupSteps, " && ") + " && " + shellJoin(commands)
-		return []string{"bash", "-c", script}, nil
+		// Pass commands as positional parameters after "--" so exec "$@" preserves argv boundaries.
+		script := strings.Join(setupSteps, " && ") + ` && exec "$@"`
+		return append([]string{"bash", "-c", script, "--"}, commands...), nil
 	}
 
 	return commands, nil
 }
 
-func shellJoin(args []string) string {
-	quoted := make([]string, len(args))
-	for i, arg := range args {
-		quoted[i] = shellQuote(arg)
+// buildWorkerCommands constructs the command list for remote Ray worker Pods.
+func buildWorkerCommands(backend *workload.ModelBackend, workerConfig *apiextensionsv1.JSON,
+	workersMap map[workload.ModelWorkerType]*workload.ModelWorker) []string {
+	var setupSteps []string
+	if installStep := connectorInstallStep(backend, workerConfig, workersMap); installStep != "" {
+		setupSteps = append(setupSteps, installStep)
 	}
-	return strings.Join(quoted, " ")
+	setupSteps = append(setupSteps, fmt.Sprintf(
+		"chmod u+x %s && %s worker --ray_address=$(ENTRY_ADDRESS)",
+		VllmMultiNodeServingScriptPath,
+		VllmMultiNodeServingScriptPath,
+	))
+	return []string{"bash", "-c", strings.Join(setupSteps, " && ")}
 }
 
-func shellQuote(arg string) string {
-	if arg == "" {
-		return "''"
+// connectorInstallStep returns the startup pip install command for KV connectors
+// that are not pre-installed in the base vLLM image, or "" if none is needed.
+func connectorInstallStep(backend *workload.ModelBackend, workerConfig *apiextensionsv1.JSON,
+	workersMap map[workload.ModelWorkerType]*workload.ModelWorker) string {
+	if !hasGPU(workersMap) || env.GetEnvValueOrDefault[bool](backend, env.SkipEngineDependencyInstall, false) {
+		return ""
 	}
-	for i := 0; i < len(arg); i++ {
-		if !isShellSafeByte(arg[i]) {
-			return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
-		}
+	switch getKvConnectorFromConfig(workerConfig) {
+	case "MooncakeConnector":
+		return "pip install mooncake-transfer-engine"
+	case "NixlConnector":
+		return "PIP_DISABLE_PIP_VERSION_CHECK=1 pip install -U --no-cache-dir nixl"
+	default:
+		return ""
 	}
-	return arg
-}
-
-func isShellSafeByte(b byte) bool {
-	return (b >= 'a' && b <= 'z') ||
-		(b >= 'A' && b <= 'Z') ||
-		(b >= '0' && b <= '9') ||
-		strings.IndexByte("_@%+=:,./-", b) >= 0
 }
 
 // hasGPU returns true if any worker in the map requests GPU resources (nvidia.com/gpu).
