@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	registryv1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
+	"github.com/volcano-sh/kthena/pkg/autoscaler/autoscaler"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -51,6 +52,9 @@ func (v *AutoscalingPolicyValidator) Handle(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	if policy.Namespace == "" {
+		policy.Namespace = admissionReview.Request.Namespace
+	}
 	klog.V(4).Infof("Validating AutoscalingPolicy: %s/%s", policy.Namespace, policy.Name)
 
 	// Validate the policy
@@ -160,9 +164,19 @@ func (v *AutoscalingPolicyValidator) validateTarget(policy *registryv1.Autoscali
 		allErrs = append(allErrs, validateTargetRef(&target.Target.TargetRef, path.Child("targetRef"))...)
 		allErrs = append(allErrs, validateMetricSourceKeys(target.Target.MetricSources, metricNames, path.Child("metricSources"))...)
 	} else {
+		seen := make(map[string]struct{}, len(policy.Spec.HeterogeneousTarget.Params))
 		for idx, param := range policy.Spec.HeterogeneousTarget.Params {
 			path := specPath.Child("heterogeneousTarget", "params").Index(idx).Child("target")
-			allErrs = append(allErrs, validateTargetRef(&param.Target.TargetRef, path.Child("targetRef"))...)
+			refPath := path.Child("targetRef")
+			refErrors := validateTargetRef(&param.Target.TargetRef, refPath)
+			allErrs = append(allErrs, refErrors...)
+			if len(refErrors) == 0 {
+				key := autoscaler.HeterogeneousTargetKey(param.Target.TargetRef, policy.Namespace)
+				if _, exists := seen[key]; exists {
+					allErrs = append(allErrs, field.Invalid(refPath, key, "duplicate ModelServing target"))
+				}
+				seen[key] = struct{}{}
+			}
 			allErrs = append(allErrs, validateMetricSourceKeys(param.Target.MetricSources, metricNames, path.Child("metricSources"))...)
 		}
 	}
