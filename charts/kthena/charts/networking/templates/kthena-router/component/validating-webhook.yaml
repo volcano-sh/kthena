@@ -2,23 +2,24 @@
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
 metadata:
-  name: kthena-router-validating-webhook
+  name: {{ include "kthena.router.webhookName" . }}
   labels:
     app.kubernetes.io/component: kthena-router
     {{- include "kthena.labels" . | nindent 4 }}
   {{- if eq .Values.global.certManagementMode "cert-manager" }}
   annotations:
-    cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/kthena-router-webhook-cert
+    cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "kthena.router.prefix" . }}router-webhook-cert
   {{- end }}
 webhooks:
   - name: validate-modelroute.volcano.sh
+    {{- include "kthena.router.webhookSelectors" . | trim | nindent 4 }}
     admissionReviewVersions: [ "v1" ]
     sideEffects: None
     failurePolicy: Fail
     timeoutSeconds: 30
     clientConfig:
       service:
-        name: kthena-router-webhook
+        name: {{ include "kthena.router.webhookService" . }}
         namespace: {{ .Release.Namespace }}
         path: "/validate/modelroute"
         port: {{ .Values.kthenaRouter.webhook.servicePort }}
@@ -32,13 +33,14 @@ webhooks:
         operations: [ "CREATE", "UPDATE" ]
         scope: "Namespaced"
   - name: validate-modelserver.volcano.sh
+    {{- include "kthena.router.webhookSelectors" . | trim | nindent 4 }}
     admissionReviewVersions: [ "v1" ]
     sideEffects: None
     failurePolicy: Fail
     timeoutSeconds: 30
     clientConfig:
       service:
-        name: kthena-router-webhook
+        name: {{ include "kthena.router.webhookService" . }}
         namespace: {{ .Release.Namespace }}
         path: "/validate/modelserver"
         port: {{ .Values.kthenaRouter.webhook.servicePort }}
@@ -52,13 +54,14 @@ webhooks:
         operations: [ "CREATE", "UPDATE" ]
         scope: "Namespaced"
   - name: validate-externalmodelprovider.volcano.sh
+    {{- include "kthena.router.webhookSelectors" . | trim | nindent 4 }}
     admissionReviewVersions: [ "v1" ]
     sideEffects: None
     failurePolicy: Fail
     timeoutSeconds: 30
     clientConfig:
       service:
-        name: kthena-router-webhook
+        name: {{ include "kthena.router.webhookService" . }}
         namespace: {{ .Release.Namespace }}
         path: "/validate/externalmodelprovider"
         port: {{ .Values.kthenaRouter.webhook.servicePort }}

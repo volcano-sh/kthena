@@ -1,0 +1,31 @@
+{{- with (.Values.kthenaRouter.watchScope | default dict).namespace }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kthena-router-watch-{{ include "kthena.router.releaseID" $ }}
+  namespace: {{ . | quote }}
+rules:
+  - apiGroups: ["networking.serving.volcano.sh"]
+    resources: ["modelroutes", "modelservers", "externalmodelproviders"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["networking.serving.volcano.sh"]
+    resources: ["externalmodelproviders/status"]
+    verbs: ["update"]
+  - apiGroups: [""]
+    resources: ["pods", "secrets"]
+    verbs: ["list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kthena-router-watch-{{ include "kthena.router.releaseID" $ }}
+  namespace: {{ . | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kthena-router-watch-{{ include "kthena.router.releaseID" $ }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "kthena.router.prefix" $ }}router
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
