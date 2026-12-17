@@ -19,6 +19,7 @@ package router
 import (
 	"math/rand"
 	"net"
+	"net/http"
 	"regexp"
 	"strings"
 
@@ -84,12 +85,16 @@ type httpRoutePathPrecedence struct {
 	// matchIndex is the match's position inside rule.Matches. It preserves list
 	// order when two matches in the same rule have equal path specificity.
 	matchIndex int
+	// headerMatches is the number of distinct request headers the match
+	// required. Gateway API ranks more header matches higher once path
+	// specificity ties.
+	headerMatches int
 }
 
 // findHTTPRouteMatch keeps Kthena's lightweight HTTPRoute matching model. It
 // checks hostnames at the route level, finds the best path match in every
 // applicable HTTPRoute, then applies cross-route precedence. It intentionally
-// does not implement full Gateway API method/header/query matching.
+// does not implement full Gateway API method/query matching or regular-expression header matching.
 func (r *Router) findHTTPRouteMatch(c *gin.Context, gatewayKey string) (httpRouteMatchResult, bool) {
 	httpRoutes := r.store.GetHTTPRoutesByGateway(gatewayKey)
 	if len(httpRoutes) == 0 {
@@ -111,7 +116,7 @@ func (r *Router) findHTTPRouteMatch(c *gin.Context, gatewayKey string) (httpRout
 		if !hostnameMatched {
 			continue
 		}
-		result, matched := findBestHTTPRouteRuleMatch(route, c.Request.URL.Path)
+		result, matched := findBestHTTPRouteRuleMatch(route, c.Request.URL.Path, c.Request.Header)
 		if matched {
 			result.hostname = hostnamePrecedence
 			if !found || compareHTTPRouteMatchPrecedence(result, best) < 0 {
@@ -159,7 +164,7 @@ func isGatewayParentRef(parentRef gatewayv1.ParentReference) bool {
 	return parentRef.Kind == nil || *parentRef.Kind == "Gateway"
 }
 
-func findBestHTTPRouteRuleMatch(route *gatewayv1.HTTPRoute, requestPath string) (httpRouteMatchResult, bool) {
+func findBestHTTPRouteRuleMatch(route *gatewayv1.HTTPRoute, requestPath string, requestHeaders http.Header) (httpRouteMatchResult, bool) {
 	var best httpRouteMatchResult
 	found := false
 	for i := range route.Spec.Rules {
@@ -186,9 +191,9 @@ func findBestHTTPRouteRuleMatch(route *gatewayv1.HTTPRoute, requestPath string) 
 		}
 		for j, match := range rule.Matches {
 			if hasUnsupportedHTTPRouteMatchPredicates(match) {
-				// Kthena currently evaluates only the path predicate. Gateway API
+				// Kthena currently evaluates the path and Exact header predicates. Gateway API
 				// ANDs all predicates in one HTTPRouteMatch, so silently ignoring
-				// method/header/query predicates would turn a constrained match
+				// method/query or regex header predicates. would turn a constrained match
 				// into a path-only match and could select the wrong backend.
 				continue
 			}
@@ -196,6 +201,11 @@ func findBestHTTPRouteRuleMatch(route *gatewayv1.HTTPRoute, requestPath string) 
 			if !matched {
 				continue
 			}
+			headersMatched, headerMatches := matchHTTPRouteHeaders(match.Headers, requestHeaders)
+			if !headersMatched {
+				continue
+			}
+			pathPrecedence.headerMatches = headerMatches
 			pathPrecedence.ruleIndex = i
 			pathPrecedence.matchIndex = j
 			result := httpRouteMatchResult{
@@ -215,7 +225,17 @@ func findBestHTTPRouteRuleMatch(route *gatewayv1.HTTPRoute, requestPath string) 
 }
 
 func hasUnsupportedHTTPRouteMatchPredicates(match gatewayv1.HTTPRouteMatch) bool {
-	return match.Method != nil || len(match.Headers) > 0 || len(match.QueryParams) > 0
+	if match.Method != nil || len(match.QueryParams) > 0 {
+		return true
+	}
+	for _, header := range match.Headers {
+		// Exact is the default and Core header match type. RegularExpression
+		// is implementation-specific and is not evaluated yet.
+		if header.Type != nil && *header.Type != gatewayv1.HeaderMatchExact {
+			return true
+		}
+	}
+	return false
 }
 
 func compareHTTPRoutePathPrecedence(a, b httpRoutePathPrecedence) int {
@@ -247,6 +267,12 @@ func compareHTTPRoutePathSpecificity(a, b httpRoutePathPrecedence) int {
 	}
 	if a.characters != b.characters {
 		if a.characters > b.characters {
+			return -1
+		}
+		return 1
+	}
+	if a.headerMatches != b.headerMatches {
+		if a.headerMatches > b.headerMatches {
 			return -1
 		}
 		return 1
@@ -503,4 +529,36 @@ func matchHTTPRouteHostnamePattern(pattern, host string) (httpRouteHostnamePrece
 		matchType:  httpRouteHostnameWildcardPrecedence,
 		characters: len(suffix),
 	}, true
+}
+
+// matchHTTPRouteHeaders reports whether the request carries every header
+// listed in headers, and how many distinct header names had to match.
+// Gateway API compares header names case-insensitively and considers only the
+// first entry for a repeated name. Only the Exact type is evaluated here;
+// hasUnsupportedHTTPRouteMatchPredicates skips matches that use other types.
+func matchHTTPRouteHeaders(headers []gatewayv1.HTTPHeaderMatch, requestHeaders http.Header) (bool, int) {
+	required := 0
+	for i, header := range headers {
+		if isRepeatedHTTPHeaderMatch(headers[:i], header.Name) {
+			continue
+		}
+		required++
+		values := requestHeaders.Values(string(header.Name))
+		if len(values) == 0 || strings.Join(values, ",") != header.Value {
+			return false, 0
+		}
+	}
+	return true, required
+}
+
+// isRepeatedHTTPHeaderMatch reports whether name already appeared in earlier.
+// It scans instead of building a map because a match lists only a few headers,
+// so this keeps the per-request check free of allocations.
+func isRepeatedHTTPHeaderMatch(earlier []gatewayv1.HTTPHeaderMatch, name gatewayv1.HTTPHeaderName) bool {
+	for _, header := range earlier {
+		if strings.EqualFold(string(header.Name), string(name)) {
+			return true
+		}
+	}
+	return false
 }
