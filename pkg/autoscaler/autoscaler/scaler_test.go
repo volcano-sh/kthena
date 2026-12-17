@@ -17,6 +17,7 @@ limitations under the License.
 package autoscaler
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -143,6 +144,43 @@ func TestNeedUpdateAfterPolicyEditOrRecreate(t *testing.T) {
 			assert.False(t, s.NeedUpdate(policy), "unchanged policy")
 			assert.True(t, s.NeedUpdate(edited), "edited policy")
 			assert.True(t, s.NeedUpdate(recreated), "recreated policy")
+		})
+	}
+}
+
+func TestScaleOneTargetWithLargeAbsoluteScaleUpLimit(t *testing.T) {
+	for _, tt := range []struct {
+		policy workload.SelectPolicyType
+		want   int32
+	}{
+		{policy: workload.SelectPolicyOr, want: 4},
+		{policy: workload.SelectPolicyAnd, want: 3},
+	} {
+		t.Run(string(tt.policy), func(t *testing.T) {
+			period := &metav1.Duration{Duration: 15 * time.Second}
+			behavior := &workload.AutoscalingPolicyBehavior{
+				ScaleUp: workload.AutoscalingPolicyScaleUpPolicy{
+					StablePolicy: workload.AutoscalingPolicyStablePolicy{
+						Instances:    ptr(int32(math.MaxInt32)),
+						Percent:      ptr(int32(50)),
+						Period:       period,
+						SelectPolicy: tt.policy,
+					},
+				},
+				ScaleDown: workload.AutoscalingPolicyStablePolicy{Period: period},
+			}
+			result := scaleOneTarget(scaleOneTargetInput{
+				Status:          NewStatus(behavior),
+				Behavior:        behavior,
+				MinReplicas:     1,
+				MaxReplicas:     4,
+				CurrentReplicas: 2,
+				MetricTargets:   algorithm.Metrics{"queue": 10},
+				ExternalMetrics: algorithm.Metrics{"queue": 40},
+			})
+			assert.False(t, result.Skip)
+			assert.Equal(t, int32(4), result.RecommendedReplicas)
+			assert.Equal(t, tt.want, result.CorrectedReplicas)
 		})
 	}
 }
