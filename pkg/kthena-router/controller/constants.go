@@ -21,10 +21,6 @@ import "time"
 const (
 	maxRetries = 5
 
-	// profileResolutionPollInterval re-checks pending profile builds so a
-	// build voided by profile deletion still resolves.
-	profileResolutionPollInterval = time.Second
-
 	// statusUpdateTimeout bounds each ModelServer status write.
 	statusUpdateTimeout = 5 * time.Second
 

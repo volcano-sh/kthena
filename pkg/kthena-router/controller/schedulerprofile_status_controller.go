@@ -40,30 +40,14 @@ import (
 	aiv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
 )
 
-// ProfileBuildStatusReader reports the profile's build outcome and signals
-// when it changes. Declared here so this package does not import scheduler.
-type ProfileBuildStatusReader interface {
-	BuildStatus(key types.NamespacedName) (built bool, buildErr error)
-	// StatusNotify signals that at least one profile's build status changed.
-	StatusNotify() <-chan struct{}
-	// TakePendingNotifies returns and clears the profiles whose build status
-	// changed.
-	TakePendingNotifies() []types.NamespacedName
-}
-
-// ProfileStatusController reports the resolution state of a ModelServer's
-// referenced SchedulerProfile on the ModelServer's status. It observes
-// ModelServer events and the build-outcome notifications, and is the single
-// writer of the SchedulerProfileResolved condition.
+// ProfileStatusController reports on the ModelServer's status whether its
+// referenced SchedulerProfile exists in the same namespace.
 type ProfileStatusController struct {
 	modelServerLister      listerv1alpha1.ModelServerLister
 	schedulerProfileLister listerv1alpha1.SchedulerProfileLister
 
 	modelServerSynced      cache.InformerSynced
 	schedulerProfileSynced cache.InformerSynced
-
-	// buildStatus reports the chain build outcome and signals its changes.
-	buildStatus ProfileBuildStatusReader
 
 	kthenaClient clientset.Interface
 
@@ -76,7 +60,6 @@ type ProfileStatusController struct {
 
 func NewProfileStatusController(
 	kthenaInformerFactory informersv1alpha1.SharedInformerFactory,
-	buildStatus ProfileBuildStatusReader,
 	kthenaClient clientset.Interface,
 ) (*ProfileStatusController, error) {
 	modelServerInformer := kthenaInformerFactory.Networking().V1alpha1().ModelServers()
@@ -87,7 +70,6 @@ func NewProfileStatusController(
 		schedulerProfileLister: schedulerProfileInformer.Lister(),
 		modelServerSynced:      modelServerInformer.Informer().HasSynced,
 		schedulerProfileSynced: schedulerProfileInformer.Informer().HasSynced,
-		buildStatus:            buildStatus,
 		kthenaClient:           kthenaClient,
 		workqueue:              workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[any]()),
 		initialSync:            &atomic.Bool{},
@@ -96,13 +78,29 @@ func NewProfileStatusController(
 
 	_, err := modelServerInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: controller.enqueueModelServer,
-		UpdateFunc: func(_, new interface{}) {
-			controller.enqueueModelServer(new)
+		UpdateFunc: func(oldObj, newObj interface{}) {
+			// Status/metadata writes keep the generation equal; waking on them
+			// lets conflicting replica reports ping-pong the condition.
+			oldMS, okO := oldObj.(*aiv1alpha1.ModelServer)
+			newMS, okN := newObj.(*aiv1alpha1.ModelServer)
+			if okO && okN && oldMS.Generation == newMS.Generation {
+				return
+			}
+			controller.enqueueModelServer(newObj)
 		},
 		DeleteFunc: controller.enqueueModelServer,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to add modelserver event handler for profile status controller: %w", err)
+	}
+
+	_, err = schedulerProfileInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		// Only Add and Delete change whether the referenced profile exists.
+		AddFunc:    controller.enqueueModelServersReferencingProfileObj,
+		DeleteFunc: controller.enqueueModelServersReferencingProfileObj,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to add schedulerprofile event handler for profile status controller: %w", err)
 	}
 
 	return controller, nil
@@ -119,7 +117,6 @@ func (c *ProfileStatusController) Run(stopCh <-chan struct{}) error {
 	c.workqueue.Add(initialSyncSignal)
 
 	go wait.Until(c.runWorker, time.Second, stopCh)
-	go c.consumeStatusNotify(stopCh)
 
 	<-stopCh
 	return nil
@@ -127,23 +124,6 @@ func (c *ProfileStatusController) Run(stopCh <-chan struct{}) error {
 
 func (c *ProfileStatusController) HasSynced() bool {
 	return c.initialSync.Load()
-}
-
-// consumeStatusNotify re-enqueues referencing ModelServers whenever a
-// profile's build status changes: the async chain build may finish after a
-// sync already skipped reporting as in-flight, and nothing else re-triggers
-// those ModelServers.
-func (c *ProfileStatusController) consumeStatusNotify(stopCh <-chan struct{}) {
-	for {
-		select {
-		case <-stopCh:
-			return
-		case <-c.buildStatus.StatusNotify():
-			for _, key := range c.buildStatus.TakePendingNotifies() {
-				c.enqueueModelServersReferencingProfile(key.Namespace, key.Name)
-			}
-		}
-	}
 }
 
 func (c *ProfileStatusController) runWorker() {
@@ -205,10 +185,10 @@ func (c *ProfileStatusController) syncHandler(key string) error {
 	return c.reportSchedulerProfileCondition(ms)
 }
 
-// reportSchedulerProfileCondition reports the referenced SchedulerProfile's
-// resolution state on the ModelServer's status.
+// reportSchedulerProfileCondition reports whether the referenced
+// SchedulerProfile exists in the ModelServer's namespace.
 func (c *ProfileStatusController) reportSchedulerProfileCondition(ms *aiv1alpha1.ModelServer) error {
-	if c.kthenaClient == nil || c.buildStatus == nil {
+	if c.kthenaClient == nil {
 		return nil
 	}
 	if ms.Spec.TrafficPolicy == nil ||
@@ -221,35 +201,19 @@ func (c *ProfileStatusController) reportSchedulerProfileCondition(ms *aiv1alpha1
 	ref := *ms.Spec.TrafficPolicy.LoadBalancer.SchedulerProfile
 	profileKey := types.NamespacedName{Namespace: ms.Namespace, Name: ref}
 
-	built, buildErr := c.buildStatus.BuildStatus(profileKey)
-	if !built && buildErr == nil {
-		// The chain build runs in an async store callback, so a just-created
-		// profile may not have finished building when this sync runs. A
-		// profile that the lister knows about is in-flight, not missing —
-		// keep the current condition and poll until an outcome exists: the
-		// status-change signal does not fire for a build that a profile
-		// deletion voids before it commits.
-		if _, err := c.schedulerProfileLister.SchedulerProfiles(ms.Namespace).Get(ref); err == nil {
-			c.workqueue.AddAfter(ms.Namespace+"/"+ms.Name, profileResolutionPollInterval)
-			return nil
-		}
-	}
-
 	var status metav1.ConditionStatus
 	var reason, message string
-	switch {
-	case buildErr != nil:
-		status = metav1.ConditionFalse
-		reason = aiv1alpha1.SchedulerProfileResolvedReasonResolutionFailed
-		message = fmt.Sprintf("SchedulerProfile %q failed to build: %v (the previously built configuration, if any, is still serving)", profileKey.String(), buildErr)
-	case !built:
+	if _, err := c.schedulerProfileLister.SchedulerProfiles(ms.Namespace).Get(ref); err != nil {
+		if !errors.IsNotFound(err) {
+			return err
+		}
 		status = metav1.ConditionFalse
 		reason = aiv1alpha1.SchedulerProfileResolvedReasonNotFound
 		message = fmt.Sprintf("SchedulerProfile %q not found", profileKey.String())
-	default:
+	} else {
 		status = metav1.ConditionTrue
 		reason = aiv1alpha1.SchedulerProfileResolvedReasonResolved
-		message = fmt.Sprintf("SchedulerProfile %q is resolved and serving", profileKey.String())
+		message = fmt.Sprintf("SchedulerProfile %q exists", profileKey.String())
 	}
 	cond := metav1.Condition{
 		Type:               aiv1alpha1.SchedulerProfileResolvedConditionType,
@@ -312,13 +276,30 @@ func (c *ProfileStatusController) clearSchedulerProfileCondition(ms *aiv1alpha1.
 func (c *ProfileStatusController) enqueueModelServer(obj interface{}) {
 	key, err := cache.DeletionHandlingMetaNamespaceKeyFunc(obj)
 	if err != nil {
+		utilruntime.HandleError(err)
 		return
 	}
 	c.workqueue.Add(key)
 }
 
+// enqueueModelServersReferencingProfileObj re-queues every ModelServer
+// referencing the SchedulerProfile carried by obj.
+func (c *ProfileStatusController) enqueueModelServersReferencingProfileObj(obj interface{}) {
+	key, err := cache.DeletionHandlingMetaNamespaceKeyFunc(obj)
+	if err != nil {
+		utilruntime.HandleError(err)
+		return
+	}
+	namespace, name, err := cache.SplitMetaNamespaceKey(key)
+	if err != nil {
+		utilruntime.HandleError(err)
+		return
+	}
+	c.enqueueModelServersReferencingProfile(namespace, name)
+}
+
 // enqueueModelServersReferencingProfile re-queues every ModelServer referencing
-// the profile, so their conditions are re-reported after its status changed.
+// the profile, so their conditions are re-reported after the profile changed.
 func (c *ProfileStatusController) enqueueModelServersReferencingProfile(namespace, name string) {
 	servers, err := c.modelServerLister.ModelServers(namespace).List(labels.Everything())
 	if err != nil {

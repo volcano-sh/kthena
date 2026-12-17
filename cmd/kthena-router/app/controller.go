@@ -57,7 +57,7 @@ type aggregatedController struct {
 
 var _ Controller = &aggregatedController{}
 
-func startControllers(store datastore.Store, stop <-chan struct{}, enableGatewayAPI bool, defaultPort string, enableGatewayAPIInferenceExtension bool, kubeAPIQPS float32, kubeAPIBurst int, transportRegistry *common.TransportRegistry, buildStatus controller.ProfileBuildStatusReader) Controller {
+func startControllers(store datastore.Store, stop <-chan struct{}, enableGatewayAPI bool, defaultPort string, enableGatewayAPIInferenceExtension bool, kubeAPIQPS float32, kubeAPIBurst int, transportRegistry *common.TransportRegistry) Controller {
 	cfg, err := kube.BuildConfig("", "")
 	if err != nil {
 		klog.Fatalf("Error building kubeconfig: %s", err.Error())
@@ -95,7 +95,7 @@ func startControllers(store datastore.Store, stop <-chan struct{}, enableGateway
 	if err != nil {
 		klog.Fatalf("Error creating model server controller: %s", err.Error())
 	}
-	profileStatusController, err := controller.NewProfileStatusController(kthenaInformerFactory, buildStatus, kthenaClient)
+	profileStatusController, err := controller.NewProfileStatusController(kthenaInformerFactory, kthenaClient)
 	if err != nil {
 		klog.Fatalf("Error creating profile status controller: %s", err.Error())
 	}
