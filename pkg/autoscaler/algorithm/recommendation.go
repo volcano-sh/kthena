@@ -47,6 +47,7 @@ func (alg *RecommendedInstancesAlgorithm) GetRecommendedInstances() (recommended
 	}
 	recommendedInstances = 0
 	skip = true
+	missingMetric := false
 	for name, target := range alg.MetricTargets {
 		externalMetric, ok := alg.ExternalMetrics[name]
 		if ok {
@@ -67,11 +68,20 @@ func (alg *RecommendedInstancesAlgorithm) GetRecommendedInstances() (recommended
 				alg.ReadyInstancesMetrics[name],
 			); ok {
 				updateRecommendation(&recommendedInstances, &skip, desired)
+			} else {
+				missingMetric = true
 			}
 		}
 	}
 	if !skip {
 		recommendedInstances = min(max(recommendedInstances, alg.MinInstances), alg.MaxInstances)
+		// An unavailable metric may call for more capacity. Keep scale-up
+		// recommendations, but wait for all metrics before scaling down.
+		if missingMetric && recommendedInstances < alg.CurrentInstancesCount {
+			klog.InfoS("Holding scale-down because a configured metric is unavailable",
+				"currentReplicas", alg.CurrentInstancesCount, "recommendedReplicas", recommendedInstances)
+			recommendedInstances = alg.CurrentInstancesCount
+		}
 	}
 	return recommendedInstances, skip
 }

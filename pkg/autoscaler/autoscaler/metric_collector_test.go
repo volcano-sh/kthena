@@ -601,8 +601,12 @@ func TestUpdateMetricsTreatsNonFinitePodValuesAsMissing(t *testing.T) {
 	}
 }
 
-func TestUpdateMetricsWithDisjointSelectorsScalesToMinAtZeroLoad(t *testing.T) {
+func TestUpdateMetricsWithDisjointSelectors(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/unavailable" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		_, _ = io.WriteString(w, "# TYPE waiting gauge\nwaiting 0\n# TYPE kv gauge\nkv 0\n")
 	}))
 	t.Cleanup(server.Close)
@@ -640,12 +644,13 @@ func TestUpdateMetricsWithDisjointSelectorsScalesToMinAtZeroLoad(t *testing.T) {
 		targets,
 	)
 
-	unreadyCount, readyMetrics, externalMetrics, err := collector.UpdateMetrics(context.Background(), podLister, map[string]workload.MetricSource{
+	sources := map[string]workload.MetricSource{
 		"waiting": {Pod: &workload.PodMetricSource{Name: "waiting", Port: int32(port),
 			LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"role": "prefill"}}}},
 		"kv": {Pod: &workload.PodMetricSource{Name: "kv", Port: int32(port),
 			LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"role": "decode"}}}},
-	})
+	}
+	unreadyCount, readyMetrics, externalMetrics, err := collector.UpdateMetrics(context.Background(), podLister, sources)
 	require.NoError(t, err)
 	require.Equal(t, map[string][]algorithm.Metrics{
 		"waiting": {{"waiting": 0}, {"waiting": 0}},
@@ -667,4 +672,14 @@ func TestUpdateMetricsWithDisjointSelectorsScalesToMinAtZeroLoad(t *testing.T) {
 	recommended, skip := alg.GetRecommendedInstances()
 	require.False(t, skip)
 	require.Equal(t, int32(1), recommended)
+
+	// Lose the entire decode metric while prefill continues reporting zero load.
+	sources["kv"].Pod.Uri = "/unavailable"
+	alg.UnreadyInstancesCountByMetric, alg.ReadyInstancesMetrics, alg.ExternalMetrics, err =
+		collector.UpdateMetrics(context.Background(), podLister, sources)
+	require.NoError(t, err)
+	require.Equal(t, []algorithm.Metrics{{"waiting": 0}, {"waiting": 0}}, alg.ReadyInstancesMetrics["waiting"])
+	recommended, skip = alg.GetRecommendedInstances()
+	require.False(t, skip)
+	require.Equal(t, int32(4), recommended)
 }
