@@ -1133,6 +1133,84 @@ func TestAStoppedRunIsContinuedByTheNextRun(t *testing.T) {
 	assert.Equal(t, map[string]int{"q1": 1, "q2": 1, "q3": 2, "q4": 1}, f.model.prompts(), "only the line in flight at the stop is sent again")
 }
 
+// heldVolume holds the third sync of a run's segments, the first one after an answer, until freed.
+type heldVolume struct {
+	FileStore
+	syncs   atomic.Int32
+	waiting chan struct{}
+	release chan struct{}
+	held    sync.Once
+	freed   sync.Once
+}
+
+// newHeldVolume frees everything when the test ends, so a test that fails early leaves nothing blocked.
+func newHeldVolume(t *testing.T, files FileStore) *heldVolume {
+	v := &heldVolume{FileStore: files, waiting: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(func() {
+		v.hold()
+		v.free()
+	})
+	return v
+}
+
+func (v *heldVolume) hold() { v.held.Do(func() { close(v.waiting) }) }
+
+func (v *heldVolume) free() { v.freed.Do(func() { close(v.release) }) }
+
+func (v *heldVolume) Append(ctx context.Context, tenant, id string) (AppendFile, error) {
+	file, err := v.FileStore.Append(ctx, tenant, id)
+	return heldFile{AppendFile: file, volume: v}, err
+}
+
+type heldFile struct {
+	AppendFile
+	volume *heldVolume
+}
+
+func (f heldFile) Sync() error {
+	// The start of the run syncs both segments first.
+	if f.volume.syncs.Add(1) == 3 {
+		f.volume.hold()
+		<-f.volume.release
+	}
+	return f.AppendFile.Sync()
+}
+
+func TestAnAnswerThatArrivesDuringAShutdownIsSaved(t *testing.T) {
+	f := newRunFixture(t)
+	f.exec.concurrency = 2
+	f.exec.progressEvery = 1
+	f.exec.progressAfter = time.Hour
+	volume := newHeldVolume(t, f.files)
+	f.exec.files = volume
+	answered := make(chan struct{})
+	f.model.answer = func(_ context.Context, request *Request) *Response {
+		if strings.Contains(string(request.Body), `"q2"`) {
+			// q2 is answered while the run syncs the answer to q1.
+			<-volume.waiting
+			defer close(answered)
+		}
+		return &Response{StatusCode: http.StatusOK, Body: []byte(`{}`)}
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	_, first := f.claimBatch(t, chat("q1")+chat("q2"))
+	finished := f.runInBackground(ctx, first)
+	select {
+	case <-answered:
+	case <-time.After(eventually):
+		t.Fatal("q2 was never answered")
+	}
+	stop()
+	volume.free()
+	require.ErrorIs(t, waitForRun(t, finished), context.Canceled)
+	assert.Equal(t, int64(2), f.job(t).Completed, "the last checkpoint keeps the answer that waited to be written")
+
+	f.model.answer = nil
+	require.NoError(t, f.exec.run(context.Background(), f.nextRun(t, first)))
+	assert.Equal(t, map[string]int{"q1": 1, "q2": 1}, f.model.prompts(), "an answer that was paid for is not asked for again")
+}
+
 // diesAfter saves only the first checkpoints of a run, as a replica does that then dies.
 type diesAfter struct {
 	Store

@@ -257,8 +257,8 @@ func (e *executor) answer(ctx context.Context, lease *Lease, job *Job, total int
 				answered = nil
 				continue
 			}
-			// A stopped run publishes nothing, and an aborted line gets its error line later.
-			if failure != nil || ctx.Err() != nil || result.aborted {
+			// A finished answer is kept even after a stop, and only a line that the stop cut off is skipped.
+			if failure != nil || result.aborted {
 				continue
 			}
 			if failure = out.write(result); failure != nil {
