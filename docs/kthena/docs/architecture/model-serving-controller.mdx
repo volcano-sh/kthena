@@ -136,6 +136,8 @@ still finish on the container instance check alone. The API server creates every
 Pod without `status.observedGeneration`, so a Pod kubelet has not acknowledged
 yet (no `status.startTime`), such as one recovery just recreated, makes the
 start wait instead of concluding that the cluster lacks generation tracking.
+It waits only when nothing else requires recreation: an unschedulable Pod is
+never acknowledged, and a template change may be what makes it schedulable.
 
 Every rolling update round runs two parts, in this order:
 

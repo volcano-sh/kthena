@@ -1550,7 +1550,11 @@ func (c *ModelServingController) handlePodAfterGraceTime(ms *workloadv1alpha1.Mo
 		if newPod.UID != errPod.UID {
 			return
 		}
-		// An unfinished in-place update counts as not recovered.
+		// An unfinished in-place update counts as not recovered, unless the Pod finished
+		// the update it failed in and started another, which has its own progress deadline.
+		if inplace.StartedAnotherUpdate(errPod, newPod) {
+			return
+		}
 		if utils.IsPodRunningAndReady(newPod) && !inplace.IsUpdating(newPod) {
 			return
 		}

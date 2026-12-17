@@ -98,6 +98,17 @@ func HasUnexpectedRestart(pod *corev1.Pod) bool {
 	return GetState(pod).HasUnexpectedRestart(pod)
 }
 
+// StartedAnotherUpdate reports whether after, a later copy of before, is being
+// updated in place by an update that before did not have, for example one started
+// after the update of before finished.
+func StartedAnotherUpdate(before, after *corev1.Pod) bool {
+	earlier, current := GetState(before), GetState(after)
+	if !current.InProgress() {
+		return false
+	}
+	return !earlier.InProgress() || earlier.Revision != current.Revision || !earlier.StartedAt.Equal(&current.StartedAt)
+}
+
 // TracksGeneration reports whether the cluster reports which Pod spec kubelet has
 // observed: the API server sets metadata.generation (Kubernetes 1.33+) and kubelet
 // sets status.observedGeneration (PodObservedGenerationTracking, on by default since

@@ -267,6 +267,19 @@ func TestUpdateServingGroupInPlaceOrRecreate(t *testing.T) {
 				pod.Status = corev1.PodStatus{Phase: corev1.PodPending}
 			},
 		},
+		{
+			// A Pod that cannot be scheduled is never acknowledged; fixing its template must
+			// still replace it.
+			name: "pod kubelet has not acknowledged is recreated when more than images change",
+			newMutate: func(ms *workloadv1alpha1.ModelServing) {
+				ms.Spec.Template.Roles[0].EntryTemplate.Spec.NodeSelector = map[string]string{"pool": "gpu"}
+			},
+			podMutate: func(pod *corev1.Pod) {
+				pod.Generation = 1
+				pod.Status = corev1.PodStatus{Phase: corev1.PodPending}
+			},
+			wantRecreated: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1289,12 +1302,15 @@ func TestHalfPatchedUnitHitsDeadline(t *testing.T) {
 
 func TestGraceTimeKeepsOnlyPodsThatFinishedTheUpdate(t *testing.T) {
 	tests := []struct {
-		name       string
-		finished   bool
-		wantDelete bool
+		name         string
+		finished     bool
+		startedAgain bool
+		wantDelete   bool
 	}{
 		{name: "ready on the old container instance is still deleted", wantDelete: true},
 		{name: "ready after finishing the update is kept", finished: true},
+		// The new update has its own progress deadline; the old timer must not cut it short.
+		{name: "finished and started another update is kept", finished: true, startedAgain: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1304,16 +1320,25 @@ func TestGraceTimeKeepsOnlyPodsThatFinishedTheUpdate(t *testing.T) {
 			ctx := context.Background()
 			sg := datastore.ServingGroup{Name: inPlaceTestGroup, Revision: f.oldRev, Status: datastore.ServingGroupRunning}
 			require.NoError(t, f.controller.updateServingGroup(ctx, f.newMS, sg, f.newRev))
-			pod := f.syncPodFromAPI(t).DeepCopy()
+			errPod := f.syncPodFromAPI(t).DeepCopy()
+			pod := errPod.DeepCopy()
 			if tt.finished {
 				kubeletRestart("img:v2", "id-v2")(&pod.Status.ContainerStatuses[0])
 				_, err := f.kubeClient.CoreV1().Pods("default").Update(ctx, pod, metav1.UpdateOptions{})
 				require.NoError(t, err)
 				pod = f.syncPodFromAPI(t)
 			}
+			if tt.startedAgain {
+				require.NoError(t, inplace.CompleteUpdate(ctx, f.kubeClient, pod, f.newRev, ""))
+				_, err := inplace.UpdateImages(ctx, f.kubeClient, f.syncPodFromAPI(t), map[string]string{"prefill-container": "img:v3"}, "rev-v3", time.Now())
+				require.NoError(t, err)
+				require.True(t, inplace.IsUpdating(f.syncPodFromAPI(t)))
+			} else {
+				errPod = pod
+			}
 			f.kubeClient.ClearActions()
 
-			f.controller.handlePodAfterGraceTime(f.newMS, pod)
+			f.controller.handlePodAfterGraceTime(f.newMS, errPod)
 
 			assert.Equal(t, tt.wantDelete, podDeleted(f))
 		})

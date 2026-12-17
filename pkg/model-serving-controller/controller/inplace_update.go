@@ -275,6 +275,7 @@ func (c *ModelServingController) chooseUpdateAction(ctx context.Context, ms *wor
 		return actionWait, "", nil
 	}
 	checkedSources := map[string]bool{}
+	awaitKubelet := false
 	for _, pod := range pods {
 		if utils.IsPodTerminating(pod) {
 			return actionWait, "", nil
@@ -293,13 +294,14 @@ func (c *ModelServingController) chooseUpdateAction(ctx context.Context, ms *wor
 			return actionRecreate, reason, nil
 		}
 		if !inplace.TracksGeneration(pod) {
-			if !inplace.AcknowledgedByKubelet(pod) {
-				// The API server creates every Pod without status.observedGeneration, so a Pod
-				// that recovery just recreated says nothing about the cluster yet.
-				c.enqueueModelServingAfter(ms, enqueueAfter)
-				return actionWait, "", nil
+			if inplace.AcknowledgedByKubelet(pod) {
+				return actionRecreate, fmt.Sprintf("pod %s does not report status.observedGeneration, which needs Kubernetes 1.34 or later", pod.Name), nil
 			}
-			return actionRecreate, fmt.Sprintf("pod %s does not report status.observedGeneration, which needs Kubernetes 1.34 or later", pod.Name), nil
+			// The API server creates every Pod without status.observedGeneration, so a Pod
+			// kubelet has not acknowledged yet says nothing about the cluster. Only wait for it
+			// when nothing below requires recreation: an unschedulable Pod is never
+			// acknowledged, and a template change may be what makes it schedulable.
+			awaitKubelet = true
 		}
 		if missing := inplace.MissingContainers(ms, pod); len(missing) > 0 {
 			return actionRecreate, fmt.Sprintf("pod %s has no container %v of the target template", pod.Name, missing), nil
@@ -322,6 +324,10 @@ func (c *ModelServingController) chooseUpdateAction(ctx context.Context, ms *wor
 		if _, drift := inplace.ChangedImages(pod, inplace.TemplateImages(ms, pod), inplace.TemplateImages(source, pod)); len(drift) > 0 {
 			return actionRecreate, fmt.Sprintf("pod %s runs images of containers %v that match neither the old nor the new template", pod.Name, drift), nil
 		}
+	}
+	if awaitKubelet {
+		c.enqueueModelServingAfter(ms, enqueueAfter)
+		return actionWait, "", nil
 	}
 	return actionPatch, "", nil
 }
