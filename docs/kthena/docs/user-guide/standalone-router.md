@@ -17,14 +17,26 @@ apply with `kubectl`, so a configuration can be moved between both modes.
 kthena-router \
   --config-source=file \
   --config-dir=/etc/kthena/resources \
-  --config-sync-period=10s
+  --config-sync-period=10s \
+  --router-config=/etc/kthena/routerConfiguration.yaml
 ```
 
-| Flag                   | Default                 | Description                                                   |
-| ---------------------- | ----------------------- | ------------------------------------------------------------- |
-| `--config-source`      | `kubernetes`            | Where resources are read from. One of `kubernetes` or `file`. |
-| `--config-dir`         | `/etc/kthena/resources` | Directory holding the manifests when `--config-source=file`.  |
-| `--config-sync-period` | `10s`                   | How often the directory is re-read.                           |
+| Flag                   | Default                                | Description                                                   |
+| ---------------------- | -------------------------------------- | ------------------------------------------------------------- |
+| `--config-source`      | `kubernetes`                           | Where resources are read from. One of `kubernetes` or `file`. |
+| `--config-dir`         | `/etc/kthena/resources`                | Directory holding the manifests when `--config-source=file`.  |
+| `--config-sync-period` | `10s`                                  | How often the directory is re-read.                           |
+| `--router-config`      | `/etc/config/routerConfiguration.yaml` | Scheduler and authentication configuration file.              |
+
+The router exits at startup if it cannot read the `--router-config` file. On a
+cluster the Helm chart mounts it from the `kthena-router-config` ConfigMap, but
+in standalone mode you have to provide it yourself. It uses the same format as
+the `routerConfiguration` key of that ConfigMap, see
+[Inference Router Customization](./config-router). A copy of the Helm chart
+defaults is available in
+[examples/kthena-router/standalone-router-config.yaml](https://github.com/volcano-sh/kthena/blob/main/examples/kthena-router/standalone-router-config.yaml).
+Keep it outside `--config-dir`, because every YAML file in that directory is
+read as a resource manifest.
 
 The router reads every `.yaml`, `.yml` and `.json` file directly inside the
 directory; sub-directories are ignored. A file may contain several documents
