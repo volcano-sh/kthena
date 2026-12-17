@@ -270,7 +270,7 @@ func decodeObject(raw json.RawMessage, typeMeta metav1.TypeMeta, res *resources)
 		if ok, reason := webhook.ValidateModelRoute(obj); !ok {
 			return fmt.Errorf("invalid ModelRoute %s/%s: %s", obj.Namespace, obj.Name, reason)
 		}
-		res.modelRoutes[obj.Namespace+"/"+obj.Name] = obj
+		return insertResource(res.modelRoutes, obj.Namespace+"/"+obj.Name, obj, typeMeta.Kind)
 	case typeMeta.APIVersion == aiv1alpha1.SchemeGroupVersion.String() && typeMeta.Kind == aiv1alpha1.ModelServerKind:
 		obj := &aiv1alpha1.ModelServer{}
 		if err := unmarshal(raw, obj, &obj.ObjectMeta); err != nil {
@@ -280,7 +280,7 @@ func decodeObject(raw json.RawMessage, typeMeta metav1.TypeMeta, res *resources)
 		if ok, reason := webhook.ValidateModelServer(obj); !ok {
 			return fmt.Errorf("invalid ModelServer %s/%s: %s", obj.Namespace, obj.Name, reason)
 		}
-		res.modelServers[utils.GetNamespaceName(obj)] = obj
+		return insertResource(res.modelServers, utils.GetNamespaceName(obj), obj, typeMeta.Kind)
 	case typeMeta.APIVersion == aiv1alpha1.SchemeGroupVersion.String() && typeMeta.Kind == aiv1alpha1.ExternalModelProviderKind:
 		obj := &aiv1alpha1.ExternalModelProvider{}
 		if err := unmarshal(raw, obj, &obj.ObjectMeta); err != nil {
@@ -290,7 +290,7 @@ func decodeObject(raw json.RawMessage, typeMeta metav1.TypeMeta, res *resources)
 		if ok, reason := webhook.ValidateExternalModelProvider(obj); !ok {
 			return fmt.Errorf("invalid ExternalModelProvider %s/%s: %s", obj.Namespace, obj.Name, reason)
 		}
-		res.providers[utils.GetNamespaceName(obj)] = obj
+		return insertResource(res.providers, utils.GetNamespaceName(obj), obj, typeMeta.Kind)
 	case typeMeta.APIVersion == "v1" && typeMeta.Kind == "Secret":
 		obj := &corev1.Secret{}
 		if err := unmarshal(raw, obj, &obj.ObjectMeta); err != nil {
@@ -308,10 +308,19 @@ func decodeObject(raw json.RawMessage, typeMeta metav1.TypeMeta, res *resources)
 			}
 			obj.StringData = nil
 		}
-		res.secrets[utils.GetNamespaceName(obj)] = obj
+		return insertResource(res.secrets, utils.GetNamespaceName(obj), obj, typeMeta.Kind)
 	default:
 		klog.Warningf("ignoring unsupported resource %s/%s", typeMeta.APIVersion, typeMeta.Kind)
 	}
+	return nil
+}
+
+// insertResource rejects duplicate identities within one resource kind and snapshot.
+func insertResource[K comparable, V any](objects map[K]V, key K, obj V, kind string) error {
+	if _, exists := objects[key]; exists {
+		return fmt.Errorf("duplicate %s %v", kind, key)
+	}
+	objects[key] = obj
 	return nil
 }
 

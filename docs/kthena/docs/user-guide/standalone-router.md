@@ -38,7 +38,8 @@ Because there is no API server in this mode, the admission webhook is disabled
 automatically and `--enable-gateway-api` cannot be used. The manifests are
 instead validated with the same rules when the directory is loaded; if any
 document is invalid, the whole snapshot is rejected and the router keeps
-serving the last good one.
+serving the last good one. Each combination of kind, namespace, and name must
+be unique across the directory, including within multi-document files.
 
 ## Configuring serving instances
 
