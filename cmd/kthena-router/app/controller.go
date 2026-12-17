@@ -95,10 +95,6 @@ func startControllers(store datastore.Store, stop <-chan struct{}, enableGateway
 	if err != nil {
 		klog.Fatalf("Error creating model server controller: %s", err.Error())
 	}
-	profileStatusController, err := controller.NewProfileStatusController(kthenaInformerFactory, buildStatus, kthenaClient)
-	if err != nil {
-		klog.Fatalf("Error creating profile status controller: %s", err.Error())
-	}
 	schedulerProfileController, err := controller.NewSchedulerProfileController(kthenaInformerFactory, store)
 	if err != nil {
 		klog.Fatalf("Error creating scheduler profile controller: %s", err.Error())
@@ -192,9 +188,19 @@ func startControllers(store datastore.Store, stop <-chan struct{}, enableGateway
 		}
 	}()
 	go func() {
-		if err := profileStatusController.Run(stop); err != nil {
-			klog.Fatalf("Error running profile status controller: %s", err.Error())
-		}
+		// Single authority for the SchedulerProfileResolved condition: only
+		// the lease holder reports status. A fresh controller per term —
+		// the previous term's workqueue was shut down with its lease.
+		controller.RunWithLeaderElection(kubeClient, controller.RouterLeaderLeaseName,
+			func(reporterCtx context.Context) {
+				reporter, err := controller.NewProfileStatusController(kthenaInformerFactory, buildStatus, kthenaClient)
+				if err != nil {
+					klog.Fatalf("Error creating profile status controller: %s", err.Error())
+				}
+				if err := reporter.Run(reporterCtx); err != nil {
+					klog.Fatalf("Error running profile status controller: %s", err.Error())
+				}
+			}, stop)
 	}()
 	go func() {
 		if err := schedulerProfileController.Run(stop); err != nil {

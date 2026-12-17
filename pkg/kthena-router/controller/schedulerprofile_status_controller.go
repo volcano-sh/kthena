@@ -96,8 +96,15 @@ func NewProfileStatusController(
 
 	_, err := modelServerInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: controller.enqueueModelServer,
-		UpdateFunc: func(_, new interface{}) {
-			controller.enqueueModelServer(new)
+		UpdateFunc: func(oldObj, newObj interface{}) {
+			// Status/metadata writes keep the generation equal; waking on them
+			// lets conflicting replica reports ping-pong the condition.
+			oldMS, okO := oldObj.(*aiv1alpha1.ModelServer)
+			newMS, okN := newObj.(*aiv1alpha1.ModelServer)
+			if okO && okN && oldMS.Generation == newMS.Generation {
+				return
+			}
+			controller.enqueueModelServer(newObj)
 		},
 		DeleteFunc: controller.enqueueModelServer,
 	})
@@ -108,20 +115,20 @@ func NewProfileStatusController(
 	return controller, nil
 }
 
-func (c *ProfileStatusController) Run(stopCh <-chan struct{}) error {
+func (c *ProfileStatusController) Run(ctx context.Context) error {
 	defer utilruntime.HandleCrash()
 	defer c.workqueue.ShutDown()
 
-	if ok := cache.WaitForCacheSync(stopCh, c.modelServerSynced, c.schedulerProfileSynced); !ok {
+	if ok := cache.WaitForCacheSync(ctx.Done(), c.modelServerSynced, c.schedulerProfileSynced); !ok {
 		return fmt.Errorf("failed to wait for caches to sync")
 	}
-	c.ctx = wait.ContextForChannel(stopCh)
+	c.ctx = ctx
 	c.workqueue.Add(initialSyncSignal)
 
-	go wait.Until(c.runWorker, time.Second, stopCh)
-	go c.consumeStatusNotify(stopCh)
+	go wait.Until(c.runWorker, time.Second, ctx.Done())
+	go c.consumeStatusNotify(ctx.Done())
 
-	<-stopCh
+	<-ctx.Done()
 	return nil
 }
 

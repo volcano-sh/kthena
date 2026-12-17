@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,6 +32,7 @@ import (
 	"k8s.io/client-go/informers"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 
 	kthenafake "github.com/volcano-sh/kthena/client-go/clientset/versioned/fake"
 	informersv1alpha1 "github.com/volcano-sh/kthena/client-go/informers/externalversions"
@@ -232,7 +234,9 @@ func TestProfileStatusController_ReportsResolvedOnSync(t *testing.T) {
 	defer close(stop)
 	kthenaInformerFactory.Start(stop)
 	kubeInformerFactory.Start(stop)
-	go func() { _ = controller.Run(stop) }()
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+	go func() { _ = controller.Run(runCtx) }()
 
 	assert.Eventually(t, func() bool {
 		got, err := kthenaClient.NetworkingV1alpha1().ModelServers("default").Get(
@@ -263,7 +267,9 @@ func TestProfileStatusController_StatusNotifyConverges(t *testing.T) {
 	defer close(stop)
 	kthenaInformerFactory.Start(stop)
 	kubeInformerFactory.Start(stop)
-	go func() { _ = controller.Run(stop) }()
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+	go func() { _ = controller.Run(runCtx) }()
 
 	// Step 1: profile does not exist yet — NotFound is reported.
 	assert.Eventually(t, func() bool {
@@ -512,4 +518,123 @@ func TestProfileStatusController_RecoversAfterRepeatedFailures(t *testing.T) {
 
 	assert.Greater(t, writes.Load(), int32(failedWrites),
 		"the write must be retried past the fast budget, via the slow sweep, and eventually succeed")
+}
+
+// TestProfileStatusController_StatusOnlyUpdatesDoNotWake verifies the
+// generation filter: status-only updates must not re-enqueue (they would let
+// replicas' conflicting reports ping-pong the condition), a generation bump
+// must.
+func TestProfileStatusController_StatusOnlyUpdatesDoNotWake(t *testing.T) {
+	controller, kthenaClient, _, _, factory, _ := newProfileStatusTestController(t)
+
+	ms := newModelServerWithProfileRef("default", "ms", "p1")
+	ms.Generation = 1
+	_, err := kthenaClient.NetworkingV1alpha1().ModelServers("default").Create(
+		context.Background(), ms, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	stop := make(chan struct{})
+	defer close(stop)
+	factory.Start(stop)
+	require.True(t, cache.WaitForCacheSync(stop, factory.Networking().V1alpha1().ModelServers().Informer().HasSynced))
+
+	// Drain the initial Add event.
+	obj, _ := controller.workqueue.Get()
+	controller.workqueue.Done(obj)
+	controller.workqueue.Forget(obj)
+
+	// A status-only update keeps the generation equal and must not wake the
+	// controller.
+	got, err := kthenaClient.NetworkingV1alpha1().ModelServers("default").Get(
+		context.Background(), "ms", metav1.GetOptions{})
+	require.NoError(t, err)
+	got.Status.Conditions = []metav1.Condition{{Type: "Unrelated", Status: metav1.ConditionTrue}}
+	_, err = kthenaClient.NetworkingV1alpha1().ModelServers("default").Update(
+		context.Background(), got, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	time.Sleep(300 * time.Millisecond)
+	assert.Zero(t, controller.workqueue.Len(), "status-only updates must not enqueue")
+
+	// A generation bump (spec change) must enqueue.
+	got.Generation = 2
+	_, err = kthenaClient.NetworkingV1alpha1().ModelServers("default").Update(
+		context.Background(), got, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		return controller.workqueue.Len() == 1
+	}, 2*time.Second, 20*time.Millisecond, "spec changes must enqueue")
+	obj, _ = controller.workqueue.Get()
+	controller.workqueue.Done(obj)
+	controller.workqueue.Forget(obj)
+	assert.Equal(t, "default/ms", obj.(string))
+}
+
+// fakeBuildStatus is a ProfileBuildStatusReader stub with a fixed outcome.
+type fakeBuildStatus struct {
+	built    bool
+	buildErr error
+}
+
+func (f *fakeBuildStatus) BuildStatus(types.NamespacedName) (bool, error) {
+	return f.built, f.buildErr
+}
+
+func (f *fakeBuildStatus) StatusNotify() <-chan struct{} { return nil }
+
+func (f *fakeBuildStatus) TakePendingNotifies() []types.NamespacedName { return nil }
+
+// countModelServerStatusUpdates counts status-subresource writes, i.e. the
+// condition writes the controller is the single authority for.
+func countModelServerStatusUpdates(kthenaClient *kthenafake.Clientset) int {
+	n := 0
+	for _, action := range kthenaClient.Actions() {
+		if action.GetVerb() == "update" &&
+			action.GetResource().Resource == "modelservers" &&
+			action.GetSubresource() == "status" {
+			n++
+		}
+	}
+	return n
+}
+
+// TestProfileStatusController_SingleReporter covers the review scenario: two
+// replicas with conflicting build results must not both report — only the
+// lease holder writes the condition, so the writes stay bounded at one.
+func TestProfileStatusController_SingleReporter(t *testing.T) {
+	kubeClient := kubefake.NewSimpleClientset()
+	kthenaClient := kthenafake.NewSimpleClientset()
+	kthenaFactory := informersv1alpha1.NewSharedInformerFactory(kthenaClient, 0)
+
+	resolved := &fakeBuildStatus{built: true}                          // e.g. the new plugin is known here
+	failed := &fakeBuildStatus{buildErr: fmt.Errorf("unknown plugin")} // e.g. an old replica
+
+	// Both controllers must be created before the factory starts: only
+	// informers registered at Start time are ever started. They share the
+	// factory-cached informer, so both handlers see every event and only the
+	// lease holder's queue is drained.
+	leaderCtrl, err := NewProfileStatusController(kthenaFactory, resolved, kthenaClient)
+	require.NoError(t, err)
+	standbyCtrl, err := NewProfileStatusController(kthenaFactory, failed, kthenaClient)
+	require.NoError(t, err)
+
+	_, err = kthenaClient.NetworkingV1alpha1().ModelServers("default").Create(
+		context.Background(), newModelServerWithProfileRef("default", "ms", "p1"), metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	stop := make(chan struct{})
+	defer close(stop)
+	kthenaFactory.Start(stop)
+
+	go RunWithLeaderElection(kubeClient, RouterLeaderLeaseName,
+		func(ctx context.Context) { _ = leaderCtrl.Run(ctx) }, stop)
+	go RunWithLeaderElection(kubeClient, RouterLeaderLeaseName,
+		func(ctx context.Context) { _ = standbyCtrl.Run(ctx) }, stop)
+
+	// Exactly one reporter writes, exactly once; the standby never does.
+	require.Eventually(t, func() bool {
+		return countModelServerStatusUpdates(kthenaClient) == 1
+	}, 5*time.Second, 50*time.Millisecond, "the leader reports its view once")
+	time.Sleep(time.Second)
+	assert.Equal(t, 1, countModelServerStatusUpdates(kthenaClient),
+		"the standby must never write the condition")
 }

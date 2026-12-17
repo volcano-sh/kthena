@@ -58,6 +58,14 @@ rules:
       - get
       - update
       - patch
+  - apiGroups:
+      - coordination.k8s.io
+    resources:
+      - leases
+    verbs:
+      - create
+      - get
+      - update
   {{- if .Values.kthenaRouter.gatewayAPI.enabled }}
   - apiGroups:
       - gateway.networking.k8s.io
