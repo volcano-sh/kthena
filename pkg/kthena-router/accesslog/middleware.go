@@ -101,11 +101,11 @@ func SetRequestRouting(c *gin.Context, modelRoute, modelServer, selectedPod stri
 	}
 }
 
-// SetSelectedPods records the pod(s) of the current upstream attempt in the
+// StartUpstreamAttempt records a new upstream attempt and its pod(s) in the
 // access log context. prefillPod is empty for aggregated backends.
-func SetSelectedPods(c *gin.Context, pod, prefillPod string) {
+func StartUpstreamAttempt(c *gin.Context, attempt int, pod, prefillPod string) {
 	if ctx := GetAccessLogContext(c); ctx != nil {
-		ctx.SetSelectedPods(pod, prefillPod)
+		ctx.StartUpstreamAttempt(attempt, pod, prefillPod)
 	}
 }
 

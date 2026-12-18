@@ -156,9 +156,13 @@ func (ctx *AccessLogContext) SetModelRouting(modelRoute string, modelServer stri
 	ctx.SelectedPod = selectedPod
 }
 
-// SetSelectedPods records the pod(s) of the current upstream attempt.
-// prefillPod is empty for aggregated backends.
-func (ctx *AccessLogContext) SetSelectedPods(pod, prefillPod string) {
+// StartUpstreamAttempt records the 1-based number and the pod(s) of a new
+// upstream attempt. prefillPod is empty for aggregated backends. The upstream
+// status of a previous attempt is cleared, so it is never attributed to these
+// pods.
+func (ctx *AccessLogContext) StartUpstreamAttempt(attempt int, pod, prefillPod string) {
+	ctx.UpstreamAttempts = attempt
+	ctx.UpstreamStatusCode = 0
 	ctx.SelectedPod = pod
 	ctx.SelectedPrefillPod = prefillPod
 }
