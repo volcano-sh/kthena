@@ -1465,6 +1465,47 @@ func TestAnswersThatCouldNotBeSyncedAreNeverSaved(t *testing.T) {
 	assert.ElementsMatch(t, []any{"q1", "q2", "q3"}, customIDs(f.resultLines(t, done.OutputFileID)))
 }
 
+// slowSync is a volume that takes delay to make new bytes of a segment durable.
+type slowSync struct {
+	FileStore
+	delay time.Duration
+}
+
+func (v slowSync) Append(ctx context.Context, tenant, id string) (AppendFile, error) {
+	file, err := v.FileStore.Append(ctx, tenant, id)
+	return &slowSyncFile{AppendFile: file, delay: v.delay}, err
+}
+
+type slowSyncFile struct {
+	AppendFile
+	delay time.Duration
+	dirty bool
+}
+
+func (f *slowSyncFile) Write(p []byte) (int, error) {
+	f.dirty = true
+	return f.AppendFile.Write(p)
+}
+
+func (f *slowSyncFile) Sync() error {
+	if f.dirty {
+		time.Sleep(f.delay)
+	}
+	f.dirty = false
+	return f.AppendFile.Sync()
+}
+
+func TestAVolumeSlowerThanTheLastSaveMayTakeLosesNoAnswer(t *testing.T) {
+	f := newRunFixture(t)
+	f.exec.saveWait = 200 * time.Millisecond
+	f.exec.files = slowSync{FileStore: f.files, delay: 300 * time.Millisecond}
+	_, lease := f.claimBatch(t, chat("a")+chat("b"))
+	require.NoError(t, f.exec.run(context.Background(), lease), "a slow volume is not a broken one")
+	done := f.job(t)
+	assert.Equal(t, StatusCompleted, done.Status)
+	assert.ElementsMatch(t, []any{"a", "b"}, customIDs(f.resultLines(t, done.OutputFileID)))
+}
+
 func TestARunWhoseLastCheckpointFailsDoesNotFinishTheBatch(t *testing.T) {
 	f := newRunFixture(t)
 	f.exec.store = newDiesAfter(f.store, 1)

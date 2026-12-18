@@ -53,7 +53,7 @@ const (
 	progressAfter      = 5 * time.Second
 	// publishTimeout lets publishing go on after a stop, and must fit in the router's shutdown wait.
 	publishTimeout = 10 * time.Second
-	// saveTimeout bounds the last checkpoint of a run, which is written after shutdown starts too.
+	// saveTimeout bounds the first and the last checkpoint of a run, also once a shutdown has started.
 	saveTimeout = 5 * time.Second
 	// resultExpiration is how long result files live, the OpenAI default for batch files.
 	resultExpiration = 30 * 24 * time.Hour
@@ -96,12 +96,13 @@ type executor struct {
 	progressEvery int
 	progressAfter time.Duration
 	publishWait   time.Duration
+	saveWait      time.Duration
 	// maxAttempts is how many runs in a row may make no progress before the batch fails.
 	maxAttempts int64
 }
 
 func newExecutor(store Store, files FileStore, dispatcher Dispatcher) *executor {
-	return &executor{store: store, files: files, dispatcher: dispatcher, now: time.Now, newID: newID, concurrency: defaultConcurrency, maxLine: defaultMaxLineBytes, maxRequests: defaultMaxRequests, progressEvery: progressEvery, progressAfter: progressAfter, publishWait: publishTimeout, maxAttempts: defaultMaxAttempts}
+	return &executor{store: store, files: files, dispatcher: dispatcher, now: time.Now, newID: newID, concurrency: defaultConcurrency, maxLine: defaultMaxLineBytes, maxRequests: defaultMaxRequests, progressEvery: progressEvery, progressAfter: progressAfter, publishWait: publishTimeout, saveWait: saveTimeout, maxAttempts: defaultMaxAttempts}
 }
 
 // run runs the batch, or gives it up when too many runs in a row made no progress.
@@ -176,9 +177,7 @@ func (e *executor) attempt(ctx context.Context, lease *Lease, job *Job, stuck bo
 	if end == "" {
 		end, err = e.answer(ctx, lease, job, total, out, done)
 		// A run that stopped or failed saves its answers too, so the next run does not ask for them again.
-		saving, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
-		_, saveErr := e.save(saving, lease, total, out, done)
-		cancel()
+		_, saveErr := e.save(context.WithoutCancel(ctx), lease, total, out, done)
 		if err != nil {
 			return err
 		}
@@ -205,7 +204,10 @@ func (e *executor) save(ctx context.Context, lease *Lease, total int64, out *res
 	if err := out.sync(); err != nil {
 		return "", err
 	}
-	return e.store.Checkpoint(ctx, lease, out.checkpoint(total, done))
+	// The limit starts after the sync, which can take longer than that on a slow volume.
+	saving, cancel := context.WithTimeout(ctx, e.saveWait)
+	defer cancel()
+	return e.store.Checkpoint(saving, lease, out.checkpoint(total, done))
 }
 
 // count reads the input once, so the batch shows its total before the first line is sent.
