@@ -4402,6 +4402,102 @@ func TestUpdateModelServingStatusCountsAllServingGroups(t *testing.T) {
 	assert.Equal(t, string(workloadv1alpha1.ModelServingProgressing), updated.Status.Conditions[len(updated.Status.Conditions)-1].Type)
 }
 
+func TestSyncModelServingSteadyStateSkipsRedundantStatusUpdate(t *testing.T) {
+	ms := &workloadv1alpha1.ModelServing{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:  "default",
+			Name:       "steady-ms",
+			UID:        "steady-ms-uid",
+			Generation: 1,
+		},
+		Spec: workloadv1alpha1.ModelServingSpec{
+			Replicas: ptr.To[int32](1),
+			Template: workloadv1alpha1.ServingGroup{
+				Roles: []workloadv1alpha1.Role{{
+					Name:     "decode",
+					Replicas: ptr.To[int32](1),
+					EntryTemplate: workloadv1alpha1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{Name: "engine", Image: "test-image:v1"}},
+						},
+					},
+				}},
+			},
+			RecoveryPolicy: workloadv1alpha1.RoleRecreate,
+		},
+	}
+
+	c := newRevisionTestController(t, ms)
+	rev := utils.ModelServingRevision(ms)
+	_, err := utils.CreateControllerRevision(context.Background(), c.kubeClientSet, ms, rev, ms.Spec.Template.Roles)
+	require.NoError(t, err)
+
+	key := utils.GetNamespaceName(ms)
+	group := utils.GenerateServingGroupName(ms.Name, 0)
+	role := ms.Spec.Template.Roles[0]
+	c.store.AddServingGroup(key, 0, rev)
+	addMergeReadyInstance(t, c, ms, group, role, 0, rev, rev, utils.CalRoleTemplateHash(role))
+	require.NoError(t, c.store.UpdateServingGroupStatus(key, group, datastore.ServingGroupRunning))
+
+	require.NoError(t, c.syncModelServing(context.Background(), ms.Namespace+"/"+ms.Name))
+	latest, err := c.modelServingClient.WorkloadV1alpha1().ModelServings(ms.Namespace).Get(context.Background(), ms.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, int32(1), latest.Status.CurrentReplicas)
+	require.Equal(t, int32(1), latest.Status.UpdatedReplicas)
+	require.NoError(t, c.modelServingsInformer.GetIndexer().Update(latest))
+
+	fakeClient := c.modelServingClient.(*kthenafake.Clientset)
+	fakeClient.ClearActions()
+
+	require.NoError(t, c.syncModelServing(context.Background(), ms.Namespace+"/"+ms.Name))
+	for _, action := range fakeClient.Actions() {
+		if action.GetVerb() == "update" && action.GetSubresource() == "status" {
+			t.Fatalf("unexpected UpdateStatus call on unchanged steady-state ModelServing")
+		}
+	}
+}
+
+func TestSyncModelServingNilReplicasDoesNotPanicInStatusUpdate(t *testing.T) {
+	ms := &workloadv1alpha1.ModelServing{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:  "default",
+			Name:       "nil-replicas-role",
+			UID:        "nil-replicas-role-uid",
+			Generation: 1,
+		},
+		Spec: workloadv1alpha1.ModelServingSpec{
+			Replicas: nil,
+			RolloutStrategy: &workloadv1alpha1.RolloutStrategy{
+				Type: workloadv1alpha1.RoleRollingUpdate,
+			},
+			Template: workloadv1alpha1.ServingGroup{
+				Roles: []workloadv1alpha1.Role{{
+					Name:     "decode",
+					Replicas: ptr.To[int32](1),
+					EntryTemplate: workloadv1alpha1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{Name: "engine", Image: "test-image:v1"}},
+						},
+					},
+				}},
+			},
+			RecoveryPolicy: workloadv1alpha1.RoleRecreate,
+		},
+	}
+
+	c := newRevisionTestController(t, ms)
+	rev := utils.ModelServingRevision(ms)
+	_, err := utils.CreateControllerRevision(context.Background(), c.kubeClientSet, ms, rev, ms.Spec.Template.Roles)
+	require.NoError(t, err)
+
+	c.store.AddServingGroup(utils.GetNamespaceName(ms), 0, rev)
+	require.NoError(t, c.syncModelServing(context.Background(), ms.Namespace+"/"+ms.Name))
+
+	got, err := c.modelServingClient.WorkloadV1alpha1().ModelServings(ms.Namespace).Get(context.Background(), ms.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Zero(t, got.Status.Replicas)
+}
+
 func TestUpdateModelServingStatusDistinguishesScalingFromRollingUpdate(t *testing.T) {
 	tests := []struct {
 		name           string
