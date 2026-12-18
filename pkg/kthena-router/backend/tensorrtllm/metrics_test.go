@@ -192,7 +192,7 @@ func TestGetPodMetricsWithoutPrometheusEndpoint(t *testing.T) {
 	assert.InDelta(t, 4.0, engine.GetCountMetricsInfo(allMetrics)[utils.RequestRunningNum], 1e-9)
 	got, histograms := engine.GetHistogramPodMetrics(allMetrics, nil)
 	assert.Empty(t, got)
-	assert.Empty(t, histograms)
+	assert.Nil(t, histograms)
 }
 
 func TestGetHistogramPodMetricsPrefersPrefixedNames(t *testing.T) {
@@ -206,4 +206,38 @@ func TestGetHistogramPodMetricsPrefersPrefixedNames(t *testing.T) {
 	_, histograms := engine.GetHistogramPodMetrics(allMetrics, nil)
 	require.Contains(t, histograms, utils.TTFT)
 	assert.InDelta(t, 0.3, histograms[utils.TTFT].GetSampleSum(), 1e-9)
+}
+
+func TestGetPodMetricsKeepsBaselineWhenPrometheusScrapeFails(t *testing.T) {
+	var prom atomic.Value
+	prom.Store(promHistogram(TTFT, 0.3, 2) + promHistogram(TPOT, 0.04, 4))
+	pod, port := newTRTLLMServer(t, &prom)
+	engine := NewTensorRTLLMEngine()
+
+	// The store keeps its last histograms when it gets nil, as updatePodMetrics does.
+	scrape := func(previous map[string]*dto.Histogram) (map[string]float64, map[string]*dto.Histogram) {
+		allMetrics, err := engine.GetPodMetrics(pod, port)
+		require.NoError(t, err)
+		got, histograms := engine.GetHistogramPodMetrics(allMetrics, previous)
+		if histograms == nil {
+			return got, previous
+		}
+		return got, histograms
+	}
+
+	_, baseline := scrape(nil)
+	require.Contains(t, baseline, utils.TTFT)
+
+	// /prometheus/metrics fails, but /metrics still works.
+	prom.Store("")
+	got, kept := scrape(baseline)
+	assert.NotContains(t, got, utils.TTFT)
+	assert.NotContains(t, got, utils.TPOT)
+	assert.Equal(t, baseline, kept)
+
+	// The next good scrape averages the requests since the first scrape.
+	prom.Store(promHistogram(TTFT, 1.3, 4) + promHistogram(TPOT, 0.14, 6))
+	got, _ = scrape(kept)
+	assert.InDelta(t, 0.5, got[utils.TTFT], 1e-9)
+	assert.InDelta(t, 0.05, got[utils.TPOT], 1e-9)
 }
