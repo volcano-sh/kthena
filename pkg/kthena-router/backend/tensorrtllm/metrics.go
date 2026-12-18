@@ -236,6 +236,11 @@ func (engine *tensorrtllmEngine) GetHistogramPodMetrics(
 			wantMetrics[name] = metrics.SeriesPeriodAvg(name, metricInfo.Metric, previousHistogram)
 		}
 	}
+	if len(histogramMetrics) == 0 {
+		// /prometheus/metrics failed or is off. Return nil so the store keeps
+		// the last histograms as the baseline for the next good scrape.
+		return wantMetrics, nil
+	}
 	return wantMetrics, histogramMetrics
 }
 
