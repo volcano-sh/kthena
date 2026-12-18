@@ -158,6 +158,43 @@ class TestDownloadModel(unittest.TestCase):
         self.assertNotIn("AWS_ACCESS_KEY_ID", env)
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
 
+    @patch.object(S3Downloader, "_execute_command")
+    def test_explicit_static_credentials_do_not_inherit_session_tokens(self, mock_execute):
+        downloader = S3Downloader(
+            model_uri=self.source, access_key="static_ak", secret_key="static_sk"
+        )
+        credential_env = {
+            "AWS_ACCESS_KEY_ID": "session_ak",
+            "AWS_SECRET_ACCESS_KEY": "session_sk",
+            "AWS_SESSION_TOKEN": "session_token",
+            "AWS_SECURITY_TOKEN": "legacy_session_token",
+        }
+
+        with patch.dict(os.environ, credential_env, clear=True):
+            downloader.download(self.output_dir)
+            self.assertEqual(os.environ["AWS_SESSION_TOKEN"], "session_token")
+
+        _, env = mock_execute.call_args.args
+        self.assertEqual(env["AWS_ACCESS_KEY_ID"], "static_ak")
+        self.assertEqual(env["AWS_SECRET_ACCESS_KEY"], "static_sk")
+        self.assertNotIn("AWS_SESSION_TOKEN", env)
+        self.assertNotIn("AWS_SECURITY_TOKEN", env)
+
+    @patch.object(S3Downloader, "_execute_command")
+    def test_ambient_temporary_credentials_keep_their_session_token(self, mock_execute):
+        downloader = S3Downloader(model_uri=self.source)
+        credential_env = {
+            "AWS_ACCESS_KEY_ID": "session_ak",
+            "AWS_SECRET_ACCESS_KEY": "session_sk",
+            "AWS_SESSION_TOKEN": "session_token",
+        }
+
+        with patch.dict(os.environ, credential_env, clear=True):
+            downloader.download(self.output_dir)
+
+        _, env = mock_execute.call_args.args
+        self.assertEqual(env, credential_env)
+
     def test_get_s3_downloader(self):
         downloader = get_downloader(self.source, self.credentials)
         self.assertIsInstance(
