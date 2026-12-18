@@ -26,10 +26,12 @@ later closes it again until a check passes.
 1. `POST /v1/batches` checks the input file and holds it, writes the batch and queues it, all in one
    Redis step. The batch remembers who created it.
 2. Every replica runs a worker with two runners. While the storage is ready, a runner takes the oldest
-   queued batch, stamps it with a new random fence and starts its lease; every later write of that run
-   checks the fence.
-3. The run reads the batch's checkpoint and counts the lines. A batch with more than 50,000 lines fails,
-   with `too_many_requests` in its `errors`. The lines that are not done yet are sent in order, eight at a
+   queued batch, stamps it with a new random fence and starts its lease; every later Redis write of that
+   run checks the fence. From then on the batch counts as one that ran: it is `in_progress`, even when it
+   goes back to the queue before a line was sent.
+3. The run reads the batch's checkpoint and counts the lines that are not blank. A batch with more than
+   50,000 of them ends without result files, with `too_many_requests` in its `errors`: it is `failed`, or
+   `cancelled` when a cancel came first. The lines that are not done yet are sent in order, eight at a
    time, through an in-process copy of the router's request handling. The batch's owner travels in the Go
    context, never in a header, so a line is routed, rate limited and logged like a request from its owner.
    A line carries no session key, so session stickiness does not apply to it, and it counts in the router's
@@ -43,41 +45,54 @@ later closes it again until a check passes.
    durable. Then one Redis step records them with purpose `batch_output` and moves the batch to
    `completed`, so a client never lists result files of a batch that has not ended.
 5. `POST /v1/batches/{id}/cancel` ends a queued batch that never ran at once: it is `cancelled`, without
-   result files. A batch that ran becomes `cancelling`. Its run learns that from its next checkpoint, so
-   it stops within about 5 seconds: the lines in flight are aborted, the answers it has stay, and every
-   line not answered gets a `batch_cancelled` line in the error file. Then the files are published as
-   above and the batch is `cancelled`.
+   result files. A batch that ran becomes `cancelling`. Its run learns that from its next checkpoint, so it
+   normally stops within about 5 seconds: the lines in flight are aborted, the answers it has stay, and
+   every line not answered gets a `batch_cancelled` line in the error file. Then the files are published as
+   above and the batch is `cancelled`. A cancel that comes while result files are built does not change
+   them: a `finalizing` batch refuses it with 400, and one that was expiring or failing ends `cancelled`
+   with the error lines it already has.
 6. A batch has 24 hours from its creation, its `completion_window`. A queued batch that never ran is
    `expired` without result files when a runner reaches it in the queue, or by the scan of step 8 when
    every runner is busy. A running batch learns it from its next checkpoint and ends the way a cancel
    ends it, with a `batch_expired` line for every line not answered; the batch is then `expired`.
 7. On shutdown a run stops, writes a last checkpoint and hands the batch back to the queue at its old
    place; the router waits up to 15 seconds for that. The next run, on any replica, skips the lines that
-   the checkpoint marks done and adds segments of its own, so the counts never go back. A line is sent a
-   second time only if it was in flight at the stop, or if the replica or the volume failed before its
-   answer was in a checkpoint. Its first answer is never read, because the checkpoint does not count those
-   bytes, so each `custom_id` is in the result once. A batch handed back while `cancelling`, or past its
-   window, is ended by the next run without sending a line, and keeps the answers it has. A batch found
-   `finalizing` only gets its result files built.
-8. The lease of a running batch lasts 30 seconds (`worker.leaseTTL`), and its run renews it every third
-   of that. Every 30 seconds each replica looks for batches whose lease ran out, and puts them back in the
-   queue at their old place and without their fence, so the old run can write nothing more. That is how a
-   batch goes on after its pod died, after its run could not reach Redis for a whole lease and stopped,
-   and after its run failed. A failed run saves its answers and then leaves the batch to this scan, so an
-   outage of a few seconds does not use up its attempts. The same scan expires the queued batches that
-   never ran and are past their window, 100 at a time. It finds them in an index of their own, so batches
-   that ran and wait in the queue cannot hold them up.
-9. Every claim counts as an attempt. A hand-back at shutdown gives the attempt back, and a checkpoint
-   with a new line done sets the count to zero. After 5 runs in a row without progress
-   (`worker.maxAttempts`), the next run gives the batch up instead of sending lines: every line not
-   answered gets a `batch_failed` line, the files are published as above, and the batch is `failed` with
-   `too_many_attempts` in its `errors`. If 5 runs cannot do that either, for example on a full volume,
-   the batch ends without result files. A batch whose lines are all done is completed instead, and one
-   found `cancelling` ends `cancelled`.
+   the checkpoint marks done and adds segments of its own, so the counts go on from that checkpoint. A
+   batch handed back while `cancelling`, or past its window, is ended by the next run without sending a
+   line, and keeps the answers that the checkpoint counts. A batch found `finalizing` only gets its result
+   files built.
 
-Not there yet: a bad line becomes an error line instead of failing the whole batch. In
-Gateway API mode creating a batch is refused: a line does not carry the Gateway listener its batch came
-in on, so it would skip the namespace check that requests through a Gateway get.
+   When the next run sends lines, it also sends every line again whose answer is not in the last
+   checkpoint that Redis has. Such a line was in flight when the run stopped or its router died, or its
+   answer came after that checkpoint and the replica, the volume or Redis failed before the next one. The
+   first answer is never read, because the checkpoint does not count its bytes, so the result files have
+   each line of the input once.
+
+   That is true for lines, not for IDs. Nothing refuses a repeated `custom_id` yet, so two lines with the
+   same ID give two results with that ID, even without a crash. Until an input check refuses such a file,
+   clients must give every line its own ID, as
+   [OpenAI asks too](https://developers.openai.com/api/docs/guides/batch), or they cannot tell which
+   result belongs to which line.
+8. The lease of a running batch lasts 30 seconds (`worker.leaseTTL`), and its run renews it every third of
+   that. Every 30 seconds each replica whose storage is ready looks for batches whose lease ran out, and
+   puts them back in the queue at their old place and without their fence, so the old run can change
+   nothing in Redis any more. That is how a batch goes on after its pod died, after its run could not reach
+   Redis for a whole lease and stopped, and after its run failed. A failed run saves the answers it still
+   can and then leaves the batch to this scan, so an outage of a few seconds does not use up its attempts.
+   The same scan expires the queued batches that never ran and are past their window, 100 at a time. It
+   finds them in an index of their own, so batches that ran and wait in the queue cannot hold them up.
+9. Every claim counts as an attempt. A hand-back at shutdown gives the attempt back, and a checkpoint with
+   a new line done sets the count to zero. After 5 runs in a row without progress (`worker.maxAttempts`),
+   the next run gives the batch up instead of sending lines: every line not answered gets a `batch_failed`
+   line, the files are published as above, and the batch is `failed` with `too_many_attempts` in its
+   `errors`. A batch whose lines are all done is completed instead, one found `cancelling` ends
+   `cancelled`, and one past its window ends `expired`. If 5 runs cannot do that either, for example on a
+   full volume, the batch ends without result files.
+
+Not there yet: the input check. A repeated `custom_id` is not refused, and a bad line becomes an error line
+instead of failing the whole batch. In Gateway API mode creating a batch is refused: a line does not carry
+the Gateway listener its batch came in on, so it would skip the namespace check that requests through a
+Gateway get.
 
 ## Files
 
@@ -95,7 +110,7 @@ in on, so it would skip the namespace check that requests through a Gateway get.
 | `files.go` | `FileStore`, the interface for file bytes, and `FSStore`, which keeps them on a mounted volume. A file appears under its ID only once it is on disk, except a segment, which is appended to in place. |
 | `ready.go` | The readiness gate: every request answers 503, and no batch is taken, while the volume does not work or is not the one the Redis records belong to. Also the volume ID, and `Start`. |
 | `worker.go` | The runners that take queued batches, run them, renew their leases, and hand them back on shutdown. Also the takeover of batches whose lease ran out. |
-| `exec.go` | Runs one batch: counts the lines, sends the ones no earlier run finished, appends the answers to segments, writes checkpoints, and builds and publishes the result files. A cancel ends it early: the lines in flight are aborted and every line not answered gets an error line. |
+| `exec.go` | Runs one batch: counts the lines, sends the ones the checkpoint does not mark done, appends the answers to segments, writes checkpoints, and builds and publishes the result files. A cancel ends it early: the lines in flight are aborted and every line not answered gets an error line. |
 | `dispatch.go` | Sends one line through the router's request handling inside the process, with its batch's identity in the Go context. |
 
 ## Where the data lives

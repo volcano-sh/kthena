@@ -62,9 +62,11 @@ deploying and scaling another service.
   limiting, fairness and the KV-cache aware plugins all still apply. The three places a
   batch line is treated differently are listed under
   [Components and how they connect](#components-and-how-they-connect).
-- For every batch that starts running, every `custom_id` in the input appears exactly once
-  across the output and error files, including across a takeover. This is a guarantee
-  about committed results: a line in flight during a takeover can reach the backend twice.
+- For every batch that gets result files, every line of the input has exactly one result
+  across the output and error files, including across a takeover. Validation refuses a
+  repeated `custom_id`, so every `custom_id` appears exactly once too. This is a guarantee
+  about committed results: a line that was sent, but whose answer is not in the last
+  checkpoint, can reach the backend again when another run takes the batch.
 - A temporary failure delays a line instead of failing it. A rate limit or a model with no
   ready pods does not turn a batch into a file of errors.
 - Any replica can serve the API, one replica runs a batch at a time, and a batch survives
@@ -209,7 +211,7 @@ the whole budget: waiting cannot help it, so it fails at once and the rest carry
 | Batch traffic degrades interactive latency | Batch lines queue behind interactive requests when fairness is on, and per-replica and per-batch concurrency caps bound batch load. Adaptive back-off is the follow-up, see [Flow control](#flow-control) |
 | A batch spends the model's rate limit | Batch and interactive traffic share the route's budget by design, because the limit protects the model server. See [How batch lines meet the router's limits](#how-batch-lines-meet-the-routers-limits) |
 | A rate limit or a rollout fails a whole batch | Temporary failures wait or are retried, see [When a line fails](#when-a-line-fails) |
-| A partitioned owner keeps writing after takeover | A fence on every state write, and result files named per owner, so a stale owner cannot change the published results |
+| A partitioned owner keeps writing after takeover | A fence on every state write, and new result files for every owner, so a stale owner cannot change the published results |
 | A batch that crashes its owner takes down every router in turn | `maxAttempts` fails a batch that keeps losing its owner without making progress |
 | A large file exhausts router memory | The input is read line by line and results are appended as they complete, so memory depends on concurrency, not on batch size |
 | Redis loses batch state | AOF and `noeviction` are required. What a crash can still lose is listed under [What a Redis failure loses](#what-a-redis-failure-loses) |
@@ -358,7 +360,7 @@ stateDiagram-v2
 
 `validating --> cancelled` and `validating --> expired` are a batch still in the queue,
 which no worker has claimed. Its input was never read, so it has no result files and its
-`request_counts` stay at 0; the exactly-once guarantee covers batches that start running.
+`request_counts` stay at 0; the exactly-once guarantee covers batches that get result files.
 A running batch stays in `cancelling` or `in_progress` while its result files are built,
 and only then becomes `cancelled` or `expired`, so `finalizing` always means the batch ran
 to the end.
@@ -448,7 +450,7 @@ no worker is free to claim it.
 
 **Timers.** The lease lasts `leaseTTL` (30 seconds) and is renewed every third of that;
 an idle worker polls the queue every 3 seconds; takeover of expired leases runs every 30
-seconds. After a crash a batch waits at most about a minute for a new owner. An owner that
+seconds. After a crash a batch is back in the queue within about a minute. An owner that
 cannot renew for a full `leaseTTL` stops sending new lines, so a partition does not keep
 spending model capacity on lines another replica may be running.
 
@@ -475,9 +477,9 @@ issued twice:
 | What was lost | What happens |
 | --- | --- |
 | A create | The client gets a 404 when it polls and creates the batch again. The input file is still there |
-| A checkpoint | The next owner resumes from the one before and redoes those lines. The valid byte counts went back with it, so each `custom_id` is still committed once |
+| A checkpoint | The next owner resumes from the one before and redoes those lines. The valid byte counts went back with it, so each line is still committed once |
 | A claim or a lease | The old owner's next write is rejected or its next renew reports the loss, and it stops. Two owners can overlap for one renew interval, which costs duplicate backend work only |
-| The final step | The batch looks unfinished. Nothing was removed, because the cleanup it scheduled was lost with it, so the next owner resumes, publishes result files under its own fence, and finishes. The first owner's files are never referenced, and the orphan sweep removes them |
+| The final step | The batch looks unfinished. Nothing was removed, because the cleanup it scheduled was lost with it, so the next owner resumes, publishes new result files, and finishes. The first owner's files are never referenced, and the orphan sweep removes them |
 | Everything, on a Redis with no persistence | Batches are gone and the API answers 404. Running batches stop at their next renew, and the files left on the volume are removed by the orphan sweep |
 
 #### Resumable execution
@@ -489,14 +491,15 @@ Naive resumption answers lines twice. The design avoids that with two pieces:
   the valid part of earlier segments and starts its own, so anything a dying owner wrote
   after its last checkpoint is ignored.
 - **Done lines.** A checkpoint records which lines are done, and a new owner skips them.
-  Together with segments, every `custom_id` is committed once, even when a pod dies
-  mid-write.
+  Together with segments, every line is committed once, even when a pod dies mid-write.
 
 What fencing does not cover is work already in flight at the model server. A partitioned
 owner can still have requests outstanding when its lease expires. Their results are never
-committed, but the model server may have served those lines twice. The guarantee is
-therefore exactly-once committed output, with duplicate backend work possible for the
-lines in flight across a takeover.
+committed, but the model server may have served those lines twice. The same goes for lines
+answered after the last checkpoint, which the next owner sends again. The guarantee is
+therefore exactly-once committed output, with duplicate backend work possible for every
+line that was sent but whose answer is not in the last checkpoint when another run takes
+the batch.
 
 A checkpoint is only safe once the bytes it counts are on disk, otherwise losing a node
 could leave Redis marking a line done whose result never reached the volume. So the owner
@@ -679,8 +682,8 @@ about 100 GiB in theory, and one bad batch should not fill a volume other tenant
 
 - `maxOutputBytes` bounds one batch. A batch that passes it stops dispatching and moves to
   `failed` with `output_too_large`: what it committed is published, and every line it did
-  not get to is written to the error file with `batch_failed`, so every `custom_id` still
-  appears once.
+  not get to is written to the error file with `batch_failed`, so every line still has one
+  result.
 - `maxStorageBytesPerTenant` bounds one tenant through reservations in Redis, not a
   check. An upload reserves `maxFileBytes` before it writes and corrects that to its real
   size at the end; a claim reserves twice the batch's `maxOutputBytes`, because result

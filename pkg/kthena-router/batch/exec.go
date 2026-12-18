@@ -139,7 +139,7 @@ func errorList(code, message string) string {
 	return string(list)
 }
 
-// attempt answers the lines that no earlier run answered and publishes the result files.
+// attempt answers the lines that the checkpoint does not mark done and publishes the result files.
 func (e *executor) attempt(ctx context.Context, lease *Lease, job *Job, stuck bool) error {
 	saved, err := e.store.GetCheckpoint(ctx, job.ID)
 	if err != nil {
@@ -323,7 +323,7 @@ func (e *executor) send(ctx context.Context, job *Job, lines *lineReader, skip l
 			readErr <- err
 			return
 		}
-		// A line that an earlier run answered is not sent again.
+		// A line that the checkpoint marks done is not sent again.
 		if skip.has(index) && ctx.Err() == nil {
 			continue
 		}
