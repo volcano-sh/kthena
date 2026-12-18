@@ -16,7 +16,7 @@ Every other path stays a model request. The access log and authentication run be
 route matching, so with authentication off every Gateway shares the one `anonymous` tenant.
 
 `cmd/kthena-router/app/batch.go` builds the `Service` when `BATCH_ENABLED` is true. The Helm
-chart sets that from `kthenaRouter.batch.enabled`. `Start` checks the storage in the
+chart sets that from `networking.kthenaRouter.batch.enabled`. `Start` checks the storage in the
 background, every 5 seconds while it is not ready and every minute while it is. The router's
 listeners never wait for the volume or Redis, the API comes back by itself, and a check that fails
 later closes it again until a check passes.
@@ -121,3 +121,37 @@ in on, so it would skip the namespace check that requests through a Gateway get.
 Another tenant's file or batch answers 404, the same as a missing one, and so does a file past its
 `expires_at`, which is no longer listed either; removing its record and bytes comes with the
 cleanup in a later PR. Redis or the volume being down answers 503.
+
+## Upgrading from an older build
+
+No release has the batch API yet, but builds of main have run batches since
+[#2154](https://github.com/volcano-sh/kthena/pull/2154). The workers of a build from before
+[#2366](https://github.com/volcano-sh/kthena/pull/2366) must stop before the first newer worker starts.
+Both take batches from the same queue, and an old worker cannot continue what a newer one left there:
+
+- It drops a **finalizing** batch, and a build from before
+  [#2339](https://github.com/volcano-sh/kthena/pull/2339) drops a **cancelling** one too: it takes the
+  batch out of the queue and does nothing with it. No worker finds that batch again, so it keeps that
+  status forever, also after the upgrade.
+- It does not read the checkpoint of any other batch. A running batch starts again at its first line, and
+  one that is being cancelled or is past its window can end without the answers it already had.
+
+An old worker also takes no lease. When its router is killed, or cannot reach Redis while it stops, no
+worker finds its batch again. That batch never ends, also after the upgrade, and must be created again.
+
+Two rollouts stop the old workers first, while model requests go on:
+
+1. Turn **networking.kthenaRouter.batch.enabled** off on the old build, and wait until every pod that ran
+   with it on has exited. The old workers put their batches back in the queue when they stop. Until the
+   next step every request to the batch API fails, and the 24 hours of each batch go on.
+2. Upgrade to the new build with it on. The new workers take the waiting batches. An old build saves no
+   answers, so a batch that had started begins again at its first line. One that was being cancelled, or
+   is past its window, ends without sending a line once a runner reaches it, and one with more than 50,000
+   lines fails.
+
+One rollout is enough when **networking.kthenaRouter.strategy.type** is **Recreate**, because then
+[the old pods are gone before the new ones start](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#recreate-deployment).
+No router answers model requests in between.
+
+Before going back to an old build, stop creating batches and wait until every batch has ended, because an
+old worker cannot continue them.
