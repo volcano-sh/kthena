@@ -112,7 +112,7 @@ func (e *executor) run(ctx context.Context, lease *Lease) error {
 		return err
 	}
 	// The runs that give a batch up can fail too, and after as many of them it ends without result files.
-	if job.Attempts > 2*e.maxAttempts {
+	if job.Attempts-e.maxAttempts > e.maxAttempts {
 		klog.Errorf("batch: %s ends without result files, as %d runs in a row failed", job.ID, job.Attempts-1)
 		return e.fail(ctx, lease, job, e.tooManyAttempts())
 	}

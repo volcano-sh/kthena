@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -1772,6 +1773,14 @@ func TestABatchAtItsLastAttemptStillRuns(t *testing.T) {
 	f.mini.HSet(f.store.jobKey("batch_1"), "attempts", "5")
 	require.NoError(t, f.exec.run(context.Background(), lease))
 	assert.Equal(t, StatusCompleted, f.job(t).Status, "five runs may try before the batch is given up")
+}
+
+func TestTheLargestAttemptLimitGivesNoBatchUp(t *testing.T) {
+	f := newRunFixture(t)
+	f.exec.maxAttempts = math.MaxInt64
+	_, lease := f.claimBatch(t, chat("a"))
+	require.NoError(t, f.exec.run(context.Background(), lease))
+	assert.Equal(t, StatusCompleted, f.job(t).Status)
 }
 
 func TestABatchFoundFinishingCompletesEvenAfterTooManyAttempts(t *testing.T) {

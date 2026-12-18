@@ -152,7 +152,7 @@ spec:
             - name: BATCH_LEASE_TTL
               value: {{ .leaseTTL | quote }}
             - name: BATCH_MAX_ATTEMPTS
-              value: {{ .maxAttempts | quote }}
+              value: {{ int64 .maxAttempts | quote }}
             {{- end }}
             {{- end }}
             {{- end }}
