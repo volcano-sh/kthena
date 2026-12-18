@@ -276,6 +276,23 @@ func TestFileStoreProbe(t *testing.T) {
 		"a volume this pod cannot write to must fail at startup, not at the first upload")
 }
 
+func TestFileStoreProbeMakesItsFolder(t *testing.T) {
+	// The mode must not depend on the umask the router happens to run with.
+	previous := syscall.Umask(0o077)
+	t.Cleanup(func() { syscall.Umask(previous) })
+	for name, root := range map[string]string{
+		"on a volume that is there": t.TempDir(),
+		"on a path still missing":   filepath.Join(t.TempDir(), "new", "batch"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.NoError(t, NewFSStore(root).Probe(context.Background()))
+			info, err := os.Stat(filepath.Join(root, reservedDir))
+			require.NoError(t, err)
+			assert.Equal(t, os.FileMode(dirMode), info.Mode().Perm())
+		})
+	}
+}
+
 func TestFileStoreProbesDoNotCollide(t *testing.T) {
 	store, root := newTestFileStore(t)
 	const replicas = 24
