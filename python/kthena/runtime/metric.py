@@ -14,6 +14,7 @@
 
 from prometheus_client.core import Metric, Sample
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 
 class MetricOperator(ABC):
     def __init__(
@@ -58,6 +59,8 @@ class RenameMetric(MetricOperator):
             target_metric_name: str,
             rename_metric_name: str,
             label_operators=None,
+            *,
+            sample_filter: Callable[[Sample], bool] | None = None,
     ):
         if label_operators is None:
             label_operators = []
@@ -65,6 +68,7 @@ class RenameMetric(MetricOperator):
             target_metric_name, {op.register_name(): op for op in label_operators}
         )
         self.rename_metric_name = rename_metric_name
+        self.sample_filter = sample_filter
 
     def register_name(self) -> str:
         return super().register_name()
@@ -91,6 +95,8 @@ class RenameMetric(MetricOperator):
             origin_metric.unit,
         )
         for sample in origin_metric.samples:
+            if self.sample_filter is not None and not self.sample_filter(sample):
+                continue
             new_sample = self._process_sample(sample)
             metric_family.samples.append(new_sample)
         return metric_family

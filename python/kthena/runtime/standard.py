@@ -70,7 +70,12 @@ STANDARD_RULES: Dict[str, List[MetricOperator]] = {
             "sglang:generation_tokens",
             StandardMetricNames.GENERATION_TOKENS,
         ),
-        RenameMetric("sglang:num_queue_reqs", StandardMetricNames.NUM_REQUESTS_WAITING),
+        # SGLang publishes priority breakdowns beside each scheduler's total.
+        RenameMetric(
+            "sglang:num_queue_reqs",
+            StandardMetricNames.NUM_REQUESTS_WAITING,
+            sample_filter=lambda sample: not sample.labels.get("priority"),
+        ),
         RenameMetric(
             "sglang:time_to_first_token_seconds",
             StandardMetricNames.TIME_TO_FIRST_TOKEN_SECONDS,
