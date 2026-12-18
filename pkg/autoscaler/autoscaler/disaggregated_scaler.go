@@ -148,24 +148,7 @@ func (autoscaler *DisaggregatedAutoscaler) Scale(ctx context.Context, podLister 
 	effectiveBounds := make(map[string]algorithm.ReplicaBounds, len(autoscaler.Meta.Config.Roles))
 	for roleName, roleParam := range autoscaler.Meta.Config.Roles {
 		roleNames = append(roleNames, roleName)
-		minReplicas, maxReplicas := roleParam.MinReplicas, roleParam.MaxReplicas
-		if active != nil {
-			if roleBounds, ok := active.Roles[roleName]; ok {
-				if roleBounds.MinReplicas != nil {
-					minReplicas = *roleBounds.MinReplicas
-				}
-				if roleBounds.MaxReplicas != nil {
-					maxReplicas = *roleBounds.MaxReplicas
-				}
-			} else {
-				if active.MinReplicas != nil {
-					minReplicas = *active.MinReplicas
-				}
-				if active.MaxReplicas != nil {
-					maxReplicas = *active.MaxReplicas
-				}
-			}
-		}
+		minReplicas, maxReplicas := scheduleBounds(active, roleName, roleParam.MinReplicas, roleParam.MaxReplicas)
 		effectiveBounds[roleName] = algorithm.ReplicaBounds{Min: minReplicas, Max: maxReplicas}
 		bounds[roleName] = effectiveBounds[roleName]
 	}
