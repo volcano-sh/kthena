@@ -18,8 +18,7 @@ spec:
     type: {{ .Values.backendType | default "vLLM" | quote }}
     modelURI: {{ .Values.modelURI | default "hf://Qwen/Qwen3-8B" | quote }}
     cacheURI: {{ .Values.cacheURI | default "hostpath://mnt/cache" | quote }}
-    minReplicas: {{ .Values.minReplicas | default 1 }}
-    maxReplicas: {{ .Values.maxReplicas | default 1 }}
+    replicas: {{ if hasKey .Values "replicas" }}{{ .Values.replicas }}{{ else }}1{{ end }}
     workers:
       - type: {{ .Values.workerType | default "server" | quote }}
         image: {{ .Values.workerImage | default "vllm/vllm-openai:latest" | quote }}
