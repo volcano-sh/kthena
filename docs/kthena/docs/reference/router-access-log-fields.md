@@ -114,6 +114,18 @@ guidance.
 | --- | --- | --- | --- | --- |
 | Configured name, e.g. `user_id` | String | When the request carried a validated JWT whose claim has a usable value | Value of the mapped top-level claim | `u-1024` |
 
+A configured field name must not be a name the access log writes itself,
+including `tokens` and `timings` and the fields listed on this page. Otherwise
+the router rejects its configuration with `claim field name "<name>" is
+reserved by the access log` and does not start.
+
+:::note Upgrading
+`selected_prefill_pod` is reserved by the access log. If
+`accessLog.claimFields` uses it as a field name, rename that key before
+upgrading, for example change `selected_prefill_pod: pod` to
+`jwt_prefill_pod: pod`. Keep the JWT claim name (the value) unchanged.
+:::
+
 A claim value is written like any other string value in text, so it is quoted
 when it contains a space, a quote or a control character and cannot add fields
 to the line.
