@@ -288,6 +288,7 @@ func TestARetriedClaimReturnsTheSameBatch(t *testing.T) {
 	members, err := mini.ZMembers(store.queueKey())
 	require.NoError(t, err)
 	assert.Equal(t, []string{"batch_2"}, members, "the retry did not take a second batch")
+	assert.Positive(t, mini.TTL(store.claimedKey("f00d")), "the note of a claim goes away by itself")
 }
 
 func TestCheckpointIsWrittenOnlyByTheOwner(t *testing.T) {
@@ -1333,6 +1334,24 @@ func TestTakeoverExpiresAQueuedBatchBehindAHundredThatRan(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, held, "it lets go of its input")
 	assert.Equal(t, StatusInProgress, statusOf(t, store, "batch_ran_0"))
+}
+
+func TestOneScanExpiresAtMostAHundredBatches(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	mini.SetTime(time.Unix(4000, 0))
+	for i := range 101 {
+		queueJobEnding(t, store, "batch_"+strconv.Itoa(i), int64(1000+i), 5000)
+	}
+	mini.SetTime(time.Unix(5000, 0))
+
+	for _, left := range []int64{1, 0} {
+		_, err := store.Takeover(ctx)
+		require.NoError(t, err)
+		queued, err := store.client.ZCard(ctx, store.queueKey()).Result()
+		require.NoError(t, err)
+		assert.Equal(t, left, queued)
+	}
 }
 
 func TestAnExpiryEntryOfABatchThatStartedIsDropped(t *testing.T) {

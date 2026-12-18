@@ -317,6 +317,8 @@ func TestFileStoreLeavesNothingBehindWhenTheDirectoryCannotBeSynced(t *testing.T
 
 	_, err = store.Create(ctx, "alice", "file-2", strings.NewReader("second"), 0)
 	require.Error(t, err, "a directory that cannot be opened cannot be synced")
+	_, err = store.Append(ctx, "alice", "batch_1-out-f00d")
+	require.Error(t, err, "a segment whose name can get lost is no place for an answer")
 
 	require.NoError(t, os.Chmod(dir, 0o700))
 	entries, err := os.ReadDir(dir)

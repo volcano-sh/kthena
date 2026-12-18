@@ -1319,6 +1319,68 @@ func TestARunThatLostItsBatchLeavesTheNextRunsResultAlone(t *testing.T) {
 	assert.Equal(t, []string{done.OutputFileID}, f.listedResults(t))
 }
 
+func TestARunThatLostItsBatchStopsTheLinesInFlight(t *testing.T) {
+	f := newRunFixture(t)
+	f.exec.concurrency = 1
+	f.exec.progressAfter = 5 * time.Millisecond
+	f.model.answer = hang
+	_, first := f.claimBatch(t, chat("q1")+chat("q2"))
+	cutOff := f.runInBackground(context.Background(), first)
+	require.Eventually(t, func() bool { return len(f.model.sent()) == 1 }, eventually, time.Millisecond)
+
+	f.takeOver(t)
+	require.ErrorIs(t, waitForRun(t, cutOff), ErrNotOwner, "its next checkpoint finds the new owner")
+	assert.Len(t, f.model.sent(), 1, "the next line is left to the new owner")
+}
+
+// openSegments counts the segments that are open, and starts no more than left.
+type openSegments struct {
+	FileStore
+	left, open atomic.Int32
+}
+
+func (v *openSegments) Append(ctx context.Context, tenant, id string) (AppendFile, error) {
+	if v.left.Add(-1) < 0 {
+		return nil, errors.New("too many open files")
+	}
+	v.open.Add(1)
+	file, err := v.FileStore.Append(ctx, tenant, id)
+	return openSegment{AppendFile: file, open: &v.open}, err
+}
+
+type openSegment struct {
+	AppendFile
+	open *atomic.Int32
+}
+
+func (s openSegment) Close() error {
+	s.open.Add(-1)
+	return s.AppendFile.Close()
+}
+
+func TestARunLeavesNoSegmentOpen(t *testing.T) {
+	cases := []struct {
+		name string
+		left int32
+		want Status
+	}{
+		{"the batch is done", 2, StatusCompleted},
+		{"the second segment cannot be started", 1, StatusInProgress},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRunFixture(t)
+			volume := &openSegments{FileStore: f.files}
+			volume.left.Store(tc.left)
+			f.exec.files = volume
+			_, lease := f.claimBatch(t, chat("a"))
+			_ = f.exec.run(context.Background(), lease)
+			assert.Equal(t, tc.want, f.job(t).Status)
+			assert.Zero(t, volume.open.Load())
+		})
+	}
+}
+
 // syncWatch notes whether a checkpoint is ever written while a segment has bytes that were not synced.
 type syncWatch struct {
 	mu          sync.Mutex
@@ -1494,6 +1556,34 @@ func (f *slowSyncFile) Sync() error {
 	}
 	f.dirty = false
 	return f.AppendFile.Sync()
+}
+
+// silentCheckpoints answers the first checkpoint, and no later one before the caller gives up.
+type silentCheckpoints struct {
+	Store
+	calls atomic.Int32
+}
+
+func (s *silentCheckpoints) Checkpoint(ctx context.Context, _ *Lease, _ *Checkpoint) (Status, error) {
+	if s.calls.Add(1) == 1 {
+		return "", nil
+	}
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+func TestASilentRedisHoldsUpNoShutdown(t *testing.T) {
+	f := newRunFixture(t)
+	f.exec.saveWait = 10 * time.Millisecond
+	f.exec.store = &silentCheckpoints{Store: f.store}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	f.model.answer = func(ctx context.Context, request *Request) *Response {
+		stop()
+		return hang(ctx, request)
+	}
+	_, lease := f.claimBatch(t, chat("a"))
+	require.ErrorIs(t, waitForRun(t, f.runInBackground(ctx, lease)), context.DeadlineExceeded)
 }
 
 func TestAVolumeSlowerThanTheLastSaveMayTakeLosesNoAnswer(t *testing.T) {
@@ -1857,12 +1947,38 @@ func TestABatchWithTooManyRequestsFails(t *testing.T) {
 	assert.False(t, f.mini.Exists(f.store.checkpointKey("batch_1")), "a checkpoint of so many lines would be too big")
 }
 
+func TestACancelledBatchWithTooManyRequestsEndsCancelled(t *testing.T) {
+	f := newRunFixture(t)
+	f.exec.maxRequests = 2
+	job, lease := f.claimBatch(t, chat("a")+chat("b")+chat("c"))
+	f.cancel(t, job)
+	require.NoError(t, f.exec.run(context.Background(), lease))
+	ended := f.job(t)
+	assert.Equal(t, StatusCancelled, ended.Status, "the cancel came first")
+	require.Len(t, ended.Errors, 1, "the batch says why it has no result files")
+	assert.Equal(t, "too_many_requests", ended.Errors[0].Code)
+	assert.Empty(t, ended.OutputFileID+ended.ErrorFileID)
+}
+
 func TestABatchWithAsManyRequestsAsAllowedRuns(t *testing.T) {
 	f := newRunFixture(t)
 	f.exec.maxRequests = 2
 	_, lease := f.claimBatch(t, chat("a")+chat("b"))
 	require.NoError(t, f.exec.run(context.Background(), lease))
 	assert.Equal(t, StatusCompleted, f.job(t).Status)
+}
+
+func TestABatchPastItsWindowIsNotFailedForItsAttempts(t *testing.T) {
+	f := newRunFixture(t)
+	job, lease := f.claimBatch(t, chat("a")+chat("b"))
+	f.mini.SetTime(time.Unix(job.ExpiresAt, 0))
+	f.tooOften()
+
+	require.NoError(t, f.exec.run(context.Background(), lease))
+	ended := f.job(t)
+	assert.Equal(t, StatusExpired, ended.Status, "the window closed, whatever the runs did")
+	assert.Empty(t, ended.Errors)
+	assertUnfinished(t, f.resultLines(t, ended.ErrorFileID), "batch_expired", expiredMessage)
 }
 
 func TestABatchBeingCancelledIsNotFailedForItsAttempts(t *testing.T) {
