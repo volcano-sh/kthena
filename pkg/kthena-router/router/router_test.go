@@ -3416,6 +3416,86 @@ func newCancellationTestRequest(
 	return c, w, req
 }
 
+// TestProxy_AccessLogReportsLastAttempt verifies that the access log reports
+// the pod and upstream status of the last attempt only, so the status of a
+// failed attempt is never attributed to the pod tried after it.
+func TestProxy_AccessLogReportsLastAttempt(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	upstreamResponse := func(status int) func(*http.Request) (*http.Response, error) {
+		return func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: status,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(fmt.Sprintf(`{"status":%d}`, status))),
+				Request:    req,
+			}, nil
+		}
+	}
+	connectionRefused := func(*http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("connection refused")
+	}
+
+	tests := []struct {
+		name string
+		// attempts holds the upstream behavior of pod-1 and pod-2, in order.
+		attempts         []func(*http.Request) (*http.Response, error)
+		wantClientStatus int
+		wantUpstream     int
+	}{
+		{
+			name:             "status then connection error",
+			attempts:         []func(*http.Request) (*http.Response, error){upstreamResponse(http.StatusServiceUnavailable), connectionRefused},
+			wantClientStatus: http.StatusServiceUnavailable,
+			wantUpstream:     0,
+		},
+		{
+			name:             "connection error then success",
+			attempts:         []func(*http.Request) (*http.Response, error){connectionRefused, upstreamResponse(http.StatusOK)},
+			wantClientStatus: http.StatusOK,
+			wantUpstream:     http.StatusOK,
+		},
+		{
+			name:             "status then another status",
+			attempts:         []func(*http.Request) (*http.Response, error){upstreamResponse(http.StatusServiceUnavailable), upstreamResponse(http.StatusInternalServerError)},
+			wantClientStatus: http.StatusInternalServerError,
+			wantUpstream:     http.StatusInternalServerError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			router := NewRouter(datastore.New(), "../scheduler/testdata/configmap.yaml", common.NewTransportRegistry())
+			ctx := &framework.Context{
+				BestPods: []*datastore.PodInfo{
+					{Pod: &corev1.Pod{ObjectMeta: v1.ObjectMeta{Name: "pod-1", Namespace: "default"}, Status: corev1.PodStatus{PodIP: "10.0.0.1"}}},
+					{Pod: &corev1.Pod{ObjectMeta: v1.ObjectMeta{Name: "pod-2", Namespace: "default"}, Status: corev1.PodStatus{PodIP: "10.0.0.2"}}},
+				},
+			}
+
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request, _ = http.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"test-model"}`))
+			accessCtx := accesslog.NewAccessLogContext("last-attempt", http.MethodPost, c.Request.URL.Path, c.Request.Proto, "test-model")
+			c.Set(accesslog.AccessLogContextKey, accessCtx)
+
+			var calls atomic.Int32
+			rt := cancellationRetryRoundTripper(func(req *http.Request) (*http.Response, error) {
+				return tt.attempts[calls.Add(1)-1](req)
+			})
+
+			_ = router.proxy(c, c.Request, ctx, false, 8000, 2*time.Second, rt, nil)
+			c.Writer.WriteHeaderNow()
+
+			assert.Equal(t, int32(2), calls.Load())
+			assert.Equal(t, tt.wantClientStatus, w.Code)
+			assert.Equal(t, "pod-2", accessCtx.SelectedPod)
+			assert.Equal(t, 2, accessCtx.UpstreamAttempts)
+			assert.Equal(t, tt.wantUpstream, accessCtx.UpstreamStatusCode)
+		})
+	}
+}
+
 func TestRouter_Proxy_DoesNotRetryAfterClientCancellation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

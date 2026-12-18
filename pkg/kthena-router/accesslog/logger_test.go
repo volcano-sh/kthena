@@ -274,7 +274,7 @@ func TestAccessLogEntry_SelectedPrefillPod(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := NewAccessLogContext("req-1", "POST", "/v1/chat/completions", "HTTP/1.1", "llama2-7b")
-			ctx.SetSelectedPods("decode-0", tt.prefillPod)
+			ctx.StartUpstreamAttempt(1, "decode-0", tt.prefillPod)
 			entry := ctx.ToAccessLogEntry(200)
 			assert.Equal(t, "decode-0", entry.SelectedPod)
 
