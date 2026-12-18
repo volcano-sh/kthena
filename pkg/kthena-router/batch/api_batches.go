@@ -252,7 +252,7 @@ func batchObject(job *Job) gin.H {
 		"expires_at":        orNull(job.ExpiresAt),
 		"finalizing_at":     orNull(job.FinalizingAt),
 		"completed_at":      orNull(job.CompletedAt),
-		"failed_at":         nil,
+		"failed_at":         orNull(job.FailedAt),
 		"expired_at":        orNull(job.ExpiredAt),
 		"cancelling_at":     orNull(job.CancellingAt),
 		"cancelled_at":      orNull(job.CancelledAt),
@@ -262,6 +262,9 @@ func batchObject(job *Job) gin.H {
 	}
 	if len(job.Metadata) > 0 {
 		out["metadata"] = job.Metadata
+	}
+	if len(job.Errors) > 0 {
+		out["errors"] = gin.H{"object": "list", "data": job.Errors}
 	}
 	return out
 }

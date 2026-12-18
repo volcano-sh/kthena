@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 	"k8s.io/klog/v2"
 
 	"github.com/volcano-sh/kthena/pkg/kthena-router/batch"
@@ -46,6 +47,10 @@ type batchOptions struct {
 	storagePath string
 	// maxFileBytes is 0 when unset, which leaves the limit to the batch package.
 	maxFileBytes int64
+	// leaseTTL is 0 when unset, which leaves the lease length to the batch package.
+	leaseTTL time.Duration
+	// maxAttempts is 0 when unset, which leaves the attempt limit to the batch package.
+	maxAttempts int
 }
 
 func batchOptionsFromEnv() batchOptions {
@@ -68,6 +73,23 @@ func batchOptionsFromEnv() batchOptions {
 			options.maxFileBytes = limit
 		}
 	}
+	if value := os.Getenv("BATCH_LEASE_TTL"); value != "" {
+		ttl, err := time.ParseDuration(value)
+		// A shorter lease would be over after one slow answer from Redis.
+		if err != nil || ttl < time.Second {
+			klog.Warningf("Invalid BATCH_LEASE_TTL %q, using the default", value)
+		} else {
+			options.leaseTTL = ttl
+		}
+	}
+	if value := os.Getenv("BATCH_MAX_ATTEMPTS"); value != "" {
+		attempts, err := strconv.Atoi(value)
+		if err != nil || attempts < 1 {
+			klog.Warningf("Invalid BATCH_MAX_ATTEMPTS %q, using the default", value)
+		} else {
+			options.maxAttempts = attempts
+		}
+	}
 	return options
 }
 
@@ -79,13 +101,15 @@ func (s *Server) startBatch(ctx context.Context, r *router.Router) <-chan struct
 	}
 	// startRouter sets release mode only after this, and gin logs a warning and every route of an engine built in debug mode.
 	gin.SetMode(gin.ReleaseMode)
-	store := batch.NewRedisStore(utils.NewRedisClient(), "")
+	store := batch.NewRedisStore(newBatchRedis(), "")
 	service := batch.NewService(store, batch.NewFSStore(options.storagePath), batch.Config{
 		MaxFileBytes:   options.maxFileBytes,
 		FileExpiration: batchFileExpiration,
 		GatewayAPI:     s.EnableGatewayAPI,
 		Dispatcher:     batch.NewHandlerDispatcher(newBatchPipeline(r)),
 		Holder:         os.Getenv("POD_NAME"),
+		LeaseTTL:       options.leaseTTL,
+		MaxAttempts:    options.maxAttempts,
 	})
 	// The worker's lines read the extension through HandlerFunc, so it is in place before the worker starts.
 	r.SetAPIExtension(service)
@@ -93,6 +117,14 @@ func (s *Server) startBatch(ctx context.Context, r *router.Router) <-chan struct
 	done := service.Start(ctx)
 	klog.Infof("Batch API enabled, files under %s", options.storagePath)
 	return done
+}
+
+// newBatchRedis is the batch API's own Redis client.
+func newBatchRedis() *redis.Client {
+	return utils.NewRedisClient(func(options *redis.Options) {
+		// Without this, go-redis waits for an answer past the time limit of a call.
+		options.ContextTimeoutEnabled = true
+	})
 }
 
 // newBatchPipeline is the chain a batch line takes, as a listener's but with the batch identity in place of authentication; no port serves it.
@@ -128,6 +160,6 @@ func waitForBatch(done <-chan struct{}, limit time.Duration) {
 	select {
 	case <-done:
 	case <-time.After(limit):
-		klog.Warningf("The batch worker did not stop within %v; a batch it was still running stays in_progress", limit)
+		klog.Warningf("The batch worker did not stop within %v; a batch it was still running is taken over once its lease is over", limit)
 	}
 }
