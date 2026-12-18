@@ -191,13 +191,19 @@ func (w *worker) settleClaim(ctx context.Context, fence string) bool {
 // runOne runs one batch, and hands it back to the queue only on shutdown.
 func (w *worker) runOne(ctx context.Context, lease *Lease) error {
 	running, stop := context.WithCancelCause(ctx)
+	// A shutdown ends the renewing only after the run, whose last checkpoint still needs the lease.
+	keeping, end := context.WithCancel(context.WithoutCancel(ctx))
 	kept := make(chan struct{})
 	go func() {
 		defer close(kept)
-		w.keepLease(running, lease, stop)
+		w.keepLease(keeping, lease, func(lost error) {
+			stop(lost)
+			end()
+		})
 	}()
 	err := w.exec.run(running, lease)
 	stop(nil)
+	end()
 	<-kept
 	if err == nil {
 		return nil

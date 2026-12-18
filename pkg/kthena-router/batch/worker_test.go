@@ -766,6 +766,58 @@ func TestALeaseIsLostOnlyWhenNoRenewGetsThroughInTime(t *testing.T) {
 	}
 }
 
+// slowToStop is the store of a run that needs 12 seconds to end once it is told to stop.
+type slowToStop struct {
+	Store
+	start time.Time
+	// Redis is away between these two moments.
+	awayFrom, awayTo  time.Duration
+	renewed, released time.Duration
+}
+
+func (s *slowToStop) GetJob(ctx context.Context, _ string) (*Job, error) {
+	<-ctx.Done()
+	time.Sleep(12 * time.Second)
+	return nil, ctx.Err()
+}
+
+func (s *slowToStop) Renew(context.Context, *Lease, time.Duration) error {
+	at := time.Since(s.start)
+	if at >= s.awayFrom && at < s.awayTo {
+		return errors.New("connection refused")
+	}
+	s.renewed = at
+	return nil
+}
+
+func (s *slowToStop) Release(context.Context, *Lease) error {
+	s.released = time.Since(s.start)
+	return nil
+}
+
+func TestAShutdownKeepsTheLeaseUntilTheRunHasEnded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &slowToStop{start: time.Now()}
+		w := &worker{store: store, exec: newExecutor(store, nil, nil), leaseTTL: 3 * time.Second}
+		ctx, shutdown := context.WithTimeout(context.Background(), time.Minute)
+		defer shutdown()
+		require.Error(t, w.runOne(ctx, &Lease{JobID: "batch_1"}))
+		assert.Equal(t, 72*time.Second, store.released)
+		assert.Less(t, store.released-store.renewed, w.leaseTTL, "no other replica may take the batch before it is handed back")
+	})
+}
+
+func TestARunThatLostItsLeaseAsksForNoNewOne(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &slowToStop{start: time.Now(), awayFrom: 20 * time.Second, awayTo: 35 * time.Second}
+		w := &worker{store: store, exec: newExecutor(store, nil, nil), leaseTTL: 9 * time.Second}
+		require.Error(t, w.runOne(context.Background(), &Lease{JobID: "batch_1"}))
+		assert.Equal(t, 39*time.Second, time.Since(store.start), "it stops when its lease is over, and then needs 12 seconds")
+		assert.Less(t, store.renewed, store.awayFrom, "a new lease would keep the batch from the next run")
+		assert.Zero(t, store.released)
+	})
+}
+
 func TestARunStopsWhenItsRenewFindsAnotherOwner(t *testing.T) {
 	_, store := newTestStore(t)
 	files, _ := newTestFileStore(t)
