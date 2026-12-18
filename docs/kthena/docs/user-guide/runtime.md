@@ -142,7 +142,7 @@ spec:
 Runtime renames key metrics from different engines to unified names prefixed with `kthena:*` for consistent observability (Prometheus/Grafana):
 
 - `kthena:generation_tokens_total`
-- `kthena:num_requests_waiting`
+- `kthena:num_requests_waiting`. For SGLang, this includes each scheduler's queue total. Per-priority breakdowns are available in the original `sglang:num_queue_reqs` metric.
 - `kthena:time_to_first_token_seconds`
 - `kthena:time_per_output_token_seconds`
 - `kthena:e2e_request_latency_seconds`
