@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -692,6 +693,77 @@ func TestARunStopsWhenItCannotRenewForAWholeLease(t *testing.T) {
 	taken, err := store.Takeover(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, 1, taken, "the takeover puts the batch back")
+}
+
+// timedRenews answers each renew by the time since start.
+type timedRenews struct {
+	Store
+	start time.Time
+	renew func(ctx context.Context, at time.Duration) error
+}
+
+func (s timedRenews) Renew(ctx context.Context, _ *Lease, _ time.Duration) error {
+	return s.renew(ctx, time.Since(s.start))
+}
+
+func TestALeaseIsLostOnlyWhenNoRenewGetsThroughInTime(t *testing.T) {
+	refused := errors.New("connection refused")
+	cases := []struct {
+		name  string
+		renew func(ctx context.Context, at time.Duration) error
+		// stopped is when the run is told to stop, zero when it never is.
+		stopped time.Duration
+	}{
+		{"redis is away for less than half a lease", func(_ context.Context, at time.Duration) error {
+			if at > 9*time.Second && at < 21*time.Second {
+				return refused
+			}
+			return nil
+		}, 0},
+		{"redis is back just before the lease ends", func(_ context.Context, at time.Duration) error {
+			if at > 0 && at < 28*time.Second {
+				return refused
+			}
+			return nil
+		}, 0},
+		{"a renew hangs", func(ctx context.Context, at time.Duration) error {
+			if at > 0 && at < 15*time.Second {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		}, 0},
+		{"redis does not come back", func(_ context.Context, at time.Duration) error {
+			if at > 0 {
+				return refused
+			}
+			return nil
+		}, defaultLeaseTTL},
+		{"redis goes away after a slow answer", func(_ context.Context, at time.Duration) error {
+			if at > 0 {
+				return refused
+			}
+			time.Sleep(8 * time.Second)
+			return nil
+		}, defaultLeaseTTL},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				var stopped time.Duration
+				running, stop := context.WithCancelCause(context.Background())
+				context.AfterFunc(running, func() { stopped = time.Since(start) })
+				kept := &worker{store: timedRenews{start: start, renew: tc.renew}, leaseTTL: defaultLeaseTTL}
+				go kept.keepLease(running, &Lease{JobID: "batch_1"}, stop)
+
+				time.Sleep(10 * time.Minute)
+				synctest.Wait()
+				assert.Equal(t, tc.stopped, stopped)
+				stop(nil)
+			})
+		})
+	}
 }
 
 func TestARunStopsWhenItsRenewFindsAnotherOwner(t *testing.T) {

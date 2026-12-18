@@ -101,11 +101,10 @@ func (w *worker) keepLease(ctx context.Context, lease *Lease, stop context.Cance
 	// Another replica may run the batch once the lease is over, so this run sends no more lines.
 	over := time.AfterFunc(w.leaseTTL, func() { stop(errLeaseOver) })
 	defer over.Stop()
-	ticker := time.NewTicker(w.leaseTTL / 3)
-	defer ticker.Stop()
 	for {
 		// The first renew comes at once, as a claim that was asked twice has less of its lease left.
 		asked := time.Now()
+		next := asked.Add(w.leaseTTL / 3)
 		// A renew that hangs must not hold up the next one.
 		call, cancel := context.WithTimeout(ctx, w.leaseTTL/3)
 		err := w.store.Renew(call, lease, w.leaseTTL)
@@ -121,12 +120,14 @@ func (w *worker) keepLease(ctx context.Context, lease *Lease, stop context.Cance
 			// The run ended the batch, and its lease went with it.
 			return
 		case ctx.Err() == nil:
+			// Tried again soon, so the lease outlives an outage that ends before it does.
+			next = time.Now().Add(w.leaseTTL / 30)
 			klog.Warningf("batch: cannot renew the lease of %s: %v", lease.JobID, err)
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-time.After(time.Until(next)):
 		}
 	}
 }

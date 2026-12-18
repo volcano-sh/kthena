@@ -73,14 +73,15 @@ later closes it again until a check passes.
    clients must give every line its own ID, as
    [OpenAI asks too](https://developers.openai.com/api/docs/guides/batch), or they cannot tell which
    result belongs to which line.
-8. The lease of a running batch lasts 30 seconds (`worker.leaseTTL`), and its run renews it every third of
-   that. Every 30 seconds each replica whose storage is ready looks for batches whose lease ran out, and
-   puts them back in the queue at their old place and without their fence, so the old run can change
-   nothing in Redis any more. That is how a batch goes on after its pod died, after its run could not reach
-   Redis for a whole lease and stopped, and after its run failed. A failed run saves the answers it still
-   can and then leaves the batch to this scan, so an outage of a few seconds does not use up its attempts.
-   The same scan expires the queued batches that never ran and are past their window, 100 at a time. It
-   finds them in an index of their own, so batches that ran and wait in the queue cannot hold them up.
+8. The lease of a running batch lasts 30 seconds (`worker.leaseTTL`). Its run renews it every third of
+   that, and sooner after a renew that failed. Every 30 seconds each replica whose storage is ready looks
+   for batches whose lease ran out, and puts them back in the queue at their old place and without their
+   fence, so the old run can change nothing in Redis any more. That is how a batch goes on after its pod
+   died, after its run could not reach Redis for a whole lease and stopped, and after its run failed. A
+   failed run saves the answers it still can and then leaves the batch to this scan, so an outage of a few
+   seconds does not use up its attempts. The same scan expires the queued batches that never ran and are
+   past their window, 100 at a time. It finds them in an index of their own, so batches that ran and wait
+   in the queue cannot hold them up.
 9. Every claim counts as an attempt. A hand-back at shutdown gives the attempt back, and a checkpoint with
    a new line done sets the count to zero. After 5 runs in a row without progress (`worker.maxAttempts`),
    the next run gives the batch up instead of sending lines: every line not answered gets a `batch_failed`

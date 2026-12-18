@@ -448,11 +448,12 @@ partitioned owner that comes back to life cannot change anything. A batch that p
 deadline while queued is expired at claim instead of started, or by the takeover scan when
 no worker is free to claim it.
 
-**Timers.** The lease lasts `leaseTTL` (30 seconds) and is renewed every third of that;
-an idle worker polls the queue every 3 seconds; takeover of expired leases runs every 30
-seconds. After a crash a batch is back in the queue within about a minute. An owner that
-cannot renew for a full `leaseTTL` stops sending new lines, so a partition does not keep
-spending model capacity on lines another replica may be running.
+**Timers.** The lease lasts `leaseTTL` (30 seconds) and is renewed every third of that,
+or sooner after a renew that failed; an idle worker polls the queue every 3 seconds;
+takeover of expired leases runs every 30 seconds. After a crash a batch is back in the
+queue within about a minute. An owner that cannot renew for a full `leaseTTL` stops
+sending new lines, so a partition does not keep spending model capacity on lines another
+replica may be running.
 
 **Shutdown.** On shutdown a worker hands its batches straight back to the queue instead of
 making the cluster wait out the lease, and the router waits a bounded time, about 15
