@@ -1,0 +1,324 @@
+/*
+Copyright The Volcano Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	apiextfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/kubernetes"
+	kubefake "k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
+
+	kthenafake "github.com/volcano-sh/kthena/client-go/clientset/versioned/fake"
+	api "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
+	"github.com/volcano-sh/kthena/pkg/model-serving-controller/inplace"
+	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
+)
+
+func TestHashOwnerChangedDuringRelist(t *testing.T) {
+	c, err := NewModelServingController(kubefake.NewSimpleClientset(), kthenafake.NewSimpleClientset(), nil, apiextfake.NewSimpleClientset())
+	require.NoError(t, err)
+	t.Cleanup(c.workqueue.ShutDown)
+	old := &api.ModelServing{ObjectMeta: metav1.ObjectMeta{Name: "service", Namespace: "default", UID: "old"}}
+	old.Spec.ReplicaIdentity = api.ReplicaIdentityHash
+	c.hashStates.Store(old.UID, &hashState{})
+	replacement := old.DeepCopy()
+	replacement.UID = "replacement"
+	c.updateModelServing(old, replacement)
+	_, found := c.hashStates.Load(old.UID)
+	require.False(t, found)
+	require.Equal(t, 1, c.workqueue.Len())
+}
+
+func TestHashHealthyAfterRestart(t *testing.T) {
+	ms := &api.ModelServing{}
+	ms.Spec.RecoveryPolicy = api.ServingGroupRecreate
+	ms.Spec.Template.RestartGracePeriodSeconds = ptr.To[int64](5)
+	p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "a"}}
+	setPodReady(p, true)
+	p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "server", RestartCount: 1}}
+	r := hashRound{ms: ms, state: &hashState{failures: map[types.UID]time.Time{p.UID: time.Now().Add(-time.Minute)}}}
+	require.False(t, r.failed(p))
+	require.Empty(t, r.state.failures)
+	ms.Spec.Template.RestartGracePeriodSeconds = nil
+	require.False(t, r.failed(p))
+	p.Status.Conditions[0].Status = corev1.ConditionFalse
+	require.True(t, r.failed(p))
+}
+
+func TestHashLastMemberLoss(t *testing.T) {
+	for _, policy := range []api.RecoveryPolicy{api.NoneRestartPolicy, api.RoleRecreate, api.ServingGroupRecreate} {
+		t.Run(string(policy), func(t *testing.T) {
+			gid, rid := utils.NewInstanceID(), utils.NewInstanceID()
+			ms := &api.ModelServing{ObjectMeta: metav1.ObjectMeta{Name: "service", Namespace: "default", UID: "owner"}}
+			ms.Spec.RecoveryPolicy = policy
+			ms.Spec.Template.Roles = []api.Role{{Name: "decode", Replicas: ptr.To[int32](1)}}
+			r := &hashRound{ctx: t.Context(), ms: ms, pool: hashPool{n: 1}, ModelServingController: &ModelServingController{kubeClientSet: kubefake.NewSimpleClientset()},
+				state: &hashState{members: map[types.UID]hashMember{"lost": {gid: gid, rid: rid, role: "decode", revision: "A"}},
+					losses: map[string]hashMember{}, anchors: map[string]string{}}}
+			for range 2 {
+				r.groups = nil
+				require.NoError(t, r.observe())
+				if policy == api.ServingGroupRecreate {
+					require.Empty(t, r.groups)
+					continue
+				}
+				require.Len(t, r.groups, 1)
+				require.Equal(t, gid, r.groups[0].id)
+				if policy == api.NoneRestartPolicy {
+					require.Len(t, r.groups[0].instances, 1)
+					require.Equal(t, rid, r.groups[0].instances[0].id)
+				} else {
+					require.Empty(t, r.groups[0].instances)
+				}
+			}
+			r.groups, r.pool.n = nil, 0
+			require.NoError(t, r.observe())
+			require.Empty(t, r.groups)
+		})
+	}
+}
+
+func TestHashResumeCommittedImages(t *testing.T) {
+	ctx := t.Context()
+	ms := &api.ModelServing{ObjectMeta: metav1.ObjectMeta{Name: "service", Namespace: "default", UID: "owner"}}
+	ms.Spec.ReplicaIdentity = api.ReplicaIdentityHash
+	ms.Spec.RolloutStrategy = &api.RolloutStrategy{Type: api.ServingGroupRollingUpdate, UpdateMethod: api.RecreateUpdateMethod}
+	spec := api.PodTemplateSpec{Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyAlways, Containers: []corev1.Container{{Name: "model", Image: "new"}}}}
+	ms.Spec.Template.Roles = []api.Role{{Name: "decode", WorkerReplicas: 1, EntryTemplate: spec, WorkerTemplate: spec.DeepCopy()}}
+	old := ms.DeepCopy()
+	old.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "old"
+	old.Spec.Template.Roles[0].WorkerTemplate.Spec.Containers[0].Image = "old"
+	role := old.Spec.Template.Roles[0]
+	entry := utils.GenerateEntryPod(role, old, "group", "instance", "A", "a")
+	worker := utils.GenerateWorkerPod(role, old, "group", "instance", 1, "A", "a")
+	entry.UID, worker.UID = "entry", "worker"
+	kube := kubefake.NewSimpleClientset(entry, worker)
+	_, err := inplace.StartScoped(ctx, kube, entry, map[string]string{"model": "new"}, "B", time.Now(), false)
+	require.NoError(t, err)
+	pods := kube.CoreV1().Pods(ms.Namespace)
+	entry, err = pods.Get(ctx, entry.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.True(t, inplace.InProgress(entry))
+	c := &ModelServingController{kubeClientSet: kube, modelServingClient: kthenafake.NewSimpleClientset(ms)}
+	unit := hashUnit{pods: []*corev1.Pod{entry, worker}, updating: true}
+	g := &hashGroup{hashUnit: unit, instances: []*hashReplica{{hashUnit: unit, role: "decode"}}}
+	r := &hashRound{ctx: ctx, ms: ms, groups: []*hashGroup{g}, state: &hashState{}, pool: hashPool{n: 1},
+		ModelServingController: c, workloads: map[string]*api.ModelServing{"A": old, "B": ms}, reserved: func(*corev1.Pod) bool { return false }}
+	acted, err := r.recoverMembers()
+	require.NoError(t, err)
+	require.True(t, acted)
+	worker, err = pods.Get(ctx, worker.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "new", worker.Spec.Containers[0].Image)
+	require.True(t, inplace.InProgress(worker))
+	require.False(t, inplace.StateOf(worker).GroupUpdate, "switching to SG must not widen an existing Role action")
+	c.hashReservations = func(_ context.Context, _ kubernetes.Interface, _ *api.ModelServing) (func(*corev1.Pod) bool, error) {
+		return func(*corev1.Pod) bool { return true }, nil
+	}
+	ms.Spec.RolloutStrategy.EvictionStrategy = &api.EvictionStrategySpec{}
+	require.ErrorContains(t, r.verifyDisruption(), "reservation changed")
+}
+
+func TestHashGroupUpdateRepairsMissingRoleAtCommittedVersion(t *testing.T) {
+	for _, policy := range []api.RecoveryPolicy{api.RoleRecreate, api.NoneRestartPolicy} {
+		t.Run(string(policy), func(t *testing.T) {
+			ctx := t.Context()
+			ms := &api.ModelServing{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default", UID: "owner"}}
+			ms.Spec.ReplicaIdentity = api.ReplicaIdentityHash
+			ms.Spec.RecoveryPolicy = policy
+			ms.Spec.Replicas = ptr.To[int32](1)
+			for _, name := range []string{"decode", "prefill"} {
+				ms.Spec.Template.Roles = append(ms.Spec.Template.Roles, api.Role{Name: name, Replicas: ptr.To[int32](1),
+					EntryTemplate: api.PodTemplateSpec{Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyAlways, Containers: []corev1.Container{{Name: "model", Image: "old"}}}}})
+			}
+			gid, rid, missing := utils.NewInstanceID(), utils.NewInstanceID(), utils.NewInstanceID()
+			entry := utils.GenerateEntryPod(ms.Spec.Template.Roles[0], ms, utils.HashGroupName(ms.Name, gid), utils.HashRoleID("decode", rid), "A", "a")
+			entry.Labels[api.GroupInstanceIDLabelKey], entry.Labels[api.RoleInstanceIDLabelKey], entry.Labels[api.RankLabelKey] = gid, rid, "0"
+			entry.UID = "entry"
+			kube := kubefake.NewSimpleClientset(entry)
+			_, err := inplace.StartScoped(ctx, kube, entry, map[string]string{"model": "new"}, "B", time.Now(), true)
+			require.NoError(t, err)
+			target := ms.DeepCopy()
+			for i := range target.Spec.Template.Roles {
+				target.Spec.Template.Roles[i].EntryTemplate.Spec.Containers[0].Image = "new"
+			}
+			c, err := NewModelServingController(kube, kthenafake.NewSimpleClientset(target), nil, apiextfake.NewSimpleClientset())
+			require.NoError(t, err)
+			t.Cleanup(c.workqueue.ShutDown)
+			r := &hashRound{ctx: ctx, ms: target, ModelServingController: c, pool: hashPool{n: 1}, target: "B",
+				state: &hashState{members: map[types.UID]hashMember{"lost": {gid: gid, rid: missing, role: "prefill", revision: "A"}},
+					losses: map[string]hashMember{}, anchors: map[string]string{}},
+				workloads: map[string]*api.ModelServing{"A": ms, "B": target}, comparisons: map[[3]string]bool{}, reserved: func(*corev1.Pod) bool { return false }}
+			require.NoError(t, r.observe())
+			g := r.groups[0]
+			require.NoError(t, r.evaluateGroup(g))
+			acted, err := r.recoverMembers()
+			require.NoError(t, err)
+			if !acted {
+				acted, err = r.ensureExisting(g)
+				require.NoError(t, err)
+			}
+			require.True(t, acted)
+			list, err := kube.CoreV1().Pods(ms.Namespace).List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			require.Len(t, list.Items, 2)
+			var observed []*corev1.Pod
+			for i := range list.Items {
+				pod := &list.Items[i]
+				observed = append(observed, pod)
+				if pod.UID == "entry" {
+					require.True(t, inplace.InProgress(pod))
+					setPodReady(pod, true)
+					pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "model", Image: "new", ContainerID: "containerd://current"}}
+					require.True(t, inplace.StateOf(pod).Completed(pod))
+					continue
+				}
+				require.Equal(t, "new", pod.Spec.Containers[0].Image)
+				require.Equal(t, "B", utils.ObjectRevision(pod))
+				require.Equal(t, policy == api.NoneRestartPolicy, missing == pod.Labels[api.RoleInstanceIDLabelKey])
+			}
+			acted, err = r.resumeImages(observed, "")
+			require.NoError(t, err)
+			require.False(t, acted, "pending replacement cannot release the commitment")
+		})
+	}
+}
+
+func TestHashInPlaceFallbackWaitsForTermination(t *testing.T) {
+	p := hashPool{n: 1, surge: 1, unavailable: 1, target: "B", stable: "A"}
+	old := &hashUnit{version: hashStable, ready: true}
+	p.add(old)
+	p.add(&hashUnit{version: hashOther, leaving: true})
+	require.Equal(t, hashAction{create: "B", retire: old}, p.next(true))
+	require.Empty(t, p.next(false))
+	kube := kubefake.NewSimpleClientset()
+	old.pods = []*corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "survivor", UID: "survivor"}, Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever}}}
+	r := hashRound{ctx: t.Context(), ModelServingController: &ModelServingController{kubeClientSet: kube, modelServingClient: kthenafake.NewSimpleClientset()},
+		ms: &api.ModelServing{}, pool: p, workloads: map[string]*api.ModelServing{"B": {}}}
+	require.NoError(t, r.execute(nil, "", p.next(true)))
+	require.Empty(t, kube.Actions())
+	p.units = p.units[:1]
+	require.Equal(t, hashAction{create: "B"}, p.next(false))
+}
+
+func TestHashDirectionalGates(t *testing.T) {
+	p := hashPool{n: 2, partition: 1, stable: "A", target: "B", surge: 1,
+		reverse: &roleRolloutLimits{}, limits: &roleRolloutLimits{allowTargetStart: true, remainingDeletions: 1}}
+	p.add(&hashUnit{version: hashOther, ready: true})
+	p.add(&hashUnit{version: hashOther, ready: true})
+	require.Equal(t, "B", p.next(false).create)
+	p.limits.remainingDeletions = 0
+	require.Empty(t, p.next(false))
+	p.reverse.allowTargetStart, p.reverse.remainingDeletions = true, 1
+	require.Equal(t, "A", p.next(false).create)
+}
+
+// Use the real parent queue entry point and revision storage. The fake API
+// assigns immutable Pod UIDs and makes each successful arrival immediately
+// Ready. Every iteration relists, including after a simulated leader change.
+func TestHashDormantRole(t *testing.T) {
+	for _, mode := range []api.RolloutStrategyType{api.ServingGroupRollingUpdate, api.RoleRollingUpdate} {
+		t.Run(string(mode), func(t *testing.T) {
+			ms := &api.ModelServing{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default", UID: "ms-uid", Generation: 1}}
+			ms.Spec.ReplicaIdentity = api.ReplicaIdentityHash
+			ms.Spec.Replicas = ptr.To[int32](1)
+			ms.Spec.SchedulerName = corev1.DefaultSchedulerName
+			ms.Spec.RolloutStrategy = &api.RolloutStrategy{Type: mode}
+			for _, name := range []string{"decode", "prefill"} {
+				ms.Spec.Template.Roles = append(ms.Spec.Template.Roles, api.Role{
+					Name: name, Replicas: ptr.To[int32](1),
+					EntryTemplate: api.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "model", Image: "old"}}}},
+				})
+			}
+			kube := kubefake.NewSimpleClientset()
+			creates := 0
+			kube.PrependReactor("create", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
+				p := action.(clienttesting.CreateAction).GetObject().(*corev1.Pod)
+				creates++
+				p.UID = types.UID(fmt.Sprintf("pod-%d", creates))
+				setPodReady(p, true)
+				return false, nil, nil
+			})
+			client := kthenafake.NewSimpleClientset(ms)
+			c, err := NewModelServingController(kube, client, nil, apiextfake.NewSimpleClientset())
+			require.NoError(t, err)
+			t.Cleanup(c.workqueue.ShutDown)
+			ctx := t.Context()
+			key := utils.GetNamespaceName(ms).String()
+			require.NoError(t, c.modelServingsInformer.GetIndexer().Add(ms))
+			require.NoError(t, c.syncModelServing(ctx, key))
+			require.Zero(t, creates, "disabled protection must block Hash writes")
+			WithHashProtection(true, func(*api.ModelServing) error { return nil })(c)
+			syncMS := func() {
+				t.Helper()
+				for range 12 {
+					require.NoError(t, c.syncModelServing(ctx, key))
+				}
+				ms, err = client.WorkloadV1alpha1().ModelServings(ms.Namespace).Get(ctx, ms.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				require.Equal(t, ms.Generation, ms.Status.ObservedGeneration)
+				require.EqualValues(t, 1, ms.Status.AvailableReplicas)
+			}
+			update := func() {
+				t.Helper()
+				ms.Generation++
+				ms, err = client.WorkloadV1alpha1().ModelServings(ms.Namespace).Update(ctx, ms, metav1.UpdateOptions{})
+				require.NoError(t, err)
+				require.NoError(t, c.modelServingsInformer.GetIndexer().Update(ms))
+				syncMS()
+			}
+			syncMS()
+			base := ms.Status.CurrentRevision
+			require.NotEmpty(t, base)
+			require.Equal(t, 2, creates)
+			ms.Spec.Template.Roles[1].Replicas = ptr.To[int32](0)
+			update()
+			ms.Spec.Template.Roles[1].EntryTemplate.Spec.Containers[0].Image = "new"
+			if mode == api.RoleRollingUpdate {
+				ms.Spec.Template.Roles[1].Partition = ptr.To(intstr.FromInt(1))
+			} else {
+				ms.Spec.RolloutStrategy.RollingUpdateConfiguration = &api.RollingUpdateConfiguration{Partition: ptr.To(intstr.FromInt(1))}
+			}
+			update()
+			require.Equal(t, base, ms.Status.CurrentRevision)
+			require.NotEqual(t, base, ms.Status.UpdateRevision)
+			require.Equal(t, 2, creates, "dormant change must not replace an active sibling")
+			c.hashStates.Delete(ms.UID)
+			ms.Spec.Template.Roles[1].Replicas = ptr.To[int32](1)
+			update()
+			list, err := kube.CoreV1().Pods(ms.Namespace).List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			require.Len(t, list.Items, 2)
+			for _, p := range list.Items {
+				require.Equal(t, "old", p.Spec.Containers[0].Image)
+			}
+			require.Equal(t, 3, creates)
+		})
+	}
+}

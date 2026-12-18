@@ -291,12 +291,17 @@ func extractQueueName(ms *workloadv1alpha1.ModelServing) string {
 
 // createPodGroup creates a PodGroup for group-level gang scheduling
 func (m *Manager) createPodGroup(ctx context.Context, ms *workloadv1alpha1.ModelServing, podGroupName string) error {
-	// Calculate total pods and resources for this ServingGroup
-	// minMember: total pods across all roles
-	// minRoleMember: map of roleName to number of pods in that role
-	// minResources: aggregated resource requirements of all pods in the ServingGroup
-	minMember, minRoleMember, minResources := m.calculateRequirements(ms)
+	podGroup := m.newPodGroup(ms, podGroupName)
+	_, err := m.volcanoClient.SchedulingV1beta1().PodGroups(ms.Namespace).Create(ctx, podGroup, metav1.CreateOptions{})
+	if err != nil && !apierrors.IsAlreadyExists(err) {
+		return err
+	}
 
+	klog.V(2).Infof("Created PodGroup %s for group-level gang scheduling", podGroupName)
+	return nil
+}
+
+func (m *Manager) newPodGroup(ms *workloadv1alpha1.ModelServing, podGroupName string) *schedulingv1beta1.PodGroup {
 	podGroup := &schedulingv1beta1.PodGroup{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      podGroupName,
@@ -310,13 +315,17 @@ func (m *Manager) createPodGroup(ctx context.Context, ms *workloadv1alpha1.Model
 			},
 			OwnerReferences: m.buildOwnerReference(ms),
 		},
-		Spec: schedulingv1beta1.PodGroupSpec{
-			MinMember:    int32(minMember),
-			MinResources: &minResources,
-		},
 	}
+	m.applyRequirements(ms, podGroup)
+	return podGroup
+}
 
-	// Inherit queue name from ModelServing annotations if configured.
+func (m *Manager) applyRequirements(ms *workloadv1alpha1.ModelServing, podGroup *schedulingv1beta1.PodGroup) {
+	minMember, minRoleMember, minResources := m.calculateRequirements(ms)
+	podGroup.Spec.MinMember = int32(minMember)
+	podGroup.Spec.MinResources = &minResources
+
+	// Preserve the server-assigned queue unless ModelServing explicitly overrides it.
 	if queue := extractQueueName(ms); queue != "" {
 		podGroup.Spec.Queue = queue
 	}
@@ -324,16 +333,8 @@ func (m *Manager) createPodGroup(ctx context.Context, ms *workloadv1alpha1.Model
 	syncPodGroupNetworkTopology(ms, &podGroup.Spec)
 
 	if m.hasSubGroupPolicy.Load() {
-		podGroup = appendSubGroupPolicy(ms, podGroup, minRoleMember)
+		appendSubGroupPolicy(ms, podGroup, minRoleMember)
 	}
-
-	_, err := m.volcanoClient.SchedulingV1beta1().PodGroups(ms.Namespace).Create(ctx, podGroup, metav1.CreateOptions{})
-	if err != nil && !apierrors.IsAlreadyExists(err) {
-		return err
-	}
-
-	klog.V(2).Infof("Created PodGroup %s for group-level gang scheduling", podGroupName)
-	return nil
 }
 
 // To build ownerReferences of PodGroup
@@ -462,24 +463,8 @@ func (m *Manager) updatePodGroupIfNeeded(ctx context.Context, existing *scheduli
 			return getErr
 		}
 
-		// Calculate current requirements
-		minMember, minRoleMember, minResources := m.calculateRequirements(ms)
-
 		updated := currentPodGroup.DeepCopy()
-		updated.Spec.MinMember = int32(minMember)
-		updated.Spec.MinResources = &minResources
-
-		// Preserve the server-assigned queue unless ModelServing explicitly overrides it.
-		if queue := extractQueueName(ms); queue != "" {
-			updated.Spec.Queue = queue
-		}
-
-		syncPodGroupNetworkTopology(ms, &updated.Spec)
-
-		// Apply network topology policy
-		if m.hasSubGroupPolicy.Load() {
-			updated = appendSubGroupPolicy(ms, updated, minRoleMember)
-		}
+		m.applyRequirements(ms, updated)
 
 		if hasPodGroupChanged(currentPodGroup, updated) {
 			_, err := m.volcanoClient.SchedulingV1beta1().PodGroups(ms.Namespace).Update(ctx, updated, metav1.UpdateOptions{})
@@ -514,7 +499,14 @@ func (m *Manager) CleanupPodGroups(ctx context.Context, ms *workloadv1alpha1.Mod
 	}
 
 	for _, podGroup := range existingPodGroups {
-		err := m.volcanoClient.SchedulingV1beta1().PodGroups(ms.Namespace).Delete(ctx, podGroup.Name, metav1.DeleteOptions{})
+		// A delayed topology update for an Index owner must never delete a
+		// same-name successor's PodGroups, including Hash groups.
+		if ms.UID == "" || !metav1.IsControlledBy(podGroup, ms) || podGroup.UID == "" {
+			continue
+		}
+		err := m.volcanoClient.SchedulingV1beta1().PodGroups(ms.Namespace).Delete(ctx, podGroup.Name, metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{UID: &podGroup.UID, ResourceVersion: &podGroup.ResourceVersion},
+		})
 		if err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("failed to delete PodGroup %s: %v", podGroup.Name, err)
 		}
@@ -560,6 +552,9 @@ func (m *Manager) AnnotatePodWithPodGroup(pod *corev1.Pod, ms *workloadv1alpha1.
 	}
 
 	// Add volcano annotation
+	if ms.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash {
+		taskName = pod.Labels[workloadv1alpha1.RoleIDKey]
+	}
 	pod.Annotations[schedulingv1beta1.KubeGroupNameAnnotationKey] = groupName
 	pod.Annotations[batchv1alpha1.TaskSpecKey] = taskName
 }

@@ -40,6 +40,8 @@ import (
 
 // ModelServingValidator handles validation of ModelServing resources.
 type ModelServingValidator struct {
+	// PauseHashCreation only gates new objects during a control-plane upgrade.
+	PauseHashCreation bool
 }
 
 func NewModelServingValidator() *ModelServingValidator {
@@ -112,6 +114,9 @@ func parseOldModelServingForUpdate(admissionReview *admissionv1.AdmissionReview)
 // validateModelServing validates the ModelServing resource
 func (v *ModelServingValidator) validateModelServing(modelServing *workloadv1alpha1.ModelServing) (bool, string) {
 	allErrs := modelServingValidationErrors(modelServing)
+	if v.PauseHashCreation && modelServing.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash {
+		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec", "replicaIdentity"), "creation of Hash ModelServings is paused"))
+	}
 	allErrs = append(allErrs, validateCoordinatedPartitions(nil, modelServing)...)
 	return validationResult(allErrs)
 }
@@ -120,6 +125,8 @@ func (v *ModelServingValidator) validateModelServingUpdate(
 	oldModelServing, modelServing *workloadv1alpha1.ModelServing,
 ) (bool, string) {
 	allErrs := modelServingValidationErrors(modelServing)
+	allErrs = append(allErrs, apivalidation.ValidateImmutableField(modelServing.Spec.ReplicaIdentity.Effective(),
+		oldModelServing.Spec.ReplicaIdentity.Effective(), field.NewPath("spec", "replicaIdentity"))...)
 	allErrs = append(allErrs, validatePluginsImmutable(oldModelServing, modelServing)...)
 	allErrs = append(allErrs, validateSchedulerNameUpdate(oldModelServing, modelServing)...)
 	allErrs = append(allErrs, apivalidation.ValidateImmutableField(roleNameSet(modelServing), roleNameSet(oldModelServing), field.NewPath("spec", "template", "roles"))...)
@@ -131,6 +138,7 @@ func (v *ModelServingValidator) validateModelServingUpdate(
 
 func modelServingValidationErrors(modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
 	var allErrs field.ErrorList
+	allErrs = append(allErrs, validateReplicaIdentity(modelServing)...)
 	allErrs = append(allErrs, validGeneratedNameLength(modelServing)...)
 	allErrs = append(allErrs, validateRoleNames(modelServing)...)
 	allErrs = append(allErrs, validateWorkerImages(modelServing)...)

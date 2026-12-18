@@ -431,6 +431,15 @@ func TestLWSSyncHandlerModelServingOwnership(t *testing.T) {
 
 	managedMS := (&LWSController{}).constructModelServing(lws)
 	managedMS.Spec.Replicas = ptr.To(int32(3))
+	defaultedMS := (&LWSController{}).constructModelServing(lws)
+	defaultedMS.Spec.ReplicaIdentity = workloadv1alpha1.ReplicaIdentityIndex
+	defaultedMS.Spec.RecoveryPolicy = workloadv1alpha1.RoleRecreate
+	defaultedMS.Spec.SchedulerName = "volcano"
+	defaultedMS.Spec.RevisionHistoryLimit = ptr.To[int32](10)
+	hashMS := managedMS.DeepCopy()
+	hashMS.Spec.ReplicaIdentity = workloadv1alpha1.ReplicaIdentityHash
+	unrelatedMS := managedMS.DeepCopy()
+	unrelatedMS.OwnerReferences[0].Kind = "Unrelated"
 
 	tests := []struct {
 		name         string
@@ -449,6 +458,23 @@ func TestLWSSyncHandlerModelServingOwnership(t *testing.T) {
 			existing:     managedMS,
 			wantReplicas: 1,
 			wantVerbs:    []string{"update"},
+		},
+		{
+			name:         "stored Index default does not trigger a PUT",
+			existing:     defaultedMS,
+			wantReplicas: 1,
+		},
+		{
+			name:         "rejects a Hash child without rewriting its spec",
+			existing:     hashMS,
+			wantErr:      "Index replicaIdentity",
+			wantReplicas: 3,
+		},
+		{
+			name:         "rejects a different owner kind with matching UID",
+			existing:     unrelatedMS,
+			wantErr:      "is not controlled by LeaderWorkerSet team-llm",
+			wantReplicas: 3,
 		},
 		{
 			name:         "preserves an owned child with an incompatible immutable plugin declaration",

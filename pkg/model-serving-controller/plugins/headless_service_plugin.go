@@ -82,7 +82,7 @@ func (p *HeadlessServicePlugin) OnPodCreate(_ context.Context, req *HookRequest)
 	if req == nil || req.ModelServing == nil || req.Pod == nil || !requiresHeadlessService(req.Role) {
 		return nil
 	}
-	entry := utils.GeneratePodName(req.ServingGroup, req.RoleID, 0)
+	entry := utils.MemberName(req.ModelServing, req.ServingGroup, req.RoleID, 0)
 	if req.Pod.Spec.Subdomain == "" {
 		req.Pod.Spec.Hostname = req.Pod.Name
 		req.Pod.Spec.Subdomain = DiscoveryServiceName(entry)
@@ -99,11 +99,17 @@ func (p *HeadlessServicePlugin) OnRoleSync(ctx context.Context, req *HookRequest
 }
 
 func roleSelector(req *HookRequest) map[string]string {
-	return map[string]string{
+	selector := map[string]string{
 		workloadv1alpha1.GroupNameLabelKey: req.ServingGroup,
 		workloadv1alpha1.RoleLabelKey:      req.RoleName,
 		workloadv1alpha1.RoleIDKey:         req.RoleID,
 	}
+	if req.ModelServing.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash {
+		selector[workloadv1alpha1.ModelServingNameLabelKey] = req.ModelServing.Name
+		selector[workloadv1alpha1.GroupInstanceIDLabelKey] = req.GroupInstanceID
+		selector[workloadv1alpha1.RoleInstanceIDLabelKey] = req.RoleInstanceID
+	}
+	return selector
 }
 
 // Capture freezes auxiliary UIDs before any Pod deletion can trigger callbacks.
@@ -140,6 +146,10 @@ func (c *RoleCleanup) capture(ctx context.Context, req *HookRequest) error {
 
 func (p *HeadlessServicePlugin) OnRoleDelete(ctx context.Context, req *HookRequest) error {
 	if req == nil || req.ModelServing == nil {
+		return nil
+	}
+	// Hash cleanup waits for all member and reservation references to disappear.
+	if req.ModelServing.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash {
 		return nil
 	}
 	if req.KubeClient == nil {
@@ -189,13 +199,17 @@ func (p *HeadlessServicePlugin) ensureService(ctx context.Context, req *HookRequ
 	if req.KubeClient == nil {
 		return fmt.Errorf("Kubernetes client is not initialized")
 	}
-	if req.ServiceLister == nil {
+	ms := req.ModelServing
+	hash := ms.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash
+	if hash {
+		if !validHashRoleRequest(req) {
+			return fmt.Errorf("invalid Hash Role identity or layout for %s/%s", req.ServingGroup, req.RoleID)
+		}
+	} else if req.ServiceLister == nil {
 		return fmt.Errorf("Service lister is not initialized")
 	}
-	ms := req.ModelServing
-	entry := utils.GeneratePodName(req.ServingGroup, req.RoleID, 0)
+	entry := utils.MemberName(ms, req.ServingGroup, req.RoleID, 0)
 	services := req.KubeClient.CoreV1().Services(ms.Namespace)
-	cachedServices := req.ServiceLister.Services(ms.Namespace)
 	for _, name := range []string{entry, DiscoveryServiceName(entry)} {
 		selector := roleSelector(req)
 		if name == entry {
@@ -204,7 +218,15 @@ func (p *HeadlessServicePlugin) ensureService(ctx context.Context, req *HookRequ
 		managedLabels := roleSelector(req)
 		managedLabels[workloadv1alpha1.ModelServingNameLabelKey] = ms.Name
 		managedLabels[HeadlessServicePluginLabelKey] = HeadlessServicePluginName
-		service, err := cachedServices.Get(name)
+		var service *corev1.Service
+		var err error
+		if hash {
+			managedLabels[workloadv1alpha1.RevisionLabelKey] = req.Revision
+			managedLabels[workloadv1alpha1.RoleTemplateHashLabelKey] = req.RoleTemplateHash
+			service, err = services.Get(ctx, name, metav1.GetOptions{})
+		} else {
+			service, err = req.ServiceLister.Services(ms.Namespace).Get(name)
+		}
 		if apierrors.IsNotFound(err) {
 			service, err = services.Create(ctx, &corev1.Service{
 				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ms.Namespace, Labels: managedLabels, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ms, workloadv1alpha1.ModelServingKind)}},
@@ -219,7 +241,9 @@ func (p *HeadlessServicePlugin) ensureService(ctx context.Context, req *HookRequ
 		if err != nil {
 			return fmt.Errorf("ensure Headless Service %s/%s: %w", ms.Namespace, name, err)
 		}
-		if !isManagedHeadlessService(service, ms, req.ServingGroup, req.RoleName, req.RoleID) {
+		if !isManagedHeadlessService(service, ms, req.ServingGroup, req.RoleName, req.RoleID) ||
+			(hash && (service.Labels[workloadv1alpha1.GroupInstanceIDLabelKey] != req.GroupInstanceID ||
+				service.Labels[workloadv1alpha1.RoleInstanceIDLabelKey] != req.RoleInstanceID)) {
 			return fmt.Errorf("Headless Service name %s/%s is occupied by an object not managed by plugin %s", ms.Namespace, name, HeadlessServicePluginName)
 		}
 		if service.DeletionTimestamp != nil {
@@ -259,6 +283,9 @@ func ManagedHeadlessServiceIdentity(service *corev1.Service, ms *workloadv1alpha
 func isManagedHeadlessService(service *corev1.Service, ms *workloadv1alpha1.ModelServing, group, role, id string) bool {
 	if service == nil || ms == nil || group == "" || role == "" || id == "" {
 		return false
+	}
+	if ms.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash {
+		return managedHashService(service, ms, group, role, id)
 	}
 	owner := metav1.GetControllerOf(service)
 	if owner == nil || owner.UID != ms.UID || owner.Name != ms.Name || owner.Kind != workloadv1alpha1.ModelServingKind.Kind || owner.APIVersion != workloadv1alpha1.SchemeGroupVersion.String() {

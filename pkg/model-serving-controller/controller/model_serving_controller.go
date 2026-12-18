@@ -110,14 +110,17 @@ type ModelServingController struct {
 	modelServingsInformer cache.SharedIndexInformer
 
 	// nolint
-	workqueue       workqueue.RateLimitingInterface
-	store           datastore.Store
-	graceMap        sync.Map    // key: podGracePeriodKey, value:time
-	initialSync     atomic.Bool // indicates whether the initial sync has been completed
-	pluginsRegistry *plugins.Registry
-	recorder        record.EventRecorder
-	podDeletions    sync.Map // key: auxiliaryCleanupKey; value: *podDeletionTargets
-	roleCleanups    sync.Map // key: auxiliaryCleanupKey; value: *plugins.RoleCleanup
+	workqueue        workqueue.RateLimitingInterface
+	store            datastore.Store
+	graceMap         sync.Map    // key: podGracePeriodKey, value:time
+	initialSync      atomic.Bool // indicates whether the initial sync has been completed
+	pluginsRegistry  *plugins.Registry
+	recorder         record.EventRecorder
+	podDeletions     sync.Map // key: auxiliaryCleanupKey; value: *podDeletionTargets
+	roleCleanups     sync.Map // key: auxiliaryCleanupKey; value: *plugins.RoleCleanup
+	hashStates       sync.Map // MS UID -> *hashState, used only by its workqueue key
+	validateHash     func(*workloadv1alpha1.ModelServing) error
+	hashReservations hashReservationReader
 	// modelExpressServerAddress is injected as MX_SERVER_ADDRESS into engine
 	// containers of ModelServings that enable bootstrapAccelerateStrategy.
 	modelExpressServerAddress string
@@ -319,6 +322,13 @@ func (c *ModelServingController) updateModelServing(old, cur interface{}) {
 		return
 	}
 
+	// A relist can deliver a delete followed by a same-name create as a
+	// single update. No pending action survives the change of owner.
+	if oldms.UID != curms.UID {
+		c.deleteModelServing(oldms)
+		c.enqueueModelServing(curms)
+		return
+	}
 	// The Volcano queue comes from an annotation, not the spec, but it is
 	// still copied to the PodGroups, so a queue change needs a reconcile too.
 	if reflect.DeepEqual(oldms.Spec, curms.Spec) &&
@@ -327,6 +337,10 @@ func (c *ModelServingController) updateModelServing(old, cur interface{}) {
 		return
 	}
 
+	if curms.Spec.ReplicaIdentity.Effective() != workloadv1alpha1.ReplicaIdentityIndex {
+		c.enqueueModelServing(curms)
+		return
+	}
 	// If network topology is removed, we need to clean up the PodGroups.
 	// Because minRoleReplicas is not allowed to be updated, so we do not need to check it here.
 	if oldms.Spec.Template.NetworkTopology != nil && curms.Spec.Template.NetworkTopology == nil {
@@ -356,6 +370,10 @@ func (c *ModelServingController) deleteModelServing(obj interface{}) {
 		}
 	}
 
+	c.hashStates.Delete(ms.UID)
+	if ms.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash {
+		return
+	}
 	c.roleCleanups.Range(func(key, _ any) bool {
 		if key.(auxiliaryCleanupKey).uid == ms.UID {
 			c.roleCleanups.Delete(key)
@@ -386,6 +404,9 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 		return
 	}
 	klog.V(4).Infof("updatePod: %s/%s, %v", newPod.Namespace, newPod.Name, newPod.Status.Phase)
+	if c.enqueueHashChild(newPod) {
+		return
+	}
 
 	if oldPod, _ := oldObj.(*corev1.Pod); shouldSyncReadinessGateOnPodUpdate(oldPod, newPod) {
 		c.enqueueEntryReadinessGate(newPod)
@@ -518,6 +539,9 @@ func (c *ModelServingController) deletePod(obj interface{}) {
 		c.enqueueEntryReadinessGate(pod)
 	}
 
+	if c.enqueueHashChild(pod) {
+		return
+	}
 	ms, servingGroupName, roleName, roleID := c.getModelServingAndResourceDetails(pod)
 	// ms is nil means the modelserving is deleted
 	// delete the pod
@@ -609,6 +633,9 @@ func (c *ModelServingController) deleteService(obj interface{}) {
 		}
 	}
 
+	if c.enqueueHashChild(svc) {
+		return
+	}
 	ms, servingGroupName, roleName, roleID := c.getModelServingAndResourceDetails(svc)
 	// ms is nil means the modelserving is deleted
 	if ms == nil {
@@ -645,6 +672,9 @@ func (c *ModelServingController) deletePodGroup(obj interface{}) {
 		}
 	}
 
+	if c.enqueueHashChild(pg) {
+		return
+	}
 	ms, servingGroupName, _, _ := c.getModelServingAndResourceDetails(pg)
 	// ms is nil means the modelserving is deleted
 	if ms == nil {
@@ -726,6 +756,14 @@ func (c *ModelServingController) syncModelServing(ctx context.Context, key strin
 		return err
 	}
 
+	switch ms.Spec.ReplicaIdentity.Effective() {
+	case workloadv1alpha1.ReplicaIdentityHash:
+		return c.reconcileHash(ctx, ms)
+	case workloadv1alpha1.ReplicaIdentityIndex:
+		// Existing objects retain the original ordinal reconciliation path.
+	default:
+		return fmt.Errorf("invalid replica identity %q for %s", ms.Spec.ReplicaIdentity, key)
+	}
 	// Recover orphan cleanup independently of migration errors in surviving Roles.
 	orphanErr := c.cleanupOrphanServices(ctx, ms)
 	defer func() { syncErr = errors.Join(syncErr, orphanErr) }()

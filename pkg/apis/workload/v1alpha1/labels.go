@@ -23,8 +23,18 @@ const (
 	GroupNameLabelKey = "modelserving.volcano.sh/group-name"
 	// RoleLabelKey is the pod label key for the role.
 	RoleLabelKey = "modelserving.volcano.sh/role"
-	// RoleIDKey is the pod label key for the role serial number.
+	// RoleIDKey is the pod label key for the role instance name.
 	RoleIDKey = "modelserving.volcano.sh/role-id"
+	// GroupInstanceIDLabelKey carries the full identity of a Hash ServingGroup.
+	GroupInstanceIDLabelKey = "modelserving.volcano.sh/group-instance-id"
+	// RoleInstanceIDLabelKey carries the full identity of a Hash Role instance.
+	RoleInstanceIDLabelKey = "modelserving.volcano.sh/role-instance-id"
+	// RankLabelKey identifies a member within a Hash Role instance, with entry at rank zero.
+	RankLabelKey = "modelserving.volcano.sh/rank"
+	// ScaleRepresentativeLabelKey marks the entry selected for a Hash ServingGroup by MS UID.
+	ScaleRepresentativeLabelKey = "modelserving.volcano.sh/scale-owner"
+	// HashDeletionAnnotationKey binds a pending deletion to the original Hash Pod.
+	HashDeletionAnnotationKey = "modelserving.volcano.sh/deletion-target"
 	// EntryLabelKey is the entry pod label key.
 	EntryLabelKey = "modelserving.volcano.sh/entry"
 

@@ -786,6 +786,13 @@ func (in *ModelServingStatus) DeepCopyInto(out *ModelServingStatus) {
 		in, out := &in.UnschedulableSince, &out.UnschedulableSince
 		*out = (*in).DeepCopy()
 	}
+	if in.RoleCurrentRevisions != nil {
+		in, out := &in.RoleCurrentRevisions, &out.RoleCurrentRevisions
+		*out = make(map[string]string, len(*in))
+		for key, val := range *in {
+			(*out)[key] = val
+		}
+	}
 	if in.CollisionCount != nil {
 		in, out := &in.CollisionCount, &out.CollisionCount
 		*out = new(int32)

@@ -263,6 +263,21 @@ func CleanupOldControllerRevisions(
 			}
 		}
 	}
+	// An in-place patch can advance the last Pod before the headless
+	// Services are refreshed. Their previous layout must remain available
+	// for orphan verification if the controller restarts in that window.
+	if ms.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash {
+		services, err := client.CoreV1().Services(ms.Namespace).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return fmt.Errorf("list Service revision references: %w", err)
+		}
+		for i := range services.Items {
+			s := &services.Items[i]
+			if revision := ObjectRevision(s); revision != "" && controlledByModelServing(s, ms) {
+				preservedRevisionNames[GenerateControllerRevisionName(ms.Name, revision)] = struct{}{}
+			}
+		}
+	}
 
 	// Delete only unreferenced history controlled by this exact ModelServing.
 	deletedCount := 0

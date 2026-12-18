@@ -45,9 +45,12 @@ type RollingUpdateConfigurationApplyConfiguration struct {
 	// up. Percentages above 100% are allowed, but replicas plus the resolved
 	// MaxSurge cannot exceed 2147483647. It defaults to 0.
 	MaxSurge *intstr.IntOrString `json:"maxSurge,omitempty"`
-	// Partition protects replicas whose absolute ordinal is in [0, Partition)
+	// With Index identity, Partition protects replicas whose absolute ordinal is in [0, Partition)
 	// from template updates, including when the existing ordinal set is sparse.
 	// It does not change the selection priority of explicit replica-count decreases.
+	// With Hash identity, Partition specifies how many replicas retain the last
+	// fully rolled out version. Increasing it during an update can roll replicas
+	// back to that version. Initial creation uses the desired template for all replicas.
 	// Value can be an absolute number (ex: 5) or a percentage of total replicas (ex: 10%).
 	// Absolute number is calculated from percentage by rounding up.
 	// The default value is 0.

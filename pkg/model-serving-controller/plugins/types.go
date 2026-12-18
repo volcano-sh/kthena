@@ -50,6 +50,11 @@ type HookRequest struct {
 	Pod           *corev1.Pod
 	KubeClient    kubernetes.Interface
 	ServiceLister listerv1.ServiceLister
+	// Hash Role hooks receive the full identities and the applied layout.
+	GroupInstanceID  string
+	RoleInstanceID   string
+	Revision         string
+	RoleTemplateHash string
 	// Cleanup retains auxiliary UID targets across retries of one Role deletion.
 	Cleanup *RoleCleanup
 }

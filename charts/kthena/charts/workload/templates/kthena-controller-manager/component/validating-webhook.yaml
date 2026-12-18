@@ -71,6 +71,57 @@ webhooks:
         resources: [ "modelservings" ]
         operations: [ "CREATE", "UPDATE" ]
         scope: "Namespaced"
+  - name: hash-metadata.modelserving.volcano.sh
+    admissionReviewVersions: [ "v1" ]
+    sideEffects: None
+    failurePolicy: Fail
+    timeoutSeconds: 5
+    clientConfig:
+      service:
+        name: kthena-controller-manager-webhook
+        namespace: {{ .Release.Namespace }}
+        path: "/validate-hash-metadata"
+        port: 443
+      {{- if eq .Values.global.certManagementMode "manual" }}
+      caBundle: {{ required "A caBundle is required for the kthena-controller-manager validating webhook when certManagementMode is set to 'manual' (global.webhook.caBundle)" .Values.global.webhook.caBundle | quote }}
+      {{- end }}
+    # Never intercept unrelated workloads, DELETE, or the manager's own writes.
+    # Match either side of an UPDATE so dropping a protected label cannot bypass validation.
+    matchConditions:
+      - name: external-writer
+        expression: "request.userInfo.username != 'system:serviceaccount:{{ .Release.Namespace }}:kthena-controller-manager'"
+      - name: managed-object
+        expression: >-
+          [object, oldObject].exists(obj, obj != null &&
+            (request.resource.resource == 'modelservings' ?
+             (has(obj.spec) && has(obj.spec.replicaIdentity) && obj.spec.replicaIdentity == 'Hash') :
+             (has(obj.metadata.labels) &&
+               ['name', 'group-instance-id', 'role-instance-id', 'rank', 'scale-owner'].exists(key,
+                 'modelserving.volcano.sh/' + key in obj.metadata.labels)) ||
+             (has(obj.metadata.annotations) && 'modelserving.volcano.sh/deletion-target' in obj.metadata.annotations) ||
+             (has(obj.metadata.ownerReferences) && obj.metadata.ownerReferences.exists(ref,
+               ref.apiVersion == 'workload.serving.volcano.sh/v1alpha1' && ref.kind == 'ModelServing'))))
+    rules:
+      - apiGroups: [ "" ]
+        apiVersions: [ "v1" ]
+        resources: [ "pods", "services", "configmaps" ]
+        operations: [ "CREATE", "UPDATE" ]
+        scope: "Namespaced"
+      - apiGroups: [ "scheduling.volcano.sh" ]
+        apiVersions: [ "v1beta1" ]
+        resources: [ "podgroups" ]
+        operations: [ "CREATE", "UPDATE" ]
+        scope: "Namespaced"
+      - apiGroups: [ "apps" ]
+        apiVersions: [ "v1" ]
+        resources: [ "controllerrevisions" ]
+        operations: [ "CREATE", "UPDATE" ]
+        scope: "Namespaced"
+      - apiGroups: [ "workload.serving.volcano.sh" ]
+        apiVersions: [ "v1alpha1" ]
+        resources: [ "modelservings/status" ]
+        operations: [ "UPDATE" ]
+        scope: "Namespaced"
   {{- if .Values.controllerManager.evictionWebhook.enabled }}
   - name: eviction.modelserving.volcano.sh
     admissionReviewVersions: [ "v1" ]

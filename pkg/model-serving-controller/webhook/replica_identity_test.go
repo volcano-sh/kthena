@@ -1,0 +1,333 @@
+/*
+Copyright The Volcano Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package webhook
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	admissionv1 "k8s.io/api/admission/v1"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
+
+	kthenafake "github.com/volcano-sh/kthena/client-go/clientset/versioned/fake"
+	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
+	"github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins"
+	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
+)
+
+func TestReplicaIdentityAdmission(t *testing.T) {
+	const index, hash = workload.ReplicaIdentityIndex, workload.ReplicaIdentityHash
+	for _, tc := range []struct {
+		name      string
+		old, next workload.ReplicaIdentity
+		allowed   bool
+	}{
+		{"omitted stays omitted", "", "", true},
+		{"legacy default", "", index, true},
+		{"old client omits default", index, "", true},
+		{"explicit Index", index, index, true},
+		{"Hash stays Hash", hash, hash, true},
+		{"no opt in on legacy object", "", hash, false},
+		{"no opt in after creation", index, hash, false},
+		{"no opt out", hash, index, false},
+		{"old client drops Hash", hash, "", false},
+		{"unknown value", "", "hash", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := immutableAdmissionModelServing(workload.ServingGroupRollingUpdate)
+			old.Spec.ReplicaIdentity = tc.old
+			old.Spec.Replicas = ptr.To[int32](0)
+			next := old.DeepCopy()
+			next.Spec.ReplicaIdentity = tc.next
+			next.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "image:v2"
+			response := admitPlugins(t, admissionv1.Update, old, next)
+			require.Equal(t, tc.allowed, response.Allowed, "%+v", response.Result)
+			if !tc.allowed {
+				require.Contains(t, response.Result.Message, "spec.replicaIdentity")
+			}
+		})
+	}
+}
+
+func TestHashCreationGateAndRevision(t *testing.T) {
+	ms := immutableAdmissionModelServing(workload.RoleRollingUpdate)
+	legacyData, err := utils.BuildRevisionData(ms)
+	require.NoError(t, err)
+	validator := NewModelServingValidator()
+	validator.PauseHashCreation = true
+	for _, identity := range []workload.ReplicaIdentity{"", workload.ReplicaIdentityIndex, workload.ReplicaIdentityHash} {
+		ms.Spec.ReplicaIdentity = identity
+		resp := admitPlugins(t, admissionv1.Create, nil, ms)
+		require.True(t, resp.Allowed, "%+v", resp.Result)
+		allowed, reason := validator.validateModelServing(ms)
+		require.Equal(t, identity != workload.ReplicaIdentityHash, allowed, reason)
+		next := ms.DeepCopy()
+		next.Spec.Replicas = ptr.To[int32](3)
+		allowed, reason = validator.validateModelServingUpdate(ms, next)
+		require.True(t, allowed, reason)
+		data, err := utils.BuildRevisionData(ms)
+		require.NoError(t, err)
+		require.Equal(t, legacyData, data)
+	}
+}
+
+func TestHashCreationConflicts(t *testing.T) {
+	for _, tc := range []struct {
+		name, field string
+		mutate      func(*workload.ModelServing)
+	}{
+		{"LWS owner", "spec.replicaIdentity", func(ms *workload.ModelServing) {
+			ms.OwnerReferences = []metav1.OwnerReference{{APIVersion: "leaderworkerset.x-k8s.io/v1", Kind: "LeaderWorkerSet", Name: "lws", UID: "parent", Controller: ptr.To(true)}}
+		}},
+		{"booster owner", "spec.replicaIdentity", func(ms *workload.ModelServing) {
+			ms.OwnerReferences = []metav1.OwnerReference{{APIVersion: workload.GroupVersion.String(), Kind: "ModelBooster", Name: "booster", UID: "parent", Controller: ptr.To(true)}}
+		}},
+		{"LWS plugin", "spec.plugins[0].name", func(ms *workload.ModelServing) {
+			ms.Spec.Plugins[0].Name = plugins.LWSLabelsPluginName
+		}},
+		{"plugin forges marker", workload.HashDeletionAnnotationKey, func(ms *workload.ModelServing) {
+			ms.Spec.Plugins[0].Config = &apiextensionsv1.JSON{Raw: []byte(`{"annotations":{"modelserving.volcano.sh/deletion-target":"forged"}}`)}
+		}},
+		{"reserved label", workload.ScaleRepresentativeLabelKey, func(ms *workload.ModelServing) {
+			ms.Spec.Template.Roles[0].EntryTemplate.Metadata = &workload.Metadata{Labels: map[string]string{workload.ScaleRepresentativeLabelKey: ""}}
+		}},
+		{"routing label", "model-uid", func(ms *workload.ModelServing) {
+			ms.Spec.Template.Roles[0].EntryTemplate.Metadata = &workload.Metadata{Labels: map[string]string{workload.GroupName + "/model-uid": "copied"}}
+		}},
+		{"worker marker", workload.InPlaceUpdateStateAnnotationKey, func(ms *workload.ModelServing) {
+			role := &ms.Spec.Template.Roles[0]
+			role.WorkerReplicas = 1
+			role.WorkerTemplate = role.EntryTemplate.DeepCopy()
+			role.WorkerTemplate.Metadata = &workload.Metadata{Annotations: map[string]string{workload.InPlaceUpdateStateAnnotationKey: "forged"}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := immutableAdmissionModelServing(workload.ServingGroupRollingUpdate)
+			ms.Spec.ReplicaIdentity = workload.ReplicaIdentityHash
+			tc.mutate(ms)
+			resp := admitPlugins(t, admissionv1.Create, nil, ms)
+			require.False(t, resp.Allowed)
+			require.Contains(t, resp.Result.Message, tc.field)
+			require.ErrorContains(t, ValidateHashReconcile(ms), tc.field)
+		})
+	}
+}
+
+func TestHashScaleRechecksActiveBudget(t *testing.T) {
+	ms := immutableAdmissionModelServing(workload.ServingGroupRollingUpdate)
+	ms.Spec.ReplicaIdentity = workload.ReplicaIdentityHash
+	ms.Spec.Replicas = ptr.To[int32](4)
+	ms.Spec.RolloutStrategy.RollingUpdateConfiguration = &workload.RollingUpdateConfiguration{
+		MaxUnavailable: ptr.To(intstr.FromString("25%")), Partition: ptr.To(intstr.FromInt32(1)),
+	}
+	require.NoError(t, ValidateHashReconcile(ms))
+	ms.Spec.Replicas = ptr.To[int32](3)
+	require.ErrorContains(t, ValidateHashReconcile(ms), "cannot both resolve to 0")
+	ms.Spec.Replicas = ptr.To[int32](0)
+	require.NoError(t, ValidateHashReconcile(ms))
+	ms.Spec.Replicas = ptr.To[int32](3)
+	ms.Spec.RolloutStrategy.Type = workload.RoleRollingUpdate
+	require.NoError(t, ValidateHashReconcile(ms))
+}
+
+func TestHashMetadataAdmission(t *testing.T) {
+	ms := immutableAdmissionModelServing(workload.ServingGroupRollingUpdate)
+	ms.UID, ms.Namespace = "parent", "default"
+	ms.Spec.ReplicaIdentity = workload.ReplicaIdentityHash
+	child := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{
+		Name: "child", Namespace: ms.Namespace, UID: "child",
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ms, workload.ModelServingKind)},
+		Labels:          map[string]string{workload.ModelServingNameLabelKey: ms.Name, workload.GroupInstanceIDLabelKey: "gid"},
+		Annotations:     map[string]string{workload.HashDeletionAnnotationKey: "target"},
+	}}
+	validator := NewHashMetadataValidator(kthenafake.NewSimpleClientset(ms), "system")
+	for _, tc := range []struct {
+		name    string
+		allowed bool
+		mutate  func(*admissionv1.AdmissionRequest, *metav1.PartialObjectMetadata)
+	}{
+		{"untouched metadata", true, func(_ *admissionv1.AdmissionRequest, obj *metav1.PartialObjectMetadata) { obj.Labels["user"] = "value" }},
+		{"remove owner", false, func(_ *admissionv1.AdmissionRequest, obj *metav1.PartialObjectMetadata) { obj.OwnerReferences = nil }},
+		{"remove group", false, func(_ *admissionv1.AdmissionRequest, obj *metav1.PartialObjectMetadata) { obj.Labels = nil }},
+		{"remove marker", false, func(_ *admissionv1.AdmissionRequest, obj *metav1.PartialObjectMetadata) { obj.Annotations = nil }},
+		{"forge marker", false, func(_ *admissionv1.AdmissionRequest, obj *metav1.PartialObjectMetadata) {
+			obj.Annotations[workload.HashDeletionAnnotationKey] = "new"
+		}},
+		{"controller writes marker", true, func(req *admissionv1.AdmissionRequest, obj *metav1.PartialObjectMetadata) {
+			req.UserInfo.Username = "system:serviceaccount:system:kthena-controller-manager"
+			obj.Annotations[workload.HashDeletionAnnotationKey] = "new"
+		}},
+		{"wrong manager namespace", false, func(req *admissionv1.AdmissionRequest, obj *metav1.PartialObjectMetadata) {
+			req.UserInfo.Username = "system:serviceaccount:other:kthena-controller-manager"
+			obj.Annotations[workload.HashDeletionAnnotationKey] = "new"
+		}},
+		{"unowned scale label", false, func(req *admissionv1.AdmissionRequest, obj *metav1.PartialObjectMetadata) {
+			req.Operation = admissionv1.Create
+			obj.OwnerReferences = nil
+			delete(obj.Labels, workload.GroupInstanceIDLabelKey)
+			obj.Labels[workload.ScaleRepresentativeLabelKey] = string(ms.UID)
+		}},
+		{"forged history", false, func(req *admissionv1.AdmissionRequest, obj *metav1.PartialObjectMetadata) {
+			req.Operation = admissionv1.Create
+			req.Resource.Resource = "controllerrevisions"
+			obj.Annotations = nil
+			delete(obj.Labels, workload.GroupInstanceIDLabelKey)
+		}},
+		{"missing old metadata", false, func(req *admissionv1.AdmissionRequest, _ *metav1.PartialObjectMetadata) { req.OldObject.Raw = nil }},
+		{"forged status", false, func(req *admissionv1.AdmissionRequest, _ *metav1.PartialObjectMetadata) {
+			req.Resource.Resource = "modelservings"
+			req.SubResource = "status"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old, err := json.Marshal(child)
+			require.NoError(t, err)
+			req := &admissionv1.AdmissionRequest{UID: "admission", Namespace: ms.Namespace, Operation: admissionv1.Update, OldObject: runtime.RawExtension{Raw: old}}
+			req.UserInfo.Username = "user"
+			req.Resource.Resource = "pods"
+			obj := child.DeepCopy()
+			tc.mutate(req, obj)
+			if req.SubResource == "status" {
+				req.Object.Raw, err = json.Marshal(ms)
+			} else {
+				req.Object.Raw, err = json.Marshal(obj)
+			}
+			require.NoError(t, err)
+			data, err := json.Marshal(admissionv1.AdmissionReview{Request: req})
+			require.NoError(t, err)
+			request := httptest.NewRequest(http.MethodPost, "/validate-hash-metadata", bytes.NewReader(data))
+			request.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			validator.Handle(recorder, request)
+			require.Equal(t, http.StatusOK, recorder.Code)
+			var response admissionv1.AdmissionReview
+			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+			require.NotNil(t, response.Response)
+			require.Equal(t, req.UID, response.Response.UID)
+			require.Equal(t, tc.allowed, response.Response.Allowed, "%+v", response.Response.Result)
+		})
+	}
+}
+
+func TestHashServiceSelectorProtection(t *testing.T) {
+	protector := NewHashMetadataValidator(nil, "system")
+	old := &managedObject{ObjectMeta: metav1.ObjectMeta{
+		Name: "entry", Labels: map[string]string{workload.GroupInstanceIDLabelKey: "group"},
+	}}
+	old.Spec.Selector = map[string]string{workload.RoleInstanceIDLabelKey: "instance"}
+	raw, err := json.Marshal(old)
+	require.NoError(t, err)
+	req := &admissionv1.AdmissionRequest{Operation: admissionv1.Update, OldObject: runtime.RawExtension{Raw: raw}}
+	req.Resource.Resource = "services"
+	require.NoError(t, protector.validate(t.Context(), req, old))
+	// An explicit null and a missing data field are equivalent on both sides.
+	var withNull managedObject
+	require.NoError(t, json.Unmarshal([]byte(`{"data":null}`), &withNull))
+	require.False(t, managedFieldsChanged(&managedObject{}, &withNull))
+	obj := *old
+	obj.Spec.Selector = map[string]string{workload.RoleInstanceIDLabelKey: "other"}
+	require.ErrorContains(t, protector.validate(t.Context(), req, &obj), "protected Hash metadata")
+}
+
+func TestHashEvidenceProtection(t *testing.T) {
+	ms := immutableAdmissionModelServing(workload.ServingGroupRollingUpdate)
+	ms.UID, ms.Namespace = "parent", "default"
+	ms.Spec.ReplicaIdentity = workload.ReplicaIdentityHash
+	index := ms.DeepCopy()
+	index.Name, index.UID, index.Spec.ReplicaIdentity = "legacy", "index", ""
+	validator := NewHashMetadataValidator(kthenafake.NewSimpleClientset(ms, index), "system")
+	meta := metav1.ObjectMeta{
+		Namespace: ms.Namespace, Name: trackerConfigMapName(ms.Name),
+		OwnerReferences: []metav1.OwnerReference{modelServingOwnerReference(ms)},
+		Labels:          map[string]string{workload.ModelServingNameLabelKey: ms.Name},
+	}
+	tracker := &corev1.ConfigMap{ObjectMeta: meta, Data: map[string]string{trackerEntriesKey: `{"reserved":{}}`}}
+	empty := tracker.DeepCopy()
+	empty.Data[trackerEntriesKey] = "{}"
+	frozen := tracker.DeepCopy()
+	frozen.Immutable = ptr.To(true)
+	changedOwner := tracker.DeepCopy()
+	changedOwner.OwnerReferences = nil
+	changedOwner.Labels = nil
+	annotated := tracker.DeepCopy()
+	annotated.Annotations = map[string]string{"example.com/note": "allowed"}
+	history := &appsv1.ControllerRevision{ObjectMeta: *meta.DeepCopy(), Revision: 1, Data: runtime.RawExtension{Raw: []byte(`{"version":"A"}`)}}
+	history.Name = "test-revision"
+	changedRevision := history.DeepCopy()
+	changedRevision.Revision++
+	changedData := history.DeepCopy()
+	changedData.Data.Raw = []byte(`{"version":"B"}`)
+	legacy := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Namespace: index.Namespace, Name: "legacy-0-decode-0-0",
+		Labels:          map[string]string{workload.ModelServingNameLabelKey: index.Name},
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(index, workload.ModelServingKind)},
+	}}
+	changedLegacy := legacy.DeepCopy()
+	changedLegacy.Annotations = map[string]string{"example.com/note": "allowed"}
+	for _, tc := range []struct {
+		name, resource      string
+		old, current        runtime.Object
+		controller, allowed bool
+	}{
+		{"forged tracker", "configmaps", nil, tracker, false, false},
+		{"controller reserves eviction", "configmaps", empty, tracker, true, true},
+		{"remove reservation", "configmaps", tracker, empty, false, false},
+		{"make tracker immutable", "configmaps", tracker, frozen, false, false},
+		{"strip ownership", "configmaps", tracker, changedOwner, false, false},
+		{"attach owner", "configmaps", changedOwner, tracker, false, false},
+		{"user annotation", "configmaps", tracker, annotated, false, true},
+		{"renumber revision", "controllerrevisions", history, changedRevision, false, false},
+		{"rewrite history", "controllerrevisions", history, changedData, false, false},
+		{"legacy create", "pods", nil, legacy, false, true},
+		{"legacy update", "pods", legacy, changedLegacy, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &admissionv1.AdmissionRequest{Namespace: ms.Namespace, Operation: admissionv1.Create}
+			req.Resource.Resource = tc.resource
+			req.UserInfo.Username = "user"
+			if tc.controller {
+				req.UserInfo.Username = validator.writer
+			}
+			if tc.old != nil {
+				req.Operation = admissionv1.Update
+				raw, err := json.Marshal(tc.old)
+				require.NoError(t, err)
+				req.OldObject.Raw = raw
+			}
+			raw, err := json.Marshal(tc.current)
+			require.NoError(t, err)
+			var obj managedObject
+			require.NoError(t, json.Unmarshal(raw, &obj))
+			err = validator.validate(t.Context(), req, &obj)
+			if tc.allowed {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "only the controller manager")
+			}
+		})
+	}
+}
