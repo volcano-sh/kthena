@@ -453,3 +453,30 @@ func TestSourceRejectsDuplicateSchedulerProfile(t *testing.T) {
 	assert.ErrorContains(t, source.sync(), "duplicate SchedulerProfile default/fast")
 	assert.Nil(t, store.GetSchedulerProfile(types.NamespacedName{Namespace: "default", Name: "fast"}))
 }
+
+func TestSourceKeepsLastGoodSnapshotOnMalformedSchedulerProfile(t *testing.T) {
+	dir := t.TempDir()
+	writeManifest(t, dir, "profile.yaml", schedulerProfileManifest)
+
+	source, store := newTestSource(t, dir)
+	require.NoError(t, source.sync())
+	key := types.NamespacedName{Namespace: "default", Name: "fast"}
+	before := store.GetSchedulerProfile(key)
+	require.NotNil(t, before)
+
+	// A manifest truncated right after metadata.name and an explicit
+	// `spec: null` both decode into a zero-value spec that the plugin
+	// validation accepts — the load must reject both and keep the previous
+	// spec serving.
+	malformed := []string{
+		"apiVersion: networking.serving.volcano.sh/v1alpha1\nkind: SchedulerProfile\nmetadata:\n  name: fast\n",
+		"apiVersion: networking.serving.volcano.sh/v1alpha1\nkind: SchedulerProfile\nmetadata:\n  name: fast\nspec: null\n",
+	}
+	for _, content := range malformed {
+		writeManifest(t, dir, "profile.yaml", content)
+		require.Error(t, source.sync())
+		after := store.GetSchedulerProfile(key)
+		require.NotNil(t, after)
+		assert.Equal(t, before.Spec, after.Spec)
+	}
+}

@@ -297,6 +297,17 @@ func decodeObject(raw json.RawMessage, typeMeta metav1.TypeMeta, res *resources)
 		if err := unmarshal(raw, obj, &obj.ObjectMeta); err != nil {
 			return err
 		}
+		// The CRD marks spec as required; a truncated manifest or `spec: null`
+		// otherwise decodes into a zero value that validation would accept.
+		var probe struct {
+			Spec *aiv1alpha1.SchedulerProfileSpec `json:"spec"`
+		}
+		if err := json.Unmarshal(raw, &probe); err != nil {
+			return fmt.Errorf("invalid SchedulerProfile %s/%s: %v", obj.Namespace, obj.Name, err)
+		}
+		if probe.Spec == nil {
+			return fmt.Errorf("invalid SchedulerProfile %s/%s: spec is required", obj.Namespace, obj.Name)
+		}
 		if ok, reason := webhook.ValidateSchedulerProfile(obj); !ok {
 			return fmt.Errorf("invalid SchedulerProfile %s/%s: %s", obj.Namespace, obj.Name, reason)
 		}
