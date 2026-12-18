@@ -18,12 +18,14 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -359,6 +361,25 @@ func TestBatchAPIAnswers503UntilRedisIsBack(t *testing.T) {
 
 	require.NoError(t, redisServer.Restart())
 	assert.Empty(t, listedIDs(t, serve(handler, request(http.MethodGet, "/v1/files", ""))), "the API works again without a restart")
+}
+
+func TestASilentRedisHoldsNoBatchCallPastItsTimeLimit(t *testing.T) {
+	// Connections wait in the backlog, so nothing ever answers.
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer silent.Close()
+	host, port, err := net.SplitHostPort(silent.Addr().String())
+	require.NoError(t, err)
+	t.Setenv("REDIS_HOST", host)
+	t.Setenv("REDIS_PORT", port)
+	client := newBatchRedis()
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	require.Error(t, client.Ping(ctx).Err())
+	assert.Less(t, time.Since(start), 2*time.Second, "by itself go-redis waits 3 seconds for an answer")
 }
 
 func TestBatchUploadAnswers503UntilTheVolumeIsUsable(t *testing.T) {
