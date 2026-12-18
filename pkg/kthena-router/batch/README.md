@@ -168,6 +168,8 @@ Two rollouts stop the old workers first, while model requests go on:
 One rollout is enough when **networking.kthenaRouter.strategy.type** is **Recreate**, because then
 [the old pods are gone before the new ones start](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#recreate-deployment).
 No router answers model requests in between.
+If that rollout also switches the strategy to **Recreate**, Helm 4 needs **--server-side=false**. Without
+it the default **rollingUpdate** stays in the Deployment, and Kubernetes refuses the change.
 
 Before going back to an old build, stop creating batches and wait until every batch has ended, because an
 old worker cannot continue them.
