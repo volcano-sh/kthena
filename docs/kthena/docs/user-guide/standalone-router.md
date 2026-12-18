@@ -2,11 +2,11 @@
 
 ## Overview
 
-By default Kthena Router watches ModelRoute, ModelServer and
-ExternalModelProvider objects on the Kubernetes API server. With
-`--config-source=file` the router instead reads the very same manifests from a
-local directory, which lets it run without a cluster, for example for local
-development, benchmarking or a container-only deployment.
+By default Kthena Router watches ModelRoute, ModelServer,
+ExternalModelProvider and SchedulerProfile objects on the Kubernetes API
+server. With `--config-source=file` the router instead reads the very same
+manifests from a local directory, which lets it run without a cluster, for
+example for local development, benchmarking or a container-only deployment.
 
 The APIs are unchanged: the files hold exactly the objects you would otherwise
 apply with `kubectl`, so a configuration can be moved between both modes.
@@ -43,8 +43,15 @@ directory; sub-directories are ignored. A file may contain several documents
 separated by `---`. Resources without `metadata.namespace` are placed in the
 `default` namespace.
 
-Supported kinds are `ModelRoute`, `ModelServer`, `ExternalModelProvider` and
-`Secret`. Any other kind is ignored with a warning.
+Supported kinds are `ModelRoute`, `ModelServer`, `ExternalModelProvider`,
+`SchedulerProfile` and `Secret`. Any other kind is ignored with a warning.
+
+A `ModelServer` may reference a `SchedulerProfile` in the same namespace via
+`spec.trafficPolicy.loadBalancer.schedulerProfile`. A missing profile does not
+block the load: requests to that ModelServer return 503 until the profile
+manifest is added. Unlike the API-server mode, the resolution result is not
+reported on the ModelServer status (there is no API server to write it to);
+build failures only show up as router log warnings and request errors.
 
 Because there is no API server in this mode, the admission webhook is disabled
 automatically and `--enable-gateway-api` cannot be used. The manifests are
