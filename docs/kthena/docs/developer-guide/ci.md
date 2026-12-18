@@ -14,6 +14,10 @@ and install Helm 3. The [Go Check](https://github.com/volcano-sh/kthena/blob/mai
 and [Go Test](https://github.com/volcano-sh/kthena/blob/main/.github/workflows/go-tests.yml)
 workflows run separate checks.
 
+Start with a clean working tree. `make gen-check`, `make test`, and `make build`
+all run `make generate` first. They can modify generated files even if the
+tests or build never start.
+
 | Failing step | Local command |
 | --- | --- |
 | helm lint | `helm lint charts/kthena` |
@@ -22,8 +26,8 @@ workflows run separate checks.
 | Run Unit Tests | `make test` |
 | Check coverage threshold | `go tool cover -func=cover.out` after `make test` |
 
-The **Build Kthena** step regenerates files and runs `git diff --exit-code`.
-Start with a clean working tree so unrelated edits do not cause a failure.
+The **Build Kthena** step runs `git diff --exit-code` after generation,
+so unrelated edits can also cause it to fail.
 If generation leaves a diff, inspect it with `git diff`, include the relevant
 generated files in your commits, and rerun `make gen-check`. To compile the
 binaries locally, run `make build`.
@@ -68,8 +72,17 @@ site first. The tests read the generated HTML in `docs/kthena/build/`.
 The [E2E Tests](https://github.com/volcano-sh/kthena/blob/main/.github/workflows/e2e-tests.yml)
 workflow runs each category on a separate runner. Match the category in the
 job name to the Make target in the [E2E guide](https://github.com/volcano-sh/kthena/blob/main/test/e2e/README.md).
-For example, to reproduce **E2E (router)**, choose an unused Kind cluster name
-and run the following commands with Docker, Kind, kubectl, and Helm installed.
+
+For local runs, install Docker, Kind, kubectl, Helm, curl, and the Go version
+listed in [go.mod](https://github.com/volcano-sh/kthena/blob/main/go.mod).
+The setup script uses Go to install `cmctl` and curl to download the Volcano manifest.
+
+If runs share `/tmp/kubeconfig-e2e`, finish cleanup for one run before starting
+setup for the next, even when the clusters have different names. Setup overwrites
+this file and cleanup removes it.
+
+To reproduce **E2E (router)**, choose an unused Kind cluster name and run
+these commands in the same shell.
 
 ```bash
 export CLUSTER_NAME=kthena-router-local
@@ -80,6 +93,4 @@ If the test fails, inspect the cluster before cleanup. For failures in CI,
 look for the `e2e-logs-<category>-<run-id>` artifact on the workflow run.
 
 After a local run, use `make test-e2e-cleanup` in the same shell to delete
-the cluster you created, even if the test failed. Run one category at a time
-on machines that share `/tmp/kubeconfig-e2e`. Setup overwrites that file and
-cleanup removes it.
+the cluster you created, even if the test failed.
