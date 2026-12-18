@@ -204,3 +204,26 @@ def test_process_metrics_exposes_time_per_output_token_for_current_vllm():
     assert b'kthena:time_per_output_token_seconds_count{model_name="m"} 5.0' in output
     # The engine's own series is still passed through.
     assert b'vllm:inter_token_latency_seconds_count{model_name="m"} 5.0' in output
+
+
+def test_sglang_standardized_waiting_metric_excludes_priority_breakdown():
+    import asyncio
+
+    from prometheus_client.parser import text_string_to_metric_families
+
+    from kthena.runtime.collect import process_metrics
+
+    scrape = """\
+# TYPE sglang:num_queue_reqs gauge
+sglang:num_queue_reqs{dp_rank="0",priority=""} 6
+sglang:num_queue_reqs{dp_rank="0",priority="1"} 4
+sglang:num_queue_reqs{dp_rank="0",priority="2"} 2
+sglang:num_queue_reqs{dp_rank="1"} 3
+"""
+    output = asyncio.run(process_metrics(scrape, MetricStandard("sglang")))
+    families = {
+        family.name: family.samples
+        for family in text_string_to_metric_families(output.decode())
+    }
+    assert sum(sample.value for sample in families["kthena:num_requests_waiting"]) == 9
+    assert len(families["sglang:num_queue_reqs"]) == 4
