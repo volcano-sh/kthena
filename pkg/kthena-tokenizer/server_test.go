@@ -225,11 +225,13 @@ func TestServerReadyzWaitsForSync(t *testing.T) {
 // to the caller's request: when the client gives up, the upstream request is
 // cancelled instead of running until ProxyTimeout.
 func TestServerProxyCancelsOnClientDisconnect(t *testing.T) {
+	received := make(chan struct{})
 	upstreamCancelled := make(chan struct{})
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Drain the body like a real renderer; the server only notices a
 		// dropped connection once the body has been consumed.
 		_, _ = io.ReadAll(r.Body)
+		close(received)
 		select {
 		case <-r.Context().Done():
 			close(upstreamCancelled)
@@ -241,21 +243,69 @@ func TestServerProxyCancelsOnClientDisconnect(t *testing.T) {
 	frontend := httptest.NewServer(newTestServer(t, backend).Handler())
 	defer frontend.Close()
 
-	client := &http.Client{Timeout: 200 * time.Millisecond}
-	_, err := client.Post(frontend.URL+"/tokenize", "application/json",
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, frontend.URL+"/tokenize",
 		strings.NewReader(`{"model": "served", "prompt": "hello"}`))
-	require.Error(t, err)
+	require.NoError(t, err)
+	clientDone := make(chan error, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+		clientDone <- err
+	}()
+
+	// Cancel only once the renderer has the request, so the cancellation is
+	// what the test observes. The timeouts only guard against hangs.
+	select {
+	case <-received:
+	case <-time.After(5 * time.Second):
+		t.Fatal("renderer never received the request")
+	}
+	cancel()
+	require.Error(t, <-clientDone)
 
 	select {
 	case <-upstreamCancelled:
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("renderer request was not cancelled after the client gave up")
 	}
 }
 
+// When the renderer does not answer within ProxyTimeout, a client that is
+// still connected gets 502. Unlike TestServerReportsBackendFailure (backend
+// unreachable), the connection here succeeds and only the response is late.
+func TestServerReturns502OnProxyTimeout(t *testing.T) {
+	release := make(chan struct{})
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		// Withhold the response headers until the proxy gives up.
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer backend.Close()
+	defer close(release)
+
+	s := newTestServer(t, backend)
+	s.client.Timeout = 200 * time.Millisecond
+	frontend := httptest.NewServer(s.Handler())
+	defer frontend.Close()
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Post(frontend.URL+"/tokenize", "application/json",
+		strings.NewReader(`{"model": "served", "prompt": "hello"}`))
+	require.NoError(t, err, "the client is still connected and must get a response")
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusBadGateway, resp.StatusCode)
+}
+
 // A request whose caller has already gone away must not be reported as a
 // renderer failure: no 502 is written. Renderer timeouts still return 502
-// (see TestServerReportsBackendFailure).
+// (see TestServerReturns502OnProxyTimeout).
 func TestServerProxyDoesNotReportClientCancellation(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.ReadAll(r.Body)
