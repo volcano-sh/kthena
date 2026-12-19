@@ -3276,7 +3276,11 @@ func TestProxy_RetryBodyNotDrained(t *testing.T) {
 	backendIP := backendURL.Hostname()
 	backendPort, _ := strconv.Atoi(backendURL.Port())
 
-	store := datastore.New()
+	// pod-2 reports a non-zero waiting count so pod-1 scores higher and is always
+	// BestPods[0]. This guarantees the 503 is hit first, forcing a retry to pod-2.
+	// The count comes from the inspector rather than being set on the PodInfo,
+	// which would race the store's first scrape of the pod.
+	store := datastore.New(datastore.WithPodRuntimeInspector(waitingCountInspector{"pod-retry-2": 1}))
 	router := NewRouter(store, "../scheduler/testdata/configmap.yaml", common.NewTransportRegistry())
 
 	modelServer := &aiv1alpha1.ModelServer{
@@ -3313,11 +3317,9 @@ func TestProxy_RetryBodyNotDrained(t *testing.T) {
 	store.AddOrUpdatePod(pod2, []*aiv1alpha1.ModelServer{modelServer})
 	store.AddOrUpdateModelRoute(modelRoute)
 
-	// Give pod-2 a non-zero waiting count so pod-1 scores higher and is always
-	// BestPods[0]. This guarantees the 503 is hit first, forcing a retry to pod-2.
 	podInfo2 := store.GetPodInfo(types.NamespacedName{Name: "pod-retry-2", Namespace: "default"})
-	assert.NotNil(t, podInfo2)
-	podInfo2.RequestWaitingNum = 1
+	require.NotNil(t, podInfo2)
+	require.Eventually(t, func() bool { return podInfo2.GetRequestWaitingNum() == 1 }, 5*time.Second, time.Millisecond)
 
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -5897,4 +5899,16 @@ func TestRouter_ProxyToPDDisaggregated_ReturnsCancellationWhenLastPairFails(t *t
 	assert.Equal(t, int32(2), mockConnector.calls.Load())
 	assert.Equal(t, int32(2), activeContextCalls.Load())
 	assert.Empty(t, w.Body.String())
+}
+
+// waitingCountInspector reports the given waiting request count for each pod
+// name, and no models.
+type waitingCountInspector map[string]float64
+
+func (w waitingCountInspector) GetPodMetrics(_ string, pod *corev1.Pod, _ uint32, _ map[string]*dto.Histogram) (map[string]float64, map[string]*dto.Histogram) {
+	return map[string]float64{utils.RequestWaitingNum: w[pod.Name]}, nil
+}
+
+func (w waitingCountInspector) GetPodModels(string, *corev1.Pod, uint32) ([]string, error) {
+	return []string{}, nil
 }

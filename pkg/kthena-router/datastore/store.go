@@ -98,7 +98,7 @@ const (
 	// defaultMetricsScrapeInterval is the default polling interval for pod metrics.
 	defaultMetricsScrapeInterval = 1 * time.Second
 	metricsScrapeIntervalEnv     = "METRICS_SCRAPE_INTERVAL"
-	// maxConcurrentPodScrapes caps goroutines spawned per metrics scrape cycle.
+	// maxConcurrentPodScrapes caps how many pods are scraped at the same time.
 	maxConcurrentPodScrapes = 100
 	// onFlightSyncInterval caps Redis read traffic from SyncOnFlightCounts.
 	// At most one HMGET is issued per interval regardless of request rate;
@@ -389,6 +389,14 @@ type PodInfo struct {
 	// kept in sync with the global Redis counter so it reflects cross-router traffic.
 	onFlightRequestNum atomic.Int64
 
+	// scraping is set while a scrape of this pod's metrics and models runs, so
+	// that a slow pod is skipped rather than scraped twice at once.
+	scraping atomic.Bool
+	// firstScrapeDone is closed when the first scrape of a pod added by
+	// AddOrUpdatePod finishes, so that the scrape loop's first round can wait
+	// for it.
+	firstScrapeDone chan struct{}
+
 	mutex sync.RWMutex // Protects concurrent access to Pod, engine, metrics, models and modelServer fields
 	// Protected fields - use accessor methods for thread-safe access
 	models      sets.Set[string]               // running models. Including base model and lora adapters.
@@ -484,6 +492,10 @@ type store struct {
 	rootCtx               context.Context // Lifecycle context for queue goroutines, set by Run()
 	fairnessQueueConfig   FairnessQueueConfig
 	metricsScrapeInterval time.Duration
+	// scrapeSlots bounds the pod scrapes running at the same time, shared by
+	// the scrape loop and the first scrape of newly added pods.
+	scrapeSlots     chan struct{}
+	scrapeSlotsOnce sync.Once
 }
 
 func New(opts ...Option) Store {
@@ -665,32 +677,84 @@ func (s *store) Run(ctx context.Context) {
 	go func() {
 		ticker := time.NewTicker(s.metricsScrapeInterval)
 		defer ticker.Stop()
+		slots := s.getScrapeSlots()
+		// Pods that found no free slot are tried first in the next round, so
+		// that the pods sync.Map visits first can't take every freed slot.
+		var skipped []skippedPod
 		for {
 			var wg sync.WaitGroup
-			sem := make(chan struct{}, maxConcurrentPodScrapes)
-			s.pods.Range(func(key, value any) bool {
-				if p, ok := value.(*PodInfo); ok {
+			initial := !s.initialSynced.Load()
+			var firstScrapes []chan struct{}
+			var nextSkipped []skippedPod
+			scrape := func(key any, p *PodInfo) bool {
+				// A pod whose last scrape has not finished is skipped this round, so
+				// that a slow engine delays only its own metrics.
+				if !p.scraping.CompareAndSwap(false, true) {
+					if initial && p.firstScrapeDone != nil {
+						firstScrapes = append(firstScrapes, p.firstScrapeDone)
+					}
+					return true
+				}
+				if initial {
 					select {
 					case <-ctx.Done():
+						p.scraping.Store(false)
 						return false
-					case sem <- struct{}{}:
+					case slots <- struct{}{}:
 					}
-					wg.Add(1)
-					go func(pod *PodInfo) {
-						defer wg.Done()
-						defer func() { <-sem }()
-						if s.updatePodMetrics(pod) {
-							s.recheckSessionBoostQueues()
-						}
-						if s.updatePodModels(pod) {
-							s.recheckSessionBoostQueues()
-						}
-					}(p)
+				} else {
+					// When every slot is taken the pod is skipped until a later
+					// round, so that the loop doesn't stop for the slowest scrapes.
+					select {
+					case slots <- struct{}{}:
+					default:
+						p.scraping.Store(false)
+						nextSkipped = append(nextSkipped, skippedPod{key: key, pod: p})
+						return true
+					}
 				}
+				wg.Add(1)
+				go func(pod *PodInfo) {
+					defer wg.Done()
+					defer func() { <-slots }()
+					defer pod.scraping.Store(false)
+					s.scrapePod(pod)
+				}(p)
 				return true
+			}
+			tried := make(map[*PodInfo]struct{}, len(skipped))
+			for _, sp := range skipped {
+				tried[sp.pod] = struct{}{}
+				// A pod removed or replaced since it was skipped is left out.
+				if current, ok := s.pods.Load(sp.key); ok && current == sp.pod {
+					scrape(sp.key, sp.pod)
+				}
+			}
+			s.pods.Range(func(key, value any) bool {
+				p, ok := value.(*PodInfo)
+				if !ok {
+					return true
+				}
+				if _, ok := tried[p]; ok {
+					return true
+				}
+				return scrape(key, p)
 			})
-			wg.Wait()
-			s.initialSynced.Store(true)
+			skipped = nextSkipped
+			// Only the first round is waited for, including the first scrapes that
+			// AddOrUpdatePod started, so that HasSynced still means every pod known
+			// at startup has been scraped once.
+			if initial {
+				wg.Wait()
+				for _, done := range firstScrapes {
+					select {
+					case <-ctx.Done():
+						return
+					case <-done:
+					}
+				}
+				s.initialSynced.Store(true)
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -698,6 +762,12 @@ func (s *store) Run(ctx context.Context) {
 			}
 		}
 	}()
+}
+
+// skippedPod is a pod that the scrape loop skipped because no slot was free.
+type skippedPod struct {
+	key any
+	pod *PodInfo
 }
 
 // SyncOnFlightCounts fetches current on-flight counts for all tracked pods from
@@ -1507,25 +1577,56 @@ func (s *store) AddOrUpdatePod(pod *corev1.Pod, modelServers []*aiv1alpha1.Model
 
 	// New pod — create PodInfo and fetch initial metrics.
 	newPodInfo := &PodInfo{
-		Pod:         pod,
-		engine:      engine,
-		modelServer: newModelServers,
-		models:      sets.New[string](),
+		Pod:             pod,
+		engine:          engine,
+		modelServer:     newModelServers,
+		models:          sets.New[string](),
+		firstScrapeDone: make(chan struct{}),
 	}
+	// The flag is set before the pod is published, so that the scrape loop
+	// skips it instead of scraping it alongside its first scrape below.
+	newPodInfo.scraping.Store(true)
 	s.pods.Store(podName, newPodInfo)
 	s.triggerCallbacks("Pod", EventData{
 		EventType: EventAdd,
 		Pod:       podName,
 	})
-	metricsUpdated := s.updatePodMetrics(newPodInfo)
-	modelsUpdated := s.updatePodModels(newPodInfo)
-	// Recheck once both are in: the pod only counts toward a model's capacity
-	// after its models are known.
-	if metricsUpdated || modelsUpdated {
-		s.recheckSessionBoostQueues()
-	}
+	// The first scrape runs in the background, so that the controller can add
+	// the next pod without waiting for this one's engine to answer.
+	go func() {
+		defer close(newPodInfo.firstScrapeDone)
+		slots := s.getScrapeSlots()
+		slots <- struct{}{}
+		defer func() { <-slots }()
+		defer newPodInfo.scraping.Store(false)
+		// A pod removed or replaced while waiting for a slot is not scraped.
+		if current, ok := s.pods.Load(podName); !ok || current != newPodInfo {
+			return
+		}
+		s.scrapePod(newPodInfo)
+	}()
 
 	return nil
+}
+
+// getScrapeSlots returns the semaphore that bounds concurrent pod scrapes.
+func (s *store) getScrapeSlots() chan struct{} {
+	s.scrapeSlotsOnce.Do(func() {
+		s.scrapeSlots = make(chan struct{}, maxConcurrentPodScrapes)
+	})
+	return s.scrapeSlots
+}
+
+// scrapePod refreshes a pod's metrics and models.
+func (s *store) scrapePod(pod *PodInfo) {
+	// Held requests are rechecked as soon as the metrics are in, so that a slow
+	// /v1/models answer doesn't delay them.
+	if s.updatePodMetrics(pod) {
+		s.recheckSessionBoostQueues()
+	}
+	if s.updatePodModels(pod) {
+		s.recheckSessionBoostQueues()
+	}
 }
 
 func (s *store) AppendModelServerToPod(pod *corev1.Pod, modelServers []*aiv1alpha1.ModelServer) error {
