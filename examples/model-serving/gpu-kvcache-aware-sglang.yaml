@@ -28,7 +28,7 @@ spec:
                     mountPath: /models
             containers:
               - name: server
-                image: lmsysorg/sglang:latest
+                image: lmsysorg/sglang:v0.5.19
                 command: ["sh", "-c"]
                 args:
                   - |

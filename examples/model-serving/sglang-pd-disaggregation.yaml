@@ -15,7 +15,7 @@ spec:
           spec:
             containers:
               - name: sglang-prefill
-                image: docker.io/lmsysorg/sglang:latest
+                image: docker.io/lmsysorg/sglang:v0.5.19
                 imagePullPolicy: IfNotPresent
                 command: ["python3", "-m", "sglang.launch_server"]
                 args:
@@ -80,7 +80,7 @@ spec:
           spec:
             containers:
               - name: sglang-decode
-                image: docker.io/lmsysorg/sglang:latest
+                image: docker.io/lmsysorg/sglang:v0.5.19
                 imagePullPolicy: IfNotPresent
                 command: ["python3", "-m", "sglang.launch_server"]
                 args:
