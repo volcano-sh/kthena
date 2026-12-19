@@ -26,12 +26,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/volcano-sh/kthena/pkg/kthena-router/common"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/datastore"
+	"github.com/volcano-sh/kthena/pkg/kthena-router/metrics"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/testutil"
 )
 
@@ -504,6 +506,22 @@ func TestTokenizerManagerRenderPrompt(t *testing.T) {
 			assert.Equal(t, []uint32{9}, result.Tokens)
 		}
 		assert.Equal(t, int32(5), engineRequests.Load())
+	})
+
+	t.Run("service failure is counted by reason", func(t *testing.T) {
+		service, _ := newRenderTestServer(t, nil, http.StatusServiceUnavailable)
+		engine, _ := newRenderTestServer(t, []uint32{9}, http.StatusOK)
+		engineAddr := engine.Listener.Addr().(*net.TCPAddr)
+		pod := testutil.PodInfoWithEngine("pod-vllm", "default", engineAddr.IP.String(), EngineVLLM)
+		manager := newManager(service.URL, true, engineAddr.Port)
+		manager.client.RetryWaitMin = time.Millisecond
+		manager.client.RetryWaitMax = time.Millisecond
+
+		before := tokenizerFallbackCounts(t, "render-fallback")
+		_, err := manager.RenderPrompt(context.Background(), "render-fallback", prompt, []*datastore.PodInfo{pod})
+		require.NoError(t, err)
+		after := tokenizerFallbackCounts(t, "render-fallback")
+		assert.Equal(t, 1.0, after[metrics.TokenizerFallbackUnavailable]-before[metrics.TokenizerFallbackUnavailable])
 	})
 
 	t.Run("service failure without fallback returns error", func(t *testing.T) {

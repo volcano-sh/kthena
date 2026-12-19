@@ -19,9 +19,11 @@ package tokenization
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/rand"
 	"net"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -214,6 +216,7 @@ func (m *TokenizerManager) TokenizePrompt(
 				return nil, fmt.Errorf("tokenizer service failed for model %s: %w", model, err)
 			}
 			klog.V(2).Infof("TokenizerManager: tokenizer service failed for model %s, falling back to engine: %v", model, err)
+			metrics.DefaultMetrics.RecordTokenizerFallback(model, tokenizerFallbackReason(err))
 		} else if !m.config.Service.FallbackToEngine {
 			return nil, fmt.Errorf("tokenizer service unavailable for model %s", model)
 		}
@@ -224,6 +227,24 @@ func (m *TokenizerManager) TokenizePrompt(
 		return nil, fmt.Errorf("no tokenizer available for model %s", model)
 	}
 	return m.tokenizeWith(tokenizer, prompt)
+}
+
+// tokenizerFallbackReason classifies the error the tokenizer service failed
+// with into the reason label of the fallback metric.
+func tokenizerFallbackReason(err error) string {
+	var httpErr ErrHTTPRequest
+	var netErr net.Error
+	var opErr *net.OpError
+	switch {
+	case errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusServiceUnavailable:
+		return metrics.TokenizerFallbackUnavailable
+	case errors.As(err, &netErr) && netErr.Timeout():
+		return metrics.TokenizerFallbackTimeout
+	case errors.As(err, &opErr):
+		return metrics.TokenizerFallbackUnreachable
+	default:
+		return metrics.TokenizerFallbackError
+	}
 }
 
 // tokenizeWith tokenizes a prompt using the given tokenizer.

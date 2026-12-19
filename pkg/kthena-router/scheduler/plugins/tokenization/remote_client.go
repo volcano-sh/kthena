@@ -45,6 +45,9 @@ func newRetryableHTTPClient() *retryablehttp.Client {
 	retryClient.RetryWaitMax = 1 * time.Second
 	retryClient.HTTPClient.Timeout = defaultTimeout
 	retryClient.Logger = nil
+	// Return the last response once retries are exhausted, so that callers see
+	// its status code instead of a generic "giving up" error.
+	retryClient.ErrorHandler = retryablehttp.PassthroughErrorHandler
 	return retryClient
 }
 
@@ -70,6 +73,9 @@ func (c *httpClient) Post(ctx context.Context, path string, data interface{}) ([
 
 	resp, err := c.client.Do(req)
 	if err != nil {
+		if resp != nil {
+			resp.Body.Close()
+		}
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
 	defer resp.Body.Close()

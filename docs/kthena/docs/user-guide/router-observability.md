@@ -215,6 +215,7 @@ or long retention.
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
 | `kthena_router_tokenizer_unsupported_engine_total` | Counter | `model`, `engine` | Tokenizer lookups for which no pod used a supported engine |
+| `kthena_router_tokenizer_fallback_total` | Counter | `model`, `reason` | Tokenizer service failures that fell back to engine-side tokenization; `reason` is `unreachable`, `unavailable` (HTTP 503), `timeout` or `error` |
 | `kthena_router_prefix_cache_match_ratio` | Histogram | `model` | Best prefix-cache match ratio for each scheduling attempt |
 | `kthena_router_prefix_cache_evictions_total` | Counter | `model` | Per-pod prefix-cache entries evicted at capacity |
 | `kthena_router_prefix_cache_entries` | Gauge | none | Current `(prefix block, pod)` entries across all local caches |

@@ -38,6 +38,10 @@ func (e ErrTokenizationFailed) Error() string {
 	return fmt.Sprintf("tokenization failed: %s", e.Message)
 }
 
+func (e ErrTokenizationFailed) Unwrap() error {
+	return e.Cause
+}
+
 type ErrHTTPRequest struct {
 	StatusCode int
 	Message    string

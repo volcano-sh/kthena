@@ -28,6 +28,7 @@ import (
 
 	"github.com/volcano-sh/kthena/pkg/kthena-router/common"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/datastore"
+	"github.com/volcano-sh/kthena/pkg/kthena-router/metrics"
 	"k8s.io/klog/v2"
 )
 
@@ -240,6 +241,7 @@ func (m *TokenizerManager) RenderPrompt(
 				return nil, fmt.Errorf("tokenizer service failed to render prompt for model %s: %w", model, err)
 			}
 			klog.V(2).Infof("TokenizerManager: tokenizer service failed to render prompt for model %s, falling back to engine: %v", model, err)
+			metrics.DefaultMetrics.RecordTokenizerFallback(model, tokenizerFallbackReason(err))
 		}
 	}
 

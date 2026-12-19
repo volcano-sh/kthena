@@ -28,8 +28,11 @@ import (
 	"testing"
 	"time"
 
+	dto "github.com/prometheus/client_model/go"
+
 	"github.com/volcano-sh/kthena/pkg/kthena-router/common"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/datastore"
+	"github.com/volcano-sh/kthena/pkg/kthena-router/metrics"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/testutil"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -357,6 +360,116 @@ func TestTokenizerServiceTokenizePrompt(t *testing.T) {
 			t.Fatalf("tokens = %v, want [7]", tokens)
 		}
 	})
+}
+
+var tokenizerFallbackReasons = []string{
+	metrics.TokenizerFallbackUnreachable,
+	metrics.TokenizerFallbackUnavailable,
+	metrics.TokenizerFallbackTimeout,
+	metrics.TokenizerFallbackError,
+}
+
+// tokenizerFallbackCounts returns the fallback counter of the model per reason.
+func tokenizerFallbackCounts(t *testing.T, model string) map[string]float64 {
+	t.Helper()
+	counts := make(map[string]float64, len(tokenizerFallbackReasons))
+	for _, reason := range tokenizerFallbackReasons {
+		m := &dto.Metric{}
+		if err := metrics.DefaultMetrics.TokenizerFallbackTotal.WithLabelValues(model, reason).Write(m); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		counts[reason] = m.GetCounter().GetValue()
+	}
+	return counts
+}
+
+func TestTokenizerServiceFallbackMetric(t *testing.T) {
+	prompt := &common.ChatMessage{Text: "hello"}
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close()
+
+	tests := []struct {
+		name string
+		// handler serves the tokenizer service; nil means the service is down.
+		handler http.HandlerFunc
+		// reason is the fallback reason expected to be counted, if any.
+		reason string
+	}{
+		{
+			name: "success",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{"count": 1, "tokens": []int{1}})
+			},
+		},
+		{
+			name:   "unreachable",
+			reason: metrics.TokenizerFallbackUnreachable,
+		},
+		{
+			name: "unavailable",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			},
+			reason: metrics.TokenizerFallbackUnavailable,
+		},
+		{
+			name: "timeout",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				// The server notices the client going away only once the body is read.
+				_, _ = io.Copy(io.Discard, r.Body)
+				<-r.Context().Done()
+			},
+			reason: metrics.TokenizerFallbackTimeout,
+		},
+		{
+			name: "error",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusInternalServerError)
+			},
+			reason: metrics.TokenizerFallbackError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			endpoint := closed.URL
+			if tt.handler != nil {
+				service := httptest.NewServer(tt.handler)
+				t.Cleanup(service.Close)
+				endpoint = service.URL
+			}
+			engine, _ := newTokenizeTestServer(t, []int{4, 5}, http.StatusOK)
+			engineAddr := engine.Listener.Addr().(*net.TCPAddr)
+			manager := NewTokenizerManager(TokenizerManagerConfig{
+				EndpointPorts: map[string]int{EngineVLLM: engineAddr.Port},
+				Service: TokenizerServiceConfig{
+					Enabled:          true,
+					Endpoint:         endpoint,
+					FallbackToEngine: true,
+				},
+			})
+			manager.client.RetryWaitMin = time.Millisecond
+			manager.client.RetryWaitMax = time.Millisecond
+			manager.client.HTTPClient.Timeout = 200 * time.Millisecond
+			pod := testutil.PodInfoWithEngine("pod-vllm", "default", engineAddr.IP.String(), EngineVLLM)
+			model := "fallback-" + tt.name
+
+			before := tokenizerFallbackCounts(t, model)
+			if _, err := manager.TokenizePrompt(model, prompt, []*datastore.PodInfo{pod}); err != nil {
+				t.Fatalf("TokenizePrompt failed: %v", err)
+			}
+			after := tokenizerFallbackCounts(t, model)
+			for _, reason := range tokenizerFallbackReasons {
+				want := 0.0
+				if reason == tt.reason {
+					want = 1
+				}
+				if got := after[reason] - before[reason]; got != want {
+					t.Errorf("fallbacks with reason %q = %v, want %v", reason, got, want)
+				}
+			}
+		})
+	}
 }
 
 func TestTokenizerManagerReusesHTTPConnections(t *testing.T) {

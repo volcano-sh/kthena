@@ -44,6 +44,7 @@ const (
 	LabelUserID        = "user_id"
 	LabelStage         = "stage"
 	LabelField         = "field"
+	LabelReason        = "reason"
 
 	UnknownModel            = "unknown"
 	UnknownPath             = "other"
@@ -52,6 +53,12 @@ const (
 	// kvcache-aware error stage values
 	StageTokenize = "tokenize"
 	StageRedis    = "redis"
+
+	// Tokenizer service fallback reason values
+	TokenizerFallbackUnreachable = "unreachable"
+	TokenizerFallbackUnavailable = "unavailable"
+	TokenizerFallbackTimeout     = "timeout"
+	TokenizerFallbackError       = "error"
 
 	// Token type values
 	TokenTypeInput  = "input"
@@ -121,8 +128,9 @@ type Metrics struct {
 	FairnessQueuePriorityRefreshTotal prometheus.CounterVec
 	FairnessQueueHeapRebuildTotal     prometheus.CounterVec
 
-	// Tokenizer unsupported engine metrics
+	// Tokenizer metrics
 	TokenizerUnsupportedEngineTotal prometheus.CounterVec
+	TokenizerFallbackTotal          prometheus.CounterVec
 
 	// Access log metrics
 	AccessLogClaimMissingTotal prometheus.CounterVec
@@ -291,6 +299,14 @@ func NewMetrics() *Metrics {
 				Help: "Number of tokenizer lookups where no pod had a supported inference engine",
 			},
 			[]string{LabelModel, LabelEngine},
+		),
+
+		TokenizerFallbackTotal: *promauto.NewCounterVec(
+			prometheus.CounterOpts{
+				Name: "kthena_router_tokenizer_fallback_total",
+				Help: "Number of tokenizer service failures that fell back to engine-side tokenization, labelled by reason (unreachable, unavailable, timeout or error)",
+			},
+			[]string{LabelModel, LabelReason},
 		),
 
 		AccessLogClaimMissingTotal: *promauto.NewCounterVec(
@@ -715,6 +731,11 @@ func (m *Metrics) IncFairnessQueuePriorityRefresh(model string) {
 // RecordTokenizerUnsupportedEngine records a tokenizer failure due to an unsupported inference engine
 func (m *Metrics) RecordTokenizerUnsupportedEngine(model, engine string) {
 	m.TokenizerUnsupportedEngineTotal.WithLabelValues(model, engine).Inc()
+}
+
+// RecordTokenizerFallback records a fallback from the tokenizer service to engine-side tokenization
+func (m *Metrics) RecordTokenizerFallback(model, reason string) {
+	m.TokenizerFallbackTotal.WithLabelValues(model, reason).Inc()
 }
 
 // RecordAccessLogClaimMissing records that a request with a validated JWT has
