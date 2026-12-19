@@ -370,7 +370,8 @@ type QueueStat struct {
 type PodInfo struct {
 	Pod *corev1.Pod
 	// Name of AI inference engine
-	engine string
+	engine                  string
+	engineConflictSignature string
 	// TODO: add metrics here
 	GPUCacheUsage     float64 // GPU KV-cache usage.
 	RequestWaitingNum float64 // Number of requests waiting to be processed.
@@ -1012,36 +1013,56 @@ func (s *store) AddOrUpdateModelServer(ms *aiv1alpha1.ModelServer, pods sets.Set
 	name := utils.GetNamespaceName(ms)
 	var modelServerObj *modelServer
 	created := false
+
+	previousPods := sets.New[types.NamespacedName]()
+	removedPods := sets.New[types.NamespacedName]()
+
 	if value, ok := s.modelServer.Load(name); !ok {
 		created = true
 		modelServerObj = newModelServer(ms)
-		// New object — no concurrent access yet, safe to write without lock
+
+		// New object — no concurrent access yet, safe to write without lock.
 		if pods != nil {
 			modelServerObj.pods = pods
 		}
+
 		// Pods handled before this ModelServer was added are already in s.pods
-		// but were never categorized. The lock is uncontended here; it is taken
-		// because categorizePodForPDGroupLocked requires it.
+		// but were never categorized.
 		modelServerObj.mutex.Lock()
 		for podName := range modelServerObj.pods {
 			if value, ok := s.pods.Load(podName); ok {
-				modelServerObj.categorizePodForPDGroupLocked(podName, value.(*PodInfo).GetPodLabels())
+				modelServerObj.categorizePodForPDGroupLocked(
+					podName,
+					value.(*PodInfo).GetPodLabels(),
+				)
 			}
 		}
 		modelServerObj.mutex.Unlock()
 	} else {
 		modelServerObj = value.(*modelServer)
-		// Existing object — concurrent readers may access modelServer and pods,
-		// so we must hold the lock to prevent data races.
+
+		// Existing object — concurrent readers may access modelServer and pods.
 		modelServerObj.mutex.Lock()
+
+		for podName := range modelServerObj.pods {
+			previousPods.Insert(podName)
+		}
+
 		oldProfileRef, hasOldProfileRef := schedulerProfileReference(modelServerObj.modelServer)
-		selectorChanged := !reflect.DeepEqual(modelServerObj.modelServer.Spec.WorkloadSelector, ms.Spec.WorkloadSelector)
+		selectorChanged := !reflect.DeepEqual(
+			modelServerObj.modelServer.Spec.WorkloadSelector,
+			ms.Spec.WorkloadSelector,
+		)
+
 		modelServerObj.modelServer = ms
 		if pods != nil {
-			// A non-nil set is an explicit replacement, so an empty set clears the
-			// previous pods instead of being ignored; callers pass nil to leave the
-			// pod set untouched. Do not operate s.pods here, which are done within
-			// pod handler.
+			// A non-nil set explicitly replaces the previous membership.
+			// Capture removed Pods before replacing the set.
+			for podName := range previousPods {
+				if !pods.Has(podName) {
+					removedPods.Insert(podName)
+				}
+			}
 			modelServerObj.pods = pods
 		}
 		if selectorChanged {
@@ -1049,25 +1070,69 @@ func (s *store) AddOrUpdateModelServer(ms *aiv1alpha1.ModelServer, pods sets.Set
 			clear(modelServerObj.pdGroups)
 			clear(modelServerObj.decodePodGroups)
 			clear(modelServerObj.prefillPodGroups)
+
 			for podName := range modelServerObj.pods {
 				if value, ok := s.pods.Load(podName); ok {
-					modelServerObj.categorizePodForPDGroupLocked(podName, value.(*PodInfo).GetPodLabels())
+					modelServerObj.categorizePodForPDGroupLocked(
+						podName,
+						value.(*PodInfo).GetPodLabels(),
+					)
 				}
+			}
+		} else {
+			// Remove dropped Pods from the existing PDGroup indexes.
+			for podName := range removedPods {
+				modelServerObj.removePodFromPDGroupsLocked(podName)
 			}
 		}
 
 		newProfileRef, hasNewProfileRef := schedulerProfileReference(ms)
-		s.updateSchedulerProfileReferences(name,
+		s.updateSchedulerProfileReferences(
+			name,
 			optionalProfileRef(oldProfileRef, hasOldProfileRef),
-			optionalProfileRef(newProfileRef, hasNewProfileRef))
+			optionalProfileRef(newProfileRef, hasNewProfileRef),
+		)
+
 		modelServerObj.mutex.Unlock()
 	}
 	if created {
 		newProfileRef, hasNewProfileRef := schedulerProfileReference(ms)
-		s.updateSchedulerProfileReferences(name, nil,
-			optionalProfileRef(newProfileRef, hasNewProfileRef))
+		s.updateSchedulerProfileReferences(
+			name,
+			nil,
+			optionalProfileRef(newProfileRef, hasNewProfileRef),
+		)
 	}
 	s.modelServer.Store(name, modelServerObj)
+	engineChanged := false
+
+	for podName := range previousPods {
+		value, ok := s.pods.Load(podName)
+		if !ok {
+			continue
+		}
+
+		podInfo := value.(*PodInfo)
+
+		if removedPods.Has(podName) {
+			podInfo.RemoveModelServer(name)
+		}
+
+		if podInfo.GetModelServerCount() == 0 {
+			if err := s.DeletePod(podName); err != nil {
+				return fmt.Errorf("failed to delete unassociated pod %s: %w", podName, err)
+			}
+			continue
+		}
+
+		if podInfo.setEngineAndReportChange(s.resolvePodInferenceEngine(podInfo)) {
+			engineChanged = true
+		}
+	}
+
+	if engineChanged {
+		s.recheckSessionBoostQueues()
+	}
 
 	eventType := EventUpdate
 	if created {
@@ -1085,14 +1150,18 @@ func (s *store) DeleteModelServer(ms types.NamespacedName) error {
 	if !ok {
 		return nil
 	}
+
 	modelServerObj := value.(*modelServer)
 	modelServerObj.mutex.Lock()
 	if key, hasRef := schedulerProfileReference(modelServerObj.modelServer); hasRef {
 		s.updateSchedulerProfileReferences(ms, &key, nil)
 	}
+
 	modelServerObj.mutex.Unlock()
 	podNames := modelServerObj.getPods()
+	engineChanged := false
 	podRemoved := false
+
 	// then delete the model server from all pod info
 	for _, podName := range podNames {
 		if value, ok := s.pods.Load(podName); ok {
@@ -1101,19 +1170,25 @@ func (s *store) DeleteModelServer(ms types.NamespacedName) error {
 			if podInfo.GetModelServerCount() == 0 {
 				s.pods.Delete(podName)
 				podRemoved = true
+
 				// Dispatched after the removal, as DeletePod does.
 				s.triggerCallbacks("Pod", EventData{
 					EventType: EventDelete,
 					Pod:       podName,
 				})
+			} else {
+				if podInfo.setEngineAndReportChange(s.resolvePodInferenceEngine(podInfo)) {
+					engineChanged = true
+				}
 			}
 		} else {
 			klog.Warningf("pod %s not found", podName)
 		}
 	}
+
 	// As in DeletePod: removing the last pod serving a model changes the
 	// checker's answer, and no later scrape will signal it.
-	if podRemoved {
+	if podRemoved || engineChanged {
 		s.recheckSessionBoostQueues()
 	}
 
@@ -1464,16 +1539,143 @@ func (s *store) GetPrefillPodsForDecodeGroup(modelServerName types.NamespacedNam
 	return prefillPods, nil
 }
 
+type inferenceEngineConflict struct {
+	signature    string
+	declarations string
+	winner       types.NamespacedName
+	winnerEngine string
+}
+
+func resolveInferenceEngine(
+	modelServers []*aiv1alpha1.ModelServer,
+) (string, *inferenceEngineConflict) {
+	candidates := make([]*aiv1alpha1.ModelServer, 0, len(modelServers))
+	for _, ms := range modelServers {
+		if ms != nil {
+			candidates = append(candidates, ms)
+		}
+	}
+
+	if len(candidates) == 0 {
+		return "", nil
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		a := candidates[i]
+		b := candidates[j]
+
+		if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+			return a.CreationTimestamp.Before(&b.CreationTimestamp)
+		}
+
+		if a.Namespace != b.Namespace {
+			return a.Namespace < b.Namespace
+		}
+
+		return a.Name < b.Name
+	})
+
+	winner := candidates[0]
+	winnerName := utils.GetNamespaceName(winner)
+	engine := string(winner.Spec.InferenceEngine)
+
+	declarations := make([]string, 0, len(candidates))
+	for _, ms := range candidates {
+		declaredEngine := string(ms.Spec.InferenceEngine)
+		declarations = append(
+			declarations,
+			fmt.Sprintf("%s=%q", utils.GetNamespaceName(ms), declaredEngine),
+		)
+	}
+
+	hasConflict := false
+	for _, ms := range candidates[1:] {
+		if string(ms.Spec.InferenceEngine) != engine {
+			hasConflict = true
+			break
+		}
+	}
+
+	if !hasConflict {
+		return engine, nil
+	}
+
+	declarationDetails := strings.Join(declarations, ", ")
+	signature := fmt.Sprintf(
+		"winner=%s|%s",
+		winnerName,
+		strings.Join(declarations, "\x00"),
+	)
+
+	return engine, &inferenceEngineConflict{
+		signature:    signature,
+		declarations: declarationDetails,
+		winner:       winnerName,
+		winnerEngine: engine,
+	}
+}
+
+func (s *store) reportInferenceEngineConflict(
+	podInfo *PodInfo,
+	podName types.NamespacedName,
+	conflict *inferenceEngineConflict,
+) {
+	signature := ""
+	if conflict != nil {
+		signature = conflict.signature
+	}
+
+	if !podInfo.updateEngineConflictSignature(signature) || conflict == nil {
+		return
+	}
+
+	klog.Warningf(
+		"conflicting inference engines for Pod %s: [%s]; selected oldest ModelServer %s with engine %q",
+		podName,
+		conflict.declarations,
+		conflict.winner,
+		conflict.winnerEngine,
+	)
+}
+
+func (s *store) resolvePodInferenceEngine(podInfo *PodInfo) string {
+	podName := podInfo.GetPodNamespacedName()
+	if podName.Name == "" {
+		return ""
+	}
+
+	modelServers := make([]*aiv1alpha1.ModelServer, 0)
+
+	for msName := range podInfo.GetModelServers() {
+		value, ok := s.modelServer.Load(msName)
+		if !ok {
+			continue
+		}
+
+		ms, selectsPod := value.(*modelServer).getModelServerForPod(podName)
+		if !selectsPod {
+			continue
+		}
+
+		modelServers = append(modelServers, ms)
+	}
+
+	engine, conflict := resolveInferenceEngine(modelServers)
+	s.reportInferenceEngineConflict(podInfo, podName, conflict)
+	return engine
+}
+
 func (s *store) AddOrUpdatePod(pod *corev1.Pod, modelServers []*aiv1alpha1.ModelServer) error {
 	podName := utils.GetNamespaceName(pod)
 
 	newModelServers := sets.New[types.NamespacedName]()
-	var engine string
 	for _, ms := range modelServers {
+		if ms == nil {
+			continue
+		}
+
 		modelServerName := utils.GetNamespaceName(ms)
 		newModelServers.Insert(modelServerName)
-		// NOTE: even if a pod belongs to multiple model servers, the backend should be the same
-		engine = string(ms.Spec.InferenceEngine)
 		if value, ok := s.modelServer.Load(modelServerName); ok {
 			ms := value.(*modelServer)
 			ms.addPod(podName)
@@ -1482,6 +1684,7 @@ func (s *store) AddOrUpdatePod(pod *corev1.Pod, modelServers []*aiv1alpha1.Model
 			ms.categorizePodForPDGroup(podName, pod.Labels)
 		}
 	}
+	engine, conflict := resolveInferenceEngine(modelServers)
 
 	if value, ok := s.pods.Load(podName); ok {
 		// Update existing pod in place — preserve runtime metrics and models.
@@ -1497,11 +1700,22 @@ func (s *store) AddOrUpdatePod(pod *corev1.Pod, modelServers []*aiv1alpha1.Model
 			}
 		}
 
-		oldPodInfo.UpdatePod(pod, engine, newModelServers)
+		engineChanged := oldPodInfo.updatePodAndReportEngineChange(
+			pod,
+			engine,
+			newModelServers,
+		)
+		s.reportInferenceEngineConflict(oldPodInfo, podName, conflict)
+
 		s.triggerCallbacks("Pod", EventData{
 			EventType: EventUpdate,
 			Pod:       podName,
 		})
+
+		if engineChanged {
+			s.recheckSessionBoostQueues()
+		}
+
 		return nil
 	}
 
@@ -1513,6 +1727,7 @@ func (s *store) AddOrUpdatePod(pod *corev1.Pod, modelServers []*aiv1alpha1.Model
 		models:      sets.New[string](),
 	}
 	s.pods.Store(podName, newPodInfo)
+	s.reportInferenceEngineConflict(newPodInfo, podName, conflict)
 	s.triggerCallbacks("Pod", EventData{
 		EventType: EventAdd,
 		Pod:       podName,
@@ -1546,10 +1761,6 @@ func (s *store) AppendModelServerToPod(pod *corev1.Pod, modelServers []*aiv1alph
 		// Only add if not already present
 		if !podInfo.HasModelServer(modelServerName) {
 			podInfo.AddModelServer(modelServerName)
-			// NOTE: even if a pod belongs to multiple model servers, the backend should be the same
-			if podInfo.GetEngine() == "" {
-				podInfo.SetEngine(string(ms.Spec.InferenceEngine))
-			}
 
 			// Update modelServer object to include this pod
 			if value, ok := s.modelServer.Load(modelServerName); ok {
@@ -1565,7 +1776,9 @@ func (s *store) AppendModelServerToPod(pod *corev1.Pod, modelServers []*aiv1alph
 			}
 		}
 	}
-
+	if podInfo.setEngineAndReportChange(s.resolvePodInferenceEngine(podInfo)) {
+		s.recheckSessionBoostQueues()
+	}
 	return nil
 }
 
@@ -2148,56 +2361,60 @@ func selectFromWeightedSlice(weights []uint32) (int, error) {
 }
 
 func (s *store) updatePodMetrics(pod *PodInfo) bool {
-	engine := pod.GetEngine()
+	engine, podObj, previousHistogram := pod.runtimeSnapshot()
 	if engine == "" {
 		klog.V(2).Info("failed to find backend in pod")
 		return false
 	}
-	podObj := pod.GetPod()
 	if podObj == nil {
 		klog.V(2).Info("failed to find pod")
 		return false
 	}
-
 	if podObj.Status.PodIP == "" {
 		return false
 	}
+
 	port := s.getPodWorkloadPort(pod)
-	previousHistogram := getPreviousHistogram(pod)
-	gaugeMetrics, histogramMetrics := s.getPodRuntimeInspector().GetPodMetrics(engine, podObj, port, previousHistogram)
-	if gaugeMetrics != nil {
-		updateGaugeMetricsInfo(pod, gaugeMetrics)
-	}
-	if histogramMetrics != nil {
-		updateHistogramMetrics(pod, histogramMetrics)
-	}
-	return gaugeMetrics != nil
-}
+	gaugeMetrics, histogramMetrics := s.getPodRuntimeInspector().GetPodMetrics(
+		engine,
+		podObj,
+		port,
+		previousHistogram,
+	)
 
+	return pod.updateMetricsIfEngine(
+		engine,
+		gaugeMetrics,
+		histogramMetrics,
+	)
+}
 func (s *store) updatePodModels(podInfo *PodInfo) bool {
-	engine := podInfo.GetEngine()
+	engine, podObj, _ := podInfo.runtimeSnapshot()
 	if engine == "" {
 		klog.V(2).Info("failed to find backend in pod")
 		return false
 	}
-	podObj := podInfo.GetPod()
 	if podObj == nil {
 		klog.V(2).Info("failed to find pod")
 		return false
 	}
-
 	if podObj.Status.PodIP == "" {
 		return false
 	}
+
 	port := s.getPodWorkloadPort(podInfo)
 	models, err := s.getPodRuntimeInspector().GetPodModels(engine, podObj, port)
 	if err != nil {
-		klog.V(4).Infof("failed to get models of pod %s/%s: %v", podObj.GetNamespace(), podObj.GetName(), err)
+		klog.V(4).Infof(
+			"failed to get models of pod %s/%s: %v",
+			podObj.GetNamespace(),
+			podObj.GetName(),
+			err,
+		)
 		return false
 	}
 
-	podInfo.UpdateModels(models)
-	return true
+	return podInfo.updateModelsIfEngine(engine, models)
 }
 
 func (s *store) getPodWorkloadPort(podInfo *PodInfo) uint32 {
@@ -2223,13 +2440,20 @@ func getPreviousHistogram(podinfo *PodInfo) map[string]*dto.Histogram {
 	podinfo.mutex.RLock()
 	defer podinfo.mutex.RUnlock()
 
+	return getPreviousHistogramLocked(podinfo)
+}
+
+// getPreviousHistogramLocked requires podinfo.mutex to be held for reading or writing.
+func getPreviousHistogramLocked(podinfo *PodInfo) map[string]*dto.Histogram {
 	previousHistogram := make(map[string]*dto.Histogram)
+
 	if podinfo.TimePerOutputToken != nil {
 		previousHistogram[utils.TPOT] = podinfo.TimePerOutputToken
 	}
 	if podinfo.TimeToFirstToken != nil {
 		previousHistogram[utils.TTFT] = podinfo.TimeToFirstToken
 	}
+
 	maps.Copy(previousHistogram, podinfo.histogramSeries)
 	return previousHistogram
 }
@@ -2238,6 +2462,10 @@ func updateGaugeMetricsInfo(podinfo *PodInfo, metricsInfo map[string]float64) {
 	podinfo.mutex.Lock()
 	defer podinfo.mutex.Unlock()
 
+	updateGaugeMetricsInfoLocked(podinfo, metricsInfo)
+}
+
+func updateGaugeMetricsInfoLocked(podinfo *PodInfo, metricsInfo map[string]float64) {
 	for _, name := range metricsName {
 		if updateFunc, exist := gaugeUpdateFuncs[name]; exist {
 			updateFunc(podinfo, metricsInfo[name])
@@ -2251,6 +2479,10 @@ func updateHistogramMetrics(podinfo *PodInfo, histogramMetrics map[string]*dto.H
 	podinfo.mutex.Lock()
 	defer podinfo.mutex.Unlock()
 
+	updateHistogramMetricsLocked(podinfo, histogramMetrics)
+}
+
+func updateHistogramMetricsLocked(podinfo *PodInfo, histogramMetrics map[string]*dto.Histogram) {
 	for _, name := range histogramMetricsName {
 		if updateFunc, exist := histogramUpdateFuncs[name]; exist {
 			updateFunc(podinfo, histogramMetrics[name])
@@ -2329,13 +2561,51 @@ func (p *PodInfo) GetPodNamespacedName() types.NamespacedName {
 	return types.NamespacedName{Namespace: p.Pod.Namespace, Name: p.Pod.Name}
 }
 
-// UpdatePod replaces pod metadata tracked by PodInfo while preserving runtime metrics and models.
-func (p *PodInfo) UpdatePod(pod *corev1.Pod, engine string, modelServers sets.Set[types.NamespacedName]) {
+// updateEngineLocked invalidates runtime state when the inference engine changes.
+// The caller must hold p.mutex.
+func (p *PodInfo) updateEngineLocked(engine string) bool {
+	if p.engine == engine {
+		return false
+	}
+
+	p.engine = engine
+
+	p.GPUCacheUsage = 0
+	p.RequestWaitingNum = 0
+	p.RequestRunningNum = 0
+
+	p.TPOT = 0
+	p.TTFT = 0
+	p.TimePerOutputToken = nil
+	p.TimeToFirstToken = nil
+	p.histogramSeries = nil
+
+	p.models = sets.New[string]()
+
+	return true
+}
+
+// UpdatePod replaces pod metadata tracked by PodInfo. Runtime metrics and models
+// are preserved when the inference engine is unchanged and invalidated when it changes.
+func (p *PodInfo) UpdatePod(
+	pod *corev1.Pod,
+	engine string,
+	modelServers sets.Set[types.NamespacedName],
+) {
+	p.updatePodAndReportEngineChange(pod, engine, modelServers)
+}
+
+func (p *PodInfo) updatePodAndReportEngineChange(
+	pod *corev1.Pod,
+	engine string,
+	modelServers sets.Set[types.NamespacedName],
+) bool {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 	p.Pod = pod
-	p.engine = engine
+	engineChanged := p.updateEngineLocked(engine)
 	p.modelServer = modelServers
+	return engineChanged
 }
 
 // GetModels returns a copy of the models set
@@ -2448,6 +2718,17 @@ func (p *PodInfo) GetModelServersList() []types.NamespacedName {
 	return p.modelServer.UnsortedList()
 }
 
+func (p *PodInfo) runtimeSnapshot() (
+	engine string,
+	pod *corev1.Pod,
+	previousHistogram map[string]*dto.Histogram,
+) {
+	p.mutex.RLock()
+	defer p.mutex.RUnlock()
+
+	return p.engine, p.Pod, getPreviousHistogramLocked(p)
+}
+
 // GetEngine returns the inference engine name
 func (p *PodInfo) GetEngine() string {
 	p.mutex.RLock()
@@ -2457,9 +2738,60 @@ func (p *PodInfo) GetEngine() string {
 
 // SetEngine updates the inference engine name.
 func (p *PodInfo) SetEngine(engine string) {
+	p.setEngineAndReportChange(engine)
+}
+
+func (p *PodInfo) setEngineAndReportChange(engine string) bool {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
-	p.engine = engine
+	return p.updateEngineLocked(engine)
+}
+
+func (p *PodInfo) updateEngineConflictSignature(signature string) bool {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+
+	if p.engineConflictSignature == signature {
+		return false
+	}
+
+	p.engineConflictSignature = signature
+	return signature != ""
+}
+
+func (p *PodInfo) updateMetricsIfEngine(
+	engine string,
+	gaugeMetrics map[string]float64,
+	histogramMetrics map[string]*dto.Histogram,
+) bool {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+
+	if p.engine != engine {
+		return false
+	}
+
+	if gaugeMetrics != nil {
+		updateGaugeMetricsInfoLocked(p, gaugeMetrics)
+	}
+
+	if histogramMetrics != nil {
+		updateHistogramMetricsLocked(p, histogramMetrics)
+	}
+
+	return gaugeMetrics != nil
+}
+
+func (p *PodInfo) updateModelsIfEngine(engine string, models []string) bool {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+
+	if p.engine != engine {
+		return false
+	}
+
+	p.models = sets.New[string](models...)
+	return true
 }
 
 // GetGPUCacheUsage returns the GPU cache usage
