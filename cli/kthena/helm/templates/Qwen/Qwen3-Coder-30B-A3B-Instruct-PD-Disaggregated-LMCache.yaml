@@ -18,8 +18,7 @@ spec:
     type: {{ .Values.backendType | default "vLLMDisaggregated" | quote }}
     modelURI: {{ .Values.modelURI | default "hf://Qwen/Qwen3-Coder-30B-A3B-Instruct" | quote }}
     cacheURI: {{ .Values.cacheURI | default "hostpath://mnt/cache" | quote }}
-    minReplicas: {{ .Values.minReplicas | default 1 }}
-    maxReplicas: {{ .Values.maxReplicas | default 1 }}
+    replicas: {{ if hasKey .Values "replicas" }}{{ .Values.replicas }}{{ else }}1{{ end }}
     env:
       - name: PYTORCH_CUDA_ALLOC_CONF
         value: "expandable_segments:True"
