@@ -11,10 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import msgspec
 import pytest
+import zmq
+
+from kthena.runtime import sglang_zmq_subscriber
 
 from kthena.runtime.events import (
     EventType,
@@ -255,3 +260,42 @@ async def test_process_message_decodes_map_format():
 
     assert published[1].sglang_event.block_hashes == [-12]
     assert isinstance(published[2].sglang_event, SGLangAllBlocksClearedEvent)
+
+
+@pytest.mark.asyncio
+async def test_sglang_subscriber_waits_for_rcvtimeo_and_delivers_events(monkeypatch):
+    pub_ctx = zmq.asyncio.Context()
+    pub = pub_ctx.socket(zmq.PUB)
+    port = pub.bind_to_random_port("tcp://127.0.0.1")
+    sub = sglang_zmq_subscriber.SGLangZMQSubscriber(pod_identifier="pod-a", model_name="m")
+    sub.config = replace(sub.config, zmq_endpoint=f"tcp://127.0.0.1:{port}", zmq_poll_timeout=100)
+    received = asyncio.Event()
+    sub.event_publisher = AsyncMock()
+    sub.event_publisher.publish.side_effect = lambda _: received.set()
+    flags_seen, real_ctx = [], sglang_zmq_subscriber.zmq.asyncio.Context
+
+    class _CountingContext(real_ctx):
+        def socket(self, socket_type, **kwargs):
+            sock = super().socket(socket_type, **kwargs)
+            orig = sock.recv_multipart
+            async def recv(flags=0):
+                flags_seen.append(flags)
+                return await orig(flags)
+            sock.recv_multipart = recv
+            return sock
+
+    monkeypatch.setattr(sglang_zmq_subscriber.zmq.asyncio, "Context", _CountingContext)
+    sub.running = True
+    task = asyncio.create_task(sub._run_subscriber())
+    try:
+        await asyncio.sleep(0.35)
+        assert all(not (f & zmq.NOBLOCK) for f in flags_seen), "must not pass zmq.NOBLOCK"
+        assert len(flags_seen) <= 10, f"expected RCVTIMEO waits while idle, got {len(flags_seen)} recv calls"
+        await pub.send_multipart([b"", b"1", msgspec.msgpack.encode(KVEventBatch(1.0, [AllBlocksCleared()]))])
+        await asyncio.wait_for(received.wait(), timeout=1.0)
+        assert sub.event_publisher.publish.await_args.args[0].event_type == EventType.SGLANG_ALL_BLOCKS_CLEARED
+    finally:
+        await sub.stop()
+        await asyncio.wait_for(task, timeout=1.0)
+        pub.close()
+        pub_ctx.term()

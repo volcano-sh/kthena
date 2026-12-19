@@ -11,13 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 from dataclasses import replace
 
 import msgspec
 import pytest
+import zmq
 
 from kthena.runtime import zmq_subscriber
-from kthena.runtime.zmq_subscriber import VLLMZMQSubscriber
+from kthena.runtime.events import EventType
+from kthena.runtime.zmq_subscriber import AllBlocksCleared, KVEventBatch, VLLMZMQSubscriber
 
 
 @pytest.mark.asyncio
@@ -45,7 +48,7 @@ async def test_vllm_subscriber_honors_configured_topic_filter(monkeypatch):
         def setsockopt(self, option, value):
             pass
 
-        async def recv_multipart(self, flags):
+        async def recv_multipart(self, flags=0):
             return self.messages.pop(0)
 
         def close(self):
@@ -72,9 +75,11 @@ async def test_vllm_subscriber_honors_configured_topic_filter(monkeypatch):
 class _CapturePublisher:
     def __init__(self):
         self.events = []
+        self.received = asyncio.Event()
 
     async def publish(self, event_data):
         self.events.append(event_data)
+        self.received.set()
 
 
 @pytest.mark.asyncio
@@ -170,3 +175,41 @@ async def test_process_message_keeps_extra_keys_of_map_format():
     assert len(publisher.events) == 1
     assert publisher.events[0].vllm_event.extra_keys == [
         [["content:abc", 2]], ["my-lora", ["content:abc", -2], "salt"]]
+
+
+@pytest.mark.asyncio
+async def test_vllm_subscriber_waits_for_rcvtimeo_and_delivers_events(monkeypatch):
+    pub_ctx = zmq.asyncio.Context()
+    pub = pub_ctx.socket(zmq.PUB)
+    port = pub.bind_to_random_port("tcp://127.0.0.1")
+    sub = VLLMZMQSubscriber(pod_identifier="pod-a", model_name="m")
+    sub.config = replace(sub.config, zmq_endpoint=f"tcp://127.0.0.1:{port}", zmq_poll_timeout=100)
+    publisher = _CapturePublisher()
+    sub.event_publisher = publisher
+    flags_seen, real_ctx = [], zmq_subscriber.zmq.asyncio.Context
+
+    class _CountingContext(real_ctx):
+        def socket(self, socket_type, **kwargs):
+            sock = super().socket(socket_type, **kwargs)
+            orig = sock.recv_multipart
+            async def recv(flags=0):
+                flags_seen.append(flags)
+                return await orig(flags)
+            sock.recv_multipart = recv
+            return sock
+
+    monkeypatch.setattr(zmq_subscriber.zmq.asyncio, "Context", _CountingContext)
+    sub.running = True
+    task = asyncio.create_task(sub._run_subscriber())
+    try:
+        await asyncio.sleep(0.35)
+        assert all(not (f & zmq.NOBLOCK) for f in flags_seen), "must not pass zmq.NOBLOCK"
+        assert len(flags_seen) <= 10, f"expected RCVTIMEO waits while idle, got {len(flags_seen)} recv calls"
+        await pub.send_multipart([b"kv-events", b"1", msgspec.msgpack.encode(KVEventBatch(1.0, [AllBlocksCleared()]))])
+        await asyncio.wait_for(publisher.received.wait(), timeout=1.0)
+        assert publisher.events[0].event_type == EventType.VLLM_ALL_BLOCKS_CLEARED
+    finally:
+        await sub.stop()
+        await asyncio.wait_for(task, timeout=1.0)
+        pub.close()
+        pub_ctx.term()
