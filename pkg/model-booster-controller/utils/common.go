@@ -19,17 +19,13 @@ package utils
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"strconv"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
+	"github.com/volcano-sh/kthena/pkg/kube"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
-)
-
-const (
-	inClusterNamespacePath = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 )
 
 var XPUList = []corev1.ResourceName{"nvidia.com/gpu", "huawei.com/ascend-1980"}
@@ -137,17 +133,8 @@ func NewModelOwnerRef(model *workloadv1alpha1.ModelBooster) metav1.OwnerReferenc
 	}
 }
 
-// GetInClusterNameSpace gets the namespace of model controller
+// GetInClusterNameSpace gets the namespace of the current pod, from the
+// mounted service account.
 func GetInClusterNameSpace() (string, error) {
-	if _, err := os.Stat(inClusterNamespacePath); os.IsNotExist(err) {
-		return "", fmt.Errorf("not running in-cluster, please specify namespace")
-	} else if err != nil {
-		return "", fmt.Errorf("error checking namespace file: %v", err)
-	}
-	// Load the namespace file and return its content
-	namespace, err := os.ReadFile(inClusterNamespacePath)
-	if err != nil {
-		return "", fmt.Errorf("error reading namespace file: %v", err)
-	}
-	return string(namespace), nil
+	return kube.GetInClusterNamespace()
 }

@@ -16,14 +16,27 @@ limitations under the License.
 
 package controller
 
+import "time"
+
 const (
 	maxRetries = 5
+
+	// profileResolutionPollInterval re-checks pending profile builds so a
+	// build voided by profile deletion still resolves.
+	profileResolutionPollInterval = time.Second
+
+	// statusUpdateTimeout bounds each ModelServer status write.
+	statusUpdateTimeout = 5 * time.Second
 
 	// DefaultGatewayClassName is the name of the default GatewayClass for kthena-router
 	DefaultGatewayClassName = "kthena-router"
 	// ControllerName is the controller name for kthena-router GatewayClass
 	ControllerName = "volcano.sh/kthena-router"
 )
+
+// profileStatusSweepInterval is the cadence of the slow sweep a key is
+// demoted to after its fast retries are exhausted. Var so tests can shrink it.
+var profileStatusSweepInterval = time.Minute
 
 // this is the signal used to indicate that the controllers has reconciled all the initial resources.
 var initialSyncSignal = struct{}{}

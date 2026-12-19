@@ -20,6 +20,14 @@ rules:
   - apiGroups:
       - networking.serving.volcano.sh
     resources:
+      - schedulerprofiles
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - networking.serving.volcano.sh
+    resources:
       - modelroutes/status
       - externalmodelproviders/status
       - modelservers/status
@@ -50,6 +58,14 @@ rules:
       - get
       - update
       - patch
+  - apiGroups:
+      - coordination.k8s.io
+    resources:
+      - leases
+    verbs:
+      - create
+      - get
+      - update
   {{- if .Values.kthenaRouter.gatewayAPI.enabled }}
   - apiGroups:
       - gateway.networking.k8s.io
