@@ -226,7 +226,11 @@ func NewModelServingController(kubeClientSet kubernetes.Interface, modelServingC
 		})
 	}
 
-	c.podGroupManager = podgroupmanager.NewManager(kubeClientSet, volcanoClient, apiextClient, registerPodGroupHandler)
+	podGroupManager := podgroupmanager.NewManager(kubeClientSet, volcanoClient, apiextClient, registerPodGroupHandler)
+	podGroupManager.SetGroupPodsLister(func(namespace, groupName string) ([]*corev1.Pod, error) {
+		return c.getPodsByIndex(GroupNameKey, namespace+"/"+groupName)
+	})
+	c.podGroupManager = podGroupManager
 
 	klog.Info("Set the ModelServing event handler")
 	_, _ = c.modelServingsInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
