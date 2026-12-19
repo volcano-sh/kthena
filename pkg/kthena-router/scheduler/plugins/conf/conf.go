@@ -99,15 +99,23 @@ func (p *PluginConfig) UnmarshalYAML(value *yaml.Node) error {
 	}
 
 	p.Args = runtime.RawExtension{}
+	var seenName, seenArgs bool
 	for i := 0; i < len(value.Content); i += 2 {
-		key := value.Content[i]
-		field := value.Content[i+1]
+		key, field := value.Content[i], value.Content[i+1]
 		switch key.Value {
 		case "name":
+			if seenName {
+				return fmt.Errorf("line %d: duplicate plugin configuration field %q", key.Line, key.Value)
+			}
+			seenName = true
 			if err := field.Decode(&p.Name); err != nil {
 				return fmt.Errorf("decode plugin name: %w", err)
 			}
 		case "args":
+			if seenArgs {
+				return fmt.Errorf("line %d: duplicate plugin configuration field %q", key.Line, key.Value)
+			}
+			seenArgs = true
 			args, err := yaml.Marshal(field)
 			if err != nil {
 				return fmt.Errorf("marshal plugin arguments: %w", err)
