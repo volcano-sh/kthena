@@ -93,6 +93,39 @@ def _make_args():
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base_url", "metrics_path", "expected_path"),
+    [
+        ("http://engine.local:8000", "/metrics", "/metrics"),
+        ("http://engine.local:8000/", "/metrics", "/metrics"),
+        ("http://engine.local:8000/inference/", "metrics", "/inference/metrics"),
+        ("http://engine.local:8000/inference", "metrics", "/inference/metrics"),
+        ("http://engine.local:8000/inference", "", "/inference"),
+    ],
+)
+async def test_metrics_joins_engine_url(base_url, metrics_path, expected_path):
+    args = _make_args()
+    args.engine_base_url = base_url
+    args.engine_metrics_path = metrics_path
+    app = create_application(args)
+
+    def engine_metrics(request):
+        if request.url.path != expected_path:
+            return httpx.Response(404, text=f"Unexpected path: {request.url.path}")
+        return httpx.Response(200, text="# TYPE vllm:num_requests_waiting gauge\nvllm:num_requests_waiting 2\n")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(engine_metrics)) as engine:
+        get_app_state(app).client = engine
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://runtime.local"
+        ) as client:
+            response = await client.get("/metrics")
+
+    assert response.status_code == 200, response.text
+    assert "kthena:num_requests_waiting 2.0" in response.text
+
+
 def test_load_lora_adapter_success(monkeypatch):
     # Arrange: create app and inject fake async client and downloader
     app = create_application(_make_args())
