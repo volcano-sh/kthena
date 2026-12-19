@@ -231,6 +231,30 @@ func TestApplyDrainWithKVBuffer(t *testing.T) {
 	}
 }
 
+func TestApplyDrainSkipsRuntimeSidecar(t *testing.T) {
+	ms := msWithAnnotation("300s")
+	pod := drainTestPod(true)
+	pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{
+		Name:  runtimeContainerName,
+		Ports: []corev1.ContainerPort{{ContainerPort: 9000}},
+	})
+	ApplyDrain(pod, workloadv1alpha1.Role{}, ms)
+
+	engine := pod.Spec.Containers[0]
+	if engine.Lifecycle == nil || engine.Lifecycle.PreStop == nil {
+		t.Fatal("engine container must get the drain hook")
+	}
+	sidecar := pod.Spec.Containers[1]
+	if sidecar.Lifecycle != nil && sidecar.Lifecycle.PreStop != nil {
+		t.Fatal("runtime sidecar must not get the drain hook")
+	}
+	for _, env := range sidecar.Env {
+		if strings.HasPrefix(env.Name, "DRAIN_") {
+			t.Fatalf("runtime sidecar must not get drain env %s", env.Name)
+		}
+	}
+}
+
 // TestDrainHookMetricPattern verifies the hook's metric pattern accepts the
 // labeled format engines actually emit (vllm:num_requests_running{...} 0.0).
 // Keep the pattern below in sync with DrainHookScript.
