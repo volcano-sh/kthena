@@ -451,12 +451,53 @@ func TestAcquireEndpointContention(t *testing.T) {
 
 	// Extra release must not drive InFlight negative.
 	releases[0]()
-	assert.GreaterOrEqual(t, m.renderers["m"].inFlight.Load(), int64(0), "inFlight must not go negative")
+	assert.Equal(t, int64(0), m.renderers["m"].inFlight.Load(), "extra release must be a no-op")
 }
 
-// TestManagerAcquireRelease is a unit test for AcquireInFlight and
-// ReleaseInFlight that exercises the limit enforcement and CAS semantics
-// without spinning up an HTTP server.
+// TestAcquireEndpointReleaseAfterModelReplaced verifies that a request
+// admitted before SetModels removed and re-added its model releases the slot
+// on the renderer it was admitted to, not on the replacement.
+func TestAcquireEndpointReleaseAfterModelReplaced(t *testing.T) {
+	const limit = 3
+	m := NewRendererManager(Config{RendererMaxInFlight: limit})
+	old := &renderer{model: "m", status: StatusReady}
+	m.renderers["m"] = old
+
+	oldReleases := make([]func(), 0, limit)
+	for i := 0; i < limit; i++ {
+		_, rel, ok, _ := m.AcquireEndpoint("m")
+		require.True(t, ok)
+		oldReleases = append(oldReleases, rel)
+	}
+
+	m.SetModels(map[string]struct{}{})
+	replacement := &renderer{model: "m", status: StatusReady}
+	m.mu.Lock()
+	m.renderers["m"] = replacement
+	m.mu.Unlock()
+
+	for i := 0; i < limit; i++ {
+		_, rel, ok, _ := m.AcquireEndpoint("m")
+		require.True(t, ok)
+		defer rel()
+	}
+
+	// The old requests finish concurrently, some releasing twice.
+	var wg sync.WaitGroup
+	for _, rel := range oldReleases {
+		wg.Add(2)
+		go func() { defer wg.Done(); rel() }()
+		go func() { defer wg.Done(); rel() }()
+	}
+	wg.Wait()
+
+	assert.Equal(t, int64(0), old.inFlight.Load())
+	assert.Equal(t, int64(limit), replacement.inFlight.Load())
+	_, _, ok, atCapacity := m.AcquireEndpoint("m")
+	assert.False(t, ok, "replacement renderer must still be at capacity")
+	assert.True(t, atCapacity)
+}
+
 func TestManagerAcquireRelease(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -470,65 +511,61 @@ func TestManagerAcquireRelease(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := Config{RendererMaxInFlight: tt.limit}
-			m := NewRendererManager(cfg)
+			m := NewRendererManager(Config{RendererMaxInFlight: tt.limit})
 			m.renderers["m"] = &renderer{model: "m", status: StatusReady}
 
-			granted := 0
+			var releases []func()
 			for i := 0; i < tt.acquireN; i++ {
-				if m.AcquireInFlight("m") {
-					granted++
+				if _, rel, ok, _ := m.AcquireEndpoint("m"); ok {
+					releases = append(releases, rel)
 				}
 			}
-			assert.Equal(t, tt.wantGranted, granted)
+			assert.Len(t, releases, tt.wantGranted)
 
 			// After releasing all, the same number should be grantable again.
-			for i := 0; i < granted; i++ {
-				m.ReleaseInFlight("m")
+			for _, rel := range releases {
+				rel()
 			}
-			regrantable := 0
+			regranted := 0
 			for i := 0; i < tt.wantGranted; i++ {
-				if m.AcquireInFlight("m") {
-					regrantable++
+				if _, _, ok, _ := m.AcquireEndpoint("m"); ok {
+					regranted++
 				}
 			}
-			assert.Equal(t, tt.wantGranted, regrantable, "slots must be regranted after release")
+			assert.Equal(t, tt.wantGranted, regranted, "slots must be regranted after release")
 		})
 	}
 }
 
-// TestManagerAcquireUnknownModel verifies that AcquireInFlight returns false
-// for a model that has no registered renderer.
-func TestManagerAcquireUnknownModel(t *testing.T) {
-	cfg := Config{RendererMaxInFlight: 5}
-	m := NewRendererManager(cfg)
-	assert.False(t, m.AcquireInFlight("nonexistent"),
-		"AcquireInFlight must return false for unregistered model")
-}
+func TestManagerAcquireNoReadyRenderer(t *testing.T) {
+	m := NewRendererManager(Config{RendererMaxInFlight: 5})
+	m.renderers["loading"] = &renderer{model: "loading", status: StatusLoading}
 
-// TestManagerReleaseUnknownModel verifies that ReleaseInFlight is a no-op for
-// a model that has no registered renderer (no panic, no crash).
-func TestManagerReleaseUnknownModel(t *testing.T) {
-	cfg := Config{}
-	m := NewRendererManager(cfg)
-	require.NotPanics(t, func() { m.ReleaseInFlight("nonexistent") })
+	for _, model := range []string{"nonexistent", "loading"} {
+		_, rel, ok, atCapacity := m.AcquireEndpoint(model)
+		assert.False(t, ok, model)
+		assert.False(t, atCapacity, model)
+		assert.Nil(t, rel, model)
+	}
+	assert.Equal(t, int64(0), m.renderers["loading"].inFlight.Load())
 }
 
 // TestManagerSnapshotIncludesInFlight verifies that the InFlight field in
 // RendererInfo reflects the current in-flight count.
 func TestManagerSnapshotIncludesInFlight(t *testing.T) {
-	cfg := Config{RendererMaxInFlight: 10}
-	m := NewRendererManager(cfg)
+	m := NewRendererManager(Config{RendererMaxInFlight: 10})
 	m.renderers["m"] = &renderer{model: "m", status: StatusReady}
 
-	require.True(t, m.AcquireInFlight("m"))
-	require.True(t, m.AcquireInFlight("m"))
+	_, rel, ok, _ := m.AcquireEndpoint("m")
+	require.True(t, ok)
+	_, _, ok, _ = m.AcquireEndpoint("m")
+	require.True(t, ok)
 
 	infos := m.Snapshot()
 	require.Len(t, infos, 1)
 	assert.Equal(t, int64(2), infos[0].InFlight, "snapshot must report 2 in-flight requests")
 
-	m.ReleaseInFlight("m")
+	rel()
 	infos = m.Snapshot()
 	assert.Equal(t, int64(1), infos[0].InFlight, "snapshot must report 1 after one release")
 }

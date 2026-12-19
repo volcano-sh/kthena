@@ -142,10 +142,6 @@ func (s *Server) proxy(path string) http.HandlerFunc {
 			return
 		}
 
-		// AcquireEndpoint atomically finds the ready renderer, enforces the
-		// per-renderer in-flight limit, and returns a release func bound to
-		// that exact renderer instance. This eliminates the race where
-		// SetModels can swap the renderer between endpoint lookup and release.
 		endpoint, release, ok, atCapacity := s.manager.AcquireEndpoint(payload.Model)
 		if !ok {
 			if atCapacity {

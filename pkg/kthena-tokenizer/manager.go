@@ -78,8 +78,9 @@ type renderer struct {
 	readyAt  time.Time
 	exitedAt time.Time
 
-	// inFlight counts requests currently being proxied to this renderer.
-	// Updated atomically; AcquireInFlight / ReleaseInFlight gate the proxy path.
+	// inFlight counts requests currently being proxied to this renderer. It
+	// is atomic because releases happen without m.mu, possibly after the
+	// renderer was removed.
 	inFlight atomic.Int64
 
 	cmd    *exec.Cmd
@@ -419,95 +420,26 @@ func (m *RendererManager) restartCrashed() {
 	}
 }
 
-// AcquireInFlight atomically increments the in-flight counter for the renderer
-// serving model and returns true. If the per-renderer limit configured by
-// Config.RendererMaxInFlight is already reached (or the model has no ready
-// renderer), it returns false without changing the counter.
-// The caller must call ReleaseInFlight exactly once after the proxied request
-// completes or is abandoned.
-func (m *RendererManager) AcquireInFlight(model string) bool {
-	m.mu.Lock()
-	r, ok := m.renderers[model]
-	m.mu.Unlock()
-	if !ok {
-		return false
-	}
-	limit := int64(m.config.RendererMaxInFlight)
-	if limit <= 0 {
-		// No limit configured: always admit.
-		r.inFlight.Add(1)
-		return true
-	}
-	// CAS loop: increment only when below limit.
-	for {
-		cur := r.inFlight.Load()
-		if cur >= limit {
-			klog.V(4).Infof("AcquireInFlight: renderer for model %s at capacity (%d/%d)",
-				model, cur, limit)
-			return false
-		}
-		if r.inFlight.CompareAndSwap(cur, cur+1) {
-			return true
-		}
-		// Another goroutine raced us; retry.
-	}
-}
-
-// ReleaseInFlight decrements the in-flight counter for the renderer serving
-// model. It is a no-op when the renderer no longer exists (e.g. it was
-// removed by SetModels between Acquire and Release).
-func (m *RendererManager) ReleaseInFlight(model string) {
-	m.mu.Lock()
-	r, ok := m.renderers[model]
-	m.mu.Unlock()
-	if !ok {
-		return
-	}
-	// Guard against spurious decrements (defensive; should not happen in
-	// normal use).
-	if r.inFlight.Load() > 0 {
-		r.inFlight.Add(-1)
-	}
-}
-
-// AcquireEndpoint returns the renderer endpoint for model and a release func
-// bound to that exact renderer instance, eliminating the race where SetModels
-// can swap the renderer between acquisition and release. ok is false when
-// the model has no ready renderer or the per-renderer limit is reached;
-// atCapacity distinguishes the latter case so callers can return an
-// appropriate error without a second lookup.
-//
-// The release func must be called exactly once; it is safe to call even after
-// the model is removed from the manager.
+// AcquireEndpoint returns the endpoint of the ready renderer for model and
+// reserves one of its in-flight slots. The returned release func frees that
+// slot on the same renderer, even if SetModels has since removed or replaced
+// it; calling it more than once has no further effect. ok is false when the
+// model has no ready renderer or, with atCapacity set, when the renderer
+// already has Config.RendererMaxInFlight requests in flight.
 func (m *RendererManager) AcquireEndpoint(model string) (endpoint string, release func(), ok bool, atCapacity bool) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	r, exists := m.renderers[model]
 	if !exists || r.status != StatusReady {
-		m.mu.Unlock()
 		return "", nil, false, false
 	}
-	m.mu.Unlock()
-
-	releaseFunc := func() {
-		if r.inFlight.Load() > 0 {
-			r.inFlight.Add(-1)
-		}
+	// Acquires are serialized by m.mu and releases only decrement, so the
+	// check and the increment cannot overshoot the limit.
+	if limit := int64(m.config.RendererMaxInFlight); limit > 0 && r.inFlight.Load() >= limit {
+		klog.V(4).Infof("Renderer for model %s at capacity (%d in flight)", model, limit)
+		return "", nil, false, true
 	}
-
-	limit := int64(m.config.RendererMaxInFlight)
-	if limit <= 0 {
-		r.inFlight.Add(1)
-		return r.endpoint(), releaseFunc, true, false
-	}
-	for {
-		cur := r.inFlight.Load()
-		if cur >= limit {
-			klog.V(4).Infof("AcquireEndpoint: renderer for model %s at capacity (%d/%d)",
-				model, cur, limit)
-			return "", nil, false, true
-		}
-		if r.inFlight.CompareAndSwap(cur, cur+1) {
-			return r.endpoint(), releaseFunc, true, false
-		}
-	}
+	r.inFlight.Add(1)
+	var once sync.Once
+	return r.endpoint(), func() { once.Do(func() { r.inFlight.Add(-1) }) }, true, false
 }
