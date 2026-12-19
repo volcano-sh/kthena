@@ -55,6 +55,7 @@ func (va *vllmAdapter) PrepareTokenizeRequest(input TokenizeInput) (interface{},
 	case ChatInput:
 		req := &vllmTokenizeChatRequest{
 			Messages:            input.Messages,
+			Tools:               input.Tools,
 			AddSpecialTokens:    &input.AddSpecialTokens,
 			AddGenerationPrompt: &input.AddGenerationPrompt,
 			ReturnTokenStrs:     &input.ReturnTokenStrings,
