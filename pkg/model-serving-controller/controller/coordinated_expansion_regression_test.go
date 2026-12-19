@@ -188,6 +188,9 @@ func TestCoordinatedExpansionCountsFormalStartsAgainstLaterReplacement(t *testin
 						pod := f.pod(t, role.Name, ordinal, member)
 						pod.Status.Phase = corev1.PodRunning
 						pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+						if utils.HasReadinessGate(pod, api.RoleReadyConditionType) {
+							pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{Type: api.RoleReadyConditionType, Status: corev1.ConditionTrue})
+						}
 						_, err := client.CoreV1().Pods(f.ms.Namespace).UpdateStatus(context.Background(), pod, metav1.UpdateOptions{})
 						require.NoError(t, err)
 					}
