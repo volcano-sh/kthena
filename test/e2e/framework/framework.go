@@ -17,6 +17,7 @@ limitations under the License.
 package framework
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -43,15 +44,8 @@ type KthenaConfig struct {
 	ModelExpressServerAddress string
 	ImageTag                  string
 	ChartPath                 string
-
-	// TokenizerEnabled deploys the kthena-tokenizer service.
-	TokenizerEnabled bool
-	// TokenizerMode is "sidecar" (default) or "standalone".
+	// TokenizerMode deploys the tokenizer service in "sidecar" or "standalone" mode when set.
 	TokenizerMode string
-	// TokenizerImageTag overrides the tokenizer image tag.
-	TokenizerImageTag string
-	// TokenizerRenderCommand overrides VLLM_RENDER_COMMAND via extraEnv.
-	TokenizerRenderCommand string
 	// TokenizerModels maps served model names to their tokenizer sources.
 	TokenizerModels map[string]string
 }
@@ -83,9 +77,7 @@ func InstallKthena(cfg *KthenaConfig) error {
 	}
 
 	args := []string{
-		// upgrade --install is idempotent: a suite that reuses the release name
-		// after an incomplete uninstall does not fail with "already exists".
-		"upgrade", "--install", "kthena", cfg.ChartPath,
+		"install", "kthena", cfg.ChartPath,
 		"--namespace", cfg.Namespace,
 		"--create-namespace",
 		"--set", fmt.Sprintf("workload.enabled=%v", cfg.WorkloadEnabled),
@@ -101,44 +93,17 @@ func InstallKthena(cfg *KthenaConfig) error {
 	if cfg.ModelExpressServerAddress != "" {
 		args = append(args, "--set", fmt.Sprintf("workload.controllerManager.modelExpressServerAddress=%s", cfg.ModelExpressServerAddress))
 	}
-
-	if cfg.TokenizerEnabled {
-		args = append(args,
-			"--set", fmt.Sprintf("networking.kthenaRouter.tokenizerService.enabled=%v", cfg.TokenizerEnabled),
-		)
-		if cfg.TokenizerMode != "" {
-			args = append(args,
-				"--set", fmt.Sprintf("networking.kthenaRouter.tokenizerService.mode=%s", cfg.TokenizerMode),
-			)
-		}
-		tag := cfg.TokenizerImageTag
-		if tag == "" {
-			tag = cfg.ImageTag
-		}
-		// make test-e2e-tokenizer builds and loads IMG_TOKENIZER into kind;
-		// deploy exactly that image rather than the chart's default repository.
-		if repo, imgTag := splitImageRef(os.Getenv("IMG_TOKENIZER")); repo != "" {
-			args = append(args,
-				"--set", fmt.Sprintf("networking.kthenaRouter.tokenizerService.image.repository=%s", repo),
-			)
-			if imgTag != "" {
-				tag = imgTag
-			}
+	if cfg.TokenizerMode != "" {
+		models, err := json.Marshal(cfg.TokenizerModels)
+		if err != nil {
+			return fmt.Errorf("failed to encode tokenizer models: %v", err)
 		}
 		args = append(args,
-			"--set", fmt.Sprintf("networking.kthenaRouter.tokenizerService.image.tag=%s", tag),
+			"--set", "networking.kthenaRouter.tokenizerService.enabled=true",
+			"--set", fmt.Sprintf("networking.kthenaRouter.tokenizerService.mode=%s", cfg.TokenizerMode),
+			"--set", fmt.Sprintf("networking.kthenaRouter.tokenizerService.image.tag=%s", cfg.ImageTag),
+			"--set-json", fmt.Sprintf("networking.kthenaRouter.tokenizerService.models=%s", models),
 		)
-		if cfg.TokenizerRenderCommand != "" {
-			args = append(args,
-				"--set", "networking.kthenaRouter.tokenizerService.extraEnv[0].name=VLLM_RENDER_COMMAND",
-				"--set", fmt.Sprintf("networking.kthenaRouter.tokenizerService.extraEnv[0].value=%s", cfg.TokenizerRenderCommand),
-			)
-		}
-		for model, source := range cfg.TokenizerModels {
-			args = append(args,
-				"--set", fmt.Sprintf("networking.kthenaRouter.tokenizerService.models.%s=%s", model, source),
-			)
-		}
 	}
 
 	cmd := exec.Command("helm", args...)
@@ -261,7 +226,7 @@ func kthenaDeployments(cfg *KthenaConfig) []string {
 	if cfg.NetworkingEnabled {
 		deployments = append(deployments, "kthena-router")
 	}
-	if cfg.TokenizerEnabled && cfg.TokenizerMode == "standalone" {
+	if cfg.TokenizerMode == "standalone" {
 		deployments = append(deployments, "kthena-tokenizer")
 	}
 	return deployments
@@ -283,31 +248,14 @@ func UninstallKthena(namespace string) error {
 		metricsPFForwarder = nil
 	}
 
-	// --ignore-not-found makes helm exit 0 when the release does not exist,
-	// so any remaining error is a genuine failure (cluster unreachable, etc.).
-	cmd := exec.Command("helm", "uninstall", "kthena", "--namespace", namespace, "--ignore-not-found")
+	cmd := exec.Command("helm", "uninstall", "kthena", "--namespace", namespace)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("failed to uninstall kthena from namespace %s: %w", namespace, err)
-	}
+	// Ignore error if already uninstalled
+	_ = cmd.Run()
 
 	// Kill any leftover port-forward processes as a fallback
 	_ = exec.Command("pkill", "-f", "kubectl port-forward.*svc/kthena-router").Run()
 
 	return nil
-}
-
-// splitImageRef splits "registry:port/repo:tag" into repository and tag. A
-// colon only separates the tag when it comes after the last slash, so a
-// registry port is not mistaken for a tag. Digests are not supported.
-func splitImageRef(ref string) (repo, tag string) {
-	if ref == "" {
-		return "", ""
-	}
-	slash := strings.LastIndex(ref, "/")
-	if colon := strings.LastIndex(ref, ":"); colon > slash {
-		return ref[:colon], ref[colon+1:]
-	}
-	return ref, ""
 }

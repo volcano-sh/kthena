@@ -55,26 +55,27 @@ func TestKthenaDeployments(t *testing.T) {
 			},
 			expected: []string{"kthena-controller-manager", "kthena-router"},
 		},
+		{
+			name: "standalone tokenizer",
+			config: &KthenaConfig{
+				NetworkingEnabled: true,
+				TokenizerMode:     "standalone",
+			},
+			expected: []string{"kthena-router", "kthena-tokenizer"},
+		},
+		{
+			name: "sidecar tokenizer",
+			config: &KthenaConfig{
+				NetworkingEnabled: true,
+				TokenizerMode:     "sidecar",
+			},
+			expected: []string{"kthena-router"},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			require.Equal(t, tt.expected, kthenaDeployments(tt.config))
 		})
-	}
-}
-
-func TestSplitImageRef(t *testing.T) {
-	for _, tc := range []struct{ ref, repo, tag string }{
-		{"", "", ""},
-		{"local/tokenizer:e2e", "local/tokenizer", "e2e"},
-		{"ghcr.io/volcano-sh/kthena-tokenizer", "ghcr.io/volcano-sh/kthena-tokenizer", ""},
-		{"localhost:5000/kthena-tokenizer:dev", "localhost:5000/kthena-tokenizer", "dev"},
-		{"localhost:5000/kthena-tokenizer", "localhost:5000/kthena-tokenizer", ""},
-	} {
-		repo, tag := splitImageRef(tc.ref)
-		if repo != tc.repo || tag != tc.tag {
-			t.Errorf("splitImageRef(%q) = (%q, %q), want (%q, %q)", tc.ref, repo, tag, tc.repo, tc.tag)
-		}
 	}
 }
