@@ -17,6 +17,7 @@ limitations under the License.
 package tokenizer
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -53,39 +54,63 @@ func TestServerRecordsRequestMetrics(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"count": 1, "tokens": [1]}`))
+		_, _ = w.Write([]byte(`{}`))
 	}))
 	defer backend.Close()
-	frontend := httptest.NewServer(newTestServer(t, backend).Handler())
-	defer frontend.Close()
+	unreachable := httptest.NewServer(nil)
+	unreachable.Close()
 
-	post := func(body string) int {
-		resp, err := http.Post(frontend.URL+"/tokenize", "application/json", strings.NewReader(body))
-		require.NoError(t, err)
-		defer resp.Body.Close()
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return resp.StatusCode
+	newFrontend := func(backend *httptest.Server) *httptest.Server {
+		s := newTestServer(t, backend)
+		s.config.MaxRequestBodyBytes = 1024
+		return httptest.NewServer(s.Handler())
 	}
-	const (
-		ok      = `kthena_tokenizer_requests_total{code="200",model="served",path="/tokenize"}`
-		unknown = `kthena_tokenizer_requests_total{code="503",model="other",path="/tokenize"}`
-		invalid = `kthena_tokenizer_requests_total{code="400",model="other",path="/tokenize"}`
-		latency = `kthena_tokenizer_request_duration_seconds_count{code="200",model="served",path="/tokenize"}`
-	)
-	before := map[string]float64{}
-	for _, series := range []string{ok, unknown, invalid, latency} {
-		before[series] = scrape(t, frontend.URL, series)
+	up := newFrontend(backend)
+	defer up.Close()
+	down := newFrontend(unreachable)
+	defer down.Close()
+
+	const served = `{"model": "served", "prompt": "hi"}`
+	tests := []struct {
+		name     string
+		frontend *httptest.Server
+		method   string
+		path     string
+		body     string
+		code     int
+		model    string
+	}{
+		{"tokenize", up, http.MethodPost, "/tokenize", served, http.StatusOK, "served"},
+		{"detokenize", up, http.MethodPost, "/detokenize", `{"model": "served", "tokens": [1]}`, http.StatusOK, "served"},
+		{"chat completions render", up, http.MethodPost, "/v1/chat/completions/render", served, http.StatusOK, "served"},
+		{"responses render", up, http.MethodPost, "/v1/responses/render", served, http.StatusOK, "served"},
+		{"messages render", up, http.MethodPost, "/v1/messages/render", served, http.StatusOK, "served"},
+		{"invalid JSON", up, http.MethodPost, "/tokenize", "not json", http.StatusBadRequest, otherModel},
+		{"method not allowed", up, http.MethodGet, "/detokenize", "", http.StatusMethodNotAllowed, otherModel},
+		{"body too large", up, http.MethodPost, "/v1/responses/render", strings.Repeat("a", 2048), http.StatusRequestEntityTooLarge, otherModel},
+		// Unconfigured model names share the "other" label instead of adding series.
+		{"unconfigured model", up, http.MethodPost, "/v1/messages/render", `{"model": "random-name", "prompt": "hi"}`, http.StatusServiceUnavailable, otherModel},
+		{"renderer unreachable", down, http.MethodPost, "/v1/chat/completions/render", served, http.StatusBadGateway, "served"},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			labels := fmt.Sprintf(`{code="%d",model="%s",path="%s"}`, tt.code, tt.model, tt.path)
+			count := "kthena_tokenizer_requests_total" + labels
+			latency := "kthena_tokenizer_request_duration_seconds_count" + labels
+			countBefore := scrape(t, tt.frontend.URL, count)
+			latencyBefore := scrape(t, tt.frontend.URL, latency)
 
-	require.Equal(t, http.StatusOK, post(`{"model": "served", "prompt": "hi"}`))
-	require.Equal(t, http.StatusServiceUnavailable, post(`{"model": "random-name-1", "prompt": "hi"}`))
-	require.Equal(t, http.StatusServiceUnavailable, post(`{"model": "random-name-2", "prompt": "hi"}`))
-	require.Equal(t, http.StatusBadRequest, post(`not json`))
+			req, err := http.NewRequest(tt.method, tt.frontend.URL+tt.path, strings.NewReader(tt.body))
+			require.NoError(t, err)
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			require.Equal(t, tt.code, resp.StatusCode)
 
-	assert.Equal(t, before[ok]+1, scrape(t, frontend.URL, ok))
-	assert.Equal(t, before[latency]+1, scrape(t, frontend.URL, latency))
-	// Unconfigured model names share the "other" label instead of adding series.
-	assert.Equal(t, before[unknown]+2, scrape(t, frontend.URL, unknown))
-	assert.Equal(t, before[invalid]+1, scrape(t, frontend.URL, invalid))
-	assert.Zero(t, scrape(t, frontend.URL, `kthena_tokenizer_requests_total{code="503",model="random-name-1",path="/tokenize"}`))
+			assert.Equal(t, countBefore+1, scrape(t, tt.frontend.URL, count))
+			assert.Equal(t, latencyBefore+1, scrape(t, tt.frontend.URL, latency))
+		})
+	}
+	assert.Zero(t, scrape(t, up.URL, `kthena_tokenizer_requests_total{code="503",model="random-name",path="/v1/messages/render"}`))
 }
