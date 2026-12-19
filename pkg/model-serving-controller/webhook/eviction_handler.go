@@ -240,7 +240,13 @@ func (h *EvictionHandler) checkEvictionWithTracker(ctx context.Context, ms *work
 
 		entries, err := decodeDisruptionEntries(cm)
 		if err != nil {
-			return err
+			klog.Warningf("Resetting unreadable eviction tracker ConfigMap %s/%s for ModelServing %s/%s: %v",
+				cm.Namespace, cm.Name, ms.Namespace, ms.Name, err)
+			cm, err = h.resetTrackerConfigMap(ctx, ms, cm)
+			if err != nil {
+				return err
+			}
+			entries = disruptionEntries{}
 		}
 		entriesBeforeCleanup := len(entries)
 		h.cleanupDisruptionEntries(entries)
@@ -851,7 +857,8 @@ func decodeDisruptionEntries(cm *corev1.ConfigMap) (disruptionEntries, error) {
 		if err := json.Unmarshal(value, &encodedEntry); err == nil && encodedEntry.ExpiresAt != "" {
 			expiry, err := time.Parse(time.RFC3339Nano, encodedEntry.ExpiresAt)
 			if err != nil {
-				return nil, fmt.Errorf("decode tracker entry %q expiry: %w", key, err)
+				klog.Warningf("Dropping undecodable eviction tracker entry %q: %v", key, err)
+				continue
 			}
 			entries[key] = disruptionEntry{
 				expiresAt:      expiry,
@@ -863,11 +870,13 @@ func decodeDisruptionEntries(cm *corev1.ConfigMap) (disruptionEntries, error) {
 
 		var expiryValue string
 		if err := json.Unmarshal(value, &expiryValue); err != nil {
-			return nil, fmt.Errorf("decode tracker entry %q: %w", key, err)
+			klog.Warningf("Dropping undecodable eviction tracker entry %q: %v", key, err)
+			continue
 		}
 		expiry, err := time.Parse(time.RFC3339Nano, expiryValue)
 		if err != nil {
-			return nil, fmt.Errorf("decode tracker entry %q expiry: %w", key, err)
+			klog.Warningf("Dropping undecodable eviction tracker entry %q: %v", key, err)
+			continue
 		}
 		entries[key] = disruptionEntry{expiresAt: expiry}
 	}
