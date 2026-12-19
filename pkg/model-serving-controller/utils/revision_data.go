@@ -106,39 +106,7 @@ func buildRoleRevisionDataFromPatch(patch *modelServingRevisionPatch, roleName s
 		if role.Name != roleName {
 			continue
 		}
-		// Inactive worker contents do not render Pods. The applicable headless
-		// plugin still uses template presence to configure entry DNS, even at zero
-		// workers; retain that presence without comparing unused Pod fields.
-		if role.WorkerReplicas == 0 {
-			if headlessOwnsEntryAddress(patch.Spec.Plugins, &workloadv1alpha1.Role{
-				Name: role.Name, WorkerTemplate: role.WorkerTemplate,
-			}) {
-				role.WorkerTemplate = &workloadv1alpha1.PodTemplateSpec{}
-			} else {
-				role.WorkerTemplate = nil
-			}
-		}
-		plugins := make([]workloadv1alpha1.PluginSpec, 0, len(patch.Spec.Plugins))
-		for _, plugin := range patch.Spec.Plugins {
-			if pluginAppliesToRole(plugin, role) {
-				plugin = *plugin.DeepCopy()
-				// The Role whitelist only selects hooks; changing other Roles'
-				// membership does not change this Role's effective plugin inputs.
-				if plugin.Scope != nil {
-					plugin.Scope.Roles = nil
-					if plugin.Scope.Target == workloadv1alpha1.PluginTargetAll || plugin.Scope.Target == "" ||
-						(role.WorkerReplicas == 0 && plugin.Scope.Target == workloadv1alpha1.PluginTargetEntry) {
-						plugin.Scope = nil
-					}
-				}
-				plugins = append(plugins, plugin)
-			}
-		}
-		projection := modelServingRoleRevisionProjection{
-			SchedulerName: patch.Spec.SchedulerName,
-			Plugins:       plugins,
-			Role:          role,
-		}
+		projection := projectRevisionRole(patch, role)
 		data, err := json.Marshal(projection)
 		if err != nil {
 			return nil, fmt.Errorf("marshal Role %q revision data: %w", roleName, err)
@@ -146,6 +114,44 @@ func buildRoleRevisionDataFromPatch(patch *modelServingRevisionPatch, roleName s
 		return data, nil
 	}
 	return nil, fmt.Errorf("role %q not found", roleName)
+}
+
+// projectRevisionRole selects the effective inputs shared by Role hashing and
+// rollout impact analysis. Normalize a copy to preserve the recovery snapshot.
+func projectRevisionRole(patch *modelServingRevisionPatch, role modelServingRevisionRole) modelServingRoleRevisionProjection {
+	// Inactive worker contents do not render Pods. The applicable headless
+	// plugin still uses template presence to configure entry DNS, even at zero
+	// workers; retain that presence without comparing unused Pod fields.
+	if role.WorkerReplicas == 0 {
+		if headlessOwnsEntryAddress(patch.Spec.Plugins, &workloadv1alpha1.Role{
+			Name: role.Name, WorkerTemplate: role.WorkerTemplate,
+		}) {
+			role.WorkerTemplate = &workloadv1alpha1.PodTemplateSpec{}
+		} else {
+			role.WorkerTemplate = nil
+		}
+	}
+	plugins := make([]workloadv1alpha1.PluginSpec, 0, len(patch.Spec.Plugins))
+	for _, plugin := range patch.Spec.Plugins {
+		if pluginAppliesToRole(plugin, role) {
+			plugin = *plugin.DeepCopy()
+			// The Role whitelist only selects hooks; changing other Roles'
+			// membership does not change this Role's effective plugin inputs.
+			if plugin.Scope != nil {
+				plugin.Scope.Roles = nil
+				if plugin.Scope.Target == workloadv1alpha1.PluginTargetAll || plugin.Scope.Target == "" ||
+					(role.WorkerReplicas == 0 && plugin.Scope.Target == workloadv1alpha1.PluginTargetEntry) {
+					plugin.Scope = nil
+				}
+			}
+			plugins = append(plugins, plugin)
+		}
+	}
+	return modelServingRoleRevisionProjection{
+		SchedulerName: patch.Spec.SchedulerName,
+		Plugins:       plugins,
+		Role:          role,
+	}
 }
 
 // RoleRevisionHash returns the hash of the canonical revision inputs that
