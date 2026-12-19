@@ -32,8 +32,8 @@ import (
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
 
-// A round belongs to one sync and one owner, never to the controller or its
-// event handlers. Read errors are retained only until that sync ends.
+// A round belongs to one sync, or one Pod Ready event, and one owner, never to
+// the controller. Read errors are retained only until that sync or event ends.
 type coordinatedRound struct {
 	history    *revisionHistory
 	owner      types.UID
