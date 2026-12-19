@@ -535,7 +535,6 @@ async def load_lora_adapter(request: Request, background_tasks: BackgroundTasks)
                         logger.error(f"Engine request failed: {error_detail}")
                         raise Exception(error_detail)
                     logger.info(f"LoRA adapter loaded successfully: {lora_name}")
-                    return response.json()
 
             except Exception as e:
                 logger.error("Error in download and load task: %s",e)
