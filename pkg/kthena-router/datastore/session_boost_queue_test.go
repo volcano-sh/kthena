@@ -903,3 +903,122 @@ func TestSessionBoost_ConcurrentAdmitAbandonNoLeak(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionBoostQueue_CancelledOnlyHeapDoesNotBypassBackpressure(t *testing.T) {
+	var backendAvailable atomic.Bool
+	var checkerCalls atomic.Int32
+	checker := func() bool {
+		checkerCalls.Add(1)
+		return backendAvailable.Load()
+	}
+
+	cfg := sessionBoostConfig()
+	cfg.SessionBoostGracePeriod = 0
+	cfg.InflightPerPod = 4
+	q := newSessionBoostQueue(cfg, checker)
+	defer q.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go q.Run(ctx, 0)
+
+	// 1. Push a live request while backends are busy so it stays queued.
+	req1Ctx, cancelReq1 := context.WithCancel(context.Background())
+	req1 := &Request{
+		UserID:      "user-1",
+		ModelName:   "model-1",
+		RequestTime: time.Now(),
+		NotifyChan:  make(chan struct{}),
+		CancelCh:    req1Ctx.Done(),
+	}
+	if err := q.PushRequest(req1); err != nil {
+		t.Fatalf("PushRequest(req1) failed: %v", err)
+	}
+
+	// Wait until the loop has evaluated backpressure for req1 and left it queued.
+	deadline := time.Now().Add(time.Second)
+	for checkerCalls.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timeout waiting for initial backpressure check")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// 2. Client hangs up while req1 is sitting in the heap.
+	cancelReq1()
+
+	// 3. Backend briefly becomes idle -> recheck pops & discards req1.
+	// With blocking popWhenAvailable, the loop parks on notifyCh here.
+	backendAvailable.Store(true)
+	q.RecheckBackpressure()
+
+	deadline = time.Now().Add(time.Second)
+	for {
+		q.mu.RLock()
+		n := len(q.heap)
+		q.mu.RUnlock()
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timeout waiting for cancelled req1 to be popped")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// 4. Backend becomes busy again before req2 arrives.
+	backendAvailable.Store(false)
+
+	req2 := &Request{
+		UserID:      "user-2",
+		ModelName:   "model-1",
+		RequestTime: time.Now(),
+		NotifyChan:  make(chan struct{}),
+	}
+	if err := q.PushRequest(req2); err != nil {
+		t.Fatalf("PushRequest(req2) failed: %v", err)
+	}
+
+	// 5. req2 must NOT be admitted while backendAvailable is false.
+	select {
+	case <-req2.NotifyChan:
+		t.Fatal("req2 was admitted while backendAvailable=false (backpressure bypassed)")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestSessionBoostQueue_PopNonBlocking(t *testing.T) {
+	cfg := sessionBoostConfig()
+	q := newSessionBoostQueue(cfg, func() bool { return true })
+	defer q.Close()
+
+	// Empty heap returns nil immediately without blocking.
+	if got := q.popNonBlocking(); got != nil {
+		t.Fatalf("expected nil on empty heap, got %v", got)
+	}
+
+	// Cancelled-only heap drains cancelled items and returns nil without blocking.
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	now := time.Now()
+	c1 := &Request{UserID: "c1", ModelName: "m", RequestTime: now, CancelCh: cancelledCtx.Done()}
+	if err := q.PushRequest(c1); err != nil {
+		t.Fatalf("PushRequest(c1) failed: %v", err)
+	}
+	if got := q.popNonBlocking(); got != nil {
+		t.Fatalf("expected nil on cancelled-only heap, got %v", got)
+	}
+
+	// Mixed heap skips cancelled head and returns the live request.
+	c2 := &Request{UserID: "c2", ModelName: "m", RequestTime: now, CancelCh: cancelledCtx.Done()}
+	live := &Request{UserID: "live", ModelName: "m", RequestTime: now.Add(time.Millisecond)}
+	for _, r := range []*Request{c2, live} {
+		if err := q.PushRequest(r); err != nil {
+			t.Fatalf("PushRequest failed: %v", err)
+		}
+	}
+	got := q.popNonBlocking()
+	if got == nil || got.UserID != "live" {
+		t.Fatalf("expected live request, got %v", got)
+	}
+}
