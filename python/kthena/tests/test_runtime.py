@@ -56,16 +56,6 @@ class _FakeAsyncClient:
         return None
 
 
-class _FakeSyncResponse:
-    def __init__(self, status_code: int = 200, payload: dict | None = None, text: str = "OK"):
-        self.status_code = status_code
-        self._payload = payload or {"status": "ok"}
-        self.text = text
-
-    def json(self):
-        return self._payload
-
-
 class _FakeSyncClient:
     def __init__(self, *args, **kwargs):
         pass
@@ -77,8 +67,11 @@ class _FakeSyncClient:
         return False
 
     def post(self, url: str, json: dict | None = None):
-        # Simulate engine endpoint success
-        return _FakeSyncResponse(status_code=200, payload={"url": url, "json": json})
+        assert url == "http://engine.local:8000/v1/load_lora_adapter"
+        assert json == {"lora_name": "lora-sql", "lora_path": "/tmp/lora"}
+        return httpx.Response(
+            status_code=200, text="Success: LoRA adapter 'lora-sql' added successfully."
+        )
 
 
 def _make_args():
@@ -143,7 +136,7 @@ def test_unload_lora_adapter_success(monkeypatch):
         assert data
 
 
-def test_load_lora_adapter_async_download_success(monkeypatch):
+def test_load_lora_adapter_async_download_accepts_plain_text_success(monkeypatch):
     # Arrange: create app, inject clients, and patch download + sync client
     app = create_application(_make_args())
     state = get_app_state(app)
