@@ -96,7 +96,7 @@ func ConfigFromEnv() Config {
 		MaxTokenizers:          envPositiveInt("MAX_TOKENIZERS", 8),
 		WatchNamespace:         envString("WATCH_NAMESPACE", ""),
 		WatchLabelSelector:     envString("WATCH_LABEL_SELECTOR", ""),
-		ResyncPeriod:           time.Duration(envInt("RESYNC_PERIOD_SECONDS", 300)) * time.Second,
+		ResyncPeriod:           time.Duration(envNonNegativeInt("RESYNC_PERIOD_SECONDS", 300)) * time.Second,
 		RendererBasePort:       envPositiveInt("RENDERER_BASE_PORT", 8200),
 		RendererCommand:        envFields("VLLM_RENDER_COMMAND", "vllm launch render"),
 		RendererExtraArgs:      envFields("VLLM_RENDER_EXTRA_ARGS", ""),
@@ -135,6 +135,18 @@ func envPositiveInt(name string, def int) int {
 	n := envInt(name, def)
 	if n <= 0 {
 		klog.Warningf("Invalid %s value %d (must be positive), using default %d", name, n, def)
+		return def
+	}
+	return n
+}
+
+// envNonNegativeInt is envInt for settings where zero has a meaning but a
+// negative value does not: a negative informer resync period fires
+// continuously and spins the ModelServer watcher.
+func envNonNegativeInt(name string, def int) int {
+	n := envInt(name, def)
+	if n < 0 {
+		klog.Warningf("Invalid %s value %d (must not be negative), using default %d", name, n, def)
 		return def
 	}
 	return n
