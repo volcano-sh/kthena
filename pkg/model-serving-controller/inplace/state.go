@@ -44,8 +44,8 @@ type State struct {
 	// Patched holds, per container patched by the unfinished update, the target
 	// image and the container that was running before the patch.
 	Patched map[string]PatchedContainer `json:"patched,omitempty"`
-	// Expected is the restart count each container may have because of in-place
-	// updates. It accumulates over updates; anything above it is a crash.
+	// Expected includes the allowed image-update restarts for regular containers.
+	// Native sidecars get only their restart count at the start of the update.
 	Expected map[string]int32 `json:"expected,omitempty"`
 	// Done is set together with the revision label flip.
 	Done bool `json:"done,omitempty"`
@@ -209,6 +209,16 @@ func (s *State) Updating(pod *corev1.Pod) bool {
 	return s.InProgress() && !s.Completed(pod)
 }
 
+func isNativeSidecar(pod *corev1.Pod, name string) bool {
+	for i := range pod.Spec.InitContainers {
+		c := &pod.Spec.InitContainers[i]
+		if c.Name == name {
+			return c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways
+		}
+	}
+	return false
+}
+
 // UnexpectedRestart replaces a plain "container restarted" check. Restarts
 // caused by an in-place update are expected and must not trigger recovery;
 // any restart beyond them is a crash, also while an update is in progress.
@@ -220,10 +230,10 @@ func (s *State) UnexpectedRestart(pod *corev1.Pod) bool {
 		// kubelet is still retrying while the Pod is Pending, and a clean exit
 		// keeps its restarts for good. Neither means it is down now.
 		terminatedOK := status.State.Terminated != nil && status.State.Terminated.ExitCode == 0
-		if pod.Status.Phase == corev1.PodPending || terminatedOK {
+		if pod.Status.Phase == corev1.PodPending || terminatedOK || status.RestartCount == 0 {
 			continue
 		}
-		if status.RestartCount > 0 {
+		if s == nil || status.RestartCount > s.Expected[status.Name] || !isNativeSidecar(pod, status.Name) {
 			return true
 		}
 	}
@@ -372,11 +382,12 @@ func normalizeImage(image string) string {
 // It is a no-op when the Pod is already being updated to revision. The
 // resourceVersion precondition makes a concurrent double start conflict.
 func Start(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, images map[string]string, revision string, now time.Time) (bool, error) {
-	if state := StateOf(pod); state != nil && !state.Done && state.Revision == revision {
+	prior := StateOf(pod)
+	if prior.InProgress() && prior.Revision == revision {
 		return false, nil
 	}
 	state := State{Revision: revision, StartedAt: metav1.NewTime(now), Patched: map[string]PatchedContainer{}, Expected: map[string]int32{}}
-	if prior := StateOf(pod); prior != nil {
+	if prior != nil {
 		for name, count := range prior.Expected {
 			state.Expected[name] = count
 		}
@@ -384,6 +395,14 @@ func Start(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, im
 			// Containers patched earlier must still be verified when the target is retargeted.
 			for name, patched := range prior.Patched {
 				state.Patched[name] = patched
+			}
+		}
+	}
+	// Retargeting an unfinished update must not absorb a new sidecar crash.
+	if !prior.InProgress() {
+		for _, status := range pod.Status.InitContainerStatuses {
+			if isNativeSidecar(pod, status.Name) {
+				state.Expected[status.Name] = status.RestartCount
 			}
 		}
 	}

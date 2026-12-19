@@ -56,6 +56,8 @@ spec:
           ports:
             - containerPort: 8443
           env:
+            - name: KTHENA_RUNTIME_IMAGE
+              value: "{{ .Values.controllerManager.runtimeImage.repository }}:{{ .Values.controllerManager.runtimeImage.tag }}"
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:

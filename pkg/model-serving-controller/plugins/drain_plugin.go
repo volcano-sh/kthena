@@ -19,6 +19,9 @@ package plugins
 import (
 	"context"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/klog/v2"
+
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
@@ -63,6 +66,11 @@ func (p *drainPlugin) OnPodCreate(_ context.Context, req *HookRequest) error {
 	if req.Role != nil {
 		role = *req.Role
 	}
-	utils.ApplyDrain(req.Pod, role, req.ModelServing)
+	if err := utils.ApplyDrain(req.Pod, role, req.ModelServing); err != nil {
+		klog.ErrorS(err, "Skipping drain injection", "pod", klog.KObj(req.Pod))
+		if req.Recorder != nil {
+			req.Recorder.Eventf(req.ModelServing, corev1.EventTypeWarning, "DrainSkipped", "Pod %s: %v", req.Pod.Name, err)
+		}
+	}
 	return nil
 }

@@ -14,6 +14,7 @@
 import asyncio
 import json
 import socket
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ import uvicorn
 from fastapi.testclient import TestClient
 
 from kthena.runtime import app as runtime_app
+from kthena.runtime import drain as runtime_drain
 from kthena.runtime import memory_kv_manager as mkm
 from kthena.runtime.app import (
     KV_SYNC_MODE_MEMORY,
@@ -91,6 +93,102 @@ def _make_args():
         pod="pod-1.ns",
         model="test-model",
     )
+
+
+IDLE = "vllm:num_requests_running 0\nvllm:num_requests_waiting 0\n"
+
+
+@pytest.mark.parametrize("metrics, idle", [
+    (IDLE, True),
+    ('sglang:num_running_reqs{model="a"} 0.0\nsglang:num_queue_reqs{model="a"} 0', True),
+    ("sglang:num_running_reqs 0\nsglang:num_queue_reqs 1", False),
+    (IDLE + 'vllm:num_requests_running{engine="1"} 1', False),
+    (IDLE + 'vllm:num_requests_running{engine="1"} 0', None),
+    ("vllm:num_requests_running 0\nsglang:num_queue_reqs 0", None),
+    ("vllm:num_requests_waiting 0", None),
+    ("", None),
+])
+def test_drain_samples(metrics, idle):
+    manager = runtime_drain.DrainManager("http://engine/metrics", None, 10, 0)
+    if idle is None:
+        with pytest.raises(ValueError, match="incomplete"):
+            runtime_drain.is_idle(metrics, manager.standards)
+    else:
+        assert runtime_drain.is_idle(metrics, manager.standards) is idle
+
+
+def test_drain_only(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["runtime", "--drain-only", "--engine-base-url", "http://engine:8080"])
+    monkeypatch.setenv("DRAIN_BUDGET_SECONDS", "5")
+    monkeypatch.setattr(runtime_drain, "POLL_SECONDS", 0)
+    monkeypatch.setattr(runtime_app, "get_kv_event_sync_mode", lambda: pytest.fail("unexpected KV initialization"))
+    app = create_application(runtime_app.parse_arguments())
+    samples = iter([httpx.ConnectError("not ready"), "vllm:num_requests_running 0", "broken {", IDLE])
+
+    async def get(url, **kwargs):
+        assert url == "http://engine:8080/metrics"
+        sample = next(samples)
+        if isinstance(sample, Exception):
+            raise sample
+        return httpx.Response(200, text=sample, request=httpx.Request("GET", url))
+
+    with TestClient(app) as client:
+        monkeypatch.setattr(get_app_state(app).client, "get", get)
+        assert client.get("/health").status_code == 200
+        assert client.get("/metrics").status_code == 404
+        assert client.get("/drain").json() == {"status": "drained"}
+        assert next(samples, None) is None
+
+
+@pytest.mark.asyncio
+async def test_concurrent_drain(monkeypatch):
+    monkeypatch.setenv("DRAIN_BUDGET_SECONDS", "5")
+    monkeypatch.setattr(runtime_drain, "POLL_SECONDS", 0)
+    app = create_application(_make_args())
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def scrape(request):
+        calls.append(request.url.path)
+        started.set()
+        await release.wait()
+        return httpx.Response(200, text=IDLE.replace("running 0", "running 1") if len(calls) == 1 else IDLE)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(scrape)) as engine:
+        get_app_state(app).client = engine
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://runtime") as client:
+            first = asyncio.create_task(client.get("/drain"))
+            await asyncio.wait_for(started.wait(), 2)
+            assert (await client.get("/health")).status_code == 200
+            asyncio.get_running_loop().call_soon(release.set)
+            second = await client.get("/drain")
+            assert (await first).status_code == second.status_code == 200
+            assert calls == ["/metrics", "/metrics"]
+            assert (await client.get("/drain")).status_code == 200
+            assert len(calls) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("buffer, expected", [(0, "timeout"), (30, "buffer_truncated")])
+async def test_drain_deadline(monkeypatch, buffer, expected, caplog):
+    monkeypatch.setenv("DRAIN_BUDGET_SECONDS", "1")
+    monkeypatch.setenv("DRAIN_BUFFER_SECONDS", str(buffer))
+    app = create_application(_make_args())
+
+    async def scrape(request):
+        if not buffer:
+            await asyncio.Event().wait()
+        return httpx.Response(200, text=IDLE)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(scrape)) as engine:
+        get_app_state(app).client = engine
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://runtime") as client:
+            start = time.monotonic()
+            response = await asyncio.wait_for(client.get("/drain"), 2)
+            assert time.monotonic() - start >= 0.9
+            assert response.status_code == 503
+            assert response.json() == {"status": expected}
+            assert ("KV buffer truncated" if buffer else "timed out") in caplog.text
 
 
 def test_load_lora_adapter_success(monkeypatch):
