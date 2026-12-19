@@ -98,6 +98,22 @@ them. An explicit `0` is kept only within a usage report whose token total is
 positive; an all-zero usage report is ignored, so neither field is written. See [Upstream-reported token usage](../user-guide/router-observability.md#upstream-reported-token-usage)
 for the protocols that report these counts.
 
+### HTTPRoute URL rewrites
+
+The router uses the original request path for access logging, even when
+HTTPRoute rewrites it with `URLRewrite`. Only paths starting with `/v1/`
+produce a log entry. The `path` field keeps the original path.
+
+With `accessLog.includeUpstreamUsage` enabled, the router logs upstream token
+counts only when the original path is exactly `/v1/chat/completions` or
+`/v1/completions`. These examples assume the upstream reports both counts.
+
+| Original path | Rewritten path | `upstream_input_tokens` and `cached_input_tokens` |
+| --- | --- | --- |
+| `/v1/custom/chat` | `/v1/chat/completions` | Omitted |
+| `/v1/completions` | `/backend/generate` | Included |
+| `/llm/v1/chat/completions` | `/v1/chat/completions` | No log entry |
+
 ## JWT claim fields
 
 `accessLog.claimFields` maps access log field names of your choice to
