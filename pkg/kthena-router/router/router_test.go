@@ -3317,11 +3317,10 @@ func TestProxy_RetryBodyNotDrained(t *testing.T) {
 	store.AddOrUpdatePod(pod2, []*aiv1alpha1.ModelServer{modelServer})
 	store.AddOrUpdateModelRoute(modelRoute)
 
-	// Give pod-2 a non-zero waiting count so pod-1 scores higher and is always
-	// BestPods[0]. This guarantees the 503 is hit first, forcing a retry to pod-2.
-	podInfo2 := store.GetPodInfo(types.NamespacedName{Name: "pod-retry-2", Namespace: "default"})
-	assert.NotNil(t, podInfo2)
-	podInfo2.RequestWaitingNum = 1
+	// Give pod-2 an in-flight request so least-request scores pod-1 higher and
+	// it is always BestPods[0]. This guarantees the 503 is hit on pod-1 first,
+	// forcing a retry to pod-2.
+	store.IncrPodOnFlightRequests(types.NamespacedName{Name: "pod-retry-2", Namespace: "default"})
 
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
