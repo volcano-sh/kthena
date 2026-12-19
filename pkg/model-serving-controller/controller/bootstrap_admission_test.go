@@ -525,3 +525,71 @@ func TestBootstrapRunningRoleWithoutTemplateHashDoesNotBlock(t *testing.T) {
 
 	assert.True(t, admitter.AdmitGroup(ms), "a running group with no stored hash must not hold the seed slot")
 }
+
+func TestBootstrapSourceThatLosesReadinessDoesNotAdmitGroups(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ordinal int
+	}{
+		{name: "entry loses readiness", ordinal: 0},
+		{name: "worker loses readiness", ordinal: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := bootstrapModelServing("bootstrap-unready-source", 1, 1)
+			role := &ms.Spec.Template.Roles[0]
+			role.WorkerReplicas = 1
+			role.WorkerTemplate = role.EntryTemplate.DeepCopy()
+			h, _ := newBootstrapTestController(t, ms)
+			c := h.controller
+			group := ms.Name + "-0"
+
+			h.sync(ms)
+			h.markRoleReady(ms, group, "prefill", "prefill-0")
+
+			// The readiness probe starts failing while the container keeps running.
+			// Without role coordination this Pod update does not resync the
+			// ModelServing, so the stored Role status stays Running.
+			name := utils.GeneratePodName(group, "prefill-0", tc.ordinal)
+			pod, err := h.kubeClient.CoreV1().Pods(ms.Namespace).Get(context.Background(), name, metav1.GetOptions{})
+			require.NoError(t, err)
+			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
+			_, err = h.kubeClient.CoreV1().Pods(ms.Namespace).UpdateStatus(context.Background(), pod, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			require.Eventually(t, func() bool {
+				cached, err := c.podsLister.Pods(ms.Namespace).Get(name)
+				return err == nil && !utils.IsPodRunningAndReady(cached)
+			}, 2*time.Second, 10*time.Millisecond)
+			require.Equal(t, datastore.RoleRunning, c.store.GetRoleStatus(utils.GetNamespaceName(ms), group, "prefill", "prefill-0"))
+
+			ms.Spec.Replicas = ptr.To[int32](4)
+			updateMSAndWait(t, h, ms)
+			h.sync(ms)
+			assert.Len(t, h.listPods(ms), 2, "with no Ready source, group 0 keeps the only seed slot")
+
+			h.markRoleReady(ms, group, "prefill", "prefill-0")
+			h.sync(ms)
+			assert.Len(t, h.listPods(ms), 8, "the remaining groups start once the source is Ready again")
+		})
+	}
+}
+
+func TestBootstrapRunningRoleWithUnresolvedRevisionStillCounts(t *testing.T) {
+	ms := bootstrapModelServing("bootstrap-unresolved-running", 3, 1)
+	h, _ := newBootstrapTestController(t, ms)
+	c := h.controller
+	key := utils.GetNamespaceName(ms)
+	revision := utils.ModelServingRevision(ms)
+	hash, err := utils.RoleRevisionHash(ms, "prefill")
+	require.NoError(t, err)
+
+	require.NoError(t, c.ensureTargetRevision(context.Background(), ms, revision))
+	c.store.AddServingGroup(key, 0, "missing-revision")
+	c.store.AddRole(key, ms.Name+"-0", "prefill", "prefill-0", "missing-revision", hash)
+	require.NoError(t, c.store.UpdateRoleStatus(key, ms.Name+"-0", "prefill", "prefill-0", datastore.RoleRunning))
+
+	admitter, err := c.newBootstrapAdmitter(context.Background(), ms)
+	require.NoError(t, err, "a missing ControllerRevision must not fail the sync")
+	require.NotNil(t, admitter)
+
+	assert.True(t, admitter.AdmitGroup(ms), "when the Pods cannot be checked, the stored Running status still counts")
+}
