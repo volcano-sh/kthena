@@ -46,9 +46,9 @@ import (
 	routerpkg "github.com/volcano-sh/kthena/pkg/kthena-router/router"
 )
 
-// onFlightRedisKey is the hash the Redis on-flight counter writes to
-// (datastore.redisOnFlightHashKey).
-const onFlightRedisKey = "kthena:on-flight-requests"
+// onFlightRouterKeyPrefix prefixes the hash in which each router publishes its
+// on-flight counts (datastore.onFlightRouterKeyPrefix).
+const onFlightRouterKeyPrefix = "kthena:{on-flight}:router:"
 
 // freeTCPPorts returns n distinct ports for the router's listeners, which bind
 // ":<port>", and its debug server, which binds "localhost:<port>". The router
@@ -93,22 +93,25 @@ func loopbackInUse(port int) bool {
 	return false
 }
 
-// onFlightTotal sums the on-flight count of every pod in Redis.
+// onFlightTotal sums the on-flight count of every pod that any router
+// published to Redis.
 func onFlightTotal(mr *miniredis.Miniredis) (int64, error) {
-	if !mr.Exists(onFlightRedisKey) {
-		return 0, nil
-	}
-	fields, err := mr.HKeys(onFlightRedisKey)
-	if err != nil {
-		return 0, err
-	}
 	var total int64
-	for _, field := range fields {
-		n, err := strconv.ParseInt(mr.HGet(onFlightRedisKey, field), 10, 64)
+	for _, key := range mr.Keys() {
+		if !strings.HasPrefix(key, onFlightRouterKeyPrefix) {
+			continue
+		}
+		fields, err := mr.HKeys(key)
 		if err != nil {
 			return 0, err
 		}
-		total += n
+		for _, field := range fields {
+			n, err := strconv.ParseInt(mr.HGet(key, field), 10, 64)
+			if err != nil {
+				return 0, err
+			}
+			total += n
+		}
 	}
 	return total, nil
 }
@@ -249,7 +252,9 @@ func (tr *shutdownTestRouter) startStream(t *testing.T) (*http.Response, *bufio.
 	reader := bufio.NewReader(resp.Body)
 	first := nextEvent(t, reader)
 	require.True(t, strings.HasPrefix(first, "data: {"), "unexpected first event %q", first)
-	require.Equal(t, int64(1), redisOnFlightTotal(t, tr.redis), "the stream should be counted in Redis")
+	// The router publishes its counts periodically.
+	require.Eventually(t, func() bool { return redisOnFlightTotal(t, tr.redis) == 1 },
+		5*time.Second, 10*time.Millisecond, "the stream should be counted in Redis")
 	return resp, reader
 }
 
