@@ -98,16 +98,27 @@ spec:
               - command:
                   - bash
                   - -c
-                  - "pip install mooncake-transfer-engine && python3 -m vllm.entrypoints.openai.api_server \
-                    --model /cache/568a486051fd302c338d84946c4f3d48 \
-                    --disable-frontend-multiprocessing \
-                    --gpu-memory-utilization 0.99 \
-                    --kv-transfer-config {\"kv_connector\":\"MooncakeConnector\",\"kv_role\":\"kv_producer\"} \
-                    --max-model-len 2048 \
-                    --quantization ascend \
-                    --served-model-name ds-r1-qwen-7b-pd \
-                    --tensor-parallel-size 16 \
-                    --trust-remote-code"
+                  - pip install mooncake-transfer-engine && exec "$@"
+                  - --
+                  - python3
+                  - -m
+                  - vllm.entrypoints.openai.api_server
+                  - --model
+                  - /cache/568a486051fd302c338d84946c4f3d48
+                  - --disable-frontend-multiprocessing
+                  - --gpu-memory-utilization
+                  - "0.99"
+                  - --kv-transfer-config
+                  - '{"kv_connector":"MooncakeConnector","kv_role":"kv_producer"}'
+                  - --max-model-len
+                  - "2048"
+                  - --quantization
+                  - ascend
+                  - --served-model-name
+                  - ds-r1-qwen-7b-pd
+                  - --tensor-parallel-size
+                  - "16"
+                  - --trust-remote-code
                 env:
                   - name: ENDPOINT
                     value: https://obs.test.com
@@ -270,16 +281,27 @@ spec:
               - command:
                   - bash
                   - -c
-                  - "pip install mooncake-transfer-engine && python3 -m vllm.entrypoints.openai.api_server \
-                    --model /cache/568a486051fd302c338d84946c4f3d48 \
-                    --disable-frontend-multiprocessing \
-                    --gpu-memory-utilization 0.95 \
-                    --kv-transfer-config {\"kv_connector\":\"MooncakeConnector\",\"kv_role\":\"kv_consumer\"} \
-                    --max-model-len 1024 \
-                    --quantization ascend \
-                    --served-model-name ds-r1-qwen-7b-pd \
-                    --tensor-parallel-size 16 \
-                    --trust-remote-code"
+                  - pip install mooncake-transfer-engine && exec "$@"
+                  - --
+                  - python3
+                  - -m
+                  - vllm.entrypoints.openai.api_server
+                  - --model
+                  - /cache/568a486051fd302c338d84946c4f3d48
+                  - --disable-frontend-multiprocessing
+                  - --gpu-memory-utilization
+                  - "0.95"
+                  - --kv-transfer-config
+                  - '{"kv_connector":"MooncakeConnector","kv_role":"kv_consumer"}'
+                  - --max-model-len
+                  - "1024"
+                  - --quantization
+                  - ascend
+                  - --served-model-name
+                  - ds-r1-qwen-7b-pd
+                  - --tensor-parallel-size
+                  - "16"
+                  - --trust-remote-code
                 env:
                   - name: ENDPOINT
                     value: https://obs.test.com

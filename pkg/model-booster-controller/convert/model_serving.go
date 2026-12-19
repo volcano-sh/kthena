@@ -355,6 +355,7 @@ func buildVllmModelServing(model *workload.ModelBooster) (*workload.ModelServing
 		"ENGINE_SERVER_RESOURCES":            workersMap[workload.ModelWorkerTypeServer].Resources,
 		"ENGINE_SERVER_IMAGE":                workersMap[workload.ModelWorkerTypeServer].Image,
 		"ENGINE_SERVER_COMMAND":              commands,
+		"ENGINE_WORKER_COMMAND":              buildWorkerCommands(backend, &backend.Workers[0].Config, workersMap),
 		"WORKER_REPLICAS":                    workerReplicas,
 		"SCHEDULER_NAME":                     backend.SchedulerName,
 		"RUNTIME_CLASS_NAME":                 backend.RuntimeClassName,
@@ -378,24 +379,66 @@ func buildCommands(backend *workload.ModelBackend, workerConfig *apiextensionsv1
 	workersMap map[workload.ModelWorkerType]*workload.ModelWorker) ([]string, error) {
 	commands := []string{"python3", "-m", "vllm.entrypoints.openai.api_server", "--model", modelDownloadPath}
 	args, err := utils.ConvertVLLMArgsFromJson(workerConfig)
+	if err != nil {
+		return nil, err
+	}
 	commands = append(commands, args...)
-	if workersMap[workload.ModelWorkerTypeServer] != nil && workersMap[workload.ModelWorkerTypeServer].Pods > 1 {
+
+	var setupSteps []string
+	if installStep := connectorInstallStep(backend, workerConfig, workersMap); installStep != "" {
+		setupSteps = append(setupSteps, installStep)
+	}
+
+	if server := workersMap[workload.ModelWorkerTypeServer]; server != nil && server.Pods > 1 {
 		commands = append(commands, "--distributed_executor_backend", "ray")
-		commands = []string{"bash", "-c", fmt.Sprintf("chmod u+x %s && %s leader --ray_cluster_size=%d --num-gpus=%d && %s", VllmMultiNodeServingScriptPath, VllmMultiNodeServingScriptPath, workersMap[workload.ModelWorkerTypeServer].Pods, utils.GetDeviceNum(workersMap[workload.ModelWorkerTypeServer]), strings.Join(commands, " "))}
+		setupSteps = append(setupSteps, fmt.Sprintf(
+			"chmod u+x %s && %s leader --ray_cluster_size=%d --num-gpus=%d",
+			VllmMultiNodeServingScriptPath,
+			VllmMultiNodeServingScriptPath,
+			server.Pods,
+			utils.GetDeviceNum(server),
+		))
 	}
 
-	// vllm image does not have mooncake-transfer-engine or nixl installed by default
-	// so we need to install them if GPU is requested
-	kvConnector := getKvConnectorFromConfig(workerConfig)
-	if hasGPU(workersMap) && !env.GetEnvValueOrDefault[bool](backend, env.SkipEngineDependencyInstall, false) {
-		if kvConnector == "MooncakeConnector" {
-			commands = []string{"bash", "-c", "pip install mooncake-transfer-engine && " + strings.Join(commands, " ")}
-		} else if kvConnector == "NixlConnector" {
-			commands = []string{"bash", "-c", "PIP_DISABLE_PIP_VERSION_CHECK=1 pip install -U --no-cache-dir nixl && " + strings.Join(commands, " ")}
-		}
+	if len(setupSteps) > 0 {
+		// Pass commands as positional parameters after "--" so exec "$@" preserves argv boundaries.
+		script := strings.Join(setupSteps, " && ") + ` && exec "$@"`
+		return append([]string{"bash", "-c", script, "--"}, commands...), nil
 	}
 
-	return commands, err
+	return commands, nil
+}
+
+// buildWorkerCommands constructs the command list for remote Ray worker Pods.
+func buildWorkerCommands(backend *workload.ModelBackend, workerConfig *apiextensionsv1.JSON,
+	workersMap map[workload.ModelWorkerType]*workload.ModelWorker) []string {
+	var setupSteps []string
+	if installStep := connectorInstallStep(backend, workerConfig, workersMap); installStep != "" {
+		setupSteps = append(setupSteps, installStep)
+	}
+	setupSteps = append(setupSteps, fmt.Sprintf(
+		"chmod u+x %s && %s worker --ray_address=$(ENTRY_ADDRESS)",
+		VllmMultiNodeServingScriptPath,
+		VllmMultiNodeServingScriptPath,
+	))
+	return []string{"bash", "-c", strings.Join(setupSteps, " && ")}
+}
+
+// connectorInstallStep returns the startup pip install command for KV connectors
+// that are not pre-installed in the base vLLM image, or "" if none is needed.
+func connectorInstallStep(backend *workload.ModelBackend, workerConfig *apiextensionsv1.JSON,
+	workersMap map[workload.ModelWorkerType]*workload.ModelWorker) string {
+	if !hasGPU(workersMap) || env.GetEnvValueOrDefault[bool](backend, env.SkipEngineDependencyInstall, false) {
+		return ""
+	}
+	switch getKvConnectorFromConfig(workerConfig) {
+	case "MooncakeConnector":
+		return "pip install mooncake-transfer-engine"
+	case "NixlConnector":
+		return "PIP_DISABLE_PIP_VERSION_CHECK=1 pip install -U --no-cache-dir nixl"
+	default:
+		return ""
+	}
 }
 
 // hasGPU returns true if any worker in the map requests GPU resources (nvidia.com/gpu).

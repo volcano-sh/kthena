@@ -105,10 +105,7 @@ spec:
             containers:
               - name: ${BACKEND_NAME}-${BACKEND_TYPE}-worker
                 image: ${ENGINE_SERVER_IMAGE}
-                command:
-                  - bash
-                  - "-c"
-                  - "chmod u+x examples/online_serving/multi-node-serving.sh && examples/online_serving/multi-node-serving.sh worker --ray_address=$(ENTRY_ADDRESS)"
+                command: ${ENGINE_WORKER_COMMAND}
                 env: ${WORKER_ENV}
                 resources: ${ENGINE_SERVER_RESOURCES}
                 volumeMounts: ${VOLUME_MOUNTS}

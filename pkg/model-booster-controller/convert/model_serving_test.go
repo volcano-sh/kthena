@@ -19,6 +19,9 @@ package convert
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -29,6 +32,8 @@ import (
 	"github.com/volcano-sh/kthena/pkg/model-booster-controller/env"
 	msplugins "github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins"
 	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/utils/ptr"
 )
 
@@ -717,4 +722,219 @@ func TestBuildCacheVolume(t *testing.T) {
 			assert.Equal(t, tt.expected, got)
 		})
 	}
+}
+
+func TestBuildCommandsMultiNodeRayWithConnectorInstall(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+
+	tests := []struct {
+		name           string
+		kvConnector    string
+		wantInstallLog string
+	}{
+		{
+			name:           "MooncakeConnector",
+			kvConnector:    "MooncakeConnector",
+			wantInstallLog: "pip:install mooncake-transfer-engine",
+		},
+		{
+			name:           "NixlConnector",
+			kvConnector:    "NixlConnector",
+			wantInstallLog: "pip:install -U --no-cache-dir nixl",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			model := loadYaml[workload.ModelBooster](t, "testdata/input/model.yaml")
+			model.Spec.Backend.Workers[0].Pods = 2
+			model.Spec.Backend.Workers[0].Resources.Limits = corev1.ResourceList{
+				"nvidia.com/gpu": resource.MustParse("1"),
+			}
+			kvConfig := fmt.Sprintf(`{"kv_connector":%q,"kv_role":"kv_both"}`, tt.kvConnector)
+			rawConfig, err := json.Marshal(map[string]string{
+				"kv-transfer-config": kvConfig,
+			})
+			require.NoError(t, err)
+			model.Spec.Backend.Workers[0].Config = apiextensionsv1.JSON{Raw: rawConfig}
+
+			serving, err := BuildModelServing(model)
+			require.NoError(t, err)
+
+			role := serving.Spec.Template.Roles[0]
+			entryCmd := findContainerCommand(t, role.EntryTemplate.Spec.Containers, "engine")
+			trace, argv := runCommandWithBashStubs(t, entryCmd)
+			assert.Equal(t, []string{
+				tt.wantInstallLog,
+				"chmod:u+x " + VllmMultiNodeServingScriptPath,
+				"ray:leader --ray_cluster_size=2 --num-gpus=1",
+				"python3",
+			}, trace)
+			assertArgvPair(t, argv, "--kv-transfer-config", kvConfig)
+			assertArgvPair(t, argv, "--distributed_executor_backend", "ray")
+
+			require.NotNil(t, role.WorkerTemplate)
+			workerCmd := findContainerCommand(t, role.WorkerTemplate.Spec.Containers, "backend1-vllm-worker")
+			assert.Contains(t, workerCmd[2], "--ray_address=$(ENTRY_ADDRESS)")
+			workerTrace, _ := runCommandWithBashStubs(t, workerCmd)
+			assert.Equal(t, []string{
+				tt.wantInstallLog,
+				"chmod:u+x " + VllmMultiNodeServingScriptPath,
+				"ray:worker --ray_address=entry.default",
+			}, workerTrace)
+		})
+	}
+}
+
+func TestBuildCommandsShellQuoting(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+
+	tests := []struct {
+		name      string
+		model     func(*testing.T) *workload.ModelBooster
+		container string
+		wantTrace []string
+		wantArgs  []string
+	}{
+		{
+			name: "PD MooncakeConnector preserves JSON argument",
+			model: func(t *testing.T) *workload.ModelBooster {
+				return loadYaml[workload.ModelBooster](t, "testdata/input/pd-disaggregated-model-mooncake.yaml")
+			},
+			container: "vllm",
+			wantTrace: []string{
+				"pip:install mooncake-transfer-engine",
+				"python3",
+			},
+			wantArgs: []string{
+				"--kv-transfer-config",
+				`{"kv_connector":"MooncakeConnector","kv_role":"kv_producer"}`,
+			},
+		},
+		{
+			name: "multinode Ray with multiline NixlConnector and single quote in arg",
+			model: func(t *testing.T) *workload.ModelBooster {
+				m := loadYaml[workload.ModelBooster](t, "testdata/input/model.yaml")
+				m.Spec.Backend.Workers[0].Pods = 2
+				m.Spec.Backend.Workers[0].Resources.Limits = corev1.ResourceList{
+					"nvidia.com/gpu": resource.MustParse("1"),
+				}
+				rawConfig, err := json.Marshal(map[string]string{
+					"kv-transfer-config": "{\n  \"kv_connector\": \"NixlConnector\",\n  \"kv_role\": \"kv_both\"\n}",
+					"served-model-name":  "it's a model",
+				})
+				require.NoError(t, err)
+				m.Spec.Backend.Workers[0].Config = apiextensionsv1.JSON{Raw: rawConfig}
+				return m
+			},
+			container: "engine",
+			wantTrace: []string{
+				"pip:install -U --no-cache-dir nixl",
+				"chmod:u+x " + VllmMultiNodeServingScriptPath,
+				"ray:leader --ray_cluster_size=2 --num-gpus=1",
+				"python3",
+			},
+			wantArgs: []string{
+				"--kv-transfer-config",
+				"{\n  \"kv_connector\": \"NixlConnector\",\n  \"kv_role\": \"kv_both\"\n}",
+				"--served-model-name",
+				"it's a model",
+				"--distributed_executor_backend",
+				"ray",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			serving, err := BuildModelServing(tt.model(t))
+			require.NoError(t, err)
+
+			cmd := findContainerCommand(t, serving.Spec.Template.Roles[0].EntryTemplate.Spec.Containers, tt.container)
+			trace, argv := runCommandWithBashStubs(t, cmd)
+			assert.Equal(t, tt.wantTrace, trace)
+
+			for i := 0; i < len(tt.wantArgs); i += 2 {
+				assertArgvPair(t, argv, tt.wantArgs[i], tt.wantArgs[i+1])
+			}
+		})
+	}
+}
+
+func findContainerCommand(t *testing.T, containers []corev1.Container, name string) []string {
+	t.Helper()
+	for i := range containers {
+		if containers[i].Name == name {
+			return containers[i].Command
+		}
+	}
+	require.FailNowf(t, "container not found", "missing container %q", name)
+	return nil
+}
+
+func runCommandWithBashStubs(t *testing.T, cmd []string) ([]string, []string) {
+	t.Helper()
+	require.GreaterOrEqual(t, len(cmd), 3)
+	require.Equal(t, "bash", cmd[0])
+	require.Equal(t, "-c", cmd[1])
+
+	realChmod, err := exec.LookPath("chmod")
+	require.NoError(t, err)
+
+	workDir := t.TempDir()
+	binDir := filepath.Join(workDir, "bin")
+	require.NoError(t, os.MkdirAll(binDir, 0o755))
+
+	writeShim := func(name, content string) {
+		require.NoError(t, os.WriteFile(filepath.Join(binDir, name), []byte(content), 0o755))
+	}
+	writeShim("pip", "#!/usr/bin/env bash\nprintf 'pip:%s\\n' \"$*\" >> \"$TRACE_FILE\"\n")
+	writeShim("chmod", fmt.Sprintf("#!/usr/bin/env bash\nprintf 'chmod:%%s\\n' \"$*\" >> \"$TRACE_FILE\"\nexec %q \"$@\"\n", realChmod))
+	writeShim("python3", "#!/usr/bin/env bash\nprintf 'python3\\n' >> \"$TRACE_FILE\"\nprintf '%s\\0' \"$@\" > \"$ARGV_FILE\"\n")
+
+	traceFile := filepath.Join(workDir, "trace.log")
+	argvFile := filepath.Join(workDir, "argv.bin")
+	scriptPath := filepath.Join(workDir, VllmMultiNodeServingScriptPath)
+	require.NoError(t, os.MkdirAll(filepath.Dir(scriptPath), 0o755))
+	require.NoError(t, os.WriteFile(scriptPath, []byte("#!/usr/bin/env bash\nprintf 'ray:%s\\n' \"$*\" >> \"$TRACE_FILE\"\n"), 0o644))
+
+	// Kubelet substitutes $(VAR) before invoking container command.
+	script := strings.ReplaceAll(cmd[2], "$(ENTRY_ADDRESS)", "entry.default")
+	bashArgs := append([]string{"-c", script}, cmd[3:]...)
+	bashCmd := exec.Command("bash", bashArgs...)
+	bashCmd.Dir = workDir
+	bashCmd.Env = append(
+		os.Environ(),
+		"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"TRACE_FILE="+traceFile,
+		"ARGV_FILE="+argvFile,
+	)
+	out, err := bashCmd.CombinedOutput()
+	require.NoError(t, err, "bash failed with output: %s", string(out))
+
+	traceBytes, err := os.ReadFile(traceFile)
+	require.NoError(t, err)
+	trace := strings.Split(strings.TrimSpace(string(traceBytes)), "\n")
+
+	var argv []string
+	if argvBytes, err := os.ReadFile(argvFile); err == nil {
+		argv = strings.Split(strings.TrimSuffix(string(argvBytes), "\x00"), "\x00")
+	}
+	return trace, argv
+}
+
+func assertArgvPair(t *testing.T, argv []string, flag, value string) {
+	t.Helper()
+	for i, arg := range argv {
+		if arg == flag {
+			require.Less(t, i+1, len(argv), "missing value for %s in %q", flag, argv)
+			assert.Equal(t, value, argv[i+1])
+			return
+		}
+	}
+	require.FailNowf(t, "flag not found", "missing flag %s in %q", flag, argv)
 }
