@@ -37,6 +37,8 @@ load = inflightRequestWeight × onFlight + waitingRequestWeight × max(onFlight 
 
 `onFlight` is the number of requests the router has sent to the pod that have not finished yet. `running` comes from the pod's last metrics scrape (`METRICS_SCRAPE_INTERVAL`), so `max(onFlight - running, 0)` counts the requests that the pod does not report as running yet. The pod with the lowest load gets the highest score. Scores are normalized against the highest load, so only the ratio between the two weights changes the scores.
 
+When the running-request metric is negative or non-finite, the scorer treats the sample as zero. In-flight requests still contribute to the score while the running-request measurement is unavailable.
+
 The defaults are `1` and `100`. A pod that has just received requests can look queued until the next scrape, while a busy pod whose last sample is already high does not. With a long scrape interval, the default ratio can keep sending requests to busy pods. A smaller `waitingRequestWeight` such as `1` reduces this, and `waitingRequestWeight: 0` scores on `onFlight` alone.
 
 `inflightRequestWeight` must not be negative; `0` or omitted uses `1`. `waitingRequestWeight` must not be negative; omitted uses `100`. The router exits with a configuration error for a negative or non-integer value.
