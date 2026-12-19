@@ -75,6 +75,9 @@ type renderer struct {
 	// readyAt would not do: it keeps growing while the process is dead.
 	readyAt  time.Time
 	exitedAt time.Time
+	// launchedAt is when the current subprocess was started; it measures
+	// renderer startup time.
+	launchedAt time.Time
 
 	cmd    *exec.Cmd
 	cancel context.CancelFunc
@@ -141,6 +144,7 @@ func (m *RendererManager) SetModels(models map[string]struct{}) {
 				r.cancel()
 			}
 			delete(m.renderers, model)
+			forgetRenderer(model)
 		}
 	}
 
@@ -170,8 +174,8 @@ func (m *RendererManager) SetModels(models map[string]struct{}) {
 			model:  model,
 			source: source,
 			port:   m.allocatePortLocked(),
-			status: StatusLoading,
 		}
+		r.setStatus(StatusLoading)
 		m.renderers[model] = r
 		go m.launch(r)
 	}
@@ -215,6 +219,9 @@ func (m *RendererManager) shutdown() {
 		if r.cancel != nil {
 			r.cancel()
 		}
+	}
+	for model := range m.renderers {
+		forgetRenderer(model)
 	}
 	m.renderers = make(map[string]*renderer)
 }
@@ -278,6 +285,7 @@ func (m *RendererManager) launch(r *renderer) {
 	r.cmd = cmd
 	r.cancel = cancel
 	r.done = done
+	r.launchedAt = time.Now()
 	m.mu.Unlock()
 
 	go func() {
@@ -320,7 +328,8 @@ func (m *RendererManager) waitReady(r *renderer) {
 		if resp.StatusCode == http.StatusOK {
 			m.mu.Lock()
 			if m.renderers[r.model] == r {
-				r.status = StatusReady
+				r.setStatus(StatusReady)
+				rendererStartupDuration.WithLabelValues(r.model).Observe(time.Since(r.launchedAt).Seconds())
 				r.lastErr = ""
 				r.readyAt = time.Now()
 				klog.Infof("Tokenizer for model %s ready at %s", r.model, r.endpoint())
@@ -333,13 +342,20 @@ func (m *RendererManager) waitReady(r *renderer) {
 	r.cancel()
 }
 
+// setStatus changes the renderer's status and its status metric together.
+// Callers hold m.mu.
+func (r *renderer) setStatus(status RendererStatus) {
+	r.status = status
+	recordRendererStatus(r.model, status)
+}
+
 func (m *RendererManager) setFailed(r *renderer, msg string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.renderers[r.model] != r {
 		return
 	}
-	r.status = StatusFailed
+	r.setStatus(StatusFailed)
 	r.lastErr = msg
 	klog.Errorf("Renderer for model %s failed: %s", r.model, msg)
 }
@@ -392,15 +408,16 @@ func (m *RendererManager) restartCrashed() {
 			// Only log the transition once; already-failed renderers keep
 			// their original error message.
 			if r.status == StatusReady {
-				r.status = StatusFailed
+				r.setStatus(StatusFailed)
 				r.lastErr = "restart budget exhausted"
 				klog.Errorf("Renderer for model %s failed: restart budget exhausted", r.model)
 			}
 			continue
 		}
 		r.restarts++
+		rendererRestarts.WithLabelValues(r.model).Inc()
 		r.budgetUsed++
-		r.status = StatusLoading
+		r.setStatus(StatusLoading)
 		toRestart = append(toRestart, r)
 	}
 	m.mu.Unlock()
