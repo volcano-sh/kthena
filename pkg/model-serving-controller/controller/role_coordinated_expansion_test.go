@@ -294,7 +294,7 @@ func TestCoordinatedPodGroupUsesAppliedWorkerLayoutUntilReplacement(t *testing.T
 		ms.Spec.Template.Roles[i].WorkerTemplate = ms.Spec.Template.Roles[i].EntryTemplate.DeepCopy()
 	}
 	before := ms.DeepCopy()
-	projected, err := c.coordinatedPodGroupLayout(ms, pg.Name)
+	projected, err := c.coordinatedPodGroupLayoutInRound(context.Background(), ms, pg.Name)
 	require.NoError(t, err)
 	for _, role := range projected.Spec.Template.Roles {
 		require.Zero(t, role.WorkerReplicas)
@@ -303,16 +303,16 @@ func TestCoordinatedPodGroupUsesAppliedWorkerLayoutUntilReplacement(t *testing.T
 	_, err = utils.CreateControllerRevision(context.Background(), c.kubeClientSet, ms, utils.ModelServingRevision(ms), ms.Spec.Template.Roles)
 	require.NoError(t, err)
 	addExpansionInstance(t, c, ms, pg.Name, "decode", 1, true)
-	projected, err = c.coordinatedPodGroupLayout(ms, pg.Name)
+	projected, err = c.coordinatedPodGroupLayoutInRound(context.Background(), ms, pg.Name)
 	require.NoError(t, err)
 	require.Zero(t, projected.Spec.Template.Roles[1].WorkerReplicas)
 	c.store.DeleteRole(utils.GetNamespaceName(ms), pg.Name, "decode", "decode-0")
-	projected, err = c.coordinatedPodGroupLayout(ms, pg.Name)
+	projected, err = c.coordinatedPodGroupLayoutInRound(context.Background(), ms, pg.Name)
 	require.NoError(t, err)
 	require.Equal(t, int32(1), projected.Spec.Template.Roles[1].WorkerReplicas)
 	require.Zero(t, projected.Spec.Template.Roles[0].WorkerReplicas)
 	require.Equal(t, before, ms)
-	projected, err = c.coordinatedPodGroupLayout(ms, "uncreated-group-0")
+	projected, err = c.coordinatedPodGroupLayoutInRound(context.Background(), ms, "uncreated-group-0")
 	require.NoError(t, err)
 	require.Equal(t, ms, projected)
 }

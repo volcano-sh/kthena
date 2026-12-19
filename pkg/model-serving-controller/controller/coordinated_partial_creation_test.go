@@ -79,7 +79,7 @@ func TestCoordinatedPartialExpansionReservesOneStartAndRepairsItsWorker(t *testi
 						continue
 					}
 					for member := 0; member < 2; member++ {
-						state := inplace.StateOf(f.pod(t, name, ordinal, member))
+						state := inplace.GetState(f.pod(t, name, ordinal, member))
 						if state.InProgress() && state.Revision == f.newRev {
 							reserved++
 							break

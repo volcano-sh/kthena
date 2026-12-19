@@ -50,6 +50,9 @@ func newCoordinatedInPlaceFixture(t *testing.T) *coordinatedInPlaceFixture {
 	t.Helper()
 	old := createStandardModelServing("coordinated-inplace", 1, 4)
 	old.UID, old.ResourceVersion = "coordinated-inplace-owner", "1"
+	// Roles with workers are updated in place only when the recovery policy lets their
+	// Pods restart on their own; RoleRecreate would recreate them instead.
+	old.Spec.RecoveryPolicy = api.NoneRestartPolicy
 	old.Spec.RolloutStrategy = &api.RolloutStrategy{
 		Type: api.RoleRollingUpdate, UpdateMethod: api.InPlaceUpdateMethod,
 		RoleCoordination: coordinationForTest("25%"),
@@ -93,9 +96,9 @@ func newCoordinatedInPlaceFixture(t *testing.T) *coordinatedInPlaceFixture {
 				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
 					Name: pod.Spec.Containers[0].Name, Image: "img:v1", ImageID: "id-v1", ContainerID: "containerd://" + pod.Name + "-old",
 				}}
-				_, err := f.controller.kubeClientSet.CoreV1().Pods(ms.Namespace).Create(context.Background(), pod, metav1.CreateOptions{})
+				created, err := f.controller.kubeClientSet.CoreV1().Pods(ms.Namespace).Create(context.Background(), pod, metav1.CreateOptions{})
 				require.NoError(t, err)
-				require.NoError(t, f.controller.podsInformer.GetIndexer().Add(pod))
+				require.NoError(t, f.controller.podsInformer.GetIndexer().Add(created))
 				f.controller.store.AddRunningPodToServingGroup(key, f.group, pod.Name, f.oldRev, hash, role.Name, id)
 			}
 			require.NoError(t, f.controller.store.UpdateRoleStatus(key, f.group, role.Name, id, datastore.RoleRunning))
@@ -140,7 +143,7 @@ func (f *coordinatedInPlaceFixture) state(t *testing.T, name string) coordinated
 func (f *coordinatedInPlaceFixture) reconcileRollout(t *testing.T) {
 	t.Helper()
 	f.syncPodCache(t)
-	require.NoError(t, f.controller.refreshCoordinatedAvailability(f.ms))
+	require.NoError(t, f.controller.refreshCoordinatedAvailabilityInRound(withCoordinatedRound(context.Background(), f.ms), f.ms))
 	policy, err := f.controller.resolveRoleRolloutPolicy(context.Background(), f.ms, f.newRev)
 	require.NoError(t, err)
 	require.NoError(t, f.controller.manageRollingUpdateWithPolicy(context.Background(), f.ms, f.newRev, policy))
@@ -153,7 +156,7 @@ func (f *coordinatedInPlaceFixture) startedOrdinals(t *testing.T, role string) [
 	for ordinal := 0; ordinal < 4; ordinal++ {
 		for member := 0; member < 2; member++ {
 			pod := f.pod(t, role, ordinal, member)
-			if state := inplace.StateOf(pod); state != nil && state.Revision == f.newRev {
+			if state := inplace.GetState(pod); state != nil && state.Revision == f.newRev {
 				result = append(result, ordinal)
 				break
 			}
@@ -181,7 +184,7 @@ func TestCoordinatedInPlaceReservationsLimitStarts(t *testing.T) {
 			pod := f.pod(t, role, 3, member)
 			require.Equal(t, f.oldRev, utils.ObjectRevision(pod), "an image patch retains its source revision until completion")
 			require.True(t, utils.IsPodRunningAndReady(pod), "kubelet still reports the pre-patch Ready condition")
-			require.True(t, inplace.Updating(pod))
+			require.True(t, inplace.IsUpdating(pod))
 		}
 	}
 
@@ -205,7 +208,7 @@ func TestCoordinatedInPlaceReservationsLimitStarts(t *testing.T) {
 			f.restartMember(t, role, 3, member)
 		}
 	}
-	require.NoError(t, f.controller.completeInPlaceUpdates(context.Background(), f.ms, f.newRev))
+	require.NoError(t, f.controller.syncInPlaceUpdates(context.Background(), f.ms, f.newRev))
 	f.syncPodCache(t)
 	f.reconcileRollout(t)
 	for _, role := range []string{"prefill", "decode"} {
@@ -227,13 +230,13 @@ func TestCoordinatedInPlacePartialPatchReservesUnit(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newCoordinatedInPlaceFixture(t)
 			pod := f.pod(t, "prefill", 3, firstMember)
-			patched, err := inplace.Start(context.Background(), f.controller.kubeClientSet, pod,
-				inplace.TargetImages(f.ms, pod), f.newRev, time.Now())
+			patched, err := inplace.UpdateImages(context.Background(), f.controller.kubeClientSet, pod,
+				inplace.TemplateImages(f.ms, pod), f.newRev, time.Now())
 			require.NoError(t, err)
 			require.True(t, patched)
 			require.NoError(t, f.controller.markPodUnavailable(f.ms, f.group, pod))
 			f.syncPodCache(t)
-			require.NoError(t, f.controller.refreshCoordinatedAvailability(f.ms))
+			require.NoError(t, f.controller.refreshCoordinatedAvailabilityInRound(withCoordinatedRound(context.Background(), f.ms), f.ms))
 			state := f.state(t, "prefill")
 			require.Equal(t, 1, state.versionStarted, "any patched required member reserves one complete formal instance")
 			require.Zero(t, state.versionReady)
@@ -261,20 +264,20 @@ func TestCoordinatedInPlaceUsesCompleteRuntimeReadiness(t *testing.T) {
 		ready, err := f.controller.checkRoleReady(f.ms, f.group, "prefill", "prefill-3")
 		require.NoError(t, err)
 		require.False(t, ready)
-		require.NoError(t, f.controller.refreshCoordinatedAvailability(f.ms))
+		require.NoError(t, f.controller.refreshCoordinatedAvailabilityInRound(withCoordinatedRound(context.Background(), f.ms), f.ms))
 		require.Equal(t, datastore.RoleCreating, f.controller.store.GetRoleStatus(utils.GetNamespaceName(f.ms), f.group, "prefill", "prefill-3"))
 		require.Zero(t, f.state(t, "prefill").versionReady)
 	}
 	check()
 	f.restartMember(t, "prefill", 3, 0)
-	require.False(t, inplace.Updating(f.pod(t, "prefill", 3, 0)))
-	require.True(t, inplace.Updating(f.pod(t, "prefill", 3, 1)))
+	require.False(t, inplace.IsUpdating(f.pod(t, "prefill", 3, 0)))
+	require.True(t, inplace.IsUpdating(f.pod(t, "prefill", 3, 1)))
 	check()
 
 	f.restartMember(t, "prefill", 3, 1)
-	require.NoError(t, f.controller.completeInPlaceUpdates(context.Background(), f.ms, f.newRev))
+	require.NoError(t, f.controller.syncInPlaceUpdates(context.Background(), f.ms, f.newRev))
 	f.syncPodCache(t)
-	require.NoError(t, f.controller.refreshCoordinatedAvailability(f.ms))
+	require.NoError(t, f.controller.refreshCoordinatedAvailabilityInRound(withCoordinatedRound(context.Background(), f.ms), f.ms))
 	ready, err := f.controller.checkRoleReady(f.ms, f.group, "prefill", "prefill-3")
 	require.NoError(t, err)
 	require.True(t, ready)
@@ -284,7 +287,16 @@ func TestCoordinatedInPlaceUsesCompleteRuntimeReadiness(t *testing.T) {
 func TestCoordinatedInPlaceExpectedRestartPreservesUIDs(t *testing.T) {
 	f := newCoordinatedInPlaceFixture(t)
 	f.controller.initialSync.Store(true)
-	require.NoError(t, f.controller.updateRole(context.Background(), f.ms, f.group, "prefill", "prefill-3", utils.ModelServingRevision(f.ms)))
+	// A restart misread as a crash only shows with recovery enabled. RoleRecreate recreates
+	// a Role with workers instead of updating it in place, so the update is started
+	// directly, as an earlier controller version did.
+	f.ms.Spec.RecoveryPolicy = api.RoleRecreate
+	require.NoError(t, f.controller.modelServingsInformer.GetIndexer().Update(f.ms))
+	for member := 0; member < 2; member++ {
+		pod := f.pod(t, "prefill", 3, member)
+		_, err := inplace.UpdateImages(context.Background(), f.controller.kubeClientSet, pod, inplace.TemplateImages(f.ms, pod), f.newRev, time.Now())
+		require.NoError(t, err)
+	}
 	f.syncPodCache(t)
 	pod := f.pod(t, "prefill", 3, 0)
 	kubeletRestart("img:v2", "id-v2-entry")(&pod.Status.ContainerStatuses[0])
@@ -305,6 +317,7 @@ func TestCoordinatedInPlaceFallbackAndIndependentMode(t *testing.T) {
 		name         string
 		coordination bool
 		method       api.UpdateMethod
+		policy       api.RecoveryPolicy
 		nonImage     bool
 		inPlace      bool
 	}{
@@ -312,10 +325,14 @@ func TestCoordinatedInPlaceFallbackAndIndependentMode(t *testing.T) {
 		{name: "coordinated-recreate", coordination: true, method: api.RecreateUpdateMethod},
 		{name: "independent-recreate", method: api.RecreateUpdateMethod},
 		{name: "coordinated-non-image-fallback", coordination: true, method: api.InPlaceUpdateMethod, nonImage: true},
+		{name: "coordinated-role-recreate-fallback", coordination: true, method: api.InPlaceUpdateMethod, policy: api.RoleRecreate},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newCoordinatedInPlaceFixture(t)
 			f.ms.Spec.RolloutStrategy.UpdateMethod = tc.method
+			if tc.policy != "" {
+				f.ms.Spec.RecoveryPolicy = tc.policy
+			}
 			if !tc.coordination {
 				f.ms.Spec.RolloutStrategy.RoleCoordination = nil
 			}
@@ -334,7 +351,7 @@ func TestCoordinatedInPlaceFallbackAndIndependentMode(t *testing.T) {
 					require.True(t, inplace.InProgress(pod))
 					require.Equal(t, "img:v2", pod.Spec.Containers[0].Image)
 				} else {
-					require.Nil(t, inplace.StateOf(pod))
+					require.Nil(t, inplace.GetState(pod))
 					require.Equal(t, "img:v1", pod.Spec.Containers[0].Image)
 				}
 			}

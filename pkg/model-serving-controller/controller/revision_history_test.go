@@ -68,7 +68,7 @@ func TestReadyPodWithMissingHistoryRemainsObserved(t *testing.T) {
 	require.Equal(t, "missing", roles[0].Revision)
 	require.Equal(t, datastore.RoleCreating, roles[0].Status)
 	ctx := c.withRevisionHistory(context.Background(), ms)
-	require.NoError(t, c.manageRollingUpdate(ctx, ms, "desired"))
+	require.NoError(t, c.manageRollingUpdateWithPolicy(ctx, ms, "desired", &roleRolloutPolicy{}))
 	require.Equal(t, datastore.ServingGroupCreating, c.store.GetServingGroupStatus(utils.GetNamespaceName(ms), groupName))
 	for _, action := range client.Actions() {
 		if action.GetResource().Resource == "events" {
@@ -97,7 +97,8 @@ func TestProtectedRecoveryIgnoresDesiredComparisonCache(t *testing.T) {
 	ctx := c.withRevisionHistory(context.Background(), current)
 	require.Equal(t, templateDifferent, c.compareRoleTemplate(ctx, current,
 		datastore.ServingGroup{Name: groupName, Revision: "old"}, current.Spec.Template.Roles[0].Name, datastore.Role{Revision: "old"}))
-	require.NoError(t, c.CreatePodsByRole(ctx, current.Spec.Template.Roles[0], current, 0, 0, "old", "unused"))
+	_, err = c.createPodsByRole(ctx, current.Spec.Template.Roles[0], current, 0, 0, "old")
+	require.NoError(t, err)
 	pods, err := client.CoreV1().Pods(old.Namespace).List(ctx, metav1.ListOptions{})
 	require.NoError(t, err)
 	require.Len(t, pods.Items, 2, "the existing legacy entry must not block historical worker recreation")
@@ -366,7 +367,7 @@ func TestMissingHistoryPausesTemplateRolloutAndRequestsRetry(t *testing.T) {
 	require.NoError(t, controller.store.UpdateServingGroupStatus(key, "missing-history-0", datastore.ServingGroupRunning))
 	ctx := controller.withRevisionHistory(context.Background(), ms)
 
-	require.NoError(t, controller.manageRollingUpdate(ctx, ms, "new-hash"))
+	require.NoError(t, controller.manageRollingUpdateWithPolicy(ctx, ms, "new-hash", &roleRolloutPolicy{}))
 	require.Equal(t, datastore.ServingGroupRunning, controller.store.GetServingGroupStatus(key, "missing-history-0"))
 	require.Error(t, controller.revisionHistory(ctx, ms).errors(), "unresolved history must be returned by sync for workqueue retry")
 }
@@ -486,7 +487,7 @@ func TestPartitionSemanticHistoryUsesCurrentReplicaControls(t *testing.T) {
 	controller := &ModelServingController{kubeClientSet: kubeClient, store: datastore.New()}
 	controller.store.AddServingGroup(utils.GetNamespaceName(ms), 0, "legacy-hash")
 
-	roles, err := controller.rolesForServingGroupReadiness(ms, utils.GenerateServingGroupName(ms.Name, 0))
+	roles, err := controller.rolesForServingGroupReadinessWithContext(controller.withRevisionHistory(context.Background(), ms), ms, utils.GenerateServingGroupName(ms.Name, 0))
 	require.NoError(t, err)
 	require.Equal(t, int32(2), *roles[0].Replicas,
 		"replica-only changes must not be pinned to an immutable historical template")

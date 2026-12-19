@@ -543,7 +543,7 @@ func TestSurgeRoleIsDeletedWithInPlaceUpdateMethod(t *testing.T) {
 		pod.Spec.RestartPolicy = corev1.RestartPolicyAlways
 		require.NoError(t, c.podsInformer.GetIndexer().Update(pod))
 	}
-	require.True(t, c.updatesInPlace(ms))
+	require.False(t, c.rolloutRecreatesUnit(ms, nil, ms.Spec.Template.Roles[0].Name))
 	reconcileSurgeFixture(t, c, ms, revision)
 	assert.True(t, surgeFixtureUnitDeleting(c, ms, surgeRole, 3))
 }
@@ -596,7 +596,7 @@ func TestStatusWaitsForSurgeRetirement(t *testing.T) {
 	for _, scope := range []string{surgeServingGroup, surgeRole} {
 		t.Run(scope, func(t *testing.T) {
 			c, ms, revision := newSurgeFixture(t, scope)
-			require.NoError(t, c.UpdateModelServingStatus(ms, revision))
+			require.NoError(t, updateModelServingStatusForTest(c, ms, revision))
 			current, err := c.modelServingClient.WorkloadV1alpha1().ModelServings(ms.Namespace).Get(context.Background(), ms.Name, metav1.GetOptions{})
 			require.NoError(t, err)
 			assert.Equal(t, "old", current.Status.CurrentRevision)
@@ -646,7 +646,7 @@ func TestSurgeMarkerIsNotPartOfTheRevision(t *testing.T) {
 	before := ms.Spec.Template.DeepCopy()
 	wantHash, err := utils.RoleRevisionHash(ms, "inference")
 	require.NoError(t, err)
-	gotHash, err := c.createPodsByRole(withSurgeScope(context.Background(), surgeRole), ms.Spec.Template.Roles[0], ms, 4, 0, revision, wantHash)
+	gotHash, err := c.createPodsByRole(withSurgeScope(context.Background(), surgeRole), ms.Spec.Template.Roles[0], ms, 4, 0, revision)
 	require.NoError(t, err)
 	assert.Equal(t, *before, ms.Spec.Template)
 	assert.Equal(t, wantHash, gotHash)

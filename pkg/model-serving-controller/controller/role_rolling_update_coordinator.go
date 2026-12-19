@@ -146,17 +146,78 @@ func (p *roleRolloutGroupPolicy) constrainRoleDeletion(
 	return eligible, maxScaleDown
 }
 
-// selectRoleRolloutCandidates separates obsolete temporary capacity from the
+func (c *ModelServingController) prepareRoleCoordination(ctx context.Context, ms *workloadv1alpha1.ModelServing, revision string) error {
+	if roleCoordination(ms) == nil {
+		return nil
+	}
+	if err := c.persistCoordinatedRoleRevision(ctx, ms, revision); err != nil {
+		return fmt.Errorf("failed to persist coordinated Role revision: %w", err)
+	}
+
+	// Shrink before checking availability: discarded groups need no historical templates.
+	groups, err := c.store.GetServingGroupByModelServing(utils.GetNamespaceName(ms))
+	if err != nil && !errors.Is(err, datastore.ErrServingGroupNotFound) {
+		return err
+	}
+	if desired := modelServingReplicas(ms); len(groups) > desired {
+		if err := c.scaleDownServingGroups(ctx, ms, groups, desired); err != nil {
+			return err
+		}
+	}
+	return c.refreshCoordinatedAvailabilityInRound(ctx, ms)
+}
+
+// refreshCoordinatedPolicy starts a fresh coordinated round, refreshes live
+// Role availability, and resolves the cross-Role rollout policy.
+func (c *ModelServingController) refreshCoordinatedPolicy(ctx context.Context, ms *workloadv1alpha1.ModelServing, revision string) (context.Context, *roleRolloutPolicy, error) {
+	ctx = withCoordinatedRound(ctx, ms)
+	if err := c.refreshCoordinatedAvailabilityInRound(ctx, ms); err != nil {
+		return ctx, nil, err
+	}
+	policy, err := c.resolveRoleRolloutPolicy(ctx, ms, revision)
+	return ctx, policy, err
+}
+
+// hasUnsettledCoordinatedRole reports whether a coordinated Role still has
+// unretired surge or a replica count mismatch preventing convergence.
+func (c *ModelServingController) hasUnsettledCoordinatedRole(ctx context.Context, ms *workloadv1alpha1.ModelServing, groupName string, roleSpec workloadv1alpha1.Role, roleList []datastore.Role) (bool, error) {
+	if roleCoordination(ms) == nil {
+		return false, nil
+	}
+	marked, err := c.surgePodsInRound(ctx, ms, surgeRole, groupName, roleSpec.Name)
+	if err != nil {
+		return false, err
+	}
+	desired := roleReplicas(roleSpec)
+	return len(roleList) != desired || markedSurgeNames(marked, surgeRole, desired).Len() > 0, nil
+}
+
+// reverifyCoordinatedRoleAction rechecks live availability and policy right
+// before mutating a coordinated Role so a prior action or readiness change
+// cannot violate dependency or maxSkew limits.
+func (c *ModelServingController) reverifyCoordinatedRoleAction(ctx context.Context, ms *workloadv1alpha1.ModelServing, sg datastore.ServingGroup, revision string, action roleToDelete) (context.Context, bool, error) {
+	if roleCoordination(ms) == nil || ms.ResourceVersion == "" {
+		return ctx, true, nil
+	}
+	actionCtx, policy, err := c.refreshCoordinatedPolicy(ctx, ms, revision)
+	if err != nil {
+		return ctx, false, err
+	}
+	eligible, _, err := c.rolesToDeleteForRoleRollingUpdateInRound(actionCtx, ms, sg, policy.group(sg.Name))
+	if err != nil {
+		return ctx, false, err
+	}
+	return actionCtx, slices.Contains(eligible, action), nil
+}
+
+// selectCoordinatedRoleCandidates separates obsolete temporary capacity from the
 // stable ordinal prefix. Both consume the same Q/B ledger, but removing a surge
 // does not spend or return a stable maxSkew start allowance.
-func (c *ModelServingController) selectRoleRolloutCandidates(
+func (c *ModelServingController) selectCoordinatedRoleCandidates(
 	ctx context.Context, ms *workloadv1alpha1.ModelServing, group datastore.ServingGroup,
 	role workloadv1alpha1.Role, instances, outdated []datastore.Role, budget rolloutBudget,
 	policy *roleRolloutGroupPolicy,
 ) ([]roleToDelete, error) {
-	if roleCoordination(ms) == nil {
-		return selectBudgetedRolesToDelete(role.Name, outdated, budget, false), nil
-	}
 	var pods []*corev1.Pod
 	if c.podsInformer != nil {
 		var err error
@@ -175,8 +236,6 @@ func (c *ModelServingController) selectRoleRolloutCandidates(
 			stable = append(stable, instance)
 			continue
 		}
-		// Keep a necessary last old dependency. A marked replica inside the
-		// latest desired range has already been adopted and is not temporary.
 		if limits.retainOldReplica && remainingOld <= 1 {
 			continue
 		}
@@ -185,9 +244,6 @@ func (c *ModelServingController) selectRoleRolloutCandidates(
 			remainingOld--
 		}
 	}
-	// Unknown history is a possible old stable instance, not permission to
-	// skip it. Known target replicas and already-started deletions are handled
-	// by the availability and progress ledgers instead.
 	unknownOrdinal := -1
 	for _, instance := range instances {
 		_, ordinal := utils.GetParentNameAndOrdinal(instance.Name)
@@ -397,18 +453,6 @@ func isCoordinatedRole(ms *workloadv1alpha1.ModelServing, roleName string) bool 
 		}
 	}
 	return false
-}
-
-func roleTemplateChanged(oldRoles map[string]workloadv1alpha1.Role, role workloadv1alpha1.Role) bool {
-	oldRole, existed := oldRoles[role.Name]
-	if !existed {
-		return false
-	}
-	left := &workloadv1alpha1.ModelServing{Spec: workloadv1alpha1.ModelServingSpec{Template: workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{oldRole}}}}
-	right := left.DeepCopy()
-	right.Spec.Template.Roles[0] = role
-	equal, err := utils.EqualRoleRevisions("", "", left, right, role.Name)
-	return err != nil || !equal
 }
 
 func (c *ModelServingController) roleSpecsFromRevisionInRound(ctx context.Context,
@@ -1121,15 +1165,4 @@ func unreadyDependencyClosure(
 	}
 	visit(roleName)
 	return result
-}
-
-func (c *ModelServingController) stableRolePopulation(ms *workloadv1alpha1.ModelServing, group string, role workloadv1alpha1.Role, previousDesired int, instances []datastore.Role, terminating map[int]templateComparison) (*roleStablePopulation, error) {
-	return c.stableRolePopulationInRound(context.Background(), ms, group, role, previousDesired, instances, terminating)
-}
-
-func (c *ModelServingController) roleSpecsFromRevision(
-	ms *workloadv1alpha1.ModelServing,
-	revision string,
-) (map[string]workloadv1alpha1.Role, error) {
-	return c.roleSpecsFromRevisionInRound(context.Background(), ms, revision)
 }

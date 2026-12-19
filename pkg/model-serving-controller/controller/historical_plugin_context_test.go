@@ -248,7 +248,8 @@ func TestHistoricalPodCreationUsesV1PluginsAndScheduler(t *testing.T) {
 				}
 				_, err := client.AppsV1().ControllerRevisions(ms.Namespace).Create(context.Background(), historicalPluginRevision(t, old, revision, true), metav1.CreateOptions{})
 				require.NoError(t, err)
-				require.NoError(t, c.CreatePodsByRole(context.Background(), ms.Spec.Template.Roles[0], ms, 0, 0, revision, utils.CalRoleTemplateHash(ms.Spec.Template.Roles[0])))
+				_, err = c.createPodsByRole(context.Background(), ms.Spec.Template.Roles[0], ms, 0, 0, revision)
+				require.NoError(t, err)
 				applied, err := c.modelServingForRevision(context.Background(), ms, revision)
 				require.NoError(t, err)
 				pods, err := client.CoreV1().Pods(ms.Namespace).List(context.Background(), metav1.ListOptions{})
@@ -322,7 +323,7 @@ func TestHistoricalContextRejectsUnusableHistoryBeforeEffects(t *testing.T) {
 				if path == "sync" {
 					err = c.syncRoleReplicas(context.Background(), ms, utils.ModelServingRevision(ms), nil)
 				} else {
-					err = c.CreatePodsByRole(context.Background(), ms.Spec.Template.Roles[0], ms, 0, 0, "old", "old-hash")
+					_, err = c.createPodsByRole(context.Background(), ms.Spec.Template.Roles[0], ms, 0, 0, "old")
 				}
 				require.Error(t, err)
 				for _, a := range client.Actions() {
@@ -532,10 +533,9 @@ func TestCurrentV1CreationKeepsPodAndStoreHashAligned(t *testing.T) {
 			ms.Spec.RolloutStrategy.RollingUpdateConfiguration = nil
 			ms.Spec.Template.Roles[0].RollingUpdateConfiguration.Partition = nil
 			sg := datastore.ServingGroup{Name: "history-0", Revision: revision}
-			require.False(t, c.hasUpdateableOutdatedRole(ms, sg.Name, ms.Spec.Template.Roles[0], roles))
-			outdated, _ := c.outdatedRoles(ms, sg, ms.Spec.Template.Roles[0], roles)
+			require.False(t, c.hasUpdateableOutdatedRoleInRound(context.Background(), ms, sg.Name, ms.Spec.Template.Roles[0], roles))
+			outdated, _ := c.outdatedRolesInRound(context.Background(), ms, sg, ms.Spec.Template.Roles[0], roles)
 			require.Empty(t, outdated)
-			require.Empty(t, c.findOutdatedRolesInServingGroups(ms, []datastore.ServingGroup{sg}, revision))
 			require.NoError(t, c.podsInformer.GetIndexer().Add(pod))
 			require.NoError(t, c.store.UpdateRoleStatus(utils.GetNamespaceName(ms), sg.Name, "infer", "infer-0", datastore.RoleRunning))
 			require.NoError(t, c.store.UpdateServingGroupStatus(utils.GetNamespaceName(ms), sg.Name, datastore.ServingGroupRunning))
@@ -553,7 +553,7 @@ func TestCurrentV1CreationKeepsPodAndStoreHashAligned(t *testing.T) {
 			require.Equal(t, revision, updated.Status.UpdateRevision)
 			changed := ms.DeepCopy()
 			changed.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "genuinely-new-image"
-			require.True(t, c.hasUpdateableOutdatedRole(changed, sg.Name, changed.Spec.Template.Roles[0], roles), "real template changes must remain outdated")
+			require.True(t, c.hasUpdateableOutdatedRoleInRound(context.Background(), changed, sg.Name, changed.Spec.Template.Roles[0], roles), "real template changes must remain outdated")
 			pods, err := client.CoreV1().Pods(ms.Namespace).List(context.Background(), metav1.ListOptions{})
 			require.NoError(t, err)
 			require.Len(t, pods.Items, 1)

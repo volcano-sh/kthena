@@ -17,7 +17,6 @@ limitations under the License.
 package utils
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -30,7 +29,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 	schedulingv1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
@@ -234,38 +232,6 @@ func newModelServingOwnerRef(ms *workloadv1alpha1.ModelServing) metav1.OwnerRefe
 	}
 }
 
-func CreateHeadlessService(ctx context.Context, k8sClient kubernetes.Interface, ms *workloadv1alpha1.ModelServing, serviceSelector map[string]string, groupName, roleLabel string, roleIndex int, additionalLabels map[string]string) error {
-	serviceName := GeneratePodName(groupName, GenerateRoleID(roleLabel, roleIndex), 0)
-	serviceLabels := map[string]string{
-		workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
-		workloadv1alpha1.GroupNameLabelKey:        groupName,
-		workloadv1alpha1.RoleLabelKey:             roleLabel,
-		workloadv1alpha1.RoleIDKey:                GenerateRoleID(roleLabel, roleIndex),
-	}
-	for key, value := range additionalLabels {
-		serviceLabels[key] = value
-	}
-	headlessService := corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      serviceName,
-			Namespace: ms.Namespace,
-			OwnerReferences: []metav1.OwnerReference{
-				newModelServingOwnerRef(ms),
-			},
-			Labels: serviceLabels,
-		},
-		Spec: corev1.ServiceSpec{
-			ClusterIP:                "None", // defines service as headless
-			Selector:                 serviceSelector,
-			PublishNotReadyAddresses: true,
-		},
-	}
-	// create the service in the cluster
-	klog.V(4).Infof("Creating headless service %s", headlessService.Name)
-	_, err := k8sClient.CoreV1().Services(ms.Namespace).Create(ctx, &headlessService, metav1.CreateOptions{})
-	return err
-}
-
 func GetModelServingAndGroupByLabel(podLabels map[string]string) (string, string, bool) {
 	modelServingName, ok := podLabels[workloadv1alpha1.ModelServingNameLabelKey]
 	if !ok {
@@ -294,15 +260,6 @@ func IsOwnedByModelServingWithUID(obj metav1.Object, uid types.UID) bool {
 // IsPodRunningAndReady returns true if pod is in the PodRunning Phase, if it has a condition of PodReady.
 func IsPodRunningAndReady(pod *corev1.Pod) bool {
 	return pod.Status.Phase == corev1.PodRunning && isPodReady(pod)
-}
-
-// CheckPodRevision determine if the pod's revision is compliant or not.
-func CheckPodRevision(pod *corev1.Pod, revision string) bool {
-	podRevision, ok := pod.Labels[workloadv1alpha1.RevisionLabelKey]
-	if !ok {
-		return false
-	}
-	return podRevision == revision
 }
 
 // ObjectRevision returns the revision label of the resource.
@@ -390,30 +347,9 @@ func PodUnschedulableSince(pod *corev1.Pod) (*metav1.Time, bool) {
 func ExpectedPodNum(ms *workloadv1alpha1.ModelServing) int {
 	num := 0
 	for _, role := range ms.Spec.Template.Roles {
-		// Calculate the expected number of pod replicas when the role is running normally
-		// For each role, the expected number of pods is (entryPod.num + workerPod.num) * role.replicas
 		num += (1 + int(role.WorkerReplicas)) * int(*role.Replicas)
 	}
 	return num
-}
-
-// ContainerRestarted return true when there is any container in the pod that gets restarted
-func ContainerRestarted(pod *corev1.Pod) bool {
-	if pod.Status.Phase == corev1.PodRunning || pod.Status.Phase == corev1.PodPending {
-		for j := range pod.Status.InitContainerStatuses {
-			stat := pod.Status.InitContainerStatuses[j]
-			if stat.RestartCount > 0 {
-				return true
-			}
-		}
-		for j := range pod.Status.ContainerStatuses {
-			stat := pod.Status.ContainerStatuses[j]
-			if stat.RestartCount > 0 {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func newCondition(condType workloadv1alpha1.ModelServingConditionType, message string) metav1.Condition {
@@ -437,27 +373,6 @@ func newCondition(condType workloadv1alpha1.ModelServingConditionType, message s
 		Reason:             reason,
 		Message:            message,
 	}
-}
-
-func SetCondition(ms *workloadv1alpha1.ModelServing, progressingGroups, updatedGroups, currentGroups []int) bool {
-	partition := 0
-	if ms.Spec.RolloutStrategy != nil && ms.Spec.RolloutStrategy.RollingUpdateConfiguration != nil && ms.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition != nil {
-		p := ms.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition
-		if p.Type == intstr.Int {
-			partition = int(p.IntVal)
-		} else if ms.Spec.Replicas != nil {
-			partition, _ = intstr.GetScaledValueFromIntOrPercent(p, int(*ms.Spec.Replicas), true)
-		}
-	}
-	return SetConditionWithRolloutState(ms, progressingGroups, updatedGroups, currentGroups, len(progressingGroups) > 0 && len(currentGroups) > partition)
-}
-
-// SetConditionWithRolloutState updates the mutually exclusive availability and
-// progress conditions using the controller's ordinal-aware rollout predicate.
-func SetConditionWithRolloutState(ms *workloadv1alpha1.ModelServing, progressingGroups, updatedGroups, currentGroups []int, rolloutActive bool) bool {
-	return SetConditionWithRolloutAndProgressState(
-		ms, progressingGroups, updatedGroups, currentGroups, rolloutActive, len(progressingGroups) > 0,
-	)
 }
 
 // SetConditionWithRolloutAndProgressState distinguishes a template rollout

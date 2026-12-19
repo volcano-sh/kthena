@@ -318,38 +318,10 @@ func (s *store) DeleteRole(modelServingName types.NamespacedName, groupName, rol
 	delete(roleMap, roleID)
 }
 
-// AddServingGroup add ServingGroup item of one modelServing
-func (s *store) AddServingGroup(modelServingName types.NamespacedName, idx int, revision string) {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-
-	name := utils.GenerateServingGroupName(modelServingName.Name, idx)
-
+func (s *store) ensureGroupLocked(modelServingName types.NamespacedName, groupName, revision string) *ServingGroup {
 	if _, ok := s.servingGroup[modelServingName]; !ok {
 		s.servingGroup[modelServingName] = make(map[string]*ServingGroup)
 	}
-
-	if _, ok := s.servingGroup[modelServingName][name]; ok {
-		return
-	}
-	s.servingGroup[modelServingName][name] = &ServingGroup{
-		Name:        name,
-		runningPods: make(map[string]struct{}),
-		Status:      ServingGroupCreating,
-		Revision:    revision,
-		roles:       make(map[string]map[string]*Role),
-	}
-}
-
-// AddRole adds a new role to an ServingGroup
-func (s *store) AddRole(modelServingName types.NamespacedName, groupName, roleName, roleID, revision, roleTemplateHash string) {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-
-	if _, ok := s.servingGroup[modelServingName]; !ok {
-		s.servingGroup[modelServingName] = make(map[string]*ServingGroup)
-	}
-
 	group, ok := s.servingGroup[modelServingName][groupName]
 	if !ok {
 		group = &ServingGroup{
@@ -361,104 +333,54 @@ func (s *store) AddRole(modelServingName types.NamespacedName, groupName, roleNa
 		}
 		s.servingGroup[modelServingName][groupName] = group
 	}
+	return group
+}
 
-	if _, exists := group.roles[roleName]; !exists {
+func ensureRoleLocked(group *ServingGroup, roleName, roleID, revision, roleTemplateHash string, warnOnDiff bool) {
+	if _, ok := group.roles[roleName]; !ok {
 		group.roles[roleName] = make(map[string]*Role)
 	}
-
 	if existing, exists := group.roles[roleName][roleID]; exists {
-		if existing.Revision != revision {
+		if warnOnDiff && existing.Revision != revision {
 			klog.Warningf("AddRole: role %s/%s already exists with revision %s, but got revision %s; skipping",
 				roleName, roleID, existing.Revision, revision)
 		}
-	} else {
-		group.roles[roleName][roleID] = &Role{
-			Name:             roleID,
-			Status:           RoleCreating,
-			Revision:         revision,
-			RoleTemplateHash: roleTemplateHash,
-		}
+		return
+	}
+	group.roles[roleName][roleID] = &Role{
+		Name:             roleID,
+		Status:           RoleCreating,
+		Revision:         revision,
+		RoleTemplateHash: roleTemplateHash,
 	}
 }
 
-// AddRunningPodToServingGroup add ServingGroup in runningPodOfServingGroup map
+func (s *store) AddServingGroup(modelServingName types.NamespacedName, idx int, revision string) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.ensureGroupLocked(modelServingName, utils.GenerateServingGroupName(modelServingName.Name, idx), revision)
+}
+
+func (s *store) AddRole(modelServingName types.NamespacedName, groupName, roleName, roleID, revision, roleTemplateHash string) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	group := s.ensureGroupLocked(modelServingName, groupName, revision)
+	ensureRoleLocked(group, roleName, roleID, revision, roleTemplateHash, true)
+}
+
 func (s *store) AddRunningPodToServingGroup(modelServingName types.NamespacedName, servingGroupName, runningPodName, revision, roleTemplateHash, roleName, roleID string) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	if _, ok := s.servingGroup[modelServingName]; !ok {
-		// If modelServingName not exist, create a new one
-		s.servingGroup[modelServingName] = make(map[string]*ServingGroup)
-	}
-
-	group, ok := s.servingGroup[modelServingName][servingGroupName]
-	if !ok {
-		// If ServingGroupName not exist, create a new one
-		group = &ServingGroup{
-			Name:        servingGroupName,
-			runningPods: map[string]struct{}{},
-			Status:      ServingGroupCreating,
-			Revision:    revision,
-			roles:       make(map[string]map[string]*Role),
-		}
-
-		s.servingGroup[modelServingName][servingGroupName] = group
-	}
-
-	group.runningPods[runningPodName] = struct{}{} // runningPods map has been initialized during AddServingGroup.
-
-	// Check if roleName exists, and initialize it if not
-	if _, ok = group.roles[roleName]; !ok {
-		group.roles[roleName] = make(map[string]*Role)
-	}
-
-	if _, ok = group.roles[roleName][roleID]; !ok {
-		role := &Role{
-			Name:             roleID,
-			Status:           RoleCreating,
-			Revision:         revision,
-			RoleTemplateHash: roleTemplateHash,
-		}
-		group.roles[roleName][roleID] = role
-	}
+	group := s.ensureGroupLocked(modelServingName, servingGroupName, revision)
+	group.runningPods[runningPodName] = struct{}{}
+	ensureRoleLocked(group, roleName, roleID, revision, roleTemplateHash, false)
 }
 
-// AddServingGroupAndRole adds ServingGroup and roles if not exist
 func (s *store) AddServingGroupAndRole(modelServingName types.NamespacedName, servingGroupName, revision, roleTemplateHash, roleName, roleID string) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	if _, ok := s.servingGroup[modelServingName]; !ok {
-		// If modelServingName not exist, create a new one
-		s.servingGroup[modelServingName] = make(map[string]*ServingGroup)
-	}
-
-	group, ok := s.servingGroup[modelServingName][servingGroupName]
-	if !ok {
-		// If ServingGroupName not exist, create a new one
-		group = &ServingGroup{
-			Name:        servingGroupName,
-			runningPods: map[string]struct{}{},
-			Status:      ServingGroupCreating,
-			Revision:    revision,
-			roles:       make(map[string]map[string]*Role),
-		}
-
-		s.servingGroup[modelServingName][servingGroupName] = group
-	}
-
-	// Check if roleName exists, and initialize it if not
-	if _, ok = group.roles[roleName]; !ok {
-		group.roles[roleName] = make(map[string]*Role)
-	}
-
-	if _, ok = group.roles[roleName][roleID]; !ok {
-		role := &Role{
-			Name:             roleID,
-			Status:           RoleCreating,
-			Revision:         revision,
-			RoleTemplateHash: roleTemplateHash,
-		}
-		group.roles[roleName][roleID] = role
-	}
+	group := s.ensureGroupLocked(modelServingName, servingGroupName, revision)
+	ensureRoleLocked(group, roleName, roleID, revision, roleTemplateHash, false)
 }
 
 // DeleteRunningPodFromServingGroup delete runningPod in map

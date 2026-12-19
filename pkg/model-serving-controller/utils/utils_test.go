@@ -139,7 +139,7 @@ func TestSetCondition(t *testing.T) {
 		updatedGroups := []int{2, 3}
 		currentGroups := []int{0, 1}
 
-		shouldUpdate := SetCondition(ms, progressingGroups, updatedGroups, currentGroups)
+		shouldUpdate := SetConditionWithRolloutAndProgressState(ms, progressingGroups, updatedGroups, currentGroups, false, false)
 		assert.True(t, shouldUpdate)
 		assert.Len(t, ms.Status.Conditions, 1)
 		cond := ms.Status.Conditions[0]
@@ -160,7 +160,7 @@ func TestSetCondition(t *testing.T) {
 		updatedGroups := []int{2, 3}
 		currentGroups := []int{0, 1}
 
-		shouldUpdate := SetCondition(ms, progressingGroups, updatedGroups, currentGroups)
+		shouldUpdate := SetConditionWithRolloutAndProgressState(ms, progressingGroups, updatedGroups, currentGroups, true, true)
 		assert.True(t, shouldUpdate)
 		assert.Len(t, ms.Status.Conditions, 1)
 		cond := ms.Status.Conditions[0]
@@ -190,7 +190,7 @@ func TestSetCondition(t *testing.T) {
 		updatedGroups := []int{2}
 		currentGroups := []int{0, 1}
 
-		shouldUpdate := SetCondition(ms, progressingGroups, updatedGroups, currentGroups)
+		shouldUpdate := SetConditionWithRolloutAndProgressState(ms, progressingGroups, updatedGroups, currentGroups, false, true)
 		assert.True(t, shouldUpdate)
 		assert.Len(t, ms.Status.Conditions, 1)
 		cond := ms.Status.Conditions[0]
@@ -217,7 +217,7 @@ func TestSetCondition(t *testing.T) {
 		}
 
 		// A rollout starts, so UpdateInProgress goes True and Available has to go False.
-		shouldUpdate := SetCondition(ms, []int{3}, []int{2, 3}, []int{0, 1})
+		shouldUpdate := SetConditionWithRolloutAndProgressState(ms, []int{3}, []int{2, 3}, []int{0, 1}, true, true)
 		assert.True(t, shouldUpdate)
 		assert.Len(t, ms.Status.Conditions, 2)
 
@@ -251,7 +251,7 @@ func TestSetCondition(t *testing.T) {
 		}
 
 		// The rollout finishes: nothing is progressing, so Available goes True.
-		shouldUpdate := SetCondition(ms, []int{}, []int{0, 1, 2, 3}, []int{})
+		shouldUpdate := SetConditionWithRolloutAndProgressState(ms, []int{}, []int{0, 1, 2, 3}, []int{}, false, false)
 		assert.True(t, shouldUpdate)
 
 		updating := meta.FindStatusCondition(ms.Status.Conditions, string(workloadv1alpha1.ModelServingUpdateInProgress))

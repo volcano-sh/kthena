@@ -166,7 +166,8 @@ func TestSparseStableRepairDoesNotBecomeTemporarySurge(t *testing.T) {
 	ms.Spec.RolloutStrategy = &api.RolloutStrategy{Type: api.RoleRollingUpdate, RoleCoordination: coordinationForTest("100%")}
 	c := newRevisionTestController(t, ms)
 	role := ms.Spec.Template.Roles[0]
-	require.NoError(t, c.CreatePodsByRole(context.Background(), role, ms, 5, 0, utils.ModelServingRevision(ms), utils.CalRoleTemplateHash(role)))
+	_, err := c.createPodsByRole(context.Background(), role, ms, 5, 0, utils.ModelServingRevision(ms))
+	require.NoError(t, err)
 	pods, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).List(context.Background(), metav1.ListOptions{})
 	require.NoError(t, err)
 	require.Len(t, pods.Items, 1)
@@ -277,13 +278,13 @@ func TestCoordinatedAvailabilityUsesLivePodDespiteStaleDatastoreAndInformer(t *t
 	instances, err := c.store.GetRoleList(key, "live-0", role.Name)
 	require.NoError(t, err)
 	require.Equal(t, templateEquivalent, c.compareRoleTemplate(context.Background(), ms, datastore.ServingGroup{Name: "live-0"}, role.Name, instances[0]))
-	projected, err := c.coordinatedPodGroupLayout(ms, "live-0")
+	projected, err := c.coordinatedPodGroupLayoutInRound(context.Background(), ms, "live-0")
 	require.NoError(t, err)
 	require.Equal(t, role.WorkerReplicas, projected.Spec.Template.Roles[0].WorkerReplicas)
 	actual.Status.Conditions[0].Status = corev1.ConditionFalse
 	_, err = c.kubeClientSet.CoreV1().Pods(ms.Namespace).UpdateStatus(context.Background(), actual, metav1.UpdateOptions{})
 	require.NoError(t, err)
-	require.NoError(t, c.refreshCoordinatedAvailability(ms))
+	require.NoError(t, c.refreshCoordinatedAvailabilityInRound(withCoordinatedRound(context.Background(), ms), ms))
 	require.Equal(t, datastore.RoleCreating, c.store.GetRoleStatus(key, "live-0", role.Name, id), "cached Ready from the retired incarnation must not grant deletion credit")
 	ready, err := c.checkRoleReady(ms, "live-0", role.Name, id)
 	require.NoError(t, err)

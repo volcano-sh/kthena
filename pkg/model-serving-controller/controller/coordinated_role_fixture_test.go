@@ -45,7 +45,9 @@ func recordDifferentRevision(t *testing.T, c *ModelServingController, ms *worklo
 
 func newRevisionTestController(t *testing.T, ms *workloadv1alpha1.ModelServing) *ModelServingController {
 	t.Helper()
-	c, err := NewModelServingController(kubefake.NewSimpleClientset(), kthenafake.NewSimpleClientset(ms.DeepCopy()), nil, apiextfake.NewSimpleClientset())
+	kubeClient := kubefake.NewSimpleClientset()
+	trackPodGeneration(kubeClient)
+	c, err := NewModelServingController(kubeClient, kthenafake.NewSimpleClientset(ms.DeepCopy()), nil, apiextfake.NewSimpleClientset())
 	require.NoError(t, err)
 	require.NoError(t, c.modelServingsInformer.GetIndexer().Add(ms))
 	_, err = utils.CreateControllerRevision(context.Background(), c.kubeClientSet, ms, utils.ModelServingRevision(ms), ms.Spec.Template.Roles)
