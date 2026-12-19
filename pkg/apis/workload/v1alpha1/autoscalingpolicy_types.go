@@ -414,6 +414,10 @@ type HomogeneousTarget struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=1000000
 	MaxReplicas int32 `json:"maxReplicas"`
+
+	// Schedules overrides min/max during time windows.
+	// +optional
+	Schedules []AutoscalingSchedule `json:"schedules,omitempty"`
 }
 
 // HeterogeneousTarget defines the configuration for optimization-based autoscaling across multiple deployments.
@@ -508,6 +512,10 @@ type DisaggregatedTarget struct {
 	// within [minRatio, maxRatio] when denominator replica is non-zero.
 	// +optional
 	RatioConstraint *RoleRatioConstraint `json:"ratioConstraint,omitempty"`
+
+	// Schedules overrides per-role bounds during time windows.
+	// +optional
+	Schedules []AutoscalingSchedule `json:"schedules,omitempty"`
 }
 
 // RoleScalingParam defines the scaling configuration for one role.
@@ -558,4 +566,52 @@ type RoleRatioConstraint struct {
 	// MaxRatio is the maximum allowed value of
 	// replicas[numeratorRole] / replicas[denominatorRole].
 	MaxRatio resource.Quantity `json:"maxRatio"`
+}
+
+// AutoscalingSchedule defines a time window and the replica bounds active in it.
+// +kubebuilder:validation:XValidation:rule="(!has(self.minReplicas) || !has(self.maxReplicas)) || self.minReplicas <= self.maxReplicas",message="minReplicas must be <= maxReplicas"
+type AutoscalingSchedule struct {
+	// Name is unique within the target.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+
+	// Timezone is an IANA name; defaults to UTC.
+	// +optional
+	Timezone string `json:"timezone,omitempty"`
+
+	// DaysOfWeek: Mon..Sun; empty means every day.
+	// +optional
+	DaysOfWeek []string `json:"daysOfWeek,omitempty"`
+
+	// StartTime/EndTime are HH:MM; EndTime is exclusive.
+	StartTime string `json:"startTime"`
+	EndTime   string `json:"endTime"`
+
+	// Default bounds of the target in this window.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1000000
+	// +optional
+	MinReplicas *int32 `json:"minReplicas,omitempty"`
+
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=1000000
+	// +optional
+	MaxReplicas *int32 `json:"maxReplicas,omitempty"`
+
+	// Per-role bounds for DisaggregatedTarget.
+	// +optional
+	Roles map[string]ReplicaBounds `json:"roles,omitempty"`
+}
+
+// ReplicaBounds defines the replica range of one role in a schedule window.
+type ReplicaBounds struct {
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1000000
+	// +optional
+	MinReplicas *int32 `json:"minReplicas,omitempty"`
+
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=1000000
+	// +optional
+	MaxReplicas *int32 `json:"maxReplicas,omitempty"`
 }

@@ -412,6 +412,68 @@ spec:
                     maxProperties: 2
                     minProperties: 1
                     type: object
+                  schedules:
+                    description: Schedules overrides per-role bounds during time windows.
+                    items:
+                      description: AutoscalingSchedule defines a time window and the
+                        replica bounds active in it.
+                      properties:
+                        daysOfWeek:
+                          description: 'DaysOfWeek: Mon..Sun; empty means every day.'
+                          items:
+                            type: string
+                          type: array
+                        endTime:
+                          type: string
+                        maxReplicas:
+                          format: int32
+                          maximum: 1000000
+                          minimum: 1
+                          type: integer
+                        minReplicas:
+                          description: Default bounds of the target in this window.
+                          format: int32
+                          maximum: 1000000
+                          minimum: 0
+                          type: integer
+                        name:
+                          description: Name is unique within the target.
+                          minLength: 1
+                          type: string
+                        roles:
+                          additionalProperties:
+                            description: ReplicaBounds defines the replica range of
+                              one role in a schedule window.
+                            properties:
+                              maxReplicas:
+                                format: int32
+                                maximum: 1000000
+                                minimum: 1
+                                type: integer
+                              minReplicas:
+                                format: int32
+                                maximum: 1000000
+                                minimum: 0
+                                type: integer
+                            type: object
+                          description: Per-role bounds for DisaggregatedTarget.
+                          type: object
+                        startTime:
+                          description: StartTime/EndTime are HH:MM; EndTime is exclusive.
+                          type: string
+                        timezone:
+                          description: Timezone is an IANA name; defaults to UTC.
+                          type: string
+                      required:
+                      - endTime
+                      - name
+                      - startTime
+                      type: object
+                      x-kubernetes-validations:
+                      - message: minReplicas must be <= maxReplicas
+                        rule: (!has(self.minReplicas) || !has(self.maxReplicas)) ||
+                          self.minReplicas <= self.maxReplicas
+                    type: array
                   targetRef:
                     description: |-
                       TargetRef references the ModelServing deployment that contains
@@ -725,6 +787,68 @@ spec:
                     maximum: 1000000
                     minimum: 0
                     type: integer
+                  schedules:
+                    description: Schedules overrides min/max during time windows.
+                    items:
+                      description: AutoscalingSchedule defines a time window and the
+                        replica bounds active in it.
+                      properties:
+                        daysOfWeek:
+                          description: 'DaysOfWeek: Mon..Sun; empty means every day.'
+                          items:
+                            type: string
+                          type: array
+                        endTime:
+                          type: string
+                        maxReplicas:
+                          format: int32
+                          maximum: 1000000
+                          minimum: 1
+                          type: integer
+                        minReplicas:
+                          description: Default bounds of the target in this window.
+                          format: int32
+                          maximum: 1000000
+                          minimum: 0
+                          type: integer
+                        name:
+                          description: Name is unique within the target.
+                          minLength: 1
+                          type: string
+                        roles:
+                          additionalProperties:
+                            description: ReplicaBounds defines the replica range of
+                              one role in a schedule window.
+                            properties:
+                              maxReplicas:
+                                format: int32
+                                maximum: 1000000
+                                minimum: 1
+                                type: integer
+                              minReplicas:
+                                format: int32
+                                maximum: 1000000
+                                minimum: 0
+                                type: integer
+                            type: object
+                          description: Per-role bounds for DisaggregatedTarget.
+                          type: object
+                        startTime:
+                          description: StartTime/EndTime are HH:MM; EndTime is exclusive.
+                          type: string
+                        timezone:
+                          description: Timezone is an IANA name; defaults to UTC.
+                          type: string
+                      required:
+                      - endTime
+                      - name
+                      - startTime
+                      type: object
+                      x-kubernetes-validations:
+                      - message: minReplicas must be <= maxReplicas
+                        rule: (!has(self.minReplicas) || !has(self.maxReplicas)) ||
+                          self.minReplicas <= self.maxReplicas
+                    type: array
                   target:
                     description: Target defines the object to be monitored and scaled.
                     properties:

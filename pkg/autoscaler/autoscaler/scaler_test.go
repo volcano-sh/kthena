@@ -146,3 +146,98 @@ func TestNeedUpdateAfterPolicyEditOrRecreate(t *testing.T) {
 		})
 	}
 }
+
+func TestHomogeneousScheduledBounds(t *testing.T) {
+	config := &workload.HomogeneousTarget{
+		MinReplicas: 1,
+		MaxReplicas: 5,
+		Schedules: []workload.AutoscalingSchedule{{
+			Name:        "daily-peak",
+			StartTime:   "09:00",
+			EndTime:     "18:00",
+			MinReplicas: ptr(int32(10)),
+			MaxReplicas: ptr(int32(10)),
+		}},
+	}
+
+	inWindow := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	minReplicas, maxReplicas := homogeneousScheduledBounds(config, inWindow)
+	if minReplicas != 10 || maxReplicas != 10 {
+		t.Fatalf("in-window bounds = %d..%d, want 10..10", minReplicas, maxReplicas)
+	}
+
+	outside := time.Date(2026, 12, 14, 19, 0, 0, 0, time.UTC)
+	minReplicas, maxReplicas = homogeneousScheduledBounds(config, outside)
+	if minReplicas != 1 || maxReplicas != 5 {
+		t.Fatalf("outside-window bounds = %d..%d, want 1..5", minReplicas, maxReplicas)
+	}
+}
+
+func TestScheduleBounds(t *testing.T) {
+	tests := []struct {
+		name    string
+		active  *workload.AutoscalingSchedule
+		role    string
+		baseMin int32
+		baseMax int32
+		wantMin int32
+		wantMax int32
+	}{
+		{
+			name:    "no active schedule keeps base bounds",
+			baseMin: 1,
+			baseMax: 5,
+			wantMin: 1,
+			wantMax: 5,
+		},
+		{
+			name: "top-level schedule bounds override base",
+			active: &workload.AutoscalingSchedule{
+				MinReplicas: ptr(int32(4)),
+				MaxReplicas: ptr(int32(8)),
+			},
+			baseMin: 1,
+			baseMax: 5,
+			wantMin: 4,
+			wantMax: 8,
+		},
+		{
+			name: "role bounds override top-level and keep missing fields from base",
+			active: &workload.AutoscalingSchedule{
+				MinReplicas: ptr(int32(4)),
+				MaxReplicas: ptr(int32(8)),
+				Roles: map[string]workload.ReplicaBounds{
+					"prefill": {MaxReplicas: ptr(int32(12))},
+				},
+			},
+			role:    "prefill",
+			baseMin: 1,
+			baseMax: 5,
+			wantMin: 1,
+			wantMax: 12,
+		},
+		{
+			name: "role without override falls back to top-level",
+			active: &workload.AutoscalingSchedule{
+				MinReplicas: ptr(int32(4)),
+				MaxReplicas: ptr(int32(8)),
+				Roles: map[string]workload.ReplicaBounds{
+					"prefill": {MinReplicas: ptr(int32(2)), MaxReplicas: ptr(int32(6))},
+				},
+			},
+			role:    "decode",
+			baseMin: 1,
+			baseMax: 5,
+			wantMin: 4,
+			wantMax: 8,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotMin, gotMax := scheduleBounds(tt.active, tt.role, tt.baseMin, tt.baseMax)
+			if gotMin != tt.wantMin || gotMax != tt.wantMax {
+				t.Fatalf("bounds = %d..%d, want %d..%d", gotMin, gotMax, tt.wantMin, tt.wantMax)
+			}
+		})
+	}
+}

@@ -18,6 +18,7 @@ package autoscaler
 
 import (
 	"context"
+	"time"
 
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/autoscaler/algorithm"
@@ -70,11 +71,12 @@ func (autoscaler *Autoscaler) Scale(ctx context.Context, podLister listerv1.PodL
 		klog.Errorf("update metrics error: %v", err)
 		return -1, err
 	}
+	minReplicas, maxReplicas := homogeneousScheduledBounds(autoscaler.Meta.Config, time.Now())
 	result := scaleOneTarget(scaleOneTargetInput{
 		Status:                        autoscaler.Status,
 		Behavior:                      &autoscalePolicy.Spec.Behavior,
-		MinReplicas:                   autoscaler.Meta.Config.MinReplicas,
-		MaxReplicas:                   autoscaler.Meta.Config.MaxReplicas,
+		MinReplicas:                   minReplicas,
+		MaxReplicas:                   maxReplicas,
 		CurrentReplicas:               currentInstancesCount,
 		TolerancePercent:              autoscalePolicy.Spec.TolerancePercent,
 		MetricTargets:                 autoscaler.Collector.MetricTargets,
@@ -90,6 +92,47 @@ func (autoscaler *Autoscaler) Scale(ctx context.Context, podLister listerv1.PodL
 
 	klog.InfoS("autoscale controller", "currentInstancesCount", currentInstancesCount, "recommendedInstances", result.RecommendedReplicas, "correctedInstances", result.CorrectedReplicas)
 	return result.CorrectedReplicas, nil
+}
+
+// homogeneousScheduledBounds resolves the schedule active at now and applies its
+// top-level bounds over the static ones. Invalid schedules fall back to the
+// static bounds.
+func homogeneousScheduledBounds(config *workload.HomogeneousTarget, now time.Time) (int32, int32) {
+	minReplicas, maxReplicas := config.MinReplicas, config.MaxReplicas
+	active, err := algorithm.ResolveSchedule(config.Schedules, now)
+	if err != nil {
+		klog.ErrorS(err, "failed to resolve autoscaling schedules, using static bounds")
+		return minReplicas, maxReplicas
+	}
+	return scheduleBounds(active, "", minReplicas, maxReplicas)
+}
+
+// scheduleBounds applies the active schedule to base bounds for role. A non-empty
+// role prefers its per-role bounds; otherwise the schedule's top-level bounds
+// apply. Nil fields keep the base value.
+func scheduleBounds(active *workload.AutoscalingSchedule, role string, baseMin, baseMax int32) (int32, int32) {
+	if active == nil {
+		return baseMin, baseMax
+	}
+	minReplicas, maxReplicas := baseMin, baseMax
+	if role != "" {
+		if roleBounds, ok := active.Roles[role]; ok {
+			if roleBounds.MinReplicas != nil {
+				minReplicas = *roleBounds.MinReplicas
+			}
+			if roleBounds.MaxReplicas != nil {
+				maxReplicas = *roleBounds.MaxReplicas
+			}
+			return minReplicas, maxReplicas
+		}
+	}
+	if active.MinReplicas != nil {
+		minReplicas = *active.MinReplicas
+	}
+	if active.MaxReplicas != nil {
+		maxReplicas = *active.MaxReplicas
+	}
+	return minReplicas, maxReplicas
 }
 
 type scaleOneTargetInput struct {
