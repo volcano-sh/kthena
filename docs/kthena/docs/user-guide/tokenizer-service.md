@@ -126,6 +126,7 @@ Service environment variables (advanced, set via `extraEnv`):
 | `RENDERER_MAX_RESTARTS`            | `3`        | Consecutive restarts allowed for a crashed renderer                            |
 | `RENDERER_STABLE_WINDOW_SECONDS`   | `600`      | How long a renderer must run while ready before its budget is restored         |
 | `MAX_REQUEST_BODY_BYTES`           | `10485760` | Max proxied request body; raise it for larger inline media. Larger requests get `413` and the router falls back to engine rendering (unless fallback is disabled) |
+| `RENDERER_MAX_IN_FLIGHT`           | `0`        | Max concurrent requests proxied to one renderer; `0` = unlimited               |
 | `HF_TOKEN`                         | —          | Hugging Face token for gated models                                            |
 | `HF_ENDPOINT`                      | —          | Alternative Hugging Face endpoint, e.g. a private mirror                       |
 
