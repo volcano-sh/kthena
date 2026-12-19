@@ -38,9 +38,9 @@ var (
 
 	requestDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "kthena_tokenizer_request_duration_seconds",
-		Help:    "Time to serve a proxied tokenizer request, including the renderer call.",
+		Help:    "Time to serve a proxied tokenizer request by path, model and HTTP status code.",
 		Buckets: prometheus.ExponentialBuckets(0.001, 2, 14), // 1 ms to about 8 s
-	}, []string{"path", "model"})
+	}, []string{"path", "model", "code"})
 )
 
 // metricsRecorder captures the status code and model of one proxied request.
@@ -95,7 +95,8 @@ func (s *Server) instrument(path string, next http.HandlerFunc) http.HandlerFunc
 		if code == 0 {
 			code = http.StatusOK
 		}
-		requestsTotal.WithLabelValues(path, model, strconv.Itoa(code)).Inc()
-		requestDuration.WithLabelValues(path, model).Observe(time.Since(start).Seconds())
+		codeLabel := strconv.Itoa(code)
+		requestsTotal.WithLabelValues(path, model, codeLabel).Inc()
+		requestDuration.WithLabelValues(path, model, codeLabel).Observe(time.Since(start).Seconds())
 	}
 }

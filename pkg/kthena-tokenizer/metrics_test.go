@@ -70,7 +70,7 @@ func TestServerRecordsRequestMetrics(t *testing.T) {
 		ok      = `kthena_tokenizer_requests_total{code="200",model="served",path="/tokenize"}`
 		unknown = `kthena_tokenizer_requests_total{code="503",model="other",path="/tokenize"}`
 		invalid = `kthena_tokenizer_requests_total{code="400",model="other",path="/tokenize"}`
-		latency = `kthena_tokenizer_request_duration_seconds_count{model="served",path="/tokenize"}`
+		latency = `kthena_tokenizer_request_duration_seconds_count{code="200",model="served",path="/tokenize"}`
 	)
 	before := map[string]float64{}
 	for _, series := range []string{ok, unknown, invalid, latency} {
