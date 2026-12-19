@@ -94,7 +94,14 @@ func (j *JWTAuthenticator) parseAndValidate(tokenStr string) (jwt.Token, string,
 		return nil, "", fmt.Errorf("no JWKS available for token validation")
 	}
 
-	token, err := jwt.Parse([]byte(tokenStr), jwt.WithKeySet(jwksValue.Jwks, jws.WithInferAlgorithmFromKey(true)))
+	token, err := jwt.Parse(
+		[]byte(tokenStr),
+		jwt.WithKeySet(
+			jwksValue.Jwks,
+			jws.WithInferAlgorithmFromKey(true),
+		),
+		jwt.WithAcceptableSkew(time.Minute),
+	)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to parse jwt: %w", err)
 	}

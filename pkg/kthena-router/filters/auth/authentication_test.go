@@ -19,6 +19,8 @@ package auth
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -27,8 +29,11 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/lestrrat-go/jwx/v3/jwa"
+	"github.com/lestrrat-go/jwx/v3/jwk"
 	"github.com/lestrrat-go/jwx/v3/jwt"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/klog/v2"
 
 	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler/plugins/conf"
@@ -596,4 +601,97 @@ func TestAuthenticateTokenWithoutSubject(t *testing.T) {
 	sub, ok := token.Subject()
 	assert.False(t, ok, "a token created with jwt.New() has no subject claim")
 	assert.Empty(t, sub, "subject should be empty when not present")
+}
+
+// newRS256Key returns an RS256 private JWK with the given key ID.
+func newRS256Key(t *testing.T, kid string) jwk.Key {
+	t.Helper()
+	raw, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	key, err := jwk.Import(raw)
+	require.NoError(t, err)
+	require.NoError(t, key.Set(jwk.KeyIDKey, kid))
+	require.NoError(t, key.Set(jwk.AlgorithmKey, jwa.RS256()))
+	return key
+}
+
+func TestParseAndValidateTimeClaims(t *testing.T) {
+	signingKey := newRS256Key(t, "test-key")
+	// Same kid, different key material: only the signature check can reject it.
+	otherKey := newRS256Key(t, "test-key")
+	publicKey, err := jwk.PublicKeyOf(signingKey)
+	require.NoError(t, err)
+	set := jwk.NewSet()
+	require.NoError(t, set.AddKey(publicKey))
+	authenticator := &JWTAuthenticator{rotator: &JWKSRotator{jwks: &Jwks{Jwks: set, Issuer: "iss"}}}
+
+	now := time.Now()
+	exp := now.Add(time.Hour)
+	tests := []struct {
+		name    string
+		claims  map[string]any // set in addition to sub and iss
+		key     jwk.Key        // signing key, defaults to signingKey
+		wantErr string
+	}{
+		{
+			name:   "iat now",
+			claims: map[string]any{jwt.ExpirationKey: exp, jwt.IssuedAtKey: now},
+		},
+		{
+			name:   "iat 30s ahead is within the clock skew",
+			claims: map[string]any{jwt.ExpirationKey: exp, jwt.IssuedAtKey: now.Add(30 * time.Second)},
+		},
+		{
+			name:    "iat 2m ahead exceeds the clock skew",
+			claims:  map[string]any{jwt.ExpirationKey: exp, jwt.IssuedAtKey: now.Add(2 * time.Minute)},
+			wantErr: `"iat" not satisfied`,
+		},
+		{
+			name:    "exp in the past",
+			claims:  map[string]any{jwt.ExpirationKey: now.Add(-2 * time.Minute)},
+			wantErr: `"exp" not satisfied`,
+		},
+		{
+			name:    "exp missing",
+			claims:  map[string]any{jwt.IssuedAtKey: now},
+			wantErr: "expiration claim (exp) missing",
+		},
+		{
+			name:    "nbf in the future",
+			claims:  map[string]any{jwt.ExpirationKey: exp, jwt.NotBeforeKey: now.Add(2 * time.Minute)},
+			wantErr: `"nbf" not satisfied`,
+		},
+		{
+			name:    "signed with a different key",
+			claims:  map[string]any{jwt.ExpirationKey: exp, jwt.IssuedAtKey: now},
+			key:     otherKey,
+			wantErr: "could not verify message",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			token := jwt.New()
+			require.NoError(t, token.Set(jwt.SubjectKey, "user"))
+			require.NoError(t, token.Set(jwt.IssuerKey, "iss"))
+			for name, value := range tt.claims {
+				require.NoError(t, token.Set(name, value))
+			}
+			key := signingKey
+			if tt.key != nil {
+				key = tt.key
+			}
+			signed, err := jwt.Sign(token, jwt.WithKey(jwa.RS256(), key))
+			require.NoError(t, err)
+
+			_, sub, err := authenticator.parseAndValidate(string(signed))
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "user", sub)
+		})
+	}
 }
