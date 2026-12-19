@@ -68,19 +68,14 @@ type Config struct {
 	// RendererStartupTimeout is how long a renderer may take to become
 	// healthy before it is marked failed.
 	RendererStartupTimeout time.Duration
-	// RendererMaxRestarts is how many consecutive restarts a crashed renderer
-	// gets; the count resets after it stays ready for RendererStableWindow.
-	RendererMaxRestarts int
 	// RendererStableWindow is how long a renderer must run while ready before
-	// its restart budget is restored.
+	// its restart backoff resets.
 	RendererStableWindow time.Duration
-	// RendererBackoffBase is the initial delay before the first restart attempt.
-	// The delay doubles on every consecutive failure up to RendererBackoffMax.
-	// Set to zero (the default for unset) to restart immediately on every tick,
-	// matching the pre-backoff behaviour.
+	// RendererBackoffBase is how long a failed renderer waits before it is
+	// restarted. The delay doubles with every consecutive failure, up to
+	// RendererBackoffMax.
 	RendererBackoffBase time.Duration
-	// RendererBackoffMax caps the restart delay introduced by exponential
-	// backoff. Ignored when RendererBackoffBase is zero.
+	// RendererBackoffMax caps the restart delay.
 	RendererBackoffMax time.Duration
 	// ProxyTimeout bounds a proxied /tokenize request.
 	ProxyTimeout time.Duration
@@ -105,10 +100,9 @@ func ConfigFromEnv() Config {
 		RendererCommand:        envFields("VLLM_RENDER_COMMAND", "vllm launch render"),
 		RendererExtraArgs:      envFields("VLLM_RENDER_EXTRA_ARGS", ""),
 		RendererStartupTimeout: time.Duration(envPositiveInt("RENDERER_STARTUP_TIMEOUT_SECONDS", 600)) * time.Second,
-		RendererMaxRestarts:    envInt("RENDERER_MAX_RESTARTS", 3),
 		RendererStableWindow:   time.Duration(envInt("RENDERER_STABLE_WINDOW_SECONDS", 600)) * time.Second,
-		RendererBackoffBase:    time.Duration(envInt("RENDERER_BACKOFF_BASE_SECONDS", 0)) * time.Second,
-		RendererBackoffMax:     time.Duration(envInt("RENDERER_BACKOFF_MAX_SECONDS", 300)) * time.Second,
+		RendererBackoffBase:    time.Duration(envPositiveInt("RENDERER_BACKOFF_BASE_SECONDS", 10)) * time.Second,
+		RendererBackoffMax:     time.Duration(envPositiveInt("RENDERER_BACKOFF_MAX_SECONDS", 300)) * time.Second,
 		ProxyTimeout:           time.Duration(envPositiveInt("PROXY_TIMEOUT_SECONDS", 5)) * time.Second,
 		MaxRequestBodyBytes:    int64(envInt("MAX_REQUEST_BODY_BYTES", defaultMaxRequestBody)),
 	}

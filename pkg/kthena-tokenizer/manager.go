@@ -66,26 +66,19 @@ type renderer struct {
 	status   RendererStatus
 	restarts int
 	lastErr  string
-	// budgetUsed counts restarts since the budget was last restored; restarts
-	// stays the lifetime total reported by /models.
-	budgetUsed int
-	// readyAt is when the current subprocess became ready and exitedAt is when
-	// it was seen to exit; both zero otherwise. Their difference is how long
-	// the renderer actually ran, which is what restores the budget. Time since
-	// readyAt would not do: it keeps growing while the process is dead.
+	// failures counts consecutive failures since the renderer last ran stably
+	// and sets the restart backoff; restarts stays the lifetime total reported
+	// by /models.
+	failures int
+	// retryAt is when a failed renderer may be relaunched. It is set when the
+	// failure is seen, so a renderer that fails slowly still waits it out.
+	retryAt time.Time
+	// readyAt and exitedAt are when the subprocess last became ready and last
+	// exited. After a crash, their difference is how long the renderer
+	// actually ran, which is what resets the backoff. Time since readyAt would
+	// not do: it keeps growing while the process is dead.
 	readyAt  time.Time
 	exitedAt time.Time
-
-	// nextRetryAfter is the earliest time restartCrashed may relaunch this
-	// renderer. Zero means "retry immediately". It is set when the renderer
-	// is observed to fail (in setFailed) and cleared on a successful ready
-	// transition.
-	nextRetryAfter time.Time
-	// consecutiveFailures counts how many times this renderer has failed since
-	// it last became ready. It drives the exponential backoff exponent and is
-	// reset to zero on each successful StatusReady transition. Unlike budgetUsed
-	// it is not capped by RendererMaxRestarts.
-	consecutiveFailures int
 
 	cmd    *exec.Cmd
 	cancel context.CancelFunc
@@ -100,7 +93,7 @@ func (r *renderer) endpoint() string {
 // RendererManager reconciles desired models against running renderer
 // subprocesses: it launches one `vllm launch render` per served model with a
 // configured tokenizer source, waits for it to become healthy, and restarts
-// crashed renderers within a bounded budget.
+// crashed renderers with exponential backoff.
 type RendererManager struct {
 	config Config
 	client *http.Client
@@ -334,8 +327,6 @@ func (m *RendererManager) waitReady(r *renderer) {
 				r.status = StatusReady
 				r.lastErr = ""
 				r.readyAt = time.Now()
-				r.nextRetryAfter = time.Time{} // reset backoff on success
-				r.consecutiveFailures = 0      // reset backoff exponent on success
 				klog.Infof("Tokenizer for model %s ready at %s", r.model, r.endpoint())
 			}
 			m.mu.Unlock()
@@ -354,20 +345,16 @@ func (m *RendererManager) setFailed(r *renderer, msg string) {
 	}
 	r.status = StatusFailed
 	r.lastErr = msg
-	r.consecutiveFailures++
-	// Set the backoff window at failure-observation time, not at restart-schedule
-	// time, so that a slow startup failure (e.g. health-check timeout after 25s)
-	// doesn't consume the window before we ever get to restartCrashed.
-	if m.config.RendererBackoffBase > 0 {
-		r.nextRetryAfter = time.Now().Add(rendererBackoffDelay(m.config, r.consecutiveFailures))
-	}
+	r.failures++
+	r.retryAt = time.Now().Add(rendererBackoffDelay(m.config, r.failures))
 	klog.Errorf("Renderer for model %s failed: %s", r.model, msg)
 }
 
 // restartCrashed relaunches renderers whose subprocess exited — whether they
-// crashed after becoming ready or failed during startup — within the restart
-// budget.
+// crashed after becoming ready or failed during startup — once their backoff
+// has elapsed.
 func (m *RendererManager) restartCrashed() {
+	now := time.Now()
 	m.mu.Lock()
 	var toRestart []*renderer
 	for _, r := range m.renderers {
@@ -382,6 +369,15 @@ func (m *RendererManager) restartCrashed() {
 				// Still running.
 				continue
 			}
+			// Serving for the whole window means it recovered rather than
+			// crash looped, so the backoff starts over.
+			if r.exitedAt.Sub(r.readyAt) >= m.config.RendererStableWindow {
+				r.failures = 0
+			}
+			r.status = StatusFailed
+			r.lastErr = "renderer exited after becoming ready"
+			r.failures++
+			r.retryAt = r.exitedAt.Add(rendererBackoffDelay(m.config, r.failures))
 		case StatusFailed:
 			// Startup failures (spawn error, crash before healthy, or health
 			// timeout) are retried once the previous subprocess, if any, has
@@ -397,91 +393,28 @@ func (m *RendererManager) restartCrashed() {
 		default:
 			continue
 		}
-		// Serving for the whole window means it recovered rather than crash
-		// looped, so give the budget back. The run is measured to the exit:
-		// time since readyAt keeps growing while the process is dead.
-		if !r.readyAt.IsZero() && !r.exitedAt.IsZero() &&
-			r.exitedAt.Sub(r.readyAt) >= m.config.RendererStableWindow {
-			r.budgetUsed = 0
-		}
-		// This exit is accounted for either way. Keeping the timestamps would
-		// let a later tick credit the downtime of an exhausted renderer as a
-		// stable run and relaunch it.
-		r.readyAt, r.exitedAt = time.Time{}, time.Time{}
-		if r.budgetUsed >= m.config.RendererMaxRestarts {
-			// Only log the transition once; already-failed renderers keep
-			// their original error message.
-			if r.status == StatusReady {
-				r.status = StatusFailed
-				r.lastErr = "restart budget exhausted"
-				klog.Errorf("Renderer for model %s failed: restart budget exhausted", r.model)
-			}
+		if now.Before(r.retryAt) {
 			continue
-		}
-		// Respect exponential backoff: skip this tick if the delay has not
-		// elapsed since the last restart attempt.
-		if !r.nextRetryAfter.IsZero() && time.Now().Before(r.nextRetryAfter) {
-			continue
-		}
-		// A ready renderer that crashes exits without going through setFailed,
-		// so we set the backoff window on the first crash tick and defer the
-		// actual restart to the next tick (after the window elapses). Renderers
-		// that went through setFailed (startup failures) have their window set
-		// already, so they fall through to the restart path immediately.
-		if r.status == StatusReady && m.config.RendererBackoffBase > 0 {
-			r.consecutiveFailures++
-			r.nextRetryAfter = time.Now().Add(rendererBackoffDelay(m.config, r.consecutiveFailures))
-			r.status = StatusFailed
-			r.lastErr = "renderer exited unexpectedly"
-			continue // wait for the backoff window; next tick will restart
 		}
 		r.restarts++
-		r.budgetUsed++
 		r.status = StatusLoading
 		toRestart = append(toRestart, r)
 	}
 	m.mu.Unlock()
 
 	for _, r := range toRestart {
-		klog.Warningf("Restarting renderer for model %s (budget %d/%d, consecutive failures %d), next backoff window ends at %s",
-			r.model, r.budgetUsed, m.config.RendererMaxRestarts, r.consecutiveFailures,
-			func() string {
-				if r.nextRetryAfter.IsZero() {
-					return "none"
-				}
-				return r.nextRetryAfter.Format(time.RFC3339)
-			}())
+		klog.Warningf("Restarting renderer for model %s (consecutive failures: %d)", r.model, r.failures)
 		go m.launch(r)
 	}
 }
 
-// rendererBackoffDelay returns the restart delay for the given attempt number
-// (1-indexed, already incremented before this call) using exponential backoff.
-// The delay is cfg.RendererBackoffBase * 2^(attempt-1), capped at
-// cfg.RendererBackoffMax. When RendererBackoffMax is zero, the delay is
-// uncapped.
-func rendererBackoffDelay(cfg Config, attempt int) time.Duration {
-	if cfg.RendererBackoffBase <= 0 {
-		return 0
+// rendererBackoffDelay is how long to wait before relaunching a renderer after
+// its nth consecutive failure: the base delay, doubled for every earlier
+// failure and capped at the max.
+func rendererBackoffDelay(config Config, failures int) time.Duration {
+	delay := config.RendererBackoffBase
+	for i := 1; i < failures && delay < config.RendererBackoffMax; i++ {
+		delay *= 2
 	}
-	delay := cfg.RendererBackoffBase
-	for i := 1; i < attempt; i++ {
-		next := delay * 2
-		// Guard against int64 overflow and enforce the cap.
-		if next <= delay {
-			// Overflow: pin at the maximum representable delay.
-			if cfg.RendererBackoffMax > 0 {
-				return cfg.RendererBackoffMax
-			}
-			return delay
-		}
-		delay = next
-		if cfg.RendererBackoffMax > 0 && delay >= cfg.RendererBackoffMax {
-			return cfg.RendererBackoffMax
-		}
-	}
-	if cfg.RendererBackoffMax > 0 && delay > cfg.RendererBackoffMax {
-		return cfg.RendererBackoffMax
-	}
-	return delay
+	return min(delay, config.RendererBackoffMax)
 }

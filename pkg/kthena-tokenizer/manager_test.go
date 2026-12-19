@@ -66,7 +66,6 @@ func testConfig(t *testing.T, basePort int, models map[string]string) Config {
 		RendererBasePort:       basePort,
 		RendererCommand:        []string{os.Args[0], "-test.run=TestHelperRenderer", "--"},
 		RendererStartupTimeout: 30 * time.Second,
-		RendererMaxRestarts:    3,
 		RendererStableWindow:   time.Second,
 		ProxyTimeout:           5 * time.Second,
 	}
@@ -166,25 +165,26 @@ func TestRendererManagerRestartsStartupFailures(t *testing.T) {
 	assert.GreaterOrEqual(t, infos[0].Restarts, 1)
 }
 
-func TestRendererManagerStartupRestartBudget(t *testing.T) {
-	// A renderer that always fails to start stops being retried once the
-	// restart budget is exhausted.
+func TestRendererManagerKeepsRetryingStartupFailures(t *testing.T) {
+	// A renderer that always fails to start is never given up on: it keeps
+	// being retried, only with a growing delay.
 	cfg := testConfig(t, 18350, map[string]string{"served": "some/source"})
 	cfg.RendererCommand = []string{filepath.Join(t.TempDir(), "no-such-renderer")}
-	cfg.RendererMaxRestarts = 2
 	m := NewRendererManager(cfg)
 	defer m.shutdown()
 
 	m.SetModels(map[string]struct{}{"served": {}})
 	waitForStatus(t, m, "served", StatusFailed)
 
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 5; i++ {
 		m.restartCrashed()
 		waitForStatus(t, m, "served", StatusFailed)
 	}
 	infos := m.Snapshot()
 	require.Len(t, infos, 1)
-	assert.Equal(t, 2, infos[0].Restarts)
+	assert.Equal(t, 5, infos[0].Restarts)
+	failures, _ := backoffState(t, m, "served")
+	assert.Equal(t, 6, failures)
 }
 
 func TestRendererManagerUnloadsRendererThatNeverStarted(t *testing.T) {
@@ -222,83 +222,134 @@ func crashRenderer(t *testing.T, m *RendererManager, model string) {
 	}
 }
 
-func TestRendererManagerRestartBudgetResetsAfterStableRun(t *testing.T) {
-	// A renderer that crashes, recovers and serves for a while must still be
-	// restarted the next time it dies.
-	cfg := testConfig(t, 18370, map[string]string{"served": "some/source"})
-	cfg.RendererMaxRestarts = 1
-	cfg.RendererStableWindow = 200 * time.Millisecond
-	m := NewRendererManager(cfg)
-	defer m.shutdown()
-
-	m.SetModels(map[string]struct{}{"served": {}})
-	waitForStatus(t, m, "served", StatusReady)
-
-	for i := 1; i <= 2; i++ {
-		time.Sleep(2 * cfg.RendererStableWindow)
-		crashRenderer(t, m, "served")
-		// The monitor loop is not running in this test, so drive retries here.
-		require.Eventually(t, func() bool {
-			m.restartCrashed()
-			_, ok := m.EndpointFor("served")
-			return ok
-		}, 20*time.Second, 100*time.Millisecond, "renderer did not recover from crash %d", i)
-	}
-
-	infos := m.Snapshot()
-	require.Len(t, infos, 1)
-	// Restarts is the lifetime total, not the budget.
-	assert.Equal(t, 2, infos[0].Restarts)
+// backoffState returns a renderer's consecutive failures and how long after
+// its last exit it may be restarted.
+func backoffState(t *testing.T, m *RendererManager, model string) (int, time.Duration) {
+	t.Helper()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r := m.renderers[model]
+	require.NotNil(t, r, "no renderer for model %s", model)
+	return r.failures, r.retryAt.Sub(r.exitedAt)
 }
 
-func TestRendererManagerRestartBudgetIsNotRestoredByFlapping(t *testing.T) {
+func TestRendererManagerBackoffResetsAfterStableRun(t *testing.T) {
+	// A renderer that failed, then recovered and served for a while, starts
+	// over from the base delay the next time it dies.
+	cfg := testConfig(t, 18370, map[string]string{"served": "some/source"})
+	marker := filepath.Join(t.TempDir(), "started-once")
+	cfg.RendererCommand = []string{"sh", "-c", fmt.Sprintf(
+		`if [ ! -f %q ]; then touch %q; exit 1; fi; exec %q -test.run=TestHelperRenderer -- "$@"`,
+		marker, marker, os.Args[0]), "renderer"}
+	cfg.RendererStableWindow = 200 * time.Millisecond
+	cfg.RendererBackoffBase = 100 * time.Millisecond
+	cfg.RendererBackoffMax = time.Minute
+	m := NewRendererManager(cfg)
+	defer m.shutdown()
+
+	m.SetModels(map[string]struct{}{"served": {}})
+	waitForStatus(t, m, "served", StatusFailed)
+	// The monitor loop is not running in this test, so drive retries here.
+	require.Eventually(t, func() bool {
+		m.restartCrashed()
+		_, ok := m.EndpointFor("served")
+		return ok
+	}, 20*time.Second, 100*time.Millisecond, "renderer did not recover after startup failure")
+
+	time.Sleep(2 * cfg.RendererStableWindow)
+	crashRenderer(t, m, "served")
+	m.restartCrashed()
+
+	failures, delay := backoffState(t, m, "served")
+	assert.Equal(t, 1, failures)
+	assert.Equal(t, cfg.RendererBackoffBase, delay)
+}
+
+func TestRendererManagerBackoffGrowsWhileFlapping(t *testing.T) {
 	// A renderer that becomes ready and dies straight away is still crash
-	// looping, so it must stop being restarted once the budget is spent.
+	// looping: the crash is recorded without relaunching it, and each crash
+	// waits twice as long as the one before.
 	cfg := testConfig(t, 18380, map[string]string{"served": "some/source"})
-	cfg.RendererMaxRestarts = 2
-	// Short enough that the test can wait past it, well above the time each
-	// flap spends ready (the status poll notices within ~100ms).
+	// Well above the time each flap spends ready (the status poll notices
+	// within ~100ms).
 	cfg.RendererStableWindow = 2 * time.Second
+	cfg.RendererBackoffBase = 500 * time.Millisecond
+	cfg.RendererBackoffMax = time.Minute
 	m := NewRendererManager(cfg)
 	defer m.shutdown()
 
 	m.SetModels(map[string]struct{}{"served": {}})
 	waitForStatus(t, m, "served", StatusReady)
 
-	for i := 1; i <= cfg.RendererMaxRestarts; i++ {
-		crashRenderer(t, m, "served")
-		require.Eventually(t, func() bool {
-			m.restartCrashed()
-			_, ok := m.EndpointFor("served")
-			return ok
-		}, 20*time.Second, 100*time.Millisecond, "renderer did not recover from crash %d", i)
-	}
-
-	crashRenderer(t, m, "served")
-	require.Eventually(t, func() bool {
-		m.restartCrashed()
-		for _, info := range m.Snapshot() {
-			if info.Model == "served" {
-				return info.Status == string(StatusFailed)
-			}
+	for i := 1; i <= 3; i++ {
+		if i > 1 {
+			// The monitor loop is not running in this test, so drive retries here.
+			require.Eventually(t, func() bool {
+				m.restartCrashed()
+				_, ok := m.EndpointFor("served")
+				return ok
+			}, 20*time.Second, 100*time.Millisecond, "renderer did not recover from crash %d", i-1)
 		}
-		return false
-	}, 20*time.Second, 100*time.Millisecond, "renderer kept restarting past its budget")
+		crashRenderer(t, m, "served")
+		m.restartCrashed()
 
+		infos := m.Snapshot()
+		require.Len(t, infos, 1)
+		assert.Equal(t, string(StatusFailed), infos[0].Status, "crash %d was relaunched before its backoff", i)
+		assert.Equal(t, i-1, infos[0].Restarts)
+		failures, delay := backoffState(t, m, "served")
+		assert.Equal(t, i, failures)
+		assert.Equal(t, time.Duration(1<<(i-1))*cfg.RendererBackoffBase, delay)
+	}
+}
+
+func TestRendererManagerBackoffStartsAtFailure(t *testing.T) {
+	// A renderer that takes longer than the backoff to fail still waits the
+	// full backoff after failing instead of being relaunched straight away.
+	cfg := testConfig(t, 18450, map[string]string{"served": "some/source"})
+	cfg.RendererCommand = []string{"sh", "-c", "sleep 2; exit 1"}
+	cfg.RendererBackoffBase = time.Second
+	cfg.RendererBackoffMax = time.Minute
+	m := NewRendererManager(cfg)
+	defer m.shutdown()
+
+	m.SetModels(map[string]struct{}{"served": {}})
+	waitForStatus(t, m, "served", StatusFailed)
+
+	m.restartCrashed()
 	infos := m.Snapshot()
 	require.Len(t, infos, 1)
-	assert.Equal(t, "restart budget exhausted", infos[0].LastError)
-	assert.Equal(t, cfg.RendererMaxRestarts, infos[0].Restarts)
+	assert.Equal(t, 0, infos[0].Restarts, "relaunched before the backoff elapsed")
 
-	// The budget is restored by a stable run, not by lying dead for the
-	// window. Nothing is running now, so later ticks must leave it failed.
-	time.Sleep(2 * cfg.RendererStableWindow)
-	m.restartCrashed()
-	infos = m.Snapshot()
-	require.Len(t, infos, 1)
-	assert.Equal(t, string(StatusFailed), infos[0].Status,
-		"an exhausted renderer was relaunched after the window passed with it dead")
-	assert.Equal(t, cfg.RendererMaxRestarts, infos[0].Restarts)
+	require.Eventually(t, func() bool {
+		m.restartCrashed()
+		infos := m.Snapshot()
+		return len(infos) == 1 && infos[0].Restarts == 1
+	}, 20*time.Second, 100*time.Millisecond, "renderer was not relaunched after the backoff")
+}
+
+func TestRendererBackoffDelay(t *testing.T) {
+	cfg := Config{RendererBackoffBase: 10 * time.Second, RendererBackoffMax: 300 * time.Second}
+	tests := []struct {
+		failures int
+		want     time.Duration
+	}{
+		{1, 10 * time.Second},
+		{2, 20 * time.Second},
+		{3, 40 * time.Second},
+		{4, 80 * time.Second},
+		{5, 160 * time.Second},
+		{6, 300 * time.Second},
+		{7, 300 * time.Second},
+		{1000, 300 * time.Second},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, rendererBackoffDelay(cfg, tt.failures), "failure %d", tt.failures)
+	}
+
+	// A max below the base caps the first delay too.
+	cfg.RendererBackoffMax = 5 * time.Second
+	assert.Equal(t, 5*time.Second, rendererBackoffDelay(cfg, 1))
 }
 
 func TestAllocatePortSkipsFrontendPort(t *testing.T) {
@@ -308,204 +359,4 @@ func TestAllocatePortSkipsFrontendPort(t *testing.T) {
 
 	m.renderers["a"] = &renderer{model: "a", port: first}
 	assert.Equal(t, 8202, m.allocatePortLocked())
-}
-
-// TestRendererManagerBackoffDelaysRestart verifies that with RendererBackoffBase
-// set, restartCrashed does not relaunch a failed renderer until the backoff
-// window elapses.
-func TestRendererManagerBackoffDelaysRestart(t *testing.T) {
-	cfg := testConfig(t, 18370, map[string]string{"served": "some/source"})
-	cfg.RendererCommand = []string{filepath.Join(t.TempDir(), "no-such-renderer")}
-	cfg.RendererMaxRestarts = 3
-	// 500 ms backoff: short enough for the test not to be flaky on slow CI,
-	// long enough to verify that an immediately following tick is suppressed.
-	cfg.RendererBackoffBase = 500 * time.Millisecond
-	cfg.RendererBackoffMax = 5 * time.Second
-	m := NewRendererManager(cfg)
-	defer m.shutdown()
-
-	m.SetModels(map[string]struct{}{"served": {}})
-	waitForStatus(t, m, "served", StatusFailed)
-
-	// setFailed() set nextRetryAfter at failure-observation time, so an
-	// immediate restartCrashed call must be suppressed by the backoff window.
-	m.restartCrashed()
-	infos := m.Snapshot()
-	require.Len(t, infos, 1)
-	assert.Equal(t, 0, infos[0].Restarts, "call within backoff window must be suppressed")
-
-	// After the window expires, the restart must proceed.
-	require.Eventually(t, func() bool {
-		m.restartCrashed()
-		for _, info := range m.Snapshot() {
-			if info.Model == "served" && info.Restarts >= 1 {
-				return true
-			}
-		}
-		return false
-	}, 5*time.Second, 50*time.Millisecond, "restart should proceed after backoff window")
-
-	// Another immediate call after the restart must again be suppressed.
-	waitForStatus(t, m, "served", StatusFailed)
-	m.restartCrashed()
-	infos = m.Snapshot()
-	require.Len(t, infos, 1)
-	assert.Equal(t, 1, infos[0].Restarts, "second call within window must be suppressed")
-}
-
-// TestRendererManagerBackoffExponentialIncrease verifies that the delay doubles
-// with each consecutive restart.
-func TestRendererManagerBackoffExponentialIncrease(t *testing.T) {
-	tests := []struct {
-		name      string
-		base      time.Duration
-		max       time.Duration
-		attempt   int
-		wantDelay time.Duration
-	}{
-		{name: "attempt_1_no_cap", base: 10 * time.Second, max: 0, attempt: 1, wantDelay: 10 * time.Second},
-		{name: "attempt_2_no_cap", base: 10 * time.Second, max: 0, attempt: 2, wantDelay: 20 * time.Second},
-		{name: "attempt_3_no_cap", base: 10 * time.Second, max: 0, attempt: 3, wantDelay: 40 * time.Second},
-		{name: "attempt_4_capped", base: 10 * time.Second, max: 30 * time.Second, attempt: 4, wantDelay: 30 * time.Second},
-		{name: "attempt_2_hits_cap", base: 10 * time.Second, max: 15 * time.Second, attempt: 2, wantDelay: 15 * time.Second},
-		{name: "zero_base_returns_zero", base: 0, max: 300 * time.Second, attempt: 1, wantDelay: 0},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := Config{RendererBackoffBase: tt.base, RendererBackoffMax: tt.max}
-			got := rendererBackoffDelay(cfg, tt.attempt)
-			assert.Equal(t, tt.wantDelay, got)
-		})
-	}
-}
-
-// TestRendererManagerNoBackoffWhenBaseIsZero verifies backward-compatibility:
-// when RendererBackoffBase is zero, restartCrashed retries on every call.
-func TestRendererManagerNoBackoffWhenBaseIsZero(t *testing.T) {
-	cfg := testConfig(t, 18380, map[string]string{"served": "some/source"})
-	cfg.RendererCommand = []string{filepath.Join(t.TempDir(), "no-such-renderer")}
-	cfg.RendererMaxRestarts = 3
-	// Explicit zero disables backoff.
-	cfg.RendererBackoffBase = 0
-	m := NewRendererManager(cfg)
-	defer m.shutdown()
-
-	m.SetModels(map[string]struct{}{"served": {}})
-	waitForStatus(t, m, "served", StatusFailed)
-
-	// Three consecutive restartCrashed calls should each increment the counter
-	// (no backoff suppression).
-	for want := 1; want <= 3; want++ {
-		require.Eventually(t, func() bool {
-			m.restartCrashed()
-			for _, info := range m.Snapshot() {
-				if info.Model == "served" && info.Restarts == want {
-					return true
-				}
-			}
-			return false
-		}, 5*time.Second, 50*time.Millisecond, "restart %d did not fire", want)
-		waitForStatus(t, m, "served", StatusFailed)
-	}
-
-	// Budget is now exhausted; a further call must not increment.
-	m.restartCrashed()
-	waitForStatus(t, m, "served", StatusFailed)
-	infos := m.Snapshot()
-	require.Len(t, infos, 1)
-	assert.Equal(t, 3, infos[0].Restarts, "restart counter must not exceed budget")
-}
-
-// TestRendererManagerBackoffResetOnRecovery verifies that nextRetryAfter is
-// cleared when a renderer transitions to StatusReady, so a subsequent crash
-// starts the backoff sequence fresh rather than reusing a stale future window.
-func TestRendererManagerBackoffResetOnRecovery(t *testing.T) {
-	cfg := testConfig(t, 18390, map[string]string{"served": "some/source"})
-	marker := filepath.Join(t.TempDir(), "started-once")
-	cfg.RendererCommand = []string{"sh", "-c", fmt.Sprintf(
-		`if [ ! -f %q ]; then touch %q; exit 1; fi; exec %q -test.run=TestHelperRenderer -- "$@"`,
-		marker, marker, os.Args[0]), "renderer"}
-	cfg.RendererMaxRestarts = 3
-	cfg.RendererBackoffBase = 100 * time.Millisecond
-	cfg.RendererBackoffMax = 1 * time.Second
-	m := NewRendererManager(cfg)
-	defer m.shutdown()
-
-	m.SetModels(map[string]struct{}{"served": {}})
-	// First launch fails, sets a backoff window.
-	waitForStatus(t, m, "served", StatusFailed)
-
-	// Drive restarts until the renderer recovers.
-	require.Eventually(t, func() bool {
-		m.restartCrashed()
-		for _, info := range m.Snapshot() {
-			if info.Model == "served" && info.Status == string(StatusReady) {
-				return true
-			}
-		}
-		return false
-	}, 10*time.Second, 100*time.Millisecond, "renderer did not recover")
-
-	// Verify both backoff fields are cleared: nextRetryAfter must be zero and
-	// consecutiveFailures must be reset so the next crash starts from base delay.
-	m.mu.Lock()
-	r := m.renderers["served"]
-	m.mu.Unlock()
-	require.NotNil(t, r)
-	assert.True(t, r.nextRetryAfter.IsZero(),
-		"nextRetryAfter should be cleared after a successful ready transition")
-	assert.Equal(t, 0, r.consecutiveFailures,
-		"consecutiveFailures should reset to 0 after a successful ready transition")
-}
-
-// TestRendererManagerBackoffDelaysRestartAfterReadyCrash verifies the specific
-// FAUST-BENCHOU regression: when a renderer that reached StatusReady crashes,
-// the first restartCrashed tick must NOT immediately restart it. It must set
-// the backoff window and defer the restart to a later tick, so the renderer is
-// not relaunched before the window elapses.
-func TestRendererManagerBackoffDelaysRestartAfterReadyCrash(t *testing.T) {
-	cfg := testConfig(t, 18400, map[string]string{"served": "some/source"})
-	cfg.RendererMaxRestarts = 3
-	cfg.RendererBackoffBase = 500 * time.Millisecond
-	cfg.RendererBackoffMax = 5 * time.Second
-	m := NewRendererManager(cfg)
-	defer m.shutdown()
-
-	m.SetModels(map[string]struct{}{"served": {}})
-	// Wait until the renderer is ready.
-	waitForStatus(t, m, "served", StatusReady)
-
-	// Kill the subprocess to simulate a crash-after-ready.
-	m.mu.Lock()
-	r := m.renderers["served"]
-	m.mu.Unlock()
-	require.NotNil(t, r)
-	r.cancel()
-	// Wait for the subprocess exit to be recorded (done channel closed).
-	select {
-	case <-r.done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("renderer subprocess did not exit after cancel")
-	}
-
-	// First restartCrashed tick: renderer is StatusReady, done is closed. The
-	// fix requires this tick to set nextRetryAfter and NOT append to toRestart.
-	m.restartCrashed()
-	infos := m.Snapshot()
-	require.Len(t, infos, 1)
-	assert.Equal(t, 0, infos[0].Restarts,
-		"first tick after ready crash must set backoff window and not restart immediately")
-	assert.Equal(t, string(StatusFailed), infos[0].Status,
-		"status must be StatusFailed after backoff window is set")
-
-	// After the window expires, the restart must proceed.
-	require.Eventually(t, func() bool {
-		m.restartCrashed()
-		for _, info := range m.Snapshot() {
-			if info.Model == "served" && info.Restarts >= 1 {
-				return true
-			}
-		}
-		return false
-	}, 5*time.Second, 50*time.Millisecond, "restart should proceed after backoff window elapses")
 }
