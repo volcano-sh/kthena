@@ -53,7 +53,7 @@ kthenaRouter:
   drainTimeout: 5m
   # batch configures the OpenAI-compatible batch API (batches not yet in Gateway API mode)
   batch:
-    # enabled turns the batch API on; it needs the Redis from the redis-config ConfigMap
+    # enabled turns the batch API on; it needs redis-config (<release>-redis-config for scoped routers)
     enabled: false
     # storage is the volume that every router replica shares
     storage:
@@ -135,6 +135,20 @@ kthenaRouter:
     #       user_id: sub
     #       tenant: https://example.com/tenant
     claimFields: {}
+  # watchScope limits the objects kthena-router watches, so that it serves only
+  # a subset of models. It is rendered into the router ConfigMap as watchScope
+  # and is not supported together with gatewayAPI.enabled. It is also passed to
+  # kthena-tokenizer as WATCH_NAMESPACE and WATCH_LABEL_SELECTOR.
+  watchScope:
+    # namespace limits ModelRoutes, ModelServers, ExternalModelProviders,
+    # credential Secrets and Pods to this namespace. Omitted or empty watches all
+    # namespaces and requires empty matchLabels. Scoped routers use release-specific names.
+    namespace: ""
+    labelSelector:
+      # matchLabels limits ModelRoutes, ModelServers and ExternalModelProviders to
+      # those carrying all of these labels within the namespace. Quote values.
+      # Non-empty labels require a namespace. Pods are not filtered by these labels.
+      matchLabels: {}
   # gatewayAPI configuration
   gatewayAPI:
     # enabled controls whether Gateway API related features are enabled

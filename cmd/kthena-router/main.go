@@ -35,8 +35,6 @@ import (
 	webhookcert "github.com/volcano-sh/kthena/pkg/webhook/cert"
 )
 
-const validatingWebhookConfigurationName = "kthena-router-validating-webhook"
-
 func main() {
 	var (
 		routerPort                         string
@@ -50,6 +48,7 @@ func main() {
 		webhookKey                         string
 		certSecretName                     string
 		serviceName                        string
+		webhookConfigName                  string
 		debugPort                          int
 		metricsPort                        int
 		exposeMetricsOnRouterPort          bool
@@ -81,6 +80,7 @@ func main() {
 	pflag.StringVar(&webhookKey, "webhook-tls-private-key-file", "/etc/tls/tls.key", "Path to the webhook TLS private key file")
 	pflag.StringVar(&certSecretName, "cert-secret-name", "kthena-router-webhook-certs", "Name of the secret to store auto-generated webhook certificates")
 	pflag.StringVar(&serviceName, "webhook-service-name", "kthena-router-webhook", "Service name for the webhook server")
+	pflag.StringVar(&webhookConfigName, "webhook-configuration-name", "kthena-router-validating-webhook", "ValidatingWebhookConfiguration to update with the webhook CA bundle")
 	pflag.IntVar(&debugPort, "debug-port", 15000, "The port for the debug server (localhost only)")
 	pflag.IntVar(&metricsPort, "metrics-port", 9090, "The port for the Prometheus metrics server")
 	pflag.BoolVar(&exposeMetricsOnRouterPort, "expose-metrics-on-router-port", false, "Also expose /metrics on the inference listener for compatibility (not recommended for public listeners)")
@@ -144,7 +144,7 @@ func main() {
 	}()
 
 	if enableWebhook {
-		go runWebhook(ctx, webhookPort, webhookCert, webhookKey, certSecretName, serviceName, kubeAPIQPS, kubeAPIBurst)
+		go runWebhook(ctx, webhookPort, webhookCert, webhookKey, certSecretName, serviceName, webhookConfigName, kubeAPIQPS, kubeAPIBurst)
 	} else {
 		klog.Info("Webhook server is disabled")
 	}
@@ -170,7 +170,7 @@ func ensureWebhookCertificate(ctx context.Context, kubeClient kubernetes.Interfa
 
 // runWebhook starts the webhook server and manages certificate acquisition with precedence:
 // Secret -> existing cert files -> auto-generate new certs.
-func runWebhook(ctx context.Context, port int, certFile, keyFile, secretName, serviceName string, kubeAPIQPS float32, kubeAPIBurst int) {
+func runWebhook(ctx context.Context, port int, certFile, keyFile, secretName, serviceName, webhookConfigName string, kubeAPIQPS float32, kubeAPIBurst int) {
 	config, err := rest.InClusterConfig()
 	if err != nil {
 		klog.Fatalf("Failed to get kube config: %v", err)
@@ -211,10 +211,10 @@ func runWebhook(ctx context.Context, port int, certFile, keyFile, secretName, se
 
 	if caBundle != nil {
 		// attempt to update the ValidatingWebhookConfiguration CA bundle.
-		if err := webhookcert.UpdateValidatingWebhookCABundle(ctx, kubeClient, validatingWebhookConfigurationName, caBundle); err != nil {
+		if err := webhookcert.UpdateValidatingWebhookCABundle(ctx, kubeClient, webhookConfigName, caBundle); err != nil {
 			klog.Warningf("Failed to update ValidatingWebhookConfiguration CA bundle: %v", err)
 		} else {
-			klog.Infof("Updated ValidatingWebhookConfiguration %s CA bundle", validatingWebhookConfigurationName)
+			klog.Infof("Updated ValidatingWebhookConfiguration %s CA bundle", webhookConfigName)
 		}
 	}
 

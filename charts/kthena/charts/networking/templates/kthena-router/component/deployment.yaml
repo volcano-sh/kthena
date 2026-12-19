@@ -1,7 +1,10 @@
+{{- $prefix := include "kthena.router.prefix" . }}
+{{- $scoped := (.Values.kthenaRouter.watchScope | default dict).namespace }}
+{{- $redis := ternary (printf "%s-redis" .Release.Name) "redis" (not (empty $scoped)) }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: kthena-router
+  name: {{ $prefix }}router
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/component: kthena-router
@@ -18,6 +21,8 @@ spec:
       {{- include "kthena.selectorLabels" . | nindent 6 }}
   template:
     metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/kthena-router/component/configmap.yaml") . | sha256sum }}
       labels:
         app.kubernetes.io/component: kthena-router
         {{- include "kthena.labels" . | nindent 8 }}
@@ -40,8 +45,11 @@ spec:
             - --webhook-port={{ .Values.kthenaRouter.webhook.port }}
             - --webhook-tls-cert-file={{ .Values.kthenaRouter.webhook.tls.certFile }}
             - --webhook-tls-private-key-file={{ .Values.kthenaRouter.webhook.tls.keyFile }}
-            - --cert-secret-name={{ .Values.kthenaRouter.webhook.tls.secretName }}
-            - --webhook-service-name={{ .Values.kthenaRouter.webhook.tls.serviceName }}
+            - --cert-secret-name={{ include "kthena.router.webhookSecret" . }}
+            - --webhook-service-name={{ include "kthena.router.webhookService" . }}
+            {{- if $scoped }}
+            - --webhook-configuration-name={{ include "kthena.router.webhookName" . }}
+            {{- end }}
           {{- end }}
           {{- if .Values.kthenaRouter.kubeAPIQPS }}
             - --kube-api-qps={{ .Values.kthenaRouter.kubeAPIQPS }}
@@ -80,19 +88,19 @@ spec:
             - name: REDIS_HOST
               valueFrom:
                 configMapKeyRef:
-                  name: redis-config
+                  name: {{ $redis }}-config
                   key: REDIS_HOST
                   optional: true
             - name: REDIS_PORT
               valueFrom:
                 configMapKeyRef:
-                  name: redis-config
+                  name: {{ $redis }}-config
                   key: REDIS_PORT
                   optional: true
             - name: REDIS_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: redis-secret
+                  name: {{ $redis }}-secret
                   key: REDIS_PASSWORD
                   optional: true
             # Scheduling strategy: user fairness and session boost are mutually exclusive
@@ -203,6 +211,9 @@ spec:
             - name: MODEL_TOKENIZERS
               value: {{ toJson . | quote }}
             {{- end }}
+            {{- with include "kthena.tokenizer.watchScopeEnv" $ }}
+            {{- . | trim | nindent 12 }}
+            {{- end }}
             {{- with .extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -228,16 +239,16 @@ spec:
       volumes:
         - name: scheduler-config
           configMap:
-            name: kthena-router-config
+            name: {{ $prefix }}router-config
         {{- if and (eq .Values.global.certManagementMode "cert-manager") .Values.kthenaRouter.tls.enabled }}
         - name: router-tls-certs
           secret:
-            secretName: {{ .Values.kthenaRouter.tls.secretName }}
+            secretName: {{ include "kthena.router.tlsSecret" . }}
         {{- end }}
         {{- if .Values.kthenaRouter.webhook.enabled }}
         - name: webhook-certs
           secret:
-            secretName: {{ .Values.kthenaRouter.webhook.tls.secretName }}
+            secretName: {{ include "kthena.router.webhookSecret" . }}
             optional: true
         {{- end }}
         {{- with .Values.kthenaRouter.batch }}
@@ -247,7 +258,7 @@ spec:
             claimName: {{ required "kthenaRouter.batch.storage.claimName is required when batch is enabled" .storage.claimName }}
         {{- end }}
         {{- end }}
-      serviceAccountName: kthena-router
+      serviceAccountName: {{ $prefix }}router
       {{- with .Values.kthenaRouter.batch }}
       {{- if and .enabled .storage.fsGroup }}
       securityContext:

@@ -1,15 +1,19 @@
+{{- $scoped := (.Values.kthenaRouter.watchScope | default dict).namespace }}
+{{- if or (not $scoped) .Values.kthenaRouter.webhook.enabled }}
+{{- $name := ternary (include "kthena.router.webhookName" .) "kthena-router" (not (empty $scoped)) }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: kthena-router
+  name: {{ $name }}
   labels:
     app.kubernetes.io/component: kthena-router-role-binding
     {{- include "kthena.labels" . | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: kthena-router
+  name: {{ $name }}
 subjects:
   - kind: ServiceAccount
-    name: kthena-router
+    name: {{ include "kthena.router.prefix" . }}router
     namespace: {{ .Release.Namespace }}
+{{- end }}

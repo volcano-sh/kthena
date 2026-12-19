@@ -23,7 +23,7 @@ A Helm chart for deploying Kthena
 | networking.kthenaRouter.accessLog.format | string | `"text"` | Access-log format. Supported values are `text` and `json`. |
 | networking.kthenaRouter.accessLog.includeUpstreamUsage | bool | `false` | Record the upstream-reported input and cached-input token counts as `upstream_input_tokens` and `cached_input_tokens`. |
 | networking.kthenaRouter.accessLog.output | string | `"stdout"` | Access-log destination: `stdout`, `stderr`, or a file path. |
-| networking.kthenaRouter.batch.enabled | bool | `false` | Enable the batch API. It needs the Redis from the `redis-config` ConfigMap. |
+| networking.kthenaRouter.batch.enabled | bool | `false` | Enable the batch API. It needs the `redis-config` ConfigMap (`<release>-redis-config` for scoped routers). |
 | networking.kthenaRouter.batch.limits.maxFileBytes | int | `209715200` | Largest file one upload may have, in bytes. |
 | networking.kthenaRouter.batch.storage.claimName | string | `""` | Existing PersistentVolumeClaim shared by every router replica. Required when batch is enabled; ReadWriteMany when `replicas` is more than one. With one replica on a ReadWriteOnce claim, set `strategy.type` to `Recreate`, or a rollout can wait for the volume forever. |
 | networking.kthenaRouter.batch.storage.fsGroup | int | `65532` | fsGroup that lets the router user write to the volume; `0` leaves it unset. |
@@ -69,6 +69,8 @@ A Helm chart for deploying Kthena
 | networking.kthenaRouter.tokenizerService.resources | object | `{"limits":{"cpu":"2","memory":"4Gi"},"requests":{"cpu":"500m","memory":"1Gi"}}` | Resources for the tokenizer container. |
 | networking.kthenaRouter.tokenizerService.standalone.replicas | int | `1` | Number of tokenizer service replicas in standalone mode. |
 | networking.kthenaRouter.tolerations | list | `[]` | Tolerations for Kthena Router pods. |
+| networking.kthenaRouter.watchScope.labelSelector.matchLabels | object | `{}` | Labels a ModelRoute, ModelServer or ExternalModelProvider must carry to be watched by the router.<br/> Non-empty labels require a namespace. Quote label values. Omitted or empty labels do not filter objects. Pods are not filtered by these labels. |
+| networking.kthenaRouter.watchScope.namespace | string | `""` | Namespace whose ModelRoutes, ModelServers, ExternalModelProviders, credential Secrets and Pods the router watches.<br/> Omitted or empty watches all namespaces and requires empty matchLabels. Scoped routers use release-specific names, a Role in the target namespace and a scoped webhook when enabled. |
 | networking.kthenaRouter.webhook.enabled | bool | `true` | Enable webhook for Kthena Router. |
 | networking.kthenaRouter.webhook.port | int | `8443` | Container port for Kthena Router webhook. |
 | networking.kthenaRouter.webhook.servicePort | int | `443` | Service port for Kthena Router webhook. |
