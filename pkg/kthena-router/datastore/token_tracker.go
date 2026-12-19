@@ -62,6 +62,7 @@ type InMemorySlidingWindowTokenTracker struct {
 	inputTokenWeight  float64
 	outputTokenWeight float64
 	userBucketStore   map[string]map[string]*userBucketData // [user][model] -> buckets
+	lastSweep         time.Time                             // when idle entries were last removed
 }
 
 // TokenTrackerOption is a function that configures a token tracker
@@ -160,6 +161,33 @@ func (t *InMemorySlidingWindowTokenTracker) pruneExpiredBuckets(user, model stri
 	}
 }
 
+// removeIdleEntries deletes the entries whose newest bucket is older than cutoff.
+// Such an entry reports 0 tokens and 0 requests, the same as a missing one, so
+// removing it changes no result. Without this, an entry is only pruned when its own
+// user sends another request, so every user and model ever seen stays in memory.
+//
+// It scans every entry, so it runs at most once per window. That bounds the store
+// to the users active within about two windows, at an amortized O(1) cost per update.
+// Caller must hold the write lock.
+func (t *InMemorySlidingWindowTokenTracker) removeIdleEntries(now time.Time, cutoff int64) {
+	if now.Sub(t.lastSweep) < t.windowSize {
+		return
+	}
+	t.lastSweep = now
+
+	for user, modelBuckets := range t.userBucketStore {
+		for model, bucketData := range modelBuckets {
+			if bucketData == nil || len(bucketData.buckets) == 0 ||
+				bucketData.buckets[len(bucketData.buckets)-1].timestamp < cutoff {
+				delete(modelBuckets, model)
+			}
+		}
+		if len(modelBuckets) == 0 {
+			delete(t.userBucketStore, user)
+		}
+	}
+}
+
 // getActiveTotal computes the total tokens for the active window
 func (t *InMemorySlidingWindowTokenTracker) getActiveTotal(bucketData *userBucketData, cutoff int64) float64 {
 	if bucketData == nil || bucketData.start >= len(bucketData.buckets) {
@@ -248,6 +276,9 @@ func (t *InMemorySlidingWindowTokenTracker) UpdateTokenCount(user, model string,
 	now := time.Now()
 	currentTimestamp := now.Unix()
 	cutoff := t.getCutoffTimestamp()
+
+	// Sweep before creating this user's entry, so a sweep cannot remove it.
+	t.removeIdleEntries(now, cutoff)
 
 	if _, ok := t.userBucketStore[user]; !ok {
 		t.userBucketStore[user] = make(map[string]*userBucketData)
