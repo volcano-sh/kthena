@@ -185,6 +185,13 @@ func (m *RendererManager) EndpointFor(model string) (string, bool) {
 	if !ok || r.status != StatusReady {
 		return "", false
 	}
+	// A crashed renderer stays ready until the next monitor tick restarts it,
+	// but nothing listens on its port any more.
+	select {
+	case <-r.done:
+		return "", false
+	default:
+	}
 	return r.endpoint(), true
 }
 
