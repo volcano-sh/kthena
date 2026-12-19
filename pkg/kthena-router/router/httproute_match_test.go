@@ -492,6 +492,38 @@ func TestRouter_FindHTTPRouteMatch(t *testing.T) {
 			expectedPrefix: "/chat",
 		},
 		{
+			name: "ignores the match type of a repeated header name",
+			routes: []*gatewayv1.HTTPRoute{
+				route("route", nil, []gatewayv1.HTTPRouteRule{
+					headerRule("/chat", []gatewayv1.HTTPHeaderMatch{
+						{Name: "x-model", Value: "v1"},
+						{Type: &regexHeaderType, Name: "X-Model", Value: "v.*"},
+					}, "pool-header"),
+					pathRule("/", "pool-root"),
+				}),
+			},
+			host:           "api.example.com",
+			path:           "/chat/completions",
+			headers:        map[string][]string{"x-model": {"v1"}},
+			expectedRoute:  "route",
+			expectedPool:   "pool-header",
+			expectedPrefix: "/chat",
+		},
+		{
+			name: "matches the Host header against Request.Host",
+			routes: []*gatewayv1.HTTPRoute{
+				route("route", nil, []gatewayv1.HTTPRouteRule{
+					headerRule("/chat", []gatewayv1.HTTPHeaderMatch{{Name: "Host", Value: "api.example.com"}}, "pool-host"),
+					pathRule("/", "pool-root"),
+				}),
+			},
+			host:           "api.example.com",
+			path:           "/chat/completions",
+			expectedRoute:  "route",
+			expectedPool:   "pool-host",
+			expectedPrefix: "/chat",
+		},
+		{
 			name: "prefers the match with more headers when paths tie",
 			routes: []*gatewayv1.HTTPRoute{
 				route("route", nil, []gatewayv1.HTTPRouteRule{
