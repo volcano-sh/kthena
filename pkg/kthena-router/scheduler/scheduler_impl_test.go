@@ -31,6 +31,7 @@ import (
 	"github.com/volcano-sh/kthena/pkg/kthena-router/common"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/datastore"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler/framework"
+	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler/plugins"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/testutil"
 )
 
@@ -756,6 +757,159 @@ func TestPDSchedulerFiltersOverloadedDecodePod(t *testing.T) {
 	sched := NewScheduler(store)
 	err = sched.Schedule(ctx, pods)
 	require.Error(t, err)
+}
+
+// recordingPlugin wraps a score plugin. It keeps the role of each Filter
+// call, and the role and the scores by pod name of each Score call.
+type recordingPlugin struct {
+	framework.ScorePlugin
+	filterRoles []framework.PDRole
+	scoreCalls  []recordedScores
+}
+
+type recordedScores struct {
+	role   framework.PDRole
+	scores map[string]int
+}
+
+func (r *recordingPlugin) Filter(ctx *framework.Context, pods []*datastore.PodInfo) []*datastore.PodInfo {
+	r.filterRoles = append(r.filterRoles, ctx.PDRole)
+	return pods
+}
+
+func (r *recordingPlugin) Score(ctx *framework.Context, pods []*datastore.PodInfo) map[*datastore.PodInfo]int {
+	scores := r.ScorePlugin.Score(ctx, pods)
+	byName := make(map[string]int, len(scores))
+	for pod, score := range scores {
+		byName[pod.Pod.Name] = score
+	}
+	r.scoreCalls = append(r.scoreCalls, recordedScores{role: ctx.PDRole, scores: byName})
+	return scores
+}
+
+// The decode and prefill passes share one context, so each Filter and Score
+// call must see the role of its own pods. Decode and prefill pods have the same
+// TTFTs and no TPOT, and least-latency must rank only the prefill pods by TTFT.
+func TestSchedulerSetsPDRoleForEachPass(t *testing.T) {
+	store := datastore.New()
+	modelServer := &aiv1alpha1.ModelServer{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-model-server", Namespace: "default"},
+		Spec: aiv1alpha1.ModelServerSpec{
+			WorkloadSelector: &aiv1alpha1.WorkloadSelector{
+				PDGroup: &aiv1alpha1.PDGroup{
+					GroupKey:      "pd-group",
+					DecodeLabels:  map[string]string{"role": "decode"},
+					PrefillLabels: map[string]string{"role": "prefill"},
+				},
+			},
+		},
+	}
+	modelServerName := types.NamespacedName{Namespace: "default", Name: "test-model-server"}
+	require.NoError(t, store.AddOrUpdateModelServer(modelServer, nil))
+
+	ttftByName := map[string]float64{}
+	for r, role := range []string{"decode", "prefill"} {
+		for i, ttft := range []float64{0.05, 0.1, 0.15} {
+			name := fmt.Sprintf("%s-pod-%d", role, i)
+			ttftByName[name] = ttft
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      name,
+					Namespace: "default",
+					Labels:    map[string]string{"pd-group": "group-1", "role": role},
+				},
+				Status: corev1.PodStatus{PodIP: fmt.Sprintf("10.0.%d.%d", r, i+1)},
+			}
+			require.NoError(t, store.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{modelServer}))
+		}
+	}
+	pods, err := store.GetPodsByModelServer(modelServerName)
+	require.NoError(t, err)
+	for _, pod := range pods {
+		pod.TTFT = ttftByName[pod.Pod.Name]
+	}
+
+	decodeTie := recordedScores{
+		role:   framework.PDRoleDecode,
+		scores: map[string]int{"decode-pod-0": 100, "decode-pod-1": 100, "decode-pod-2": 100},
+	}
+	prefillRanked := recordedScores{
+		role:   framework.PDRolePrefill,
+		scores: map[string]int{"prefill-pod-0": 100, "prefill-pod-1": 50, "prefill-pod-2": 0},
+	}
+	tests := []struct {
+		name            string
+		pdGroup         *aiv1alpha1.PDGroup
+		stickyDecode    string
+		stickyPrefill   string
+		wantFilterRoles []framework.PDRole
+		wantScoreCalls  []recordedScores
+		wantPrefillPod  string
+	}{
+		{
+			name:            "aggregated pods keep the tie",
+			wantFilterRoles: []framework.PDRole{""},
+			wantScoreCalls: []recordedScores{{scores: map[string]int{
+				"decode-pod-0": 100, "decode-pod-1": 100, "decode-pod-2": 100,
+				"prefill-pod-0": 100, "prefill-pod-1": 100, "prefill-pod-2": 100,
+			}}},
+		},
+		{
+			// One decode pass, then one prefill pass for each of the three
+			// tied decode pods.
+			name:    "only prefill pods are ranked by ttft",
+			pdGroup: modelServer.Spec.WorkloadSelector.PDGroup,
+			wantFilterRoles: []framework.PDRole{
+				framework.PDRoleDecode, framework.PDRolePrefill, framework.PDRolePrefill, framework.PDRolePrefill,
+			},
+			wantScoreCalls: []recordedScores{decodeTie, prefillRanked, prefillRanked, prefillRanked},
+			wantPrefillPod: "prefill-pod-0",
+		},
+		{
+			name:            "sticky pair filters prefill pods as prefill",
+			pdGroup:         modelServer.Spec.WorkloadSelector.PDGroup,
+			stickyDecode:    "decode-pod-1",
+			stickyPrefill:   "prefill-pod-2",
+			wantFilterRoles: []framework.PDRole{framework.PDRoleDecode, framework.PDRolePrefill},
+			wantPrefillPod:  "prefill-pod-2",
+		},
+		{
+			name:          "sticky miss scores decode pods as decode",
+			pdGroup:       modelServer.Spec.WorkloadSelector.PDGroup,
+			stickyDecode:  "decode-pod-1",
+			stickyPrefill: "prefill-pod-gone",
+			wantFilterRoles: []framework.PDRole{
+				framework.PDRoleDecode, framework.PDRolePrefill,
+				framework.PDRolePrefill, framework.PDRolePrefill, framework.PDRolePrefill,
+			},
+			wantScoreCalls: []recordedScores{decodeTie, prefillRanked, prefillRanked, prefillRanked},
+			wantPrefillPod: "prefill-pod-0",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			leastLatency := &recordingPlugin{ScorePlugin: plugins.NewLeastLatency(plugins.BuildContext{})}
+			ctx := &framework.Context{
+				Prompt:          &common.ChatMessage{},
+				ModelServerName: modelServerName,
+				ScheduleChain: &PluginChain{
+					filters: []framework.FilterPlugin{leastLatency},
+					scores:  []framework.WeightedScorePlugin{{Plugin: leastLatency, Weight: 1}},
+				},
+				PDGroup:              tt.pdGroup,
+				StickyPodName:        tt.stickyDecode,
+				StickyPrefillPodName: tt.stickyPrefill,
+			}
+			require.NoError(t, NewScheduler(store).Schedule(ctx, pods))
+
+			assert.Equal(t, tt.wantFilterRoles, leastLatency.filterRoles)
+			assert.Equal(t, tt.wantScoreCalls, leastLatency.scoreCalls)
+			for _, prefill := range ctx.PrefillPods {
+				assert.Equal(t, tt.wantPrefillPod, prefill.Pod.Name)
+			}
+		})
+	}
 }
 
 // BenchmarkRunScorePlugins measures the scoring loop at default verbosity
