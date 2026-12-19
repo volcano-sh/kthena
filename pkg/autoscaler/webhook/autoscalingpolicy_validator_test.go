@@ -489,3 +489,53 @@ func TestAutoscalingPolicyValidator_Handle_MetricSourceKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestAutoscalingPolicyValidator_Handle_HeterogeneousTargetIdentity(t *testing.T) {
+	for _, tt := range []struct {
+		name, secondNamespace          string
+		duplicate, omitPolicyNamespace bool
+	}{
+		{name: "same implicit namespace", duplicate: true},
+		{name: "explicit policy namespace", secondNamespace: "serving", duplicate: true},
+		{name: "different namespace", secondNamespace: "other"},
+		{name: "namespace from the admission request", secondNamespace: "serving", duplicate: true, omitPolicyNamespace: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := registryv1.AutoscalingPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "policy", Namespace: "serving"},
+				Spec: registryv1.AutoscalingPolicySpec{
+					Metrics: []registryv1.AutoscalingPolicyMetric{{Name: "queue", TargetValue: resource.MustParse("10")}},
+					HeterogeneousTarget: &registryv1.HeterogeneousTarget{
+						Params: []registryv1.HeterogeneousTargetParam{
+							{Target: registryv1.Target{TargetRef: corev1.ObjectReference{Name: "model"}}, MinReplicas: 1, MaxReplicas: 5},
+							{Target: registryv1.Target{TargetRef: corev1.ObjectReference{Name: "model", Namespace: tt.secondNamespace}}, MinReplicas: 1, MaxReplicas: 5},
+						},
+					},
+				},
+			}
+			if tt.omitPolicyNamespace {
+				policy.Namespace = ""
+			}
+			raw, err := json.Marshal(policy)
+			require.NoError(t, err)
+			body, err := json.Marshal(admissionv1.AdmissionReview{Request: &admissionv1.AdmissionRequest{
+				Namespace: "serving",
+				Object:    runtime.RawExtension{Raw: raw},
+			}})
+			require.NoError(t, err)
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/validate", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			NewAutoscalingPolicyValidator().Handle(w, req)
+			assert.Equal(t, http.StatusOK, w.Code)
+			var review admissionv1.AdmissionReview
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &review))
+			require.NotNil(t, review.Response)
+			assert.Equal(t, !tt.duplicate, review.Response.Allowed)
+			if tt.duplicate && assert.NotNil(t, review.Response.Result) {
+				assert.Contains(t, review.Response.Result.Message, "spec.heterogeneousTarget.params[1].target.targetRef")
+				assert.Contains(t, review.Response.Result.Message, "duplicate ModelServing target")
+			}
+		})
+	}
+}
