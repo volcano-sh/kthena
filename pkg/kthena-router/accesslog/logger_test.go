@@ -261,6 +261,45 @@ func TestAccessLogEntry_ToTextQuotesUnsafeValues(t *testing.T) {
 	}
 }
 
+func TestAccessLogEntry_SelectedPrefillPod(t *testing.T) {
+	tests := []struct {
+		name       string
+		prefillPod string
+		wantJSON   bool
+		wantText   string
+	}{
+		{name: "aggregated omits the field", prefillPod: ""},
+		{name: "PD writes the prefill pod", prefillPod: "prefill-0", wantJSON: true, wantText: " selected_prefill_pod=prefill-0 "},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := NewAccessLogContext("req-1", "POST", "/v1/chat/completions", "HTTP/1.1", "llama2-7b")
+			ctx.StartUpstreamAttempt(1, "decode-0", tt.prefillPod)
+			entry := ctx.ToAccessLogEntry(200)
+			assert.Equal(t, "decode-0", entry.SelectedPod)
+
+			jsonOutput, err := json.Marshal(entry)
+			require.NoError(t, err)
+			var parsed map[string]any
+			require.NoError(t, json.Unmarshal(jsonOutput, &parsed))
+			value, found := parsed["selected_prefill_pod"]
+			assert.Equal(t, tt.wantJSON, found)
+			if tt.wantJSON {
+				assert.Equal(t, tt.prefillPod, value)
+			}
+
+			textOutput, err := (&accessLoggerImpl{config: &AccessLoggerConfig{Format: FormatText}}).formatText(entry)
+			require.NoError(t, err)
+			assert.Contains(t, textOutput, " selected_pod=decode-0 ")
+			if tt.wantText == "" {
+				assert.NotContains(t, textOutput, "selected_prefill_pod")
+			} else {
+				assert.Contains(t, textOutput, tt.wantText)
+			}
+		})
+	}
+}
+
 func TestAccessLogContext_Lifecycle(t *testing.T) {
 	modelName := "test-model"
 	requestID := "test-request-123"

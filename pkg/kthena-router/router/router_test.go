@@ -1898,6 +1898,8 @@ func TestRouter_HandlerFunc_DisaggregatedMode(t *testing.T) {
 	reqBody := `{"model": "test-model", "prompt": "hello", "stream": true}`
 	c.Request, _ = http.NewRequest("POST", "/v1/chat/completions", bytes.NewBufferString(reqBody))
 	c.Request.Header.Set("Content-Type", "application/json")
+	accessCtx := accesslog.NewAccessLogContext("pd-request", http.MethodPost, c.Request.URL.Path, c.Request.Proto, "test-model")
+	c.Set(accesslog.AccessLogContextKey, accessCtx)
 
 	// 4. Execute handler
 	router.HandlerFunc()(c)
@@ -1907,6 +1909,8 @@ func TestRouter_HandlerFunc_DisaggregatedMode(t *testing.T) {
 	assert.Equal(t, 1, prefillReqs)
 	assert.Equal(t, 1, decodeReqs)
 	assert.Contains(t, w.Body.String(), `data: {"id":"decode-resp"}`)
+	assert.Equal(t, "decode-pod-1", accessCtx.SelectedPod)
+	assert.Equal(t, "prefill-pod-1", accessCtx.SelectedPrefillPod)
 }
 
 // --- OpenAI Responses API (/v1/responses) end-to-end routing ---
@@ -3313,11 +3317,10 @@ func TestProxy_RetryBodyNotDrained(t *testing.T) {
 	store.AddOrUpdatePod(pod2, []*aiv1alpha1.ModelServer{modelServer})
 	store.AddOrUpdateModelRoute(modelRoute)
 
-	// Give pod-2 a non-zero waiting count so pod-1 scores higher and is always
-	// BestPods[0]. This guarantees the 503 is hit first, forcing a retry to pod-2.
-	podInfo2 := store.GetPodInfo(types.NamespacedName{Name: "pod-retry-2", Namespace: "default"})
-	assert.NotNil(t, podInfo2)
-	podInfo2.RequestWaitingNum = 1
+	// Give pod-2 an in-flight request so least-request scores pod-1 higher and
+	// it is always BestPods[0]. This guarantees the 503 is hit on pod-1 first,
+	// forcing a retry to pod-2.
+	store.IncrPodOnFlightRequests(types.NamespacedName{Name: "pod-retry-2", Namespace: "default"})
 
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -3343,6 +3346,8 @@ func TestProxy_RetryBodyNotDrained(t *testing.T) {
 	assert.Equal(t, "base-model", accessCtx.UpstreamModel)
 	assert.Equal(t, 2, accessCtx.UpstreamAttempts)
 	assert.Equal(t, http.StatusOK, accessCtx.UpstreamStatusCode)
+	assert.Equal(t, "pod-retry-2", accessCtx.SelectedPod, "selected_pod must name the pod that served the retry")
+	assert.Empty(t, accessCtx.SelectedPrefillPod)
 }
 
 type cancellationRetryRoundTripper func(*http.Request) (*http.Response, error)
@@ -3408,6 +3413,86 @@ func newCancellationTestRequest(
 	c.Request = req
 
 	return c, w, req
+}
+
+// TestProxy_AccessLogReportsLastAttempt verifies that the access log reports
+// the pod and upstream status of the last attempt only, so the status of a
+// failed attempt is never attributed to the pod tried after it.
+func TestProxy_AccessLogReportsLastAttempt(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	upstreamResponse := func(status int) func(*http.Request) (*http.Response, error) {
+		return func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: status,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(fmt.Sprintf(`{"status":%d}`, status))),
+				Request:    req,
+			}, nil
+		}
+	}
+	connectionRefused := func(*http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("connection refused")
+	}
+
+	tests := []struct {
+		name string
+		// attempts holds the upstream behavior of pod-1 and pod-2, in order.
+		attempts         []func(*http.Request) (*http.Response, error)
+		wantClientStatus int
+		wantUpstream     int
+	}{
+		{
+			name:             "status then connection error",
+			attempts:         []func(*http.Request) (*http.Response, error){upstreamResponse(http.StatusServiceUnavailable), connectionRefused},
+			wantClientStatus: http.StatusServiceUnavailable,
+			wantUpstream:     0,
+		},
+		{
+			name:             "connection error then success",
+			attempts:         []func(*http.Request) (*http.Response, error){connectionRefused, upstreamResponse(http.StatusOK)},
+			wantClientStatus: http.StatusOK,
+			wantUpstream:     http.StatusOK,
+		},
+		{
+			name:             "status then another status",
+			attempts:         []func(*http.Request) (*http.Response, error){upstreamResponse(http.StatusServiceUnavailable), upstreamResponse(http.StatusInternalServerError)},
+			wantClientStatus: http.StatusInternalServerError,
+			wantUpstream:     http.StatusInternalServerError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			router := NewRouter(datastore.New(), "../scheduler/testdata/configmap.yaml", common.NewTransportRegistry())
+			ctx := &framework.Context{
+				BestPods: []*datastore.PodInfo{
+					{Pod: &corev1.Pod{ObjectMeta: v1.ObjectMeta{Name: "pod-1", Namespace: "default"}, Status: corev1.PodStatus{PodIP: "10.0.0.1"}}},
+					{Pod: &corev1.Pod{ObjectMeta: v1.ObjectMeta{Name: "pod-2", Namespace: "default"}, Status: corev1.PodStatus{PodIP: "10.0.0.2"}}},
+				},
+			}
+
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request, _ = http.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"test-model"}`))
+			accessCtx := accesslog.NewAccessLogContext("last-attempt", http.MethodPost, c.Request.URL.Path, c.Request.Proto, "test-model")
+			c.Set(accesslog.AccessLogContextKey, accessCtx)
+
+			var calls atomic.Int32
+			rt := cancellationRetryRoundTripper(func(req *http.Request) (*http.Response, error) {
+				return tt.attempts[calls.Add(1)-1](req)
+			})
+
+			_ = router.proxy(c, c.Request, ctx, false, 8000, 2*time.Second, rt, nil)
+			c.Writer.WriteHeaderNow()
+
+			assert.Equal(t, int32(2), calls.Load())
+			assert.Equal(t, tt.wantClientStatus, w.Code)
+			assert.Equal(t, "pod-2", accessCtx.SelectedPod)
+			assert.Equal(t, 2, accessCtx.UpstreamAttempts)
+			assert.Equal(t, tt.wantUpstream, accessCtx.UpstreamStatusCode)
+		})
+	}
 }
 
 func TestRouter_Proxy_DoesNotRetryAfterClientCancellation(t *testing.T) {
@@ -5227,8 +5312,18 @@ func TestRouter_ProxyToPDDisaggregated_RetryBehavior(t *testing.T) {
 		ObjectMeta: v1.ObjectMeta{Name: "pod-2", Namespace: "default"},
 		Status:     corev1.PodStatus{PodIP: "10.0.0.2"},
 	}
+	prefill1 := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Name: "prefill-1", Namespace: "default"},
+		Status:     corev1.PodStatus{PodIP: "10.0.0.3"},
+	}
+	prefill2 := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Name: "prefill-2", Namespace: "default"},
+		Status:     corev1.PodStatus{PodIP: "10.0.0.4"},
+	}
 	info1 := &datastore.PodInfo{Pod: pod1}
 	info2 := &datastore.PodInfo{Pod: pod2}
+	prefillInfo1 := &datastore.PodInfo{Pod: prefill1}
+	prefillInfo2 := &datastore.PodInfo{Pod: prefill2}
 
 	tests := []struct {
 		name            string
@@ -5238,6 +5333,9 @@ func TestRouter_ProxyToPDDisaggregated_RetryBehavior(t *testing.T) {
 		wantCalls       int32
 		wantStatus      int
 		callsMsg        string
+		// Pods the access log reports for the last attempted pair.
+		wantSelectedPod        string
+		wantSelectedPrefillPod string
 	}{
 		{
 			name: "does not retry when response written",
@@ -5249,11 +5347,13 @@ func TestRouter_ProxyToPDDisaggregated_RetryBehavior(t *testing.T) {
 					return 5, fmt.Errorf("decode connection reset mid-stream")
 				}
 			},
-			wantErr:         true,
-			wantErrContains: "decode connection reset mid-stream",
-			wantCalls:       1,
-			wantStatus:      http.StatusOK,
-			callsMsg:        "must not retry to second pod pair when response was already written to client",
+			wantErr:                true,
+			wantErrContains:        "decode connection reset mid-stream",
+			wantCalls:              1,
+			wantStatus:             http.StatusOK,
+			callsMsg:               "must not retry to second pod pair when response was already written to client",
+			wantSelectedPod:        "pod-1",
+			wantSelectedPrefillPod: "prefill-1",
 		},
 		{
 			name: "retries when response not written",
@@ -5269,10 +5369,12 @@ func TestRouter_ProxyToPDDisaggregated_RetryBehavior(t *testing.T) {
 					return 10, nil
 				}
 			},
-			wantErr:    false,
-			wantCalls:  2,
-			wantStatus: http.StatusOK,
-			callsMsg:   "must retry to second pod pair when response was not written",
+			wantErr:                false,
+			wantCalls:              2,
+			wantStatus:             http.StatusOK,
+			callsMsg:               "must retry to second pod pair when response was not written",
+			wantSelectedPod:        "pod-2",
+			wantSelectedPrefillPod: "prefill-2",
 		},
 		{
 			name: "all attempts fail without write",
@@ -5281,10 +5383,12 @@ func TestRouter_ProxyToPDDisaggregated_RetryBehavior(t *testing.T) {
 					return 0, fmt.Errorf("connection refused")
 				}
 			},
-			wantErr:         true,
-			wantErrContains: "all prefill/decode attempts failed",
-			wantCalls:       2,
-			wantStatus:      http.StatusInternalServerError,
+			wantErr:                true,
+			wantErrContains:        "all prefill/decode attempts failed",
+			wantCalls:              2,
+			wantStatus:             http.StatusInternalServerError,
+			wantSelectedPod:        "pod-2",
+			wantSelectedPrefillPod: "prefill-2",
 		},
 	}
 
@@ -5295,7 +5399,7 @@ func TestRouter_ProxyToPDDisaggregated_RetryBehavior(t *testing.T) {
 
 			ctx := &framework.Context{
 				Model:       "test-model",
-				PrefillPods: []*datastore.PodInfo{info1, info2},
+				PrefillPods: []*datastore.PodInfo{prefillInfo1, prefillInfo2},
 				DecodePods:  []*datastore.PodInfo{info1, info2},
 			}
 
@@ -5305,6 +5409,8 @@ func TestRouter_ProxyToPDDisaggregated_RetryBehavior(t *testing.T) {
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
 			c.Request, _ = http.NewRequest("POST", "/v1/chat/completions", bytes.NewBufferString(`{"model":"test-model"}`))
+			accessCtx := accesslog.NewAccessLogContext("pd-retry", http.MethodPost, c.Request.URL.Path, c.Request.Proto, "test-model")
+			c.Set(accesslog.AccessLogContextKey, accessCtx)
 
 			err := router.proxyToPDDisaggregated(c, c.Request, ctx, mockConnector, ModelRequest{"model": "test-model"}, 8000, 2*time.Second)
 
@@ -5317,6 +5423,8 @@ func TestRouter_ProxyToPDDisaggregated_RetryBehavior(t *testing.T) {
 			assert.Equal(t, tt.wantCalls, mockConnector.calls.Load(), tt.callsMsg)
 			assert.Equal(t, 2*time.Second, mockConnector.timeout)
 			assert.Equal(t, tt.wantStatus, w.Code)
+			assert.Equal(t, tt.wantSelectedPod, accessCtx.SelectedPod)
+			assert.Equal(t, tt.wantSelectedPrefillPod, accessCtx.SelectedPrefillPod)
 		})
 	}
 }

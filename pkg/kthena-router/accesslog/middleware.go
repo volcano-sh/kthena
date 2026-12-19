@@ -101,6 +101,14 @@ func SetRequestRouting(c *gin.Context, modelRoute, modelServer, selectedPod stri
 	}
 }
 
+// StartUpstreamAttempt records a new upstream attempt and its pod(s) in the
+// access log context. prefillPod is empty for aggregated backends.
+func StartUpstreamAttempt(c *gin.Context, attempt int, pod, prefillPod string) {
+	if ctx := GetAccessLogContext(c); ctx != nil {
+		ctx.StartUpstreamAttempt(attempt, pod, prefillPod)
+	}
+}
+
 // SetBackendInfo sets destination-neutral backend information in the access log context.
 func SetBackendInfo(c *gin.Context, backendType, backendName, upstreamModel string) {
 	if ctx := GetAccessLogContext(c); ctx != nil {
