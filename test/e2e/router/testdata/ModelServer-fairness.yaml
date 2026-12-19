@@ -1,0 +1,17 @@
+apiVersion: networking.serving.volcano.sh/v1alpha1
+kind: ModelServer
+metadata:
+  name: fairness-mock
+  namespace: default
+spec:
+  workloadSelector:
+    matchLabels:
+      app: fairness-mock
+  workloadPort:
+    port: 8000
+  # Matches the served model name, which is also the ModelRoute model name, so that
+  # the fairness queue and the token usage recorded for each user use the same key.
+  model: "kthena-mock-fairness"
+  inferenceEngine: "vLLM"
+  trafficPolicy:
+    timeout: 60s
