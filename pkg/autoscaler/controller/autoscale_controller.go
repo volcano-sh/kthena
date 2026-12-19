@@ -126,8 +126,6 @@ func (ac *AutoscaleController) Run(ctx context.Context) {
 // move the current state of the cluster closer to the desired state.
 func (ac *AutoscaleController) Reconcile(ctx context.Context) {
 	klog.V(4).Info("start to reconcile")
-	ctx, cancel := context.WithTimeout(ctx, util.AutoscaleCtxTimeoutSeconds*time.Second)
-	defer cancel()
 	policies, err := ac.autoscalingPoliciesLister.List(labels.Everything())
 	if err != nil {
 		klog.Errorf("failed to list autoscaling policies, err: %v", err)
@@ -177,6 +175,13 @@ func (ac *AutoscaleController) Reconcile(ctx context.Context) {
 	}
 }
 
+// writeContext returns the context for one API write. Metric collection has its
+// own deadline in the collector, so a pod that never answers its scrape cannot
+// leave the write with an expired context.
+func writeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, util.AutoscaleCtxTimeoutSeconds*time.Second)
+}
+
 func (ac *AutoscaleController) updateTargetReplicas(ctx context.Context, target *workload.Target, defaultNamespace string, replicas int32) error {
 	targetRef := target.TargetRef
 	namespaceScope := targetRef.Namespace
@@ -197,6 +202,8 @@ func (ac *AutoscaleController) updateTargetReplicas(ctx context.Context, target 
 		return nil
 	}
 	patchBytes := []byte(fmt.Sprintf(`{"spec":{"replicas":%d}}`, replicas))
+	ctx, cancel := writeContext(ctx)
+	defer cancel()
 	_, err = ac.client.WorkloadV1alpha1().ModelServings(namespaceScope).Patch(
 		ctx, targetRef.Name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
 	return err
@@ -490,6 +497,8 @@ func (ac *AutoscaleController) updateTargetRoleReplicas(ctx context.Context, tar
 	if err != nil {
 		return err
 	}
+	ctx, cancel := writeContext(ctx)
+	defer cancel()
 	_, err = ac.client.WorkloadV1alpha1().ModelServings(modelServing.Namespace).Patch(
 		ctx, modelServing.Name, types.JSONPatchType, patchBytes, metav1.PatchOptions{})
 	return err
@@ -590,6 +599,8 @@ func (ac *AutoscaleController) updateDisaggregatedPolicyStatus(ctx context.Conte
 	if equality.Semantic.DeepEqual(policy.Status, policyCopy.Status) {
 		return nil
 	}
+	ctx, cancel := writeContext(ctx)
+	defer cancel()
 	_, err := ac.client.WorkloadV1alpha1().AutoscalingPolicies(policy.Namespace).UpdateStatus(ctx, policyCopy, metav1.UpdateOptions{})
 	return err
 }
