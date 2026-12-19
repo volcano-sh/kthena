@@ -31,10 +31,12 @@ class S3Downloader(ModelDownloader):
 
     def _prepare_environment(self):
         env = os.environ.copy()
-        if self.access_key:
+        if self.access_key and self.secret_key:
             env['AWS_ACCESS_KEY_ID'] = self.access_key
-        if self.secret_key:
             env['AWS_SECRET_ACCESS_KEY'] = self.secret_key
+            # An inherited token belongs to the ambient key pair.
+            env.pop('AWS_SESSION_TOKEN', None)
+            env.pop('AWS_SECURITY_TOKEN', None)
         if self.endpoint:
             env['AWS_ENDPOINT_URL'] = self.endpoint
         return env
