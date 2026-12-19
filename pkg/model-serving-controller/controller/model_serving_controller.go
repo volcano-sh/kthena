@@ -2961,17 +2961,6 @@ func (c *ModelServingController) updateModelServingStatusInRound(ctx context.Con
 			copy.Status.UpdateRevision = updateRevision
 		}
 
-		if copy.Spec.RolloutStrategy == nil || copy.Spec.RolloutStrategy.RollingUpdateConfiguration == nil || copy.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition == nil {
-			// if not set spec.RolloutStrategy.RollingUpdateConfiguration.Partition,
-			// should set currentReplicas = updatedReplicas when rolling update is over.
-			if copy.Status.UpdatedReplicas == *copy.Spec.Replicas &&
-				copy.Status.AvailableReplicas == *copy.Spec.Replicas &&
-				copy.Status.Replicas == *copy.Spec.Replicas {
-				shouldUpdate = true
-				copy.Status.CurrentReplicas = copy.Status.UpdatedReplicas
-			}
-		}
-
 		if copy.Status.ObservedGeneration != latestMS.Generation {
 			shouldUpdate = true
 			copy.Status.ObservedGeneration = latestMS.Generation
