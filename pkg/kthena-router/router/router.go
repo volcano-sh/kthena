@@ -946,7 +946,7 @@ func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error 
 
 	req := c.Request
 	upstreamTimeout := upstreamTimeoutFor(modelServer)
-	if err := r.proxyModelEndpoint(c, req, ctx, modelRequest, port, upstreamTimeout); err != nil {
+	if err := r.proxyModelEndpoint(c, req, ctx, modelRequest, modelServer, port, upstreamTimeout); err != nil {
 		var requestCancellation *requestContextCancellationError
 		if errors.As(err, &requestCancellation) {
 			requestErr := requestCancellation.err
@@ -1293,6 +1293,7 @@ func (r *Router) proxyModelEndpoint(
 	req *http.Request,
 	ctx *framework.Context,
 	modelRequest ModelRequest,
+	modelServer *v1alpha1.ModelServer,
 	port int32,
 	timeout time.Duration,
 ) error {
@@ -1326,6 +1327,9 @@ func (r *Router) proxyModelEndpoint(
 		decodeRequest, err := connectors.BuildDecodeRequest(c, req, modelRequest)
 		if err != nil {
 			return fmt.Errorf("failed to build decode request: %w", err)
+		}
+		if modelServer != nil && modelServer.Spec.WorkloadPort.Protocol == "https" {
+			decodeRequest.URL.Scheme = "https"
 		}
 		stream := isStreaming(modelRequest)
 		modelName := ctx.Model
