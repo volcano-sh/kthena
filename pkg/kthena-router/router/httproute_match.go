@@ -94,7 +94,8 @@ type httpRoutePathPrecedence struct {
 // findHTTPRouteMatch keeps Kthena's lightweight HTTPRoute matching model. It
 // checks hostnames at the route level, finds the best path match in every
 // applicable HTTPRoute, then applies cross-route precedence. It intentionally
-// does not implement full Gateway API method/query matching or regular-expression header matching.
+// does not implement Gateway API method, query param or regular-expression
+// header matching.
 func (r *Router) findHTTPRouteMatch(c *gin.Context, gatewayKey string) (httpRouteMatchResult, bool) {
 	httpRoutes := r.store.GetHTTPRoutesByGateway(gatewayKey)
 	if len(httpRoutes) == 0 {
@@ -116,7 +117,7 @@ func (r *Router) findHTTPRouteMatch(c *gin.Context, gatewayKey string) (httpRout
 		if !hostnameMatched {
 			continue
 		}
-		result, matched := findBestHTTPRouteRuleMatch(route, c.Request.URL.Path, c.Request.Header)
+		result, matched := findBestHTTPRouteRuleMatch(route, c.Request)
 		if matched {
 			result.hostname = hostnamePrecedence
 			if !found || compareHTTPRouteMatchPrecedence(result, best) < 0 {
@@ -164,7 +165,8 @@ func isGatewayParentRef(parentRef gatewayv1.ParentReference) bool {
 	return parentRef.Kind == nil || *parentRef.Kind == "Gateway"
 }
 
-func findBestHTTPRouteRuleMatch(route *gatewayv1.HTTPRoute, requestPath string, requestHeaders http.Header) (httpRouteMatchResult, bool) {
+func findBestHTTPRouteRuleMatch(route *gatewayv1.HTTPRoute, request *http.Request) (httpRouteMatchResult, bool) {
+	requestPath := request.URL.Path
 	var best httpRouteMatchResult
 	found := false
 	for i := range route.Spec.Rules {
@@ -191,17 +193,18 @@ func findBestHTTPRouteRuleMatch(route *gatewayv1.HTTPRoute, requestPath string, 
 		}
 		for j, match := range rule.Matches {
 			if hasUnsupportedHTTPRouteMatchPredicates(match) {
-				// Kthena currently evaluates the path and Exact header predicates. Gateway API
-				// ANDs all predicates in one HTTPRouteMatch, so silently ignoring
-				// method/query or regex header predicates. would turn a constrained match
-				// into a path-only match and could select the wrong backend.
+				// Kthena currently evaluates the path and Exact header
+				// predicates. Gateway API ANDs all predicates in one
+				// HTTPRouteMatch, so silently ignoring method, query param or
+				// regex header predicates would turn a constrained match into a
+				// looser one and could select the wrong backend.
 				continue
 			}
 			matched, matchedPrefix, pathPrecedence := matchHTTPRoutePath(match.Path, requestPath, route)
 			if !matched {
 				continue
 			}
-			headersMatched, headerMatches := matchHTTPRouteHeaders(match.Headers, requestHeaders)
+			headersMatched, headerMatches := matchHTTPRouteHeaders(match.Headers, request)
 			if !headersMatched {
 				continue
 			}
@@ -228,7 +231,12 @@ func hasUnsupportedHTTPRouteMatchPredicates(match gatewayv1.HTTPRouteMatch) bool
 	if match.Method != nil || len(match.QueryParams) > 0 {
 		return true
 	}
-	for _, header := range match.Headers {
+	for i, header := range match.Headers {
+		if isRepeatedHTTPHeaderMatch(match.Headers[:i], header.Name) {
+			// Gateway API ignores later entries for a repeated name, so
+			// their match type must not make the whole match unsupported.
+			continue
+		}
 		// Exact is the default and Core header match type. RegularExpression
 		// is implementation-specific and is not evaluated yet.
 		if header.Type != nil && *header.Type != gatewayv1.HeaderMatchExact {
@@ -536,19 +544,34 @@ func matchHTTPRouteHostnamePattern(pattern, host string) (httpRouteHostnamePrece
 // Gateway API compares header names case-insensitively and considers only the
 // first entry for a repeated name. Only the Exact type is evaluated here;
 // hasUnsupportedHTTPRouteMatchPredicates skips matches that use other types.
-func matchHTTPRouteHeaders(headers []gatewayv1.HTTPHeaderMatch, requestHeaders http.Header) (bool, int) {
+func matchHTTPRouteHeaders(headers []gatewayv1.HTTPHeaderMatch, request *http.Request) (bool, int) {
 	required := 0
 	for i, header := range headers {
 		if isRepeatedHTTPHeaderMatch(headers[:i], header.Name) {
 			continue
 		}
 		required++
-		values := requestHeaders.Values(string(header.Name))
-		if len(values) == 0 || strings.Join(values, ",") != header.Value {
+		value, present := httpRouteRequestHeaderValue(request, string(header.Name))
+		if !present || value != header.Value {
 			return false, 0
 		}
 	}
 	return true, required
+}
+
+// httpRouteRequestHeaderValue returns the value of the named request header.
+// Go's HTTP server moves the Host header out of request.Header into
+// request.Host, so Host is read from there. Repeated headers are joined with
+// commas, as RFC 9110 allows for combining field lines.
+func httpRouteRequestHeaderValue(request *http.Request, name string) (string, bool) {
+	if strings.EqualFold(name, "Host") {
+		return request.Host, request.Host != ""
+	}
+	values := request.Header.Values(name)
+	if len(values) == 0 {
+		return "", false
+	}
+	return strings.Join(values, ","), true
 }
 
 // isRepeatedHTTPHeaderMatch reports whether name already appeared in earlier.
