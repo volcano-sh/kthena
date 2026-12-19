@@ -231,6 +231,17 @@ spec:
 EOF
 ```
 
+## Latency Metrics for Routing
+
+The router reads time to first token (TTFT) and time per output token (TPOT) from `/prometheus/metrics` on the serving port, so that the `least-latency` score plugin can rank TensorRT-LLM pods. trtllm-serve serves that endpoint from v1.1.0 onwards, and only when `return_perf_metrics: true` is set in the extra LLM API options:
+
+```yaml
+enable_iter_perf_stats: true
+return_perf_metrics: true
+```
+
+With the `1.0.0` image used above, or without `return_perf_metrics`, the router still reads the queue and KV cache metrics from `/metrics`, and `least-latency` gives every TensorRT-LLM pod the same score.
+
 ## Verification
 
 ### Check Pod Status
