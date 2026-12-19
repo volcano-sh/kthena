@@ -902,7 +902,12 @@ func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error 
 		c.AbortWithStatusJSON(http.StatusServiceUnavailable, fmt.Sprintf("can't schedule to target pod: %v", err))
 		return fmt.Errorf("can't schedule to target pod: %v", err)
 	}
-	r.finalizeSessionSticky(c, ctx, stickySpec, sessionKey, stickyStoreKey, stickyBinding, stickyBindingFound, modelServerName.Name)
+	// Track two states for sticky cleanup: whether the request actually used
+	// its pinned binding (sticky pin retained after scheduling), and whether
+	// the proxy to the backend failed. A binding is deleted only when both
+	// hold; success or re-scheduling paths never touch the binding here.
+	stickyPinnedScheduling := stickyBindingOK && stickySpec != nil && sessionKey != ""
+	proxyFailed := false
 
 	// Set complete request routing information in access log
 	modelServerFullName := ""
@@ -957,12 +962,26 @@ func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error 
 		klog.Errorf("request failed reqID: %s: %v", c.Request.Header.Get("x-request-id"), err)
 		accesslog.SetError(c, "proxy", "request processing failed")
 
+		if stickyPinnedScheduling {
+			// The request was pinned to its sticky binding and the proxy failed:
+			// drop the binding so the next request for this session is scheduled
+			// and retried normally instead of hitting the same backend again.
+			r.dropSessionStickyBinding(c, stickyStoreKey, stickyBinding)
+		}
+		proxyFailed = true
+
 		if !c.Writer.Written() {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, "request processing failed")
 		}
 
 		return err
 	}
+	// The request succeeded. Bind the session to the candidate that actually
+	// served it (recorded by the proxy retry loop), not blindly candidate 0.
+	if proxyFailed || stickySpec == nil || sessionKey == "" || stickyStoreKey == "" {
+		return nil
+	}
+	r.finalizeSessionSticky(c, ctx, stickySpec, sessionKey, stickyStoreKey, stickyBinding, stickyBindingFound, modelServerName.Name)
 	return nil
 }
 
@@ -1006,7 +1025,16 @@ func (r *Router) lookupSessionStickyBinding(c *gin.Context, modelServer *v1alpha
 	return stickySpec, sessionKey, stickyStoreKey, binding, ok
 }
 
-// finalizeSessionSticky runs post-schedule session affinity bookkeeping (clear stale bindings, commit winner).
+// dropSessionStickyBinding removes a binding that pinned a request which
+// failed, so the session is scheduled and retried normally again.
+func (r *Router) dropSessionStickyBinding(c *gin.Context, stickyStoreKey string, binding sessionsticky.Binding) {
+	r.sessionStickyStore.Delete(c.Request.Context(), stickyStoreKey)
+	klog.InfoS("session sticky: pinned request failed, binding dropped",
+		"key", stickyStoreKey, "binding", binding.String())
+}
+
+// finalizeSessionSticky runs post-proxy session affinity bookkeeping: commit the binding
+// for the candidate that served the request after a successful response.
 func (r *Router) finalizeSessionSticky(
 	c *gin.Context,
 	ctx *framework.Context,
@@ -1027,18 +1055,32 @@ func (r *Router) finalizeSessionSticky(
 	}
 	selected := sessionsticky.Binding{ModelServer: selectedModelServer}
 	if ctx.PDGroup != nil {
+		// Commit the prefill/decode pair that actually served the request. The
+		// proxy loop records the winning pair index after a successful attempt;
+		// fall back to pair 0 for callers that bypass the proxy retry loop.
+		pairIndex := ctx.ServedPairIndex
+		if pairIndex < 0 || pairIndex >= len(ctx.PrefillPods) || pairIndex >= len(ctx.DecodePods) {
+			pairIndex = 0
+		}
 		if len(ctx.PrefillPods) == 0 || len(ctx.DecodePods) == 0 ||
-			ctx.PrefillPods[0] == nil || ctx.DecodePods[0] == nil {
+			ctx.PrefillPods[pairIndex] == nil || ctx.DecodePods[pairIndex] == nil {
 			klog.Warningf("session sticky: skip commit for PD modelServer %q: missing selectable prefill/decode pair after schedule (prefill=%d decode=%d)",
 				selectedModelServer, len(ctx.PrefillPods), len(ctx.DecodePods))
 			return
 		}
-		selected.PrefillPod = ctx.PrefillPods[0].GetPodNamespacedName().Name
-		selected.Pod = ctx.DecodePods[0].GetPodNamespacedName().Name
+		selected.PrefillPod = ctx.PrefillPods[pairIndex].GetPodNamespacedName().Name
+		selected.Pod = ctx.DecodePods[pairIndex].GetPodNamespacedName().Name
 	} else {
+		// Commit the BestPods candidate that actually served the request. The
+		// proxy loop records the winning index after a successful attempt;
+		// fall back to candidate 0 for callers that bypass the retry loop.
+		podIndex := ctx.ServedBestPodIndex
+		if podIndex < 0 || podIndex >= len(ctx.BestPods) {
+			podIndex = 0
+		}
 		var podName string
-		if len(ctx.BestPods) > 0 && ctx.BestPods[0] != nil {
-			podName = ctx.BestPods[0].GetPodNamespacedName().Name
+		if len(ctx.BestPods) > 0 && ctx.BestPods[podIndex] != nil {
+			podName = ctx.BestPods[podIndex].GetPodNamespacedName().Name
 		}
 		if podName == "" {
 			klog.Warningf("session sticky: skip commit for modelServer %q: no selectable pod after schedule",
@@ -1276,6 +1318,7 @@ func (r *Router) proxy(
 
 		// record in prefix cache
 		r.scheduler.RunPostHooks(ctx, i)
+		ctx.ServedBestPodIndex = i
 		return nil
 	}
 	if lastUpstreamErr != nil {
@@ -1923,6 +1966,7 @@ func (r *Router) proxyToPDDisaggregated(
 
 		// Record successful operation in cache
 		r.scheduler.RunPostHooks(ctx, i)
+		ctx.ServedPairIndex = i
 
 		klog.V(4).Infof("kv connector run successful for prefill pod %s, decode pod %s, output tokens: %d",
 			prefillPod.Name, decodePod.Name, outputTokens)
