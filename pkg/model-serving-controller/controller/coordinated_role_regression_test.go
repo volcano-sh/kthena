@@ -18,18 +18,24 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	api "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/datastore"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	kt "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
@@ -411,5 +417,189 @@ func TestRolesWithoutSpec(t *testing.T) {
 	}
 	if got[0].roleName != "removed" || got[0].roleID != "removed-0" {
 		t.Fatalf("rolesWithoutSpec() = %+v, want removed/removed-0", got[0])
+	}
+}
+
+func TestCoordinatedSurgeAdoptionOmitsResourceVersionAndDoesNotBlockSync(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("patch omits resourceVersion and succeeds after Pod status update", func(t *testing.T) {
+		ms := createStandardModelServing("adopt-rv", 1, 2)
+		ms.UID = "adopt-rv-owner"
+		ms.ResourceVersion = "1"
+		ms.Spec.RolloutStrategy = &api.RolloutStrategy{Type: api.RoleRollingUpdate, RoleCoordination: coordinationForTest("100%")}
+		c := newRevisionTestController(t, ms)
+		role := ms.Spec.Template.Roles[0]
+		rev := utils.ModelServingRevision(ms)
+		hash := utils.CalRoleTemplateHash(role)
+		pod := utils.GenerateEntryPod(*role.DeepCopy(), ms, "adopt-rv-0", utils.GenerateRoleID(role.Name, 1), rev, hash)
+		pod.UID = "surge-uid"
+		pod.ResourceVersion = "10"
+		setSurgeScope(pod, surgeRole)
+		livePod := pod.DeepCopy()
+		livePod.ResourceVersion = "11" // simulates concurrent kubelet Pod.status update after round snapshot
+		_, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Create(ctx, livePod, metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.NoError(t, c.podsInformer.GetIndexer().Add(pod.DeepCopy()))
+
+		client := c.kubeClientSet.(*kubefake.Clientset)
+		client.PrependReactor("patch", "pods", func(action kt.Action) (bool, runtime.Object, error) {
+			pa := action.(kt.PatchAction)
+			if pa.GetName() != pod.Name {
+				return false, nil, nil
+			}
+			var body map[string]any
+			if err := json.Unmarshal(pa.GetPatch(), &body); err != nil {
+				return true, nil, err
+			}
+			if metaMap, ok := body["metadata"].(map[string]any); ok {
+				if rv, hasRV := metaMap["resourceVersion"]; hasRV && rv != livePod.ResourceVersion {
+					return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, pod.Name, fmt.Errorf("resourceVersion mismatch"))
+				}
+			}
+			return false, nil, nil
+		})
+		client.ClearActions()
+
+		require.NoError(t, c.adoptCoordinatedSurge(withCoordinatedRound(ctx, ms), ms, "adopt-rv-0", role))
+
+		var sawPatch bool
+		for _, action := range client.Actions() {
+			patchAction, ok := action.(kt.PatchAction)
+			if !ok || patchAction.GetResource().Resource != "pods" || patchAction.GetName() != pod.Name {
+				continue
+			}
+			sawPatch = true
+			var body map[string]any
+			require.NoError(t, json.Unmarshal(patchAction.GetPatch(), &body))
+			metaMap, ok := body["metadata"].(map[string]any)
+			require.True(t, ok, "patch body must include metadata")
+			require.Equal(t, string(pod.UID), metaMap["uid"])
+			require.NotContains(t, metaMap, "resourceVersion", "merge patch must not pin cached resourceVersion")
+			annMap, ok := metaMap["annotations"].(map[string]any)
+			require.True(t, ok, "patch body must include annotations")
+			_, hasSurgeKey := annMap[surgeAnnotation]
+			require.True(t, hasSurgeKey)
+			require.Nil(t, annMap[surgeAnnotation])
+		}
+		require.True(t, sawPatch, "expected MergePatch on adopted surge Pod")
+
+		updated, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.NotContains(t, updated.Annotations, surgeAnnotation)
+	})
+
+	for _, tc := range []struct {
+		name      string
+		errForPod func(name string) error
+		wantRetry bool
+	}{
+		{
+			name: "409 conflict continues sync and schedules retry",
+			errForPod: func(name string) error {
+				return apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, name, fmt.Errorf("object has been modified"))
+			},
+			wantRetry: true,
+		},
+		{
+			name: "404 not found is ignored without blocking sync",
+			errForPod: func(name string) error {
+				return apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, name)
+			},
+			wantRetry: false,
+		},
+		{
+			name: "422 invalid UID precondition is ignored without blocking sync",
+			errForPod: func(name string) error {
+				return apierrors.NewInvalid(
+					corev1.SchemeGroupVersion.WithKind("Pod").GroupKind(),
+					name,
+					field.ErrorList{field.Invalid(field.NewPath("metadata", "uid"), "surge-uid", "UID mismatch")},
+				)
+			},
+			wantRetry: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := createStandardModelServing("adopt-sync", 1, 2)
+			ms.UID = "adopt-sync-owner"
+			ms.Generation = 2
+			ms.ResourceVersion = "1"
+			decode := *ms.Spec.Template.Roles[0].DeepCopy()
+			decode.Name = "decode"
+			decode.Replicas = ptr.To[int32](1)
+			ms.Spec.Template.Roles = append(ms.Spec.Template.Roles, decode)
+			ms.Spec.RolloutStrategy = &api.RolloutStrategy{Type: api.RoleRollingUpdate, RoleCoordination: coordinationForTest("100%")}
+
+			c := newRevisionTestController(t, ms)
+			rev := utils.ModelServingRevision(ms)
+			prefill := ms.Spec.Template.Roles[0]
+			prefillHash := utils.CalRoleTemplateHash(prefill)
+			key := utils.GetNamespaceName(ms)
+			groupName := utils.GenerateServingGroupName(ms.Name, 0)
+			c.store.AddServingGroup(key, 0, rev)
+			for ordinal := 0; ordinal < 2; ordinal++ {
+				roleID := utils.GenerateRoleID(prefill.Name, ordinal)
+				c.store.AddRole(key, groupName, prefill.Name, roleID, rev, prefillHash)
+				pod := utils.GenerateEntryPod(*prefill.DeepCopy(), ms, groupName, roleID, rev, prefillHash)
+				pod.UID = types.UID(pod.Name)
+				if ordinal == 1 {
+					setSurgeScope(pod, surgeRole)
+				}
+				_, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Create(ctx, pod, metav1.CreateOptions{})
+				require.NoError(t, err)
+				require.NoError(t, c.podsInformer.GetIndexer().Add(pod))
+			}
+
+			client := c.kubeClientSet.(*kubefake.Clientset)
+			surgePodName := utils.GeneratePodName(groupName, utils.GenerateRoleID(prefill.Name, 1), 0)
+			client.PrependReactor("patch", "pods", func(action kt.Action) (bool, runtime.Object, error) {
+				pa := action.(kt.PatchAction)
+				if pa.GetName() == surgePodName {
+					return true, nil, tc.errForPod(surgePodName)
+				}
+				return false, nil, nil
+			})
+
+			err := c.syncModelServing(ctx, namespacedKey(ms.Namespace, ms.Name))
+			require.NoError(t, err, "surge adoption error must not abort syncModelServing")
+
+			// Subsequent Role ("decode") and ModelServing status update must both run.
+			decodePodName := utils.GeneratePodName(groupName, utils.GenerateRoleID(decode.Name, 0), 0)
+			_, err = c.kubeClientSet.CoreV1().Pods(ms.Namespace).Get(ctx, decodePodName, metav1.GetOptions{})
+			require.NoError(t, err, "remaining Role 'decode' must still be reconciled")
+
+			gotMS, err := c.modelServingClient.WorkloadV1alpha1().ModelServings(ms.Namespace).Get(ctx, ms.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, ms.Generation, gotMS.Status.ObservedGeneration, "ModelServing status must still be updated")
+
+			// Verify workqueue retry semantics in isolation (without syncModelServing's own AddAfter timers).
+			retryCtrl := newRevisionTestController(t, ms.DeepCopy())
+			surgePod := utils.GenerateEntryPod(*prefill.DeepCopy(), ms, groupName, utils.GenerateRoleID(prefill.Name, 1), rev, prefillHash)
+			surgePod.UID = types.UID(surgePod.Name)
+			setSurgeScope(surgePod, surgeRole)
+			_, err = retryCtrl.kubeClientSet.CoreV1().Pods(ms.Namespace).Create(ctx, surgePod, metav1.CreateOptions{})
+			require.NoError(t, err)
+			require.NoError(t, retryCtrl.podsInformer.GetIndexer().Add(surgePod))
+			retryClient := retryCtrl.kubeClientSet.(*kubefake.Clientset)
+			retryClient.PrependReactor("patch", "pods", func(action kt.Action) (bool, runtime.Object, error) {
+				pa := action.(kt.PatchAction)
+				if pa.GetName() == surgePod.Name {
+					return true, nil, tc.errForPod(surgePod.Name)
+				}
+				return false, nil, nil
+			})
+			require.Equal(t, 0, retryCtrl.workqueue.Len())
+			require.NoError(t, retryCtrl.adoptCoordinatedSurge(ctx, ms, groupName, prefill))
+			if tc.wantRetry {
+				require.Eventually(t, func() bool {
+					return retryCtrl.workqueue.Len() > 0
+				}, 3*time.Second, 20*time.Millisecond, "transient surge adoption error must enqueue delayed retry")
+			} else {
+				require.Never(t, func() bool {
+					return retryCtrl.workqueue.Len() > 0
+				}, enqueueAfter+200*time.Millisecond, 50*time.Millisecond, "NotFound/Invalid must not enqueue spurious retry")
+			}
+		})
 	}
 }
