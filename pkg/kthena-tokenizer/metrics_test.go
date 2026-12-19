@@ -161,9 +161,18 @@ func TestRendererManagerRecordsLifecycleMetrics(t *testing.T) {
 		return true
 	}
 
+	restartsSeries := fmt.Sprintf(`kthena_tokenizer_renderer_restarts_total{model=%q}`, model)
+	startsSeries := fmt.Sprintf(`kthena_tokenizer_renderer_startup_duration_seconds_count{model=%q}`, model)
+
 	m.SetModels(map[string]struct{}{model: {}})
 	waitForStatus(t, m, model, StatusFailed)
 	assert.True(t, statusIs(StatusFailed), "the status gauge reports the failed start")
+	// Zero series exist before the first restart and startup, so increase() counts them.
+	for _, series := range []string{restartsSeries, startsSeries} {
+		value, found := scrapeSeries(t, series)
+		assert.True(t, found, "%s is not exported before it first changes", series)
+		assert.Zero(t, value, series)
+	}
 
 	require.Eventually(t, func() bool {
 		m.restartCrashed()
@@ -172,12 +181,12 @@ func TestRendererManagerRecordsLifecycleMetrics(t *testing.T) {
 	}, 20*time.Second, 100*time.Millisecond, "renderer did not recover after startup failure")
 	assert.True(t, statusIs(StatusReady), "the status gauge follows the renderer to ready")
 
-	restarts, found := scrapeSeries(t, fmt.Sprintf(`kthena_tokenizer_renderer_restarts_total{model=%q}`, model))
+	restarts, found := scrapeSeries(t, restartsSeries)
 	require.True(t, found)
 	infos := m.Snapshot()
 	require.Len(t, infos, 1)
 	assert.Equal(t, float64(infos[0].Restarts), restarts, "the restart counter matches /models")
-	starts, found := scrapeSeries(t, fmt.Sprintf(`kthena_tokenizer_renderer_startup_duration_seconds_count{model=%q}`, model))
+	starts, found := scrapeSeries(t, startsSeries)
 	require.True(t, found)
 	assert.Equal(t, 1.0, starts, "only the start that became healthy is timed")
 
@@ -187,8 +196,10 @@ func TestRendererManagerRecordsLifecycleMetrics(t *testing.T) {
 		_, found := scrapeSeries(t, statusSeries(model, s))
 		assert.False(t, found, "status %s of a removed model is still exported", s)
 	}
-	_, found = scrapeSeries(t, fmt.Sprintf(`kthena_tokenizer_renderer_restarts_total{model=%q}`, model))
-	assert.False(t, found)
+	for _, series := range []string{restartsSeries, startsSeries} {
+		_, found := scrapeSeries(t, series)
+		assert.False(t, found, "%s of a removed model is still exported", series)
+	}
 }
 
 func TestMetricsRecorderSupportsResponseController(t *testing.T) {

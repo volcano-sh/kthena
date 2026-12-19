@@ -176,6 +176,9 @@ func (m *RendererManager) SetModels(models map[string]struct{}) {
 			port:   m.allocatePortLocked(),
 		}
 		r.setStatus(StatusLoading)
+		// Export zero series up front so increase() sees the first restart and startup.
+		rendererRestarts.WithLabelValues(model)
+		rendererStartupDuration.WithLabelValues(model)
 		m.renderers[model] = r
 		go m.launch(r)
 	}
