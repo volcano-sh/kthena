@@ -311,3 +311,21 @@ func TestAdmitterNilAndContextHelpers(t *testing.T) {
 	ctx = WithAdmitter(ctx, a)
 	assert.Same(t, a, AdmitterFrom(ctx))
 }
+
+func TestAdmitPoolsAtomicAcrossVersions(t *testing.T) {
+	ms := testModelServing(4, &workloadv1alpha1.BootstrapAccelerateStrategy{InitialSeedReplicas: ptr.To(intstr.FromInt32(1))}, testRole("decode", 2, "b"))
+	a, b := PoolKey{Role: "decode", TemplateHash: "a"}, PoolKey{Role: "decode", TemplateHash: "b"}
+	for _, keys := range [][]PoolKey{{b, a}, {a, b}} {
+		admit := NewAdmitter(ms, []GroupObservation{{Pools: []PoolKey{a, a}}})
+		require.False(t, admit.AdmitPools(keys))
+		require.Empty(t, admit.Summary())
+		require.True(t, admit.AdmitPools([]PoolKey{b, b}), "a denial must not spend the other pool")
+		require.Len(t, admit.Summary(), 1)
+		require.Equal(t, 1, admit.Summary()[0].AdmittedGroups)
+	}
+	warm := NewAdmitter(ms, []GroupObservation{{Pools: []PoolKey{b}, ReadyReplicas: []PoolKey{b}}})
+	require.True(t, warm.AdmitPools([]PoolKey{a, b}))
+	require.False(t, warm.AdmitPools([]PoolKey{b, a}))
+	require.True(t, warm.AdmitPools([]PoolKey{b}))
+	require.False(t, warm.AdmitPools([]PoolKey{{Role: "decode"}}))
+}

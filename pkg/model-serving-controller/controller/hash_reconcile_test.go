@@ -106,17 +106,24 @@ func TestHashLastMemberLoss(t *testing.T) {
 
 func TestHashResumeCommittedImages(t *testing.T) {
 	ctx := t.Context()
-	ms := &api.ModelServing{ObjectMeta: metav1.ObjectMeta{Name: "service", Namespace: "default", UID: "owner"}}
-	ms.Spec.ReplicaIdentity = api.ReplicaIdentityHash
-	ms.Spec.RolloutStrategy = &api.RolloutStrategy{Type: api.ServingGroupRollingUpdate, UpdateMethod: api.RecreateUpdateMethod}
-	spec := api.PodTemplateSpec{Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyAlways, Containers: []corev1.Container{{Name: "model", Image: "new"}}}}
-	ms.Spec.Template.Roles = []api.Role{{Name: "decode", WorkerReplicas: 1, EntryTemplate: spec, WorkerTemplate: spec.DeepCopy()}}
+	ms := hashTestMS("decode")
+	ms.Spec.RolloutStrategy = &api.RolloutStrategy{Type: api.RoleRollingUpdate, UpdateMethod: api.RecreateUpdateMethod}
+	ms.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "new"
+	ms.Spec.Template.Roles[0].WorkerReplicas = 1
+	ms.Spec.Template.Roles[0].WorkerTemplate = ms.Spec.Template.Roles[0].EntryTemplate.DeepCopy()
+	ms.Status.CurrentRevision = "A"
 	old := ms.DeepCopy()
 	old.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "old"
 	old.Spec.Template.Roles[0].WorkerTemplate.Spec.Containers[0].Image = "old"
 	role := old.Spec.Template.Roles[0]
-	entry := utils.GenerateEntryPod(role, old, "group", "instance", "A", "a")
-	worker := utils.GenerateWorkerPod(role, old, "group", "instance", 1, "A", "a")
+	gid, rid := utils.NewInstanceID(), utils.NewInstanceID()
+	group, instance := utils.HashGroupName(ms.Name, gid), utils.HashRoleID(role.Name, rid)
+	entry := utils.GenerateEntryPod(role, old, group, instance, "A", "a")
+	worker := utils.GenerateWorkerPod(role, old, group, instance, 1, "A", "a")
+	for rank, p := range []*corev1.Pod{entry, worker} {
+		p.Labels[api.GroupInstanceIDLabelKey], p.Labels[api.RoleInstanceIDLabelKey], p.Labels[api.RankLabelKey] = gid, rid, fmt.Sprint(rank)
+	}
+	entry.Labels[api.ScaleRepresentativeLabelKey] = string(ms.UID)
 	entry.UID, worker.UID = "entry", "worker"
 	kube := kubefake.NewSimpleClientset(entry, worker)
 	_, err := inplace.StartScoped(ctx, kube, entry, map[string]string{"model": "new"}, "B", time.Now(), false)
@@ -125,19 +132,44 @@ func TestHashResumeCommittedImages(t *testing.T) {
 	entry, err = pods.Get(ctx, entry.Name, metav1.GetOptions{})
 	require.NoError(t, err)
 	require.True(t, inplace.InProgress(entry))
-	c := &ModelServingController{kubeClientSet: kube, modelServingClient: kthenafake.NewSimpleClientset(ms)}
-	unit := hashUnit{pods: []*corev1.Pod{entry, worker}, updating: true}
-	g := &hashGroup{hashUnit: unit, instances: []*hashReplica{{hashUnit: unit, role: "decode"}}}
-	r := &hashRound{ctx: ctx, ms: ms, groups: []*hashGroup{g}, state: &hashState{}, pool: hashPool{n: 1},
-		ModelServingController: c, workloads: map[string]*api.ModelServing{"A": old, "B": ms}, reserved: func(*corev1.Pod) bool { return false }}
-	acted, err := r.recoverMembers()
+	c, err := NewModelServingController(kube, kthenafake.NewSimpleClientset(ms), nil, apiextfake.NewSimpleClientset())
 	require.NoError(t, err)
-	require.True(t, acted)
+	t.Cleanup(c.workqueue.ShutDown)
+	newRound := func(owner *api.ModelServing) *hashRound {
+		return &hashRound{ctx: ctx, now: time.Now(), ms: owner, ModelServingController: c, target: "B",
+			state: &hashState{}, roleMode: owner.Spec.RolloutStrategy.Type == api.RoleRollingUpdate,
+			workloads: map[string]*api.ModelServing{"A": old, "B": owner}, comparisons: map[[3]string]bool{}}
+	}
+	// A legacy switch across scopes is rejected by C1. Even if a mixed
+	// snapshot is observed, it must not widen a committed Role patch.
+	mixed := ms.DeepCopy()
+	mixed.Spec.RolloutStrategy.Type = api.ServingGroupRollingUpdate
+	guarded := newRound(mixed)
+	require.NoError(t, guarded.project())
+	require.Equal(t, unitGuard, guarded.groups[0].state)
+	guarded.fates = guarded.classifyFates()
+	require.NoError(t, guarded.collectCandidates())
+	require.Empty(t, guarded.candidates)
+	require.Equal(t, "InvalidHashIdentity", guarded.blocker)
+
+	// Switching the method to Recreate within the same scope is legal.
+	r := newRound(ms)
+	require.NoError(t, r.project())
+	require.NoError(t, r.groups[0].guard)
+	r.fates = r.classifyFates()
+	require.NoError(t, r.collectCandidates())
+	class, plan, err := r.selectBatch()
+	require.NoError(t, err)
+	require.Equal(t, rootResume, class)
+	require.Len(t, plan, 1)
+	require.Equal(t, continueImages, plan[0].op)
+	require.Equal(t, patchPatchNext, plan[0].unit.patch.rule)
+	require.NoError(t, r.executeBatch(class, plan))
 	worker, err = pods.Get(ctx, worker.Name, metav1.GetOptions{})
 	require.NoError(t, err)
 	require.Equal(t, "new", worker.Spec.Containers[0].Image)
 	require.True(t, inplace.InProgress(worker))
-	require.False(t, inplace.StateOf(worker).GroupUpdate, "switching to SG must not widen an existing Role action")
+	require.False(t, inplace.StateOf(worker).GroupUpdate, "Recreate must not widen an existing Role action")
 	c.hashReservations = func(_ context.Context, _ kubernetes.Interface, _ *api.ModelServing) (func(*corev1.Pod) bool, error) {
 		return func(*corev1.Pod) bool { return true }, nil
 	}
@@ -178,13 +210,15 @@ func TestHashGroupUpdateRepairsMissingRoleAtCommittedVersion(t *testing.T) {
 			require.NoError(t, r.observe())
 			g := r.groups[0]
 			require.NoError(t, r.evaluateGroup(g))
-			acted, err := r.recoverMembers()
-			require.NoError(t, err)
-			if !acted {
-				acted, err = r.ensureExisting(g)
-				require.NoError(t, err)
-			}
-			require.True(t, acted)
+			r.now = time.Now()
+			r.pool.target = "B"
+			r.pool.add(&g.hashUnit)
+			r.projectPatches()
+			require.NotNil(t, g.patch)
+			require.Equal(t, patchPatchNext, g.patch.rule)
+			require.NoError(t, r.collectPatch(g, nil))
+			require.Len(t, r.candidates, 1)
+			require.NoError(t, r.executeBatch(rootResume, r.candidates))
 			list, err := kube.CoreV1().Pods(ms.Namespace).List(ctx, metav1.ListOptions{})
 			require.NoError(t, err)
 			require.Len(t, list.Items, 2)
@@ -203,9 +237,14 @@ func TestHashGroupUpdateRepairsMissingRoleAtCommittedVersion(t *testing.T) {
 				require.Equal(t, "B", utils.ObjectRevision(pod))
 				require.Equal(t, policy == api.NoneRestartPolicy, missing == pod.Labels[api.RoleInstanceIDLabelKey])
 			}
-			acted, err = r.resumeImages(observed, "")
-			require.NoError(t, err)
-			require.False(t, acted, "pending replacement cannot release the commitment")
+			g.pods = observed
+			g.instances = nil
+			g.pools = map[string]*hashPool{}
+			for _, pod := range observed {
+				g.instances = append(g.instances, &hashReplica{hashUnit: hashUnit{pods: []*corev1.Pod{pod}}, role: utils.GetRoleName(pod), revision: "B", ranks: map[int]*corev1.Pod{0: pod}, complete: true})
+			}
+			r.projectPatch(g, nil, &r.pool)
+			require.Equal(t, patchPending, g.patch.rule, "pending replacement cannot release the commitment")
 		})
 	}
 }
@@ -219,12 +258,25 @@ func TestHashInPlaceFallbackWaitsForTermination(t *testing.T) {
 	require.Empty(t, p.next(false))
 	kube := kubefake.NewSimpleClientset()
 	old.pods = []*corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "survivor", UID: "survivor"}, Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever}}}
-	r := hashRound{ctx: t.Context(), ModelServingController: &ModelServingController{kubeClientSet: kube, modelServingClient: kthenafake.NewSimpleClientset()},
-		ms: &api.ModelServing{}, pool: p, workloads: map[string]*api.ModelServing{"B": {}}}
-	require.NoError(t, r.execute(nil, "", p.next(true)))
+	ms := hashTestMS("decode")
+	ms.Spec.RolloutStrategy.UpdateMethod = api.InPlaceUpdateMethod
+	ms.Spec.RolloutStrategy.RollingUpdateConfiguration = &api.RollingUpdateConfiguration{
+		MaxUnavailable: ptr.To(intstr.FromInt(1)), MaxSurge: ptr.To(intstr.FromInt(1)),
+	}
+	r := hashRound{ctx: t.Context(), ModelServingController: &ModelServingController{kubeClientSet: kube, modelServingClient: kthenafake.NewSimpleClientset(ms)},
+		ms: ms, target: "B", state: &hashState{}, pool: p, workloads: map[string]*api.ModelServing{"A": ms.DeepCopy(), "B": ms}, comparisons: map[[3]string]bool{}}
+	r.workloads["A"].Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "previous"
+	require.True(t, r.updatesInPlace(ms))
+	require.NoError(t, r.collectPool(nil, "", &p))
+	require.Empty(t, r.candidates)
 	require.Empty(t, kube.Actions())
 	p.units = p.units[:1]
 	require.Equal(t, hashAction{create: "B"}, p.next(false))
+	require.NoError(t, r.collectPool(nil, "", &p))
+	require.Len(t, r.candidates, 1)
+	require.Equal(t, rootRoll, r.candidates[0].class)
+	require.Equal(t, createReplica, r.candidates[0].op)
+	require.Equal(t, "B", r.candidates[0].birth.revision)
 }
 
 func TestHashDirectionalGates(t *testing.T) {
@@ -274,7 +326,7 @@ func TestHashDormantRole(t *testing.T) {
 			require.NoError(t, c.modelServingsInformer.GetIndexer().Add(ms))
 			require.NoError(t, c.syncModelServing(ctx, key))
 			require.Zero(t, creates, "disabled protection must block Hash writes")
-			WithHashProtection(true, func(*api.ModelServing) error { return nil })(c)
+			WithHashProtection(true, allowHashTest)(c)
 			syncMS := func() {
 				t.Helper()
 				for range 12 {
@@ -306,8 +358,8 @@ func TestHashDormantRole(t *testing.T) {
 				ms.Spec.RolloutStrategy.RollingUpdateConfiguration = &api.RollingUpdateConfiguration{Partition: ptr.To(intstr.FromInt(1))}
 			}
 			update()
-			require.Equal(t, base, ms.Status.CurrentRevision)
-			require.NotEqual(t, base, ms.Status.UpdateRevision)
+			require.NotEqual(t, base, ms.Status.CurrentRevision)
+			require.Equal(t, ms.Status.UpdateRevision, ms.Status.CurrentRevision)
 			require.Equal(t, 2, creates, "dormant change must not replace an active sibling")
 			c.hashStates.Delete(ms.UID)
 			ms.Spec.Template.Roles[1].Replicas = ptr.To[int32](1)
@@ -316,7 +368,12 @@ func TestHashDormantRole(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, list.Items, 2)
 			for _, p := range list.Items {
-				require.Equal(t, "old", p.Spec.Containers[0].Image)
+				if utils.GetRoleName(&p) == "prefill" {
+					require.Equal(t, "new", p.Spec.Containers[0].Image)
+				} else {
+					require.Equal(t, "old", p.Spec.Containers[0].Image)
+					require.Equal(t, types.UID("pod-1"), p.UID)
+				}
 			}
 			require.Equal(t, 3, creates)
 		})

@@ -118,6 +118,7 @@ func (v *ModelServingValidator) validateModelServing(modelServing *workloadv1alp
 		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec", "replicaIdentity"), "creation of Hash ModelServings is paused"))
 	}
 	allErrs = append(allErrs, validateCoordinatedPartitions(nil, modelServing)...)
+	allErrs = append(allErrs, validateHashGangColdStart(modelServing)...)
 	return validationResult(allErrs)
 }
 
@@ -129,6 +130,10 @@ func (v *ModelServingValidator) validateModelServingUpdate(
 		oldModelServing.Spec.ReplicaIdentity.Effective(), field.NewPath("spec", "replicaIdentity"))...)
 	allErrs = append(allErrs, validatePluginsImmutable(oldModelServing, modelServing)...)
 	allErrs = append(allErrs, validateSchedulerNameUpdate(oldModelServing, modelServing)...)
+	if modelServing.Spec.ReplicaIdentity.Effective() == workloadv1alpha1.ReplicaIdentityHash &&
+		effectiveRolloutType(oldModelServing) != effectiveRolloutType(modelServing) {
+		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec", "rolloutStrategy", "type"), "rolloutStrategy.type is immutable for Hash ModelServing"))
+	}
 	allErrs = append(allErrs, apivalidation.ValidateImmutableField(roleNameSet(modelServing), roleNameSet(oldModelServing), field.NewPath("spec", "template", "roles"))...)
 	allErrs = append(allErrs, validateRoleCoordinationUpdate(oldModelServing, modelServing)...)
 	allErrs = append(allErrs, validateRoleCoordinationImmutable(oldModelServing, modelServing)...)
@@ -246,6 +251,12 @@ func validateMaxUnavailableForRoles(ms *workloadv1alpha1.ModelServing) field.Err
 // Settings of the inactive granularity, and of zero replicas, only need valid
 // syntax because they do not bound any rollout.
 func validateRolloutBudget(config workloadv1alpha1.RollingUpdateConfiguration, replicas int32, active bool, path *field.Path) field.ErrorList {
+	return checkRolloutBudget(config, replicas, active, path, nil, "")
+}
+
+// Admission rejects invalid budgets. Reconciliation can still make progress
+// after /scale changes the denominator without revalidating the budget.
+func checkRolloutBudget(config workloadv1alpha1.RollingUpdateConfiguration, replicas int32, active bool, path *field.Path, runtime *utils.HashValidation, role string) field.ErrorList {
 	maxUnavailablePath, maxSurgePath, partitionPath := path.Child("maxUnavailable"), path.Child("maxSurge"), path.Child("partition")
 	var allErrs field.ErrorList
 	allErrs = append(allErrs, validateIntOrPercent(config.MaxUnavailable, maxUnavailablePath)...)
@@ -256,8 +267,15 @@ func validateRolloutBudget(config workloadv1alpha1.RollingUpdateConfiguration, r
 	}
 
 	// Percentages are bounded by 100%, so only integers can exceed replicas.
-	allErrs = append(allErrs, validateIntegerReplicaLimit(config.MaxUnavailable, replicas, path, "maxUnavailable")...)
-	allErrs = append(allErrs, validateIntegerReplicaLimit(config.Partition, replicas, path, "partition")...)
+	limits := validateIntegerReplicaLimit(config.MaxUnavailable, replicas, path, "maxUnavailable")
+	limits = append(limits, validateIntegerReplicaLimit(config.Partition, replicas, path, "partition")...)
+	if runtime == nil {
+		allErrs = append(allErrs, limits...)
+	} else {
+		for _, limit := range limits {
+			runtime.Warnings = append(runtime.Warnings, fmt.Sprintf("%s clamped to %d", limit.Field, replicas))
+		}
+	}
 	maxSurge := ptr.Deref(config.MaxSurge, intstr.FromInt32(0))
 	if !surgeFitsInt32(maxSurge, replicas) {
 		return append(allErrs, field.Invalid(maxSurgePath, config.MaxSurge, "replicas + maxSurge cannot exceed 2147483647"))
@@ -266,7 +284,15 @@ func validateRolloutBudget(config workloadv1alpha1.RollingUpdateConfiguration, r
 	unavailable, _ := intstr.GetScaledValueFromIntOrPercent(&maxUnavailable, int(replicas), false)
 	surge, _ := intstr.GetScaledValueFromIntOrPercent(&maxSurge, int(replicas), true)
 	if unavailable == 0 && surge == 0 {
-		allErrs = append(allErrs, field.Invalid(path, "", "maxUnavailable and maxSurge cannot both resolve to 0"))
+		err := field.Invalid(path, "", "maxUnavailable and maxSurge cannot both resolve to 0")
+		switch {
+		case runtime == nil:
+			allErrs = append(allErrs, err)
+		case role == "":
+			runtime.RollBudgetErr = err
+		default:
+			runtime.RoleRollErrs[role] = err
+		}
 	}
 	return allErrs
 }
@@ -503,6 +529,13 @@ func validateImageField(image string) error {
 	return nil
 }
 
+func effectiveRolloutType(ms *workloadv1alpha1.ModelServing) workloadv1alpha1.RolloutStrategyType {
+	if s := ms.Spec.RolloutStrategy; s != nil && s.Type != "" {
+		return s.Type
+	}
+	return workloadv1alpha1.ServingGroupRollingUpdate
+}
+
 func validateRecoveryPolicyAndRolloutStrategy(ms *workloadv1alpha1.ModelServing) field.ErrorList {
 	var allErrs field.ErrorList
 	// Effective defaults:
@@ -515,13 +548,7 @@ func validateRecoveryPolicyAndRolloutStrategy(ms *workloadv1alpha1.ModelServing)
 		effectiveRecoveryPolicy = workloadv1alpha1.RoleRecreate
 	}
 
-	effectiveRolloutType := workloadv1alpha1.ServingGroupRollingUpdate
-	if ms.Spec.RolloutStrategy != nil {
-		effectiveRolloutType = ms.Spec.RolloutStrategy.Type
-		if effectiveRolloutType == "" {
-			effectiveRolloutType = workloadv1alpha1.ServingGroupRollingUpdate
-		}
-	}
+	effectiveRolloutType := effectiveRolloutType(ms)
 
 	unMatched := (effectiveRecoveryPolicy == workloadv1alpha1.ServingGroupRecreate && effectiveRolloutType == workloadv1alpha1.RoleRollingUpdate)
 

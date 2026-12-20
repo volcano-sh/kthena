@@ -29,111 +29,246 @@ import (
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
 
-// Recovery never infers an external deletion from an incomplete rank set.
-// Offline losses and interrupted initial creates therefore share the repair
-// path. A confirmed loss, crash or overdue update can authorize a wider exit.
-func (r *hashRound) recoverMembers() (bool, error) {
+type patchRule uint8
+
+const (
+	patchNone patchRule = iota
+	patchInspect
+	patchFinish
+	patchExitObsolete
+	patchHoldObsolete
+	patchFault
+	patchPatchNext
+	patchOverdue
+	patchPending
+)
+
+// A scope only exists while an unfinished annotation proves the commitment.
+// Revision data deliberately excludes replica counts. Freeze observed demand
+// at the first patch instead of rereading a later scaling request.
+type hashPatchScope struct {
+	revision string
+	counts   map[string]int
+	started  time.Time
+}
+
+type hashPatch struct {
+	rule           patchRule
+	revision, role string
+	started        time.Time
+	fault, missing *hashReplica
+	missingRole    string
+}
+
+// Only unpatched original ranks and a proven hole in the frozen layout can
+// request continuation. A Pending replacement carries no original deadline.
+type hashPatchContext struct {
+	inFlight, ready, clearOrParentExit, bDesired                            bool
+	gateA, gateB, faultDue, recoveryEnabled, unpatchedOrig, deadlineExpired bool
+}
+
+func evaluatePatch(c hashPatchContext) patchRule {
+	switch {
+	case c.inFlight:
+		return patchInspect
+	case c.ready:
+		return patchFinish
+	case c.clearOrParentExit || !c.bDesired && (c.gateA || c.gateB):
+		return patchExitObsolete
+	case !c.bDesired:
+		return patchHoldObsolete
+	case c.faultDue && c.recoveryEnabled:
+		return patchFault
+	case c.unpatchedOrig:
+		return patchPatchNext
+	case c.deadlineExpired:
+		return patchOverdue
+	default:
+		return patchPending
+	}
+}
+
+func (r *hashRound) freezePatchLayout(g *hashGroup) {
+	if r.state.patches == nil {
+		r.state.patches = make(map[string]*hashPatchScope)
+	}
+	key := groupScope(g.id)
+	scope := r.state.patches[key]
+	if scope == nil || scope.revision != g.revision {
+		scope = &hashPatchScope{revision: g.revision, counts: map[string]int{}}
+		known := map[string]bool{}
+		for _, x := range g.instances {
+			scope.counts[x.role]++
+			known[x.id] = true
+		}
+		for rid, m := range r.state.losses {
+			if m.gid == g.id && !known[rid] {
+				scope.counts[m.role]++
+			}
+		}
+		r.state.patches[key] = scope
+	}
+	for role, p := range g.pools {
+		p.n = scope.counts[role]
+	}
+}
+
+func (r *hashRound) projectPatches() {
+	active := map[string]bool{}
 	for _, g := range r.groups {
-		if g.leaving {
+		if g.guard != nil || g.leaving {
 			continue
 		}
-		for rid, loss := range r.state.losses {
-			if loss.gid == g.id && r.ms.Spec.RecoveryPolicy == api.ServingGroupRecreate {
-				return true, r.recoverLoss(rid, nil, &g.hashUnit)
-			}
-		}
-		for _, x := range g.instances {
-			if x.leaving {
-				continue
-			}
-			_, lost := r.state.losses[x.id]
-			for _, p := range x.pods {
-				if r.failed(p) {
-					lost = true
-				}
-			}
-			if lost {
-				if r.ms.Spec.RecoveryPolicy == api.ServingGroupRecreate {
-					return true, r.recoverLoss(x.id, nil, &g.hashUnit)
-				}
-				if r.ms.Spec.RecoveryPolicy != api.NoneRestartPolicy {
-					return true, r.recoverLoss(x.id, g, &x.hashUnit)
+		if g.state == unitPatch {
+			active[groupScope(g.id)] = true
+			r.projectPatch(g, nil, &r.pool)
+		} else if r.roleMode {
+			for _, x := range g.instances {
+				if x.state == unitPatch {
+					r.projectPatch(g, x, g.pools[x.role])
 				}
 			}
 		}
-		for _, x := range g.instances {
-			if x.updating && !x.leaving {
-				if acted, err := r.resumeUnit(g, x); acted || err != nil {
-					return acted, err
-				}
+	}
+	for key := range r.state.patches {
+		if !active[key] {
+			delete(r.state.patches, key)
+		}
+	}
+}
+
+func (r *hashRound) projectPatch(g *hashGroup, x *hashReplica, pool *hashPool) {
+	u, members, patch := &g.hashUnit, g.instances, &hashPatch{revision: g.revision}
+	if x != nil {
+		u, members, patch.revision, patch.role = &x.hashUnit, []*hashReplica{x}, x.revision, x.role
+	} else if scope := r.state.patches[groupScope(g.id)]; scope != nil {
+		patch.started = scope.started
+	}
+	for _, pod := range u.pods {
+		if state := inplace.StateOf(pod); state.InProgress() && (patch.started.IsZero() || state.StartedAt.Time.Before(patch.started)) {
+			patch.started = state.StartedAt.Time
+		}
+	}
+	if x == nil {
+		if scope := r.state.patches[groupScope(g.id)]; scope != nil {
+			scope.started = patch.started
+		}
+	}
+	deadline, _ := inPlaceDeadline(r.ms, patch.started)
+	expires := patch.started.Add(deadline)
+	expired := !r.now.Before(expires)
+	r.wakeAt(expires)
+	ctx := hashPatchContext{
+		ready: len(members) > 0, bDesired: pool.counts[u.version] <= pool.quota(u.version),
+		clearOrParentExit: pool.n == 0, recoveryEnabled: !recoveryDisabled(r.ms), deadlineExpired: expired,
+		gateA: pool.ready >= pool.n,
+		gateB: (expired || inplace.UpdateMethodOf(r.ms) == api.RecreateUpdateMethod) && pool.independentExit(u),
+	}
+	if x == nil {
+		for _, name := range slices.Sorted(maps.Keys(g.pools)) {
+			p := g.pools[name]
+			if len(p.units) < p.n {
+				patch.missingRole = name
+				ctx.ready = false
+				ctx.unpatchedOrig = true
 				break
 			}
 		}
 	}
-	return false, nil
+	for _, member := range members {
+		if member.leaving || member.state == unitMarked {
+			ctx.inFlight = true
+		}
+		if member.fault {
+			patch.fault = member
+		}
+		if len(member.ranks) == 0 || !member.complete && len(member.ranks) < r.requiredRanks(member) {
+			patch.missing = member
+			ctx.ready = false
+			ctx.unpatchedOrig = true
+		}
+		for _, p := range member.pods {
+			if p.DeletionTimestamp != nil || r.state.sealed[p.UID] != "" {
+				ctx.inFlight = true
+			}
+			if s := inplace.StateOf(p); s.InProgress() {
+				if !podFinished(r.ms, s, p) {
+					ctx.ready = false
+					if expired {
+						patch.fault = member
+					}
+				}
+			} else if utils.ObjectRevision(p) != patch.revision {
+				ctx.unpatchedOrig = true
+				ctx.ready = false
+			} else if !utils.IsPodRunningAndReady(p) {
+				ctx.ready = false
+			}
+		}
+	}
+	ctx.faultDue = patch.fault != nil || x == nil && g.fault && r.ms.Spec.RecoveryPolicy == api.ServingGroupRecreate
+	patch.rule = evaluatePatch(ctx)
+	u.patch = patch
+	if patch.rule == patchHoldObsolete && expired {
+		// Multiple I[B] commitments cannot lend one another exit
+		// credit, even after a shrink. Expose this conservative wait.
+		r.block("InPlaceRecoveryBlocked", fmt.Sprintf("%s waiting for independent exit capacity at revision %s", u.id, patch.revision))
+	}
+	if patch.rule == patchOverdue {
+		for _, pod := range u.pods {
+			s := inplace.StateOf(pod)
+			if (s.InProgress() && !podFinished(r.ms, s, pod)) || !utils.IsPodRunningAndReady(pod) {
+				r.block("InPlaceRecoveryBlocked", fmt.Sprintf("Unit %s at revision %s since %s needs Pod %s to run its target image and become Ready", u.id, patch.revision, patch.started.UTC().Format(time.RFC3339), pod.Name))
+				break
+			}
+		}
+	}
 }
 
-// Keep the commitment visible until the entire original scope has members.
-// A surviving Pod may itself need its missing peers to become Ready.
-func (r *hashRound) resumeUnit(g *hashGroup, x *hashReplica) (bool, error) {
-	for _, pod := range x.pods {
-		state := inplace.StateOf(pod)
-		if !state.InProgress() {
-			continue
-		}
-		members, pods, role := []*hashReplica{x}, x.pods, x.role
-		if state.GroupUpdate {
-			members, pods, role = g.instances, g.pods, ""
-			for _, name := range slices.Sorted(maps.Keys(g.pools)) {
-				pool := g.pools[name]
-				if len(pool.units) < pool.n {
-					return true, r.birth(g, name, state.Revision)
-				}
-				if pool.active < pool.n {
-					return false, nil
-				}
+func (r *hashRound) requiredRanks(x *hashReplica) int {
+	w := r.workloads[x.revision]
+	if w != nil {
+		for _, role := range w.Spec.Template.Roles {
+			if role.Name == x.role {
+				return int(role.WorkerReplicas) + 1
 			}
 		}
-		target, err := r.workload(state.Revision)
-		if err != nil {
-			return false, err
-		}
-		for _, member := range members {
-			layout, err := historicalRole(target, member.role, state.Revision)
-			if err != nil {
-				return false, err
-			}
-			if len(member.pods) < 1+int(layout.WorkerReplicas) {
-				// ensureExisting repairs these ranks under their original ID.
-				return false, nil
-			}
-		}
-		return r.resumeImages(pods, role)
 	}
-	return false, nil
+	return 1
 }
 
-func (r *hashRound) recoverLoss(id string, g *hashGroup, u *hashUnit) error {
-	if err := r.retire(g, u); err != nil {
-		return err
+// Reclassify just this obsolete commitment as an unavailable replica. Its
+// credit cannot be borrowed by another candidate in the same batch.
+func (p *hashPool) independentExit(u *hashUnit) bool {
+	if u.protected || u.reserved || p.rollErr != nil || p.counts[u.version] <= p.quota(u.version) {
+		return false
 	}
-	delete(r.state.losses, id)
-	return nil
+	if p.active <= p.n && p.deficit() == "" {
+		return false
+	}
+	// Substitute exactly this I as W. Another in-place commitment
+	// cannot be used to satisfy this version's retained quota.
+	s := p.clone()
+	i := slices.Index(s.units, u)
+	if i < 0 {
+		return false
+	}
+	candidate := *u
+	candidate.state, candidate.updating, candidate.patch = unitUnready, false, nil
+	s.units[i] = &candidate
+	excess, credit := s.exitCapacity()
+	return excess[u.version] > 0 && credit > 0
 }
 
 func (r *hashRound) failed(p *corev1.Pod) bool {
 	if p.DeletionTimestamp != nil || recoveryDisabled(r.ms) {
+		delete(r.state.failures, p.UID)
 		return false
 	}
 	state := inplace.StateOf(p)
 	if !state.InProgress() && utils.IsPodRunningAndReady(p) {
 		delete(r.state.failures, p.UID)
 		return false
-	}
-	if state.InProgress() && !podFinished(r.ms, state, p) {
-		if _, left := inPlaceDeadline(r.ms, state.StartedAt.Time); left <= 0 {
-			return true
-		}
 	}
 	if !utils.IsPodFailed(p) && !state.UnexpectedRestart(p) {
 		delete(r.state.failures, p.UID)
@@ -145,20 +280,18 @@ func (r *hashRound) failed(p *corev1.Pod) bool {
 	}
 	since, ok := r.state.failures[p.UID]
 	if !ok {
-		since = time.Now()
+		since = r.now
 		r.state.failures[p.UID] = since
 	}
-	remaining := time.Duration(*grace)*time.Second - time.Since(since)
-	if remaining > 0 {
-		r.enqueueModelServingAfter(r.ms, remaining)
-	}
-	return remaining <= 0
+	expires := since.Add(time.Duration(*grace) * time.Second)
+	r.wakeAt(expires)
+	return !r.now.Before(expires)
 }
 
-func (r *hashRound) patchImages(pods []*corev1.Pod, rev, role string) (bool, error) {
+func (r *hashRound) imagePatches(pods []*corev1.Pod, rev, role string) (map[*corev1.Pod]map[string]string, error) {
 	target, err := r.workload(rev)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	// The planner checks the update method for a new action. Its first
 	// successful patch commits the scope, even if the user later selects
@@ -166,84 +299,99 @@ func (r *hashRound) patchImages(pods []*corev1.Pod, rev, role string) (bool, err
 	patches := make(map[*corev1.Pod]map[string]string)
 	for _, p := range pods {
 		if p.DeletionTimestamp != nil || restartPolicyBlocksInPlace(p) != "" {
-			return false, nil
+			return nil, nil
 		}
 		if utils.ObjectRevision(p) == rev || inplace.InProgress(p) {
 			continue
 		}
 		old, err := r.workload(utils.ObjectRevision(p))
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 		if role == "" {
 			same, err := inplace.OnlyImagesChanged(old, target)
 			if !same || err != nil {
-				return false, err
+				return nil, err
 			}
 		} else if !inplace.OnlyRoleImagesChanged(old, target, role) {
-			return false, nil
+			return nil, nil
 		}
 		images, drift := inplace.ImagesToPatch(p, inplace.TargetImages(target, p), inplace.TargetImages(old, p))
 		if len(drift) > 0 || len(inplace.MissingContainers(target, p)) > 0 {
-			return false, nil
+			return nil, nil
 		}
 		patches[p] = images
 	}
-	if err := r.verifyDisruption(); err != nil {
-		return false, err
-	}
-	for _, p := range pods {
-		if images, ok := patches[p]; ok {
-			if _, err := inplace.StartScoped(r.ctx, r.kubeClientSet, p, images, rev, time.Now(), role == ""); err != nil {
-				return false, err
-			}
-		}
-	}
-	return len(patches) > 0, nil
+	return patches, nil
 }
 
-func (r *hashRound) resumeImages(pods []*corev1.Pod, role string) (bool, error) {
-	var rev string
-	complete := true
-	for _, p := range pods {
-		state := inplace.StateOf(p)
-		if state.InProgress() {
-			if rev != "" && rev != state.Revision {
-				return false, fmt.Errorf("conflicting in-place destinations in %s", p.Name)
-			}
-			rev = state.Revision
-			complete = complete && podFinished(r.ms, state, p)
-		}
+func (r *hashRound) patchImages(u *hashUnit, rev, role string, started time.Time) error {
+	patches, err := r.imagePatches(u.pods, rev, role)
+	if err != nil {
+		return err
 	}
-	for _, p := range pods {
-		if inplace.InProgress(p) {
+	if len(patches) == 0 {
+		return fmt.Errorf("cannot resume in-place update of %s at %s", u.id, rev)
+	}
+	for _, pod := range u.pods {
+		images, ok := patches[pod]
+		if !ok {
 			continue
 		}
-		if utils.ObjectRevision(p) != rev {
-			return r.patchImages(pods, rev, role)
+		if r.retry != nil {
+			if r.retry.groupUpdate != (role == "") {
+				continue
+			}
+			started = r.retry.started
 		}
-		// A missing rank can be created directly on the target. Keep the
-		// surviving markers until those new containers are serving too.
-		complete = complete && p.DeletionTimestamp == nil && utils.IsPodRunningAndReady(p)
+		if !r.beginPodWrite(pod, writeStart, rev) {
+			continue
+		}
+		q := r.state.inFlight[pod.Name]
+		q.started, q.groupUpdate = started, role == ""
+		_, err := inplace.StartScoped(r.ctx, r.kubeClientSet, pod, images, rev, started, role == "")
+		if err = r.endPodWrite(pod, err); err != nil {
+			return err
+		}
 	}
-	if !complete {
-		return false, nil
-	}
+	return nil
+}
+
+func (r *hashRound) finishPatch(u *hashUnit) error {
+	rev := u.patch.revision
 	target, err := r.workload(rev)
 	if err != nil {
-		return false, err
+		return err
 	}
-	for _, p := range pods {
-		if !inplace.InProgress(p) {
+	// Preserve the earliest marker through a partial completion or
+	// takeover. The last marker is cleared in a newly revalidated round
+	// after every other member, including replacements, is observed.
+	var anchor *corev1.Pod
+	markers := 0
+	for _, pod := range u.pods {
+		state := inplace.StateOf(pod)
+		if !state.InProgress() {
 			continue
 		}
-		hash, err := utils.RoleRevisionHash(target, utils.GetRoleName(p))
-		if err != nil {
-			return false, err
-		}
-		if err := inplace.Complete(r.ctx, r.kubeClientSet, p, rev, hash); err != nil {
-			return false, err
+		markers++
+		if anchor == nil || state.StartedAt.Time.Before(inplace.StateOf(anchor).StartedAt.Time) {
+			anchor = pod
 		}
 	}
-	return true, nil
+	for _, pod := range u.pods {
+		if !inplace.InProgress(pod) || markers > 1 && pod == anchor {
+			continue
+		}
+		hash, err := utils.RoleRevisionHash(target, utils.GetRoleName(pod))
+		if err != nil {
+			return err
+		}
+		if !r.beginPodWrite(pod, writeFinish, rev) {
+			continue
+		}
+		if err = r.endPodWrite(pod, inplace.Complete(r.ctx, r.kubeClientSet, pod, rev, hash)); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -204,6 +205,22 @@ func ModelServingAtRevision(ms *workloadv1alpha1.ModelServing, cr *appsv1.Contro
 	return result, nil
 }
 
+// ExcessHashHistory orders an owned, unreferenced slice in place, oldest
+// first. Observation and live cleanup must charge the same retention limit.
+// The API server defaults the limit to 10. Keep the pre-defaulting cleanup
+// behavior for legacy objects lacking the field.
+func ExcessHashHistory(ms *workloadv1alpha1.ModelServing, unused []*appsv1.ControllerRevision) []*appsv1.ControllerRevision {
+	if ms.Spec.ReplicaIdentity != workloadv1alpha1.ReplicaIdentityHash || ms.Spec.RevisionHistoryLimit == nil {
+		return unused
+	}
+	keep := max(0, int(*ms.Spec.RevisionHistoryLimit))
+	if keep >= len(unused) {
+		return nil
+	}
+	sort.Slice(unused, func(i, j int) bool { return controllerRevisionLess(unused[i], unused[j]) })
+	return unused[:len(unused)-keep]
+}
+
 // CleanupOldControllerRevisions deletes old ControllerRevisions that are no longer in use.
 // Status names current/update revisions; active mixed units may reference additional snapshots.
 // Preserve status, store and live Pod references, including mixed Role revisions.
@@ -218,6 +235,9 @@ func CleanupOldControllerRevisions(
 		ControllerRevisionLabelKey: ms.Name,
 	})
 
+	if err := HashRequest(ctx, false, nil); err != nil {
+		return err
+	}
 	list, err := client.AppsV1().ControllerRevisions(ms.Namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: selector.String(),
 	})
@@ -248,6 +268,9 @@ func CleanupOldControllerRevisions(
 
 	// API Pods fence cache gaps and unfinished/terminating units. Their historical
 	// snapshot remains necessary until the last actual reference disappears.
+	if err := HashRequest(ctx, false, nil); err != nil {
+		return err
+	}
 	pods, err := client.CoreV1().Pods(ms.Namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return fmt.Errorf("list Pod revision references: %w", err)
@@ -267,6 +290,9 @@ func CleanupOldControllerRevisions(
 	// Services are refreshed. Their previous layout must remain available
 	// for orphan verification if the controller restarts in that window.
 	if ms.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash {
+		if err := HashRequest(ctx, false, nil); err != nil {
+			return err
+		}
 		services, err := client.CoreV1().Services(ms.Namespace).List(ctx, metav1.ListOptions{})
 		if err != nil {
 			return fmt.Errorf("list Service revision references: %w", err)
@@ -279,19 +305,34 @@ func CleanupOldControllerRevisions(
 		}
 	}
 
-	// Delete only unreferenced history controlled by this exact ModelServing.
-	deletedCount := 0
+	// Count only unreferenced history controlled by this exact ModelServing.
+	var unused []*appsv1.ControllerRevision
 	for i := range list.Items {
 		revision := &list.Items[i]
 		if !controlledByModelServing(revision, ms) {
+			continue
+		}
+		// A terminating Hash history has already been authorized. It
+		// cannot use this batch's grants or prevent cleanup of its peers.
+		if ms.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash && revision.DeletionTimestamp != nil {
 			continue
 		}
 		// Skip if this revision must be preserved
 		if _, preserved := preservedRevisionNames[revision.Name]; preserved {
 			continue
 		}
+		unused = append(unused, revision)
+	}
+	deletedCount := 0
+	for _, revision := range ExcessHashHistory(ms, unused) {
+		if err := HashRequest(ctx, true, revision); err != nil {
+			return err
+		}
 		err := client.AppsV1().ControllerRevisions(ms.Namespace).Delete(ctx, revision.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &revision.UID}})
 		if err != nil && !apierrors.IsNotFound(err) {
+			if ms.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash {
+				return fmt.Errorf("delete old ControllerRevision %s: %w", revision.Name, err)
+			}
 			klog.Warningf("Failed to delete old ControllerRevision %s/%s: %v", ms.Namespace, revision.Name, err)
 		} else {
 			deletedCount++

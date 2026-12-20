@@ -62,6 +62,9 @@ func CleanupHashServices(ctx context.Context, client kubernetes.Interface, ms *w
 		return false, nil
 	}
 	services := client.CoreV1().Services(ms.Namespace)
+	if err := utils.HashRequest(ctx, false, nil); err != nil {
+		return true, err
+	}
 	list, err := services.List(ctx, metav1.ListOptions{LabelSelector: labels.Set{workload.ModelServingNameLabelKey: ms.Name}.String()})
 	if err != nil {
 		return false, err
@@ -112,6 +115,9 @@ func CleanupHashServices(ctx context.Context, client kubernetes.Interface, ms *w
 		}
 		key := [2]string{utils.ObjectRevision(s), utils.GetRoleName(s)}
 		if _, ok := verified[key]; !ok {
+			if err := utils.HashRequest(ctx, false, nil); err != nil {
+				return true, err
+			}
 			cr, err := utils.GetControllerRevision(ctx, client, ms, key[0])
 			if err != nil {
 				return true, err
@@ -130,7 +136,10 @@ func CleanupHashServices(ctx context.Context, client kubernetes.Interface, ms *w
 			return true, fmt.Errorf("Headless Service %s/%s has conflicting Role history", ms.Namespace, s.Name)
 		}
 		opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &s.UID, ResourceVersion: &s.ResourceVersion}}
-		if err := services.Delete(ctx, s.Name, opts); err != nil && !apierrors.IsNotFound(err) {
+		err := utils.DeleteHashAuxiliary(ctx, s, func() error {
+			return services.Delete(ctx, s.Name, opts)
+		})
+		if err != nil && !apierrors.IsNotFound(err) {
 			return true, err
 		}
 		deleted++
@@ -144,6 +153,9 @@ func CleanupHashServices(ctx context.Context, client kubernetes.Interface, ms *w
 // Check all namespace Pods, including terminating, failed and foreign members.
 // An address or subdomain can reference a Service even without selector labels.
 func hashServiceReferences(ctx context.Context, client kubernetes.Interface, namespace string) (map[string]bool, error) {
+	if err := utils.HashRequest(ctx, false, nil); err != nil {
+		return nil, err
+	}
 	list, err := client.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, err
@@ -169,4 +181,38 @@ func hashServiceReferences(ctx context.Context, client kubernetes.Interface, nam
 		}
 	}
 	return refs, nil
+}
+
+// InspectHashServices checks the two addresses of a single applied Role
+// without calling OnRoleSync. Missing or drifted Services need repair.
+func InspectHashServices(req *HookRequest, services map[string]*corev1.Service) bool {
+	if !requiresHeadlessService(req.Role) {
+		return true
+	}
+	enabled := false
+	for _, plugin := range req.ModelServing.Spec.Plugins {
+		if plugin.Name == HeadlessServicePluginName && shouldRunRole(plugin, req) {
+			enabled = true
+			break
+		}
+	}
+	if !enabled {
+		return true
+	}
+	entry := utils.HashPodName(req.ServingGroup, req.RoleID, 0)
+	for _, name := range []string{entry, DiscoveryServiceName(entry)} {
+		s := services[name]
+		if s == nil || s.DeletionTimestamp != nil || !managedHashService(s, req.ModelServing, req.ServingGroup, req.RoleName, req.RoleID) ||
+			!s.Spec.PublishNotReadyAddresses || utils.ObjectRevision(s) != req.Revision || utils.ObjectRoleTemplateHash(s) != req.RoleTemplateHash {
+			return false
+		}
+		selector := roleSelector(req)
+		if name == entry {
+			selector[workload.EntryLabelKey] = utils.Entry
+		}
+		if !maps.Equal(s.Spec.Selector, selector) {
+			return false
+		}
+	}
+	return true
 }

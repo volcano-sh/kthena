@@ -48,21 +48,31 @@ var hashManagedAnnotations = []string{
 // ValidateHashReconcile rechecks constraints after writes through /scale, which
 // bypass the ModelServing webhook. It never gates existing Hash objects on the
 // setting that controls creation.
-func ValidateHashReconcile(ms *workload.ModelServing) error {
+func ValidateHashReconcile(ms *workload.ModelServing) utils.HashValidation {
+	result := utils.HashValidation{RoleRollErrs: make(map[string]error)}
 	if ms.Spec.ReplicaIdentity != workload.ReplicaIdentityHash {
-		return fmt.Errorf("spec.replicaIdentity must be Hash")
+		return utils.HashValidation{Fatal: fmt.Errorf("spec.replicaIdentity must be Hash")}
 	}
 	errs := validateReplicaIdentity(ms)
 	errs = append(errs, validatorReplicas(ms)...)
 	errs = append(errs, validateWorkerReplicas(ms)...)
-	errs = append(errs, validateRollingUpdateConfiguration(ms)...)
-	errs = append(errs, validateMaxUnavailableForRoles(ms)...)
+	errs = append(errs, validateRoleNames(ms)...)
+	roleMode := effectiveRolloutType(ms) == workload.RoleRollingUpdate
+	if strategy := ms.Spec.RolloutStrategy; strategy != nil && strategy.RollingUpdateConfiguration != nil {
+		errs = append(errs, checkRolloutBudget(*strategy.RollingUpdateConfiguration, replicasOrDefault(ms.Spec.Replicas),
+			!roleMode, field.NewPath("spec", "rolloutStrategy", "rollingUpdateConfiguration"), &result, "")...)
+	}
+	for i, role := range ms.Spec.Template.Roles {
+		errs = append(errs, checkRolloutBudget(role.RollingUpdateConfiguration, replicasOrDefault(role.Replicas),
+			roleMode, field.NewPath("spec", "template", "roles").Index(i), &result, role.Name)...)
+	}
 	errs = append(errs, validateGangPolicy(ms)...)
 	errs = append(errs, validateEvictionStrategy(ms)...)
 	errs = append(errs, validateRecoveryPolicyAndRolloutStrategy(ms)...)
 	errs = append(errs, validateRoleCoordination(ms)...)
 	errs = append(errs, validateCoordinatedPartitions(nil, ms)...)
-	return errs.ToAggregate()
+	result.Fatal = errs.ToAggregate()
+	return result
 }
 
 func validateReplicaIdentity(ms *workload.ModelServing) field.ErrorList {
@@ -118,6 +128,30 @@ func reservedHashKeys(values map[string]string, keys []string, path *field.Path)
 	for _, key := range keys {
 		if _, exists := values[key]; exists {
 			errs = append(errs, field.Forbidden(path.Key(key), "reserved for controller-managed workload metadata"))
+		}
+	}
+	return errs
+}
+
+// Only roots wait for their dependency closure on a cold start. Intermediate
+// Roles start alongside their dependencies. The PG total is derived from
+// these per-Role minima including workers, with unspecified minima staged.
+func validateHashGangColdStart(ms *workload.ModelServing) field.ErrorList {
+	coord, gang := roleCoordination(ms), ms.Spec.Template.GangPolicy
+	if ms.Spec.ReplicaIdentity != workload.ReplicaIdentityHash || coord == nil || gang == nil || utils.EffectiveSchedulerName(ms.Spec.SchedulerName) != "volcano" {
+		return nil
+	}
+	called := make(map[string]bool)
+	for _, edge := range coord.Dependencies {
+		for _, dependency := range edge.DependsOn {
+			called[dependency] = true
+		}
+	}
+	var errs field.ErrorList
+	for _, edge := range coord.Dependencies {
+		if len(edge.DependsOn) > 0 && !called[edge.Role] && gang.MinRoleReplicas[edge.Role] > 0 {
+			path := field.NewPath("spec", "template", "gangPolicy", "minRoleReplicas").Key(edge.Role)
+			errs = append(errs, field.Invalid(path, gang.MinRoleReplicas[edge.Role], "explicit gangPolicy deadlocks cold start under roleCoordination"))
 		}
 	}
 	return errs

@@ -256,3 +256,39 @@ func TestRevisionGCObservationFailureAndForeignRevisionSafety(t *testing.T) {
 		})
 	}
 }
+
+func TestHashRevisionHistoryLimitExcludesLiveAndForeign(t *testing.T) {
+	ctx := t.Context()
+	ms := revisionTestModelServing(revisionTestRole("decode", "image"))
+	ms.ObjectMeta = metav1.ObjectMeta{Name: "ms", Namespace: "default", UID: "parent"}
+	ms.Spec.ReplicaIdentity = workload.ReplicaIdentityHash
+	ms.Status.CurrentRevision, ms.Status.UpdateRevision = "current", "target"
+	limit := int32(1)
+	ms.Spec.RevisionHistoryLimit = &limit
+	client := kubefake.NewSimpleClientset()
+	revs := client.AppsV1().ControllerRevisions(ms.Namespace)
+	for i, key := range []string{"current", "z-old", "a-last", "held", "foreign", "target"} {
+		cr, err := CreateControllerRevision(ctx, client, ms, key, ms.Spec.Template.Roles)
+		require.NoError(t, err)
+		cr.Revision = int64(i + 1)
+		if key == "foreign" {
+			cr.OwnerReferences[0].UID = "other"
+		}
+		_, err = revs.Update(ctx, cr, metav1.UpdateOptions{})
+		require.NoError(t, err)
+	}
+	check := func(want ...string) {
+		t.Helper()
+		require.NoError(t, CleanupOldControllerRevisions(ctx, client, ms, "held"))
+		list, err := revs.List(ctx, metav1.ListOptions{})
+		require.NoError(t, err)
+		var got []string
+		for i := range list.Items {
+			got = append(got, ObjectRevision(&list.Items[i]))
+		}
+		require.ElementsMatch(t, want, got)
+	}
+	check("current", "a-last", "held", "foreign", "target")
+	limit = 0
+	check("current", "held", "foreign", "target")
+}

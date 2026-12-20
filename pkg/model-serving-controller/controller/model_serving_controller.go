@@ -106,21 +106,24 @@ type ModelServingController struct {
 	podsInformer          cache.SharedIndexInformer
 	servicesLister        listerv1.ServiceLister
 	servicesInformer      cache.SharedIndexInformer
+	revisionsInformer     cache.SharedIndexInformer
+	trackersInformer      cache.SharedIndexInformer
 	modelServingLister    listerv1alpha1.ModelServingLister
 	modelServingsInformer cache.SharedIndexInformer
 
 	// nolint
-	workqueue        workqueue.RateLimitingInterface
-	store            datastore.Store
-	graceMap         sync.Map    // key: podGracePeriodKey, value:time
-	initialSync      atomic.Bool // indicates whether the initial sync has been completed
-	pluginsRegistry  *plugins.Registry
-	recorder         record.EventRecorder
-	podDeletions     sync.Map // key: auxiliaryCleanupKey; value: *podDeletionTargets
-	roleCleanups     sync.Map // key: auxiliaryCleanupKey; value: *plugins.RoleCleanup
-	hashStates       sync.Map // MS UID -> *hashState, used only by its workqueue key
-	validateHash     func(*workloadv1alpha1.ModelServing) error
-	hashReservations hashReservationReader
+	workqueue           workqueue.RateLimitingInterface
+	store               datastore.Store
+	graceMap            sync.Map    // key: podGracePeriodKey, value:time
+	initialSync         atomic.Bool // indicates whether the initial sync has been completed
+	pluginsRegistry     *plugins.Registry
+	recorder            record.EventRecorder
+	podDeletions        sync.Map // key: auxiliaryCleanupKey; value: *podDeletionTargets
+	roleCleanups        sync.Map // key: auxiliaryCleanupKey; value: *plugins.RoleCleanup
+	hashStates          sync.Map // MS UID -> *hashState, used only by its workqueue key
+	validateHash        func(*workloadv1alpha1.ModelServing) utils.HashValidation
+	hashReservations    hashReservationReader
+	hashTrackerSnapshot hashReservationProjection
 	// modelExpressServerAddress is injected as MX_SERVER_ADDRESS into engine
 	// containers of ModelServings that enable bootstrapAccelerateStrategy.
 	modelExpressServerAddress string
@@ -218,9 +221,23 @@ func NewModelServingController(kubeClientSet kubernetes.Interface, modelServingC
 		option(c)
 	}
 
+	// Auxiliary updates are facts only. In particular a ControllerRevision
+	// has an MS owner but no group-name label.
+	if c.validateHash != nil {
+		c.revisionsInformer = kubeInformerFactory.Apps().V1().ControllerRevisions().Informer()
+		c.watchHashResource(c.revisionsInformer)
+		c.watchHashResource(c.servicesInformer)
+		if c.hashReservations != nil && c.hashTrackerSnapshot != nil {
+			c.trackersInformer = kubeInformerFactory.Core().V1().ConfigMaps().Informer()
+			c.watchHashResource(c.trackersInformer)
+		}
+	}
 	registerPodGroupHandler := func(pgInformer cache.SharedIndexInformer) {
 		if c == nil || pgInformer == nil {
 			return
+		}
+		if c.validateHash != nil {
+			c.watchHashResource(pgInformer)
 		}
 		_, _ = pgInformer.AddEventHandler(cache.FilteringResourceEventHandler{
 			FilterFunc: func(obj interface{}) bool {
@@ -331,14 +348,17 @@ func (c *ModelServingController) updateModelServing(old, cur interface{}) {
 	}
 	// The Volcano queue comes from an annotation, not the spec, but it is
 	// still copied to the PodGroups, so a queue change needs a reconcile too.
-	if reflect.DeepEqual(oldms.Spec, curms.Spec) &&
+	if reflect.DeepEqual(oldms.Spec, curms.Spec) && oldms.DeletionTimestamp.Equal(curms.DeletionTimestamp) &&
 		oldms.Annotations[schedulingv1beta1.QueueNameAnnotationKey] == curms.Annotations[schedulingv1beta1.QueueNameAnnotationKey] {
 		klog.V(4).InfoS("Spec and queue have not changed, skipping update", "modelServing", klog.KObj(curms))
 		return
 	}
 
 	if curms.Spec.ReplicaIdentity.Effective() != workloadv1alpha1.ReplicaIdentityIndex {
-		c.enqueueModelServing(curms)
+		if s, ok := c.hashStates.Load(curms.UID); ok {
+			s.(*hashState).ownerChanges.Add(1)
+		}
+		c.markHashDirty(curms)
 		return
 	}
 	// If network topology is removed, we need to clean up the PodGroups.
@@ -370,7 +390,10 @@ func (c *ModelServingController) deleteModelServing(obj interface{}) {
 		}
 	}
 
-	c.hashStates.Delete(ms.UID)
+	if state, found := c.hashStates.LoadAndDelete(ms.UID); found {
+		state.(*hashState).ownerChanges.Add(1)
+		state.(*hashState).dirty.Add(1)
+	}
 	if ms.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash {
 		return
 	}
@@ -404,6 +427,9 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 		return
 	}
 	klog.V(4).Infof("updatePod: %s/%s, %v", newPod.Namespace, newPod.Name, newPod.Status.Phase)
+	if old, ok := oldObj.(*corev1.Pod); ok && old.UID != newPod.UID {
+		c.enqueueHashChild(old)
+	}
 	if c.enqueueHashChild(newPod) {
 		return
 	}
@@ -470,7 +496,7 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 			klog.Errorf("handle error pod %s/%s failed for ModelServing %s/%s: %v", newPod.Namespace, newPod.Name, ms.Namespace, ms.Name, err)
 		}
 	case inPlaceState.Updating(newPod):
-		c.handleInPlaceUpdatingPod(ms, servingGroupName, newPod)
+		c.handleUnavailablePod(ms, servingGroupName, newPod)
 	case utils.IsPodRunningAndReady(newPod):
 		klog.V(4).Infof("handleReadyPod: %s/%s", newPod.Namespace, newPod.Name)
 		if inPlaceState.InProgress() {
@@ -488,6 +514,8 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 		if err != nil {
 			klog.Errorf("handle error pod %s/%s failed for ModelServing %s/%s: %v", newPod.Namespace, newPod.Name, ms.Namespace, ms.Name, err)
 		}
+	case oldPod != nil && oldPod.UID == newPod.UID && utils.IsPodRunningAndReady(oldPod):
+		c.handleUnavailablePod(ms, servingGroupName, newPod)
 	default:
 		if roleCoordination(ms) != nil {
 			c.enqueueModelServing(ms)
@@ -509,12 +537,12 @@ func (c *ModelServingController) addServingGroupAndRoleFromPod(ms *workloadv1alp
 	}, servingGroupName, utils.ObjectRevision(pod), roleTemplateHash, roleName, utils.GetRoleID(pod))
 }
 
-// handleInPlaceUpdatingPod keeps a Pod that is being updated in place out of the
-// Running set. Its containers restart on purpose, so it must not be recovered.
-func (c *ModelServingController) handleInPlaceUpdatingPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, pod *corev1.Pod) {
+// A readiness loss or a planned container restart affects availability but
+// does not authorize recovery.
+func (c *ModelServingController) handleUnavailablePod(ms *workloadv1alpha1.ModelServing, servingGroupName string, pod *corev1.Pod) {
 	c.addServingGroupAndRoleFromPod(ms, servingGroupName, pod)
 	if err := c.markPodUnavailable(ms, servingGroupName, pod); err != nil {
-		klog.Warningf("mark in-place updating pod %s/%s unavailable: %v", pod.Namespace, pod.Name, err)
+		klog.Warningf("mark pod %s/%s unavailable: %v", pod.Namespace, pod.Name, err)
 	}
 	c.enqueueModelServing(ms)
 }
@@ -874,11 +902,14 @@ func (c *ModelServingController) Run(ctx context.Context, workers int) {
 		klog.Errorf("failed to start PodGroup informer: %v", err)
 	}
 
-	if !cache.WaitForCacheSync(ctx.Done(),
-		c.podsInformer.HasSynced,
-		c.servicesInformer.HasSynced,
-		c.modelServingsInformer.HasSynced,
-	) {
+	synced := []cache.InformerSynced{c.podsInformer.HasSynced, c.servicesInformer.HasSynced, c.modelServingsInformer.HasSynced}
+	for _, informer := range []cache.SharedIndexInformer{c.revisionsInformer, c.trackersInformer} {
+		if informer != nil {
+			go informer.RunWithContext(ctx)
+			synced = append(synced, informer.HasSynced)
+		}
+	}
+	if !cache.WaitForCacheSync(ctx.Done(), synced...) {
 		klog.Error("failed to wait for caches to sync")
 		return
 	}

@@ -44,6 +44,8 @@ func (r *hashRound) groupPool() error {
 	if err != nil {
 		return err
 	}
+	p.unavailable = min(p.unavailable, p.n)
+	p.rollErr = r.validation.RollBudgetErr
 	if p.stable != "" && p.stable != p.target {
 		for _, role := range r.ms.Spec.Template.Roles {
 			if roleReplicas(role) == 0 {
@@ -54,6 +56,7 @@ func (r *hashRound) groupPool() error {
 				return err
 			}
 			if !same {
+				p.distinct = true
 				p.partition, _, err = r.getPartition(modelServingPartition(r.ms), p.n)
 				p.partition = min(p.partition, p.n)
 				return err
@@ -87,6 +90,7 @@ func (r *hashRound) rolePool(role api.Role, rev string) (*hashPool, error) {
 		return nil, err
 	}
 	if p.stable != "" && !same {
+		p.distinct = true
 		p.partition, _, err = r.getPartition(role.Partition, p.n)
 		if err != nil {
 			return nil, err
@@ -104,11 +108,12 @@ func (r *hashRound) rolePool(role api.Role, rev string) (*hashPool, error) {
 	if !configured {
 		u = 1
 	}
-	p.unavailable = u
+	p.unavailable = min(u, p.n)
+	p.rollErr = r.validation.RoleRollErrs[role.Name]
 	return p, nil
 }
 
-func (r *hashRound) evaluateReplica(x *hashReplica) error {
+func (r *hashRound) evaluateReplica(g *hashGroup, x *hashReplica) error {
 	applied, err := r.workload(x.revision)
 	if err != nil {
 		return err
@@ -119,26 +124,31 @@ func (r *hashRound) evaluateReplica(x *hashReplica) error {
 	}
 	x.complete = len(x.ranks) == 1+int(role.WorkerReplicas)
 	x.ready = x.complete
-	x.leaving = len(x.pods) > 0
+	_, x.fault = r.state.losses[x.id]
 	for rank, pod := range x.ranks {
 		if rank > int(role.WorkerReplicas) {
 			return fmt.Errorf("rank outside applied layout on %s", pod.Name)
 		}
-		if pod.DeletionTimestamp == nil && r.state.sealed[pod.UID] == "" {
-			x.leaving = false
-		} else {
+		if pod.DeletionTimestamp != nil || r.state.sealed[pod.UID] != "" {
 			x.complete = false
 		}
-		if inplace.InProgress(pod) {
+		if inplace.InProgress(pod) && !g.updating {
 			x.updating = true
 		}
-		if r.state.sealed[pod.UID] != "" || pod.DeletionTimestamp != nil || !utils.IsPodRunningAndReady(pod) || r.reserved(pod) {
+		x.reserved = x.reserved || r.reserved(pod)
+		if r.failed(pod) {
+			x.fault = true
+		}
+		if !utils.IsPodRunningAndReady(pod) || x.reserved || x.fault {
 			x.ready = false
 		}
 		x.cost += r.getPodDeletionCost(pod)
 	}
+	_, x.unschedulable = unschedulableSince(x.pods)
+	r.projectUnit(roleScope(g.id, x.id), "role", &x.hashUnit, unitSignals{
+		changing: x.updating, lost: x.fault, incomplete: !x.complete, down: !x.ready, ready: x.ready,
+	})
 	x.complete = x.complete && !x.updating && !x.leaving
-	x.ready = x.ready && x.complete
 	return nil
 }
 
@@ -153,6 +163,14 @@ func (r *hashRound) groupMatches(g *hashGroup, rev string) (bool, error) {
 		return false, err
 	}
 	for _, x := range g.instances {
+		// A single update can put a Role to sleep and change its
+		// template. Its last old members are a child scale-down, not
+		// evidence that the entire serving group must be replaced.
+		if x.leaving || slices.ContainsFunc(r.ms.Spec.Template.Roles, func(role api.Role) bool {
+			return role.Name == x.role && roleReplicas(role) == 0
+		}) {
+			continue
+		}
 		same, err := r.matches(x.revision, rev, x.role)
 		if !same || err != nil {
 			return false, err
@@ -189,17 +207,17 @@ func (r *hashRound) evaluateGroup(g *hashGroup) error {
 		}
 		g.pools[role.Name] = p
 	}
-	g.leaving = len(g.pods) > 0
+	if g.updating {
+		r.freezePatchLayout(g)
+	}
 	for _, x := range g.instances {
-		if err := r.evaluateReplica(x); err != nil {
+		if err := r.evaluateReplica(g, x); err != nil {
 			return err
 		}
 		g.cost += x.cost
-		g.updating = g.updating || x.updating
-		for _, pod := range x.pods {
-			if !isGroupExit(r.ms, pod) {
-				g.leaving = false
-			}
+		g.reserved = g.reserved || x.reserved
+		if x.state == unitMarked || x.leaving {
+			g.protected = true
 		}
 		p := g.pools[x.role]
 		if p == nil {
@@ -224,7 +242,7 @@ func (r *hashRound) evaluateGroup(g *hashGroup) error {
 		}
 		p.add(&x.hashUnit)
 	}
-	g.ready = !g.leaving && len(g.pods) > 0
+	g.ready = len(g.pods) > 0 && !g.updating
 	g.complete = g.ready
 	for _, p := range g.pools {
 		g.ready = g.ready && p.ready >= p.n
@@ -233,6 +251,19 @@ func (r *hashRound) evaluateGroup(g *hashGroup) error {
 	for _, x := range g.instances {
 		g.complete = g.complete && x.complete
 	}
+	_, g.unschedulable = unschedulableSince(g.pods)
+	for _, loss := range r.state.losses {
+		if loss.gid == g.id && !g.ready {
+			g.fault = true
+			break
+		}
+	}
+	for _, x := range g.instances {
+		g.fault = g.fault || x.fault && !g.ready
+	}
+	r.projectUnit(groupScope(g.id), "group", &g.hashUnit, unitSignals{changing: g.updating, lost: g.fault,
+		incomplete: !g.complete && !g.ready, down: !g.ready, ready: g.ready})
+	g.complete = g.complete && !g.leaving && !g.updating
 	g.current, err = r.groupMatches(g, r.pool.stable)
 	if err != nil {
 		return err
@@ -256,6 +287,9 @@ func (r *hashRound) evaluateGroup(g *hashGroup) error {
 // Project the count pools onto the common dependency/skew calculator. A
 // started surge is a real target, and consumes a start allowance only once.
 func (r *hashRound) coordinate(g *hashGroup) error {
+	if err := r.checkReverseClosureInHPrime(g); err != nil {
+		return err
+	}
 	if err := r.coordinateDirection(g, hashTarget); err != nil {
 		return err
 	}
@@ -283,7 +317,7 @@ func (r *hashRound) coordinateDirection(g *hashGroup, direction hashVersion) err
 			dest = hashTarget
 		}
 		started := p.counts[dest]
-		state := coordinatedRoleState{roleName: name, userPartition: p.n - p.quota(dest), totalToUpdate: p.quota(dest),
+		state := coordinatedRoleState{roleName: name, hashDirection: true, netGrowth: len(p.units) < p.n, userPartition: p.n - p.quota(dest), totalToUpdate: p.quota(dest),
 			startedCount: started, versionStarted: started, versionTotal: p.n, versionChanged: !equivalent && p.stable != "",
 			tailReady: direction == hashTarget && p.counts[hashOther] == 0 && p.ready == p.n && len(p.units) == p.n, inProgress: !p.exact() || p.ready < p.n}
 		for _, u := range p.units {
@@ -306,13 +340,33 @@ func (r *hashRound) coordinateDirection(g *hashGroup, direction hashVersion) err
 	if err != nil {
 		return err
 	}
-	for name, limits := range policy.roles {
+	for _, name := range slices.Sorted(maps.Keys(policy.roles)) {
+		limits := policy.roles[name]
+		p := g.pools[name]
+		rev := p.target
 		if direction == hashStable {
-			g.pools[name].reverse = &limits
+			rev = p.stable
+		}
+		if p.counts[direction] == 0 && p.quota(direction) > 0 && g.dependencies.root(name) {
+			ready, err := r.pathReady(g, name, rev, nil)
+			if err != nil {
+				return err
+			}
+			limits.allowTargetStart = ready
+			if !ready && (policy.blocker == nil || policy.blocker.reason != coordinatedRoleDependencyNotReady) {
+				policy.blocker = &coordinatedRoleBlocker{reason: coordinatedRoleDependencyNotReady, message: fmt.Sprintf("Role %s needs Ready dependencies at %s", name, rev)}
+			}
+		}
+		policy.roles[name] = limits
+		if direction == hashStable {
+			p.reverse = &limits
 		} else {
-			g.pools[name].limits = &limits
+			p.limits = &limits
 		}
 	}
-	r.roles.addGroup(g.name, policy)
+	// A simulated birth must not report a blocker for a nonexistent group.
+	if len(g.instances) > 0 {
+		r.roles.addHashDirection(g.name, direction, policy)
+	}
 	return nil
 }

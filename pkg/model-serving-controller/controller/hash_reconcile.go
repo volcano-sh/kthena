@@ -18,10 +18,12 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -38,7 +40,7 @@ import (
 
 // WithHashProtection enables reconciliation only when admission protects
 // controller-owned identity, deletion markers and status.
-func WithHashProtection(enabled bool, validate func(*api.ModelServing) error) Option {
+func WithHashProtection(enabled bool, validate func(*api.ModelServing) utils.HashValidation) Option {
 	return func(c *ModelServingController) {
 		if enabled {
 			c.validateHash = validate
@@ -47,6 +49,16 @@ func WithHashProtection(enabled bool, validate func(*api.ModelServing) error) Op
 }
 
 type hashReservationReader func(context.Context, kubernetes.Interface, *api.ModelServing) (func(*corev1.Pod) bool, error)
+
+type hashReservationProjection func(*api.ModelServing, *corev1.ConfigMap, time.Time) (func(*corev1.Pod) bool, time.Time, error)
+
+// WithEvictionTrackerCache supplies the same projection as the live
+// eviction reader without importing the webhook server into the controller.
+func WithEvictionTrackerCache(project hashReservationProjection) Option {
+	return func(c *ModelServingController) {
+		c.hashTrackerSnapshot = project
+	}
+}
 
 // WithEvictionTracking enables reads of the existing eviction tracker only
 // when the corresponding admission handler is running.
@@ -59,36 +71,51 @@ func WithEvictionTracking(enabled bool, read hashReservationReader) Option {
 }
 
 func (c *ModelServingController) reconcileHash(ctx context.Context, cached *api.ModelServing) error {
-	ms, err := c.modelServingClient.WorkloadV1alpha1().ModelServings(cached.Namespace).Get(ctx, cached.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if ms.UID != cached.UID || ms.DeletionTimestamp != nil {
-		return nil
-	}
-	if c.validateHash == nil {
-		c.emitRoleStatusEvent(ms, corev1.EventTypeWarning, "HashProtectionDisabled", "Hash requires the ModelServing admission webhooks")
-		return nil
-	}
-	if err := c.validateHash(ms); err != nil {
-		c.emitRoleStatusEvent(ms, corev1.EventTypeWarning, "InvalidHashSpec", err.Error())
-		return err
-	}
-	value, _ := c.hashStates.LoadOrStore(ms.UID, &hashState{
+	// Install the UID state before the read. A concurrent Delete callback
+	// can then invalidate it without a later LoadOrStore reviving the UID.
+	value, loaded := c.hashStates.LoadOrStore(cached.UID, &hashState{
 		failures: map[types.UID]time.Time{}, losses: map[string]hashMember{}, sealed: map[types.UID]string{}, anchors: map[string]string{},
 	})
-	r := &hashRound{ModelServingController: c, ctx: ctx, ms: ms, state: value.(*hashState), history: c.revisionHistory(ctx, ms),
+	state := value.(*hashState)
+	ownerVersion := state.ownerChanges.Load()
+	ms, err := c.modelServingClient.WorkloadV1alpha1().ModelServings(cached.Namespace).Get(ctx, cached.Name, metav1.GetOptions{})
+	if err != nil {
+		if !loaded || apierrors.IsNotFound(err) {
+			c.hashStates.CompareAndDelete(cached.UID, state)
+		}
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if ms.UID != cached.UID || ms.DeletionTimestamp != nil || ms.Spec.ReplicaIdentity != api.ReplicaIdentityHash || c.validateHash == nil {
+		c.hashStates.CompareAndDelete(cached.UID, state)
+		if c.validateHash == nil && ms.UID == cached.UID && ms.DeletionTimestamp == nil {
+			c.emitRoleStatusEvent(ms, corev1.EventTypeWarning, "HashProtectionDisabled", "Hash requires the ModelServing admission webhooks")
+		}
+		return nil
+	}
+	validation := c.validateHash(ms)
+	if state.ownerChanges.Load() != ownerVersion {
+		return nil // the callback also enqueued the new spec or owner
+	}
+	r := &hashRound{ModelServingController: c, ctx: ctx, ms: ms, state: state, history: c.revisionHistory(ctx, ms), validation: validation,
 		roleMode:  ms.Spec.RolloutStrategy != nil && ms.Spec.RolloutStrategy.Type == api.RoleRollingUpdate,
 		roles:     &roleRolloutPolicy{enabled: roleCoordination(ms) != nil},
 		workloads: map[string]*api.ModelServing{}, comparisons: map[[3]string]bool{}}
-	r.reserved, err = r.readReservations()
-	if err != nil {
-		return err
-	}
+	r.now = time.Now()
+	r.reads = 1 // the live root GET
+	r.observed = r.state.dirty.Load()
+	r.ownerVersion = ownerVersion
+	r.ctx = utils.WithHashRequestGuard(ctx, utils.HashRequestGuard{Allow: r.guardRequest, Deleted: r.recordCleanup})
+	defer r.scheduleNextWakeup()
 	if err := r.run(); err != nil {
+		if errors.Is(err, errHashWaiting) {
+			return nil
+		}
+		// Let the queue apply its normal rate limiter. An immediate
+		// continuation for a truncated batch would bypass that backoff.
+		r.truncated = false
 		if !apierrors.IsConflict(err) {
 			c.emitRoleStatusEvent(ms, corev1.EventTypeWarning, "HashReconcileFailed", err.Error())
 		}
@@ -99,195 +126,232 @@ func (c *ModelServingController) reconcileHash(ctx context.Context, cached *api.
 
 func (r *hashRound) readReservations() (func(*corev1.Pod) bool, error) {
 	if r.hashReservations != nil && r.ms.Spec.RolloutStrategy != nil && r.ms.Spec.RolloutStrategy.EvictionStrategy != nil {
+		if !r.guardRequest(false, nil) {
+			return nil, utils.ErrHashBatchFull
+		}
 		return r.hashReservations(r.ctx, r.kubeClientSet, r.ms)
 	}
 	return func(*corev1.Pod) bool { return false }, nil
 }
 
+// run is the only Hash scheduling entry point. All projections come from
+// one observation. Phase 2 cannot write, and only one root class can commit.
 func (r *hashRound) run() error {
-	var err error
-	r.target, err = r.history.desiredRevision(r.ctx)
+	if err := r.validation.Fatal; err != nil {
+		return r.publishFatal(err)
+	}
+	bind, err := r.inspectRevisions()
 	if err != nil {
 		return err
 	}
-	r.workloads[r.target] = r.ms
+	if bind {
+		// Binding a new revision is the only legal proposal in this
+		// observation. Do not create history from a failed snapshot, or
+		// authorize Pods against a still-unbound revision name.
+		if _, err := r.observeReservations(); err != nil {
+			return err
+		}
+		if _, err := r.observePods(); err != nil {
+			return err
+		}
+		if _, _, err := r.readAuxiliary(); err != nil {
+			return err
+		}
+		return r.executeBatch(rootBind, []hashCandidate{{class: rootBind, op: bindRevision}})
+	}
+	if err := r.project(); err != nil {
+		return err
+	}
+	r.fates = r.classifyFates()
+	if err := r.collectCandidates(); err != nil {
+		return err
+	}
+	if len(r.doubts) > 0 {
+		return r.reconcileDoubts()
+	}
+	// A failed birth may no longer have a deficit or a retained parent.
+	// Drop its claim so that any unreferenced Service or PG can be reaped.
+	for id := range r.state.pending {
+		if !r.reused[id] {
+			delete(r.state.pending, id)
+			r.truncated = true
+		}
+	}
+	// A completed independent component has a new rollback baseline.
+	// Commit it before a sibling can fail or begin another rollout. The
+	// owner's RV conditions this status write, then planning starts over.
+	status := r.ms.DeepCopy()
+	if r.roleMode && len(r.groups) == r.pool.n && r.pool.n > 0 {
+		r.promoteComponents(&status.Status)
+		if !maps.Equal(status.Status.RoleCurrentRevisions, r.ms.Status.RoleCurrentRevisions) {
+			if err := r.stillCurrent(); err != nil {
+				return err
+			}
+			return r.publish(status, r.aux.pending() || r.chooseRootClass() == rootBind)
+		}
+	}
+	class, plan, err := r.selectBatch()
+	if err != nil {
+		return err
+	}
+	err = r.executeBatch(class, plan)
+	if errors.Is(err, errHashWaiting) {
+		return err
+	}
+	if err != nil {
+		// A rejected repair confirms the observed deficit. A failed read
+		// cannot certify this snapshot, even after a prior write.
+		if class == rootRepair && r.lastRequestWrite && rejectedHashWrite(err) {
+			return errors.Join(err, r.publish(status, true))
+		}
+		return err
+	}
+	return r.publish(status, r.aux.pending() || class == rootBind)
+}
+
+func (r *hashRound) project() error {
+	var err error
+	r.reserved, err = r.observeReservations()
+	if err != nil {
+		return err
+	}
 	if err := r.groupPool(); err != nil {
 		return err
 	}
 	if err := r.observe(); err != nil {
 		return err
 	}
-	if acted, err := r.finishExits(); err != nil || acted {
-		r.requeue()
-		return err
-	}
-	if err := r.runModelServingSyncPlugins(r.ctx, r.ms); err != nil {
-		return err
-	}
 	for _, g := range r.groups {
 		if r.pool.n == 0 {
-			// An explicit clear requires the verified owner and identity,
-			// but never needs to render a missing historical template.
-			g.leaving = true
-			for _, pod := range g.pods {
-				if pod.DeletionTimestamp == nil {
-					g.leaving = false
-					break
-				}
-			}
-		} else if err := r.evaluateGroup(g); err != nil {
-			return err
-		}
-		r.pool.add(&g.hashUnit)
-	}
-	pending, err := r.cleanup()
-	if err != nil {
-		return err
-	}
-	// Keep /scale correct across first admission, scale-to-zero and the
-	// replacement of the old representative. Never change a Pod's identity.
-	for _, g := range r.groups {
-		if changed, err := r.representative(g); changed || err != nil {
-			r.requeue()
-			return err
-		}
-	}
-	// A complete Pod set cannot prove that the required Service and
-	// PodGroup still belong to it. Verify them before promoting history.
-	for _, g := range r.groups {
-		if g.complete && !g.leaving {
-			if _, err := r.ensureExisting(g); err != nil {
-				g.complete, g.ready = false, false
-				if statusErr := r.publish(true); statusErr != nil {
-					return statusErr
-				}
+			// Clearing the verified owner does not need an obsolete template.
+			r.projectUnit(groupScope(g.id), "group", &g.hashUnit, unitSignals{down: true})
+		} else if g.guard == nil {
+			if err := r.evaluateGroup(g); err != nil {
 				return err
 			}
 		}
-	}
-	if err := r.publish(pending); err != nil {
-		return err
-	}
-	// Orphaned auxiliary objects block promotion, not independent repairs
-	// or scaling. Their identities are never reused for a new birth.
-	return r.advance()
-}
-
-func (r *hashRound) ensureExisting(g *hashGroup) (bool, error) {
-	if err := r.ensureGroup(g); err != nil {
-		return false, err
-	}
-	for _, x := range g.instances {
-		if !x.leaving {
-			if changed, err := r.ensureMembers(g, x); changed || err != nil {
-				return changed, err
-			}
+		if g.guard != nil {
+			g.state = unitGuard
+			g.protected = true
 		}
 	}
-	return false, nil
-}
-
-// Plan against a single snapshot. A write invalidates the snapshot and
-// returns to the parent queue, including when the API response was lost.
-func (r *hashRound) advance() error {
-	root := r.pool.next(r.updatesInPlace(r.ms))
-	updating := slices.ContainsFunc(r.groups, func(g *hashGroup) bool { return g.updating })
-	if root.retire != nil && r.pool.active > r.pool.n && !updating {
-		r.requeue()
-		return r.retire(nil, root.retire)
-	}
-	if r.pool.n == 0 {
-		return nil
-	}
-	// Explicit Role removal wins over repair and an unfinished image
-	// update, even when another Role keeps the parent group alive.
-	for _, g := range r.groups {
-		if !g.leaving {
-			for _, x := range g.instances {
-				if g.pools[x.role].n == 0 && !x.leaving {
-					r.requeue()
-					return r.retire(g, &x.hashUnit)
-				}
-			}
-		}
-	}
-	if acted, err := r.recoverMembers(); acted || err != nil {
-		r.requeue()
+	if err := r.observeAuxiliary(); err != nil {
 		return err
 	}
 	for _, g := range r.groups {
-		if g.leaving || g.complete {
-			continue
+		if g.auxMissing || len(g.serviceMissing) > 0 {
+			g.ready = false
+			g.complete = false
 		}
-		if changed, err := r.ensureExisting(g); changed || err != nil {
-			r.requeue()
-			return err
-		}
+		r.pool.add(&g.hashUnit)
 	}
-	// Finish explicit Role scaling before spending another rollout slot.
-	for _, scale := range []bool{true, false} {
-		// Finish admitted groups before trying to admit another seed.
-		// A blocked cold start must not starve its own source.
-		if !scale && !updating && root.create != "" && r.pool.active < r.pool.n {
-			r.requeue()
-			return r.birth(nil, "", root.create)
-		}
+	r.trackPartitions()
+	r.projectPatches()
+	// A disappearing parent has no child collectPool call to release G.
+	if len(r.state.grants) > 0 {
+		live := map[string]bool{"groups": true}
 		for _, g := range r.groups {
-			if g.leaving || g.updating {
+			if g.leaving || r.pool.n == 0 {
 				continue
 			}
-			for _, role := range slices.Sorted(maps.Keys(g.pools)) {
-				p := g.pools[role]
-				if (p.active != p.n) != scale {
-					continue
-				}
-				action := p.next(r.updatesInPlace(r.ms))
-				if action.create != "" || action.retire != nil {
-					r.requeue()
-					return r.execute(g, role, action)
-				}
+			for name := range g.pools {
+				live[poolKey(g, name)] = true
 			}
 		}
-	}
-	if updating {
-		return nil
-	}
-	if root.create != "" || root.retire != nil {
-		r.requeue()
-		return r.execute(nil, "", root)
+		maps.DeleteFunc(r.state.grants, func(key string, grant hashGrant) bool {
+			return !live[key] || grant.generation != r.ms.Generation
+		})
 	}
 	return nil
 }
 
-func (r *hashRound) execute(g *hashGroup, role string, a hashAction) error {
-	if a.retire == nil {
-		return r.birth(g, role, a.create)
-	}
-	if a.create != "" {
-		if started, err := r.patchImages(a.retire.pods, a.create, role); err != nil || started {
-			return err
-		}
-		r.emitRoleStatusEvent(r.ms, corev1.EventTypeNormal, "InPlaceUpdateFallback", "Recreating "+a.retire.id+" because the change cannot be applied in place")
-		pool := &r.pool
-		if g != nil {
-			pool = g.pools[role]
-		}
-		// Recreate can use a spare slot to keep the old unit available.
-		a = pool.next(false)
-		if a.create != "" {
-			return r.birth(g, role, a.create)
-		}
-		if a.retire == nil {
-			return nil
-		}
-	}
-	return r.retire(g, a.retire)
+type hashPartitionHold struct {
+	stable, target string
+	n, active      int
 }
 
-func (r *hashRound) publish(pending bool) error {
+func (p *hashPool) shrinkDetail(key string) string {
+	// Every group of a Role shares one partition. Report that common
+	// scope so a new leader can release all equivalent held pools.
+	if _, role, ok := strings.Cut(key, "/"); ok {
+		key = "Role " + role
+	}
+	return fmt.Sprintf("waiting for enough Ready capacity to shrink %s from %d to %d", key, p.active, p.n)
+}
+
+func (p *hashPool) waitingForShrink() bool {
+	return p.active > p.n && p.partition > 0 && p.partition < p.n && p.unavailable == 0 && p.ready < p.n &&
+		p.counts[hashStable] >= p.partition && p.counts[hashTarget] >= p.n-p.partition &&
+		p.scaleDown() == 0 && len(p.directVictims()) == 0
+}
+
+// The partition can change during leader election. Recognize only the
+// immediately preceding wait for this same pool, size and history. Match
+// the entire diagnostic suffix without extracting any values from it.
+// All victims and their health/dependency checks still come from live Pods.
+func (r *hashRound) previousShrink(key string, p *hashPool) bool {
+	if r.state.partitions != nil || r.ms == nil || !p.distinct || p.unavailable != 0 || p.surge <= 0 ||
+		p.ready >= p.n || p.counts[hashStable] == 0 || p.counts[hashTarget] == 0 {
+		return false
+	}
+	s := &r.ms.Status
+	if s.ObservedGeneration+1 != r.ms.Generation || s.UpdateRevision != r.target {
+		return false
+	}
+	wait := meta.FindStatusCondition(s.Conditions, string(api.ModelServingUpdateInProgress))
+	return wait != nil && wait.Status == metav1.ConditionTrue && wait.ObservedGeneration == s.ObservedGeneration &&
+		wait.Reason == "WaitingForReady" && strings.HasSuffix(wait.Message, ". "+p.shrinkDetail(key))
+}
+
+func (r *hashRound) trackPartitions() {
+	now := map[string]hashPartitionHold{}
+	note := func(key string, p *hashPool) {
+		// A simultaneous resize and rollout (aabb -> aabbb) is an ordinary
+		// surge and must still satisfy the availability floor.
+		if p.active <= p.n || p.n == 0 {
+			return
+		}
+		if p.partition == 0 || p.partition == p.n {
+			old, ok := r.state.partitions[key]
+			p.released = ok && old.n == p.n && old.active >= p.active && old.stable == p.stable && old.target == p.target || r.previousShrink(key, p)
+		}
+		if p.released || p.waitingForShrink() {
+			now[key] = hashPartitionHold{stable: p.stable, target: p.target, n: p.n, active: p.active}
+		}
+	}
+	note("groups", &r.pool)
+	for _, g := range r.groups {
+		for name, p := range g.pools {
+			note(poolKey(g, name), p)
+		}
+	}
+	r.state.partitions = now
+}
+
+func (r *hashRound) publishFatal(problem error) error {
 	copy := r.ms.DeepCopy()
+	copy.Status.ObservedGeneration = copy.Generation
+	for _, kind := range []api.ModelServingConditionType{api.ModelServingAvailable, api.ModelServingProgressing, api.ModelServingUpdateInProgress} {
+		status := metav1.ConditionFalse
+		if kind == api.ModelServingProgressing {
+			status = metav1.ConditionTrue
+		}
+		meta.SetStatusCondition(&copy.Status.Conditions, metav1.Condition{Type: string(kind), Status: status, Reason: "InvalidHashSpec", Message: problem.Error(), ObservedGeneration: copy.Generation})
+	}
+	if !reflect.DeepEqual(copy.Status, r.ms.Status) {
+		r.emitRoleStatusEvent(copy, corev1.EventTypeWarning, "InvalidHashSpec", problem.Error())
+	}
+	return r.writeStatus(copy)
+}
+
+func (r *hashRound) publish(copy *api.ModelServing, pending bool) error {
 	s := &copy.Status
 	r.history.copyCollisionCount(copy)
+	if r.ms.Status.ObservedGeneration != r.ms.Generation {
+		for _, warning := range r.validation.Warnings {
+			r.emitRoleStatusEvent(copy, corev1.EventTypeNormal, "RolloutLimitClamped", warning)
+		}
+	}
 	s.LabelSelector = labels.Set{api.ModelServingNameLabelKey: copy.Name, api.ScaleRepresentativeLabelKey: string(copy.UID), api.EntryLabelKey: "true"}.String()
 	s.ObservedGeneration = copy.Generation
 	s.Replicas, s.CurrentReplicas, s.UpdatedReplicas, s.AvailableReplicas = 0, 0, 0, 0
@@ -295,18 +359,23 @@ func (r *hashRound) publish(pending bool) error {
 	s.UpdateRevision = r.target
 	exact := !pending && r.pool.exact() && r.pool.ready == r.pool.n
 	partitioned := r.pool.partition > 0
-	changing := r.pool.versionWork()
+	changing := r.pool.updatingStatus()
+	shrinking := len(r.pool.units) > r.pool.n || int(r.ms.Status.Replicas) > r.pool.n
+	if old := meta.FindStatusCondition(r.ms.Status.Conditions, string(api.ModelServingAvailable)); old != nil {
+		shrinking = shrinking || pending && old.Status == metav1.ConditionTrue && old.Reason == "ScalingDown" && old.ObservedGeneration == copy.Generation
+	}
 	for _, g := range r.groups {
 		if len(g.pods) > 0 {
 			s.Replicas++
 		}
-		if g.complete && g.current {
+		ready, complete := r.confirmedGroup(g)
+		if complete && g.current {
 			s.CurrentReplicas++
 		}
-		if g.complete && g.updated {
+		if complete && g.updated {
 			s.UpdatedReplicas++
 		}
-		if g.ready {
+		if ready {
 			s.AvailableReplicas++
 		} else if since, blocked := unschedulableSince(g.pods); blocked && !g.leaving {
 			s.UnschedulableReplicas++
@@ -317,52 +386,15 @@ func (r *hashRound) publish(pending bool) error {
 		for _, p := range g.pools {
 			exact = exact && p.exact() && p.ready == p.n
 			partitioned = partitioned || p.partition > 0
-			changing = changing || p.versionWork()
+			changing = changing || p.updatingStatus()
 		}
-		exact = exact && g.complete
+		exact = exact && complete
 	}
 	promote := exact && r.pool.n > 0 && int(s.UpdatedReplicas) == r.pool.n
-	// A dormant Role has no running instance proving that its new
-	// template works. Do not promote it on the strength of its siblings.
-	if promote && (s.CurrentRevision != "" || r.roleMode) {
-		for _, role := range copy.Spec.Template.Roles {
-			if roleReplicas(role) != 0 {
-				continue
-			}
-			stable := s.RoleCurrentRevisions[role.Name]
-			if stable == "" {
-				stable = s.CurrentRevision
-			}
-			same, err := r.matches(stable, r.target, role.Name)
-			if err != nil {
-				return err
-			}
-			promote = promote && same
-		}
-	}
 	if promote {
 		s.CurrentRevision, s.CurrentReplicas, s.RoleCurrentRevisions = r.target, s.UpdatedReplicas, nil
-	} else if !pending && r.roleMode && len(r.groups) == r.pool.n && r.pool.n > 0 {
-		for _, role := range copy.Spec.Template.Roles {
-			if roleReplicas(role) == 0 {
-				continue
-			}
-			full := true
-			for _, g := range r.groups {
-				p := g.pools[role.Name]
-				full = full && !g.leaving && p.exact() && p.ready == p.n && p.counts[hashTarget] == p.n
-			}
-			if full && s.CurrentRevision != r.target {
-				if s.RoleCurrentRevisions == nil {
-					s.RoleCurrentRevisions = map[string]string{}
-				}
-				s.RoleCurrentRevisions[role.Name] = r.target
-			} else if full {
-				delete(s.RoleCurrentRevisions, role.Name)
-			}
-		}
 	}
-	phase, reason := api.ModelServingProgressing, "Reconciling"
+	phase, reason := api.ModelServingProgressing, "GroupProgressing"
 	switch {
 	case exact && r.pool.n == 0:
 		phase, reason = api.ModelServingAvailable, "ScaledToZero"
@@ -370,43 +402,71 @@ func (r *hashRound) publish(pending bool) error {
 		phase, reason = api.ModelServingAvailable, "PartitionReached"
 	case exact:
 		phase, reason = api.ModelServingAvailable, "AllGroupsReady"
-	case r.pool.n > 0 && (changing || s.CurrentRevision != "" && s.CurrentRevision != r.target):
-		phase, reason = api.ModelServingUpdateInProgress, "RollingUpdate"
+	case r.blocker != "":
+		reason = r.blocker
+		if changing {
+			phase = api.ModelServingUpdateInProgress
+		}
+	case r.pool.n > 0 && r.pool.ready >= r.pool.n && !changing && s.CurrentRevision == r.target && shrinking:
+		phase, reason = api.ModelServingAvailable, "ScalingDown"
+	case r.pool.n > 0 && changing:
+		phase, reason = api.ModelServingUpdateInProgress, "GroupsUpdating"
 	case pending:
 		reason = "CleanupPending"
 	}
 	for _, kind := range []api.ModelServingConditionType{api.ModelServingAvailable, api.ModelServingProgressing, api.ModelServingUpdateInProgress} {
 		condition := metav1.Condition{Type: string(kind), Status: metav1.ConditionFalse, Reason: reason, ObservedGeneration: copy.Generation,
 			Message: fmt.Sprintf("Ready groups %d/%d, updated groups %d", s.AvailableReplicas, r.pool.n, s.UpdatedReplicas)}
+		if r.detail != "" && reason == r.blocker {
+			condition.Message += ". " + r.detail
+		}
 		if phase == kind {
 			condition.Status = metav1.ConditionTrue
+		} else if kind == api.ModelServingUpdateInProgress && reason == "AllGroupsReady" {
+			condition.Reason = "RolloutComplete"
 		}
 		meta.SetStatusCondition(&s.Conditions, condition)
 	}
 	if exact {
 		r.roles.blocker = nil
 		r.roles.inProgress = false
+	} else if r.roles.enabled && slices.ContainsFunc(r.candidates, func(a hashCandidate) bool {
+		return a.parent != nil && isCoordinatedRole(r.ms, a.role) &&
+			(a.op == createReplica || a.op == startImages || a.op == retireUnit)
+	}) {
+		// A blocked direction must not mask legal progress in another.
+		r.roles.blocker = nil
+		r.roles.inProgress = true
 	}
 	r.roles.setCondition(copy)
-	if !exact {
-		r.enqueueModelServingAfter(r.ms, 3*time.Second)
-	}
-	if reflect.DeepEqual(r.ms.Status, *s) {
-		if exact {
-			return r.cleanupHistory(r.ms)
+	if r.blocker != "" && !exact {
+		old := meta.FindStatusCondition(r.ms.Status.Conditions, string(phase))
+		if old == nil || old.Reason != r.blocker || old.ObservedGeneration != copy.Generation {
+			r.emitRoleStatusEvent(copy, corev1.EventTypeWarning, r.blocker, r.detail)
 		}
+	}
+	return r.writeStatus(copy)
+}
+
+func (r *hashRound) writeStatus(copy *api.ModelServing) error {
+	if r.state.dirty.Load() != r.observed || r.state.ownerChanges.Load() != r.ownerVersion {
+		r.truncated = true
 		return nil
 	}
-	updated, err := r.modelServingClient.WorkloadV1alpha1().ModelServings(copy.Namespace).UpdateStatus(r.ctx, copy, metav1.UpdateOptions{})
-	if err != nil {
-		return err
+	if reflect.DeepEqual(r.ms.Status, copy.Status) {
+		return nil
 	}
-	if exact {
-		return r.cleanupHistory(updated)
+	_, err := r.modelServingClient.WorkloadV1alpha1().ModelServings(copy.Namespace).UpdateStatus(r.ctx, copy, metav1.UpdateOptions{})
+	if err == nil && (copy.Status.CurrentRevision != r.ms.Status.CurrentRevision || copy.Status.UpdateRevision != r.ms.Status.UpdateRevision ||
+		copy.Status.ObservedGeneration != r.ms.Status.ObservedGeneration || !maps.Equal(copy.Status.RoleCurrentRevisions, r.ms.Status.RoleCurrentRevisions)) {
+		r.truncated = true // MS status-only changes do not wake the root.
 	}
-	return nil
+	return err
 }
 
 func (r *hashRound) cleanupHistory(ms *api.ModelServing) error {
-	return utils.CleanupOldControllerRevisions(r.ctx, r.kubeClientSet, ms, slices.Collect(maps.Values(ms.Status.RoleCurrentRevisions))...)
+	// The target may not be in status yet. Do not release its history.
+	refs := append(slices.Collect(maps.Values(ms.Status.RoleCurrentRevisions)), r.target)
+	refs = slices.AppendSeq(refs, maps.Keys(r.aux.references))
+	return utils.CleanupOldControllerRevisions(r.ctx, r.kubeClientSet, ms, refs...)
 }

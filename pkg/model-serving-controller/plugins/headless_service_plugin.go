@@ -223,11 +223,17 @@ func (p *HeadlessServicePlugin) ensureService(ctx context.Context, req *HookRequ
 		if hash {
 			managedLabels[workloadv1alpha1.RevisionLabelKey] = req.Revision
 			managedLabels[workloadv1alpha1.RoleTemplateHashLabelKey] = req.RoleTemplateHash
+			if err := utils.HashRequest(ctx, false, nil); err != nil {
+				return err
+			}
 			service, err = services.Get(ctx, name, metav1.GetOptions{})
 		} else {
 			service, err = req.ServiceLister.Services(ms.Namespace).Get(name)
 		}
 		if apierrors.IsNotFound(err) {
+			if err := utils.HashRequest(ctx, true, nil); err != nil {
+				return err
+			}
 			service, err = services.Create(ctx, &corev1.Service{
 				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ms.Namespace, Labels: managedLabels, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ms, workloadv1alpha1.ModelServingKind)}},
 				Spec:       corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone, Selector: selector, PublishNotReadyAddresses: true},
@@ -235,6 +241,9 @@ func (p *HeadlessServicePlugin) ensureService(ctx context.Context, req *HookRequ
 			if apierrors.IsAlreadyExists(err) {
 				// The cache can lag behind a recent create and never holds Services
 				// without the ModelServing label, so classify the conflict with a live read.
+				if err := utils.HashRequest(ctx, false, nil); err != nil {
+					return err
+				}
 				service, err = services.Get(ctx, name, metav1.GetOptions{})
 			}
 		}
@@ -258,6 +267,9 @@ func (p *HeadlessServicePlugin) ensureService(ctx context.Context, req *HookRequ
 		copy.Spec.PublishNotReadyAddresses = true
 		if !maps.Equal(copy.Labels, service.Labels) || !maps.Equal(selector, service.Spec.Selector) || !service.Spec.PublishNotReadyAddresses {
 			// Update carries resourceVersion and UID; conflicts are retried by the queue.
+			if err := utils.HashRequest(ctx, true, nil); err != nil {
+				return err
+			}
 			if _, err := services.Update(ctx, copy, metav1.UpdateOptions{}); err != nil {
 				return err
 			}

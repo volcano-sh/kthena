@@ -132,7 +132,7 @@ func TestHashCreationConflicts(t *testing.T) {
 			resp := admitPlugins(t, admissionv1.Create, nil, ms)
 			require.False(t, resp.Allowed)
 			require.Contains(t, resp.Result.Message, tc.field)
-			require.ErrorContains(t, ValidateHashReconcile(ms), tc.field)
+			require.ErrorContains(t, ValidateHashReconcile(ms).Fatal, tc.field)
 		})
 	}
 }
@@ -144,14 +144,18 @@ func TestHashScaleRechecksActiveBudget(t *testing.T) {
 	ms.Spec.RolloutStrategy.RollingUpdateConfiguration = &workload.RollingUpdateConfiguration{
 		MaxUnavailable: ptr.To(intstr.FromString("25%")), Partition: ptr.To(intstr.FromInt32(1)),
 	}
-	require.NoError(t, ValidateHashReconcile(ms))
+	require.NoError(t, ValidateHashReconcile(ms).Fatal)
+	require.NoError(t, ValidateHashReconcile(ms).RollBudgetErr)
 	ms.Spec.Replicas = ptr.To[int32](3)
-	require.ErrorContains(t, ValidateHashReconcile(ms), "cannot both resolve to 0")
+	require.NoError(t, ValidateHashReconcile(ms).Fatal)
+	require.ErrorContains(t, ValidateHashReconcile(ms).RollBudgetErr, "cannot both resolve to 0")
 	ms.Spec.Replicas = ptr.To[int32](0)
-	require.NoError(t, ValidateHashReconcile(ms))
+	require.NoError(t, ValidateHashReconcile(ms).Fatal)
+	require.NoError(t, ValidateHashReconcile(ms).RollBudgetErr)
 	ms.Spec.Replicas = ptr.To[int32](3)
 	ms.Spec.RolloutStrategy.Type = workload.RoleRollingUpdate
-	require.NoError(t, ValidateHashReconcile(ms))
+	require.NoError(t, ValidateHashReconcile(ms).Fatal)
+	require.NoError(t, ValidateHashReconcile(ms).RollBudgetErr)
 }
 
 func TestHashMetadataAdmission(t *testing.T) {
@@ -330,4 +334,99 @@ func TestHashEvidenceProtection(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHashRolloutGranularity(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		identity workload.ReplicaIdentity
+		from, to workload.RolloutStrategyType
+		allowed  bool
+	}{
+		{"default to explicit", "Hash", "", workload.ServingGroupRollingUpdate, true},
+		{"explicit to default", "Hash", workload.ServingGroupRollingUpdate, "", true},
+		{"group to role", "Hash", workload.ServingGroupRollingUpdate, workload.RoleRollingUpdate, false},
+		{"role to default", "Hash", workload.RoleRollingUpdate, "", false},
+		{"legacy", "", workload.ServingGroupRollingUpdate, workload.RoleRollingUpdate, true},
+		{"index", "Index", workload.RoleRollingUpdate, workload.ServingGroupRollingUpdate, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := immutableAdmissionModelServing(tc.from)
+			old.Spec.ReplicaIdentity = tc.identity
+			if tc.from == "" {
+				old.Spec.RolloutStrategy = nil
+			}
+			next := old.DeepCopy()
+			next.Spec.RolloutStrategy = &workload.RolloutStrategy{Type: tc.to}
+			resp := admitPlugins(t, admissionv1.Update, old, next)
+			require.Equal(t, tc.allowed, resp.Allowed, "%+v", resp.Result)
+			if !tc.allowed {
+				require.Contains(t, resp.Result.Message, "spec.rolloutStrategy.type")
+			}
+		})
+	}
+}
+
+func TestHashGangColdStart(t *testing.T) {
+	ms := immutableAdmissionModelServing(workload.RoleRollingUpdate)
+	ms.Spec.ReplicaIdentity = workload.ReplicaIdentityHash
+	extra := ms.Spec.Template.Roles[0].DeepCopy()
+	extra.Name = "cache"
+	ms.Spec.Template.Roles = append(ms.Spec.Template.Roles, *extra)
+	ms.Spec.RolloutStrategy.RoleCoordination = &workload.RoleCoordination{
+		MaxSkew: ptr.To(intstr.FromString("10%")), Dependencies: []workload.RoleRolloutDependency{
+			{Role: "prefill", DependsOn: []string{"decode"}}, {Role: "decode", DependsOn: []string{"cache"}},
+		},
+	}
+	for _, tc := range []struct {
+		name      string
+		minima    map[string]int32
+		scheduler string
+		identity  workload.ReplicaIdentity
+		allowed   bool
+	}{
+		{"explicit root", map[string]int32{"prefill": 1}, "volcano", "Hash", false},
+		{"staged root", map[string]int32{"prefill": 0, "decode": 1}, "volcano", "Hash", true},
+		{"interior", map[string]int32{"decode": 1, "cache": 1}, "volcano", "Hash", true},
+		{"implicit", nil, "volcano", "Hash", true},
+		{"index", map[string]int32{"prefill": 1}, "volcano", "Index", true},
+		{"no PG", map[string]int32{"prefill": 1}, "default-scheduler", "Hash", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := ms.DeepCopy()
+			obj.Spec.ReplicaIdentity, obj.Spec.SchedulerName = tc.identity, tc.scheduler
+			obj.Spec.Template.GangPolicy = &workload.GangPolicy{MinRoleReplicas: tc.minima}
+			resp := admitPlugins(t, admissionv1.Create, nil, obj)
+			require.Equal(t, tc.allowed, resp.Allowed, "%+v", resp.Result)
+			if !tc.allowed {
+				require.Contains(t, resp.Result.Message, "deadlocks cold start")
+				require.True(t, admitPlugins(t, admissionv1.Update, obj, obj.DeepCopy()).Allowed)
+			}
+		})
+	}
+}
+
+func TestHashValidationScope(t *testing.T) {
+	ms := immutableAdmissionModelServing(workload.ServingGroupRollingUpdate)
+	ms.Spec.ReplicaIdentity = workload.ReplicaIdentityHash
+	ms.Spec.RolloutStrategy.RollingUpdateConfiguration = &workload.RollingUpdateConfiguration{Partition: ptr.To(intstr.FromInt(4)), MaxUnavailable: ptr.To(intstr.FromInt(3))}
+	require.False(t, admitPlugins(t, admissionv1.Create, nil, ms).Allowed)
+	result := ValidateHashReconcile(ms)
+	require.NoError(t, result.Fatal)
+	require.Len(t, result.Warnings, 2)
+	ms.Spec.RolloutStrategy.Type = workload.RoleRollingUpdate
+	ms.Spec.Template.Roles[1].MaxUnavailable = ptr.To(intstr.FromString("25%"))
+	result = ValidateHashReconcile(ms)
+	require.NoError(t, result.Fatal)
+	require.NoError(t, result.RollBudgetErr)
+	require.Len(t, result.RoleRollErrs, 1)
+	require.ErrorContains(t, result.RoleRollErrs["decode"], "cannot both resolve")
+	ms.Spec.Template.Roles[1].MaxSurge = ptr.To(intstr.FromString("bad"))
+	require.ErrorContains(t, ValidateHashReconcile(ms).Fatal, "maxSurge")
+	ms.Spec.Template.Roles[1].MaxSurge = ptr.To(intstr.FromInt(2147483647))
+	require.ErrorContains(t, ValidateHashReconcile(ms).Fatal, "cannot exceed")
+	ms.Spec.Template.Roles[1].MaxSurge = nil
+	ms.Spec.Replicas = ptr.To[int32](0)
+	ms.Spec.RolloutStrategy.EvictionStrategy = &workload.EvictionStrategySpec{MinAvailable: ptr.To(intstr.FromInt(1))}
+	require.ErrorContains(t, ValidateHashReconcile(ms).Fatal, "minAvailable")
 }

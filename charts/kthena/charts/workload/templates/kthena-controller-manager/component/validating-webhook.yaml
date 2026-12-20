@@ -125,7 +125,7 @@ webhooks:
   {{- if .Values.controllerManager.evictionWebhook.enabled }}
   - name: eviction.modelserving.volcano.sh
     admissionReviewVersions: [ "v1" ]
-    sideEffects: None
+    sideEffects: NoneOnDryRun
     failurePolicy: {{ .Values.controllerManager.evictionWebhook.failurePolicy }}
     timeoutSeconds: {{ .Values.controllerManager.evictionWebhook.timeoutSeconds }}
     clientConfig:

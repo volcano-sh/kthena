@@ -190,3 +190,35 @@ func TestHashReservationsIsolation(t *testing.T) {
 	require.Equal(t, cm.OwnerReferences, got.OwnerReferences)
 	require.Equal(t, cm.Data, got.Data)
 }
+
+func TestHashEvictionChecksOwnerUnderLock(t *testing.T) {
+	for _, field := range []string{"budget", "UID", "identity", "deleting"} {
+		t.Run(field, func(t *testing.T) {
+			ms, pods, cr := hashEvictionFixture(t, workload.ProtectionLevelServingGroup)
+			h, kube := newTestEvictionHandlerWithLivePods(ms, pods, pods, cr)
+			// The handler read ms before another admission took its lock.
+			changed := ms.DeepCopy()
+			switch field {
+			case "budget":
+				changed.Spec.RolloutStrategy.EvictionStrategy.MinAvailable = intstrPtr(intstr.FromInt32(2))
+				changed.Generation++
+			case "UID":
+				changed.UID = "new"
+			case "identity":
+				changed.Spec.ReplicaIdentity = workload.ReplicaIdentityIndex
+			case "deleting":
+				now := metav1.Now()
+				changed.DeletionTimestamp = &now
+			}
+			_, err := h.kthenaClient.WorkloadV1alpha1().ModelServings(ms.Namespace).Update(t.Context(), changed, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			kube.ClearActions()
+			allowed, reason := h.checkEvictionWithTracker(t.Context(), ms, pods[0], false)
+			require.False(t, allowed)
+			require.Contains(t, reason, "changed during eviction")
+			for _, a := range kube.Actions() {
+				require.False(t, a.Matches("update", "configmaps") || a.Matches("create", "configmaps"))
+			}
+		})
+	}
+}

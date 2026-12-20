@@ -28,12 +28,15 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
 	batch "volcano.sh/apis/pkg/apis/batch/v1alpha1"
 	scheduling "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
@@ -41,6 +44,7 @@ import (
 
 	clientset "github.com/volcano-sh/kthena/client-go/clientset/versioned"
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
+	metrics "github.com/volcano-sh/kthena/pkg/autoscaler/util"
 	"github.com/volcano-sh/kthena/test/e2e/utils"
 )
 
@@ -493,5 +497,155 @@ func TestModelServingHashIndependentRolePromotion(t *testing.T) {
 	require.Len(t, images, 2)
 	for group, actual := range images {
 		require.ElementsMatch(t, []string{"prefill/" + nginxImage, "prefill/" + nginxAlpineImage, "decode/" + nginxAlpineImage}, actual, "group %s", group)
+	}
+}
+
+// A percentage that rounds to zero after a scale-subresource update only
+// blocks rollout. ModelBooster must never see a transient loss of Available.
+func TestModelServingHashScaleWithZeroRolloutBudget(t *testing.T) {
+	ctx, client, kube := setupControllerManagerE2ETest(t)
+	ms := newHashPool("test-hash-scale-budget", false, 4)
+	ms.Spec.RolloutStrategy.RollingUpdateConfiguration = &workload.RollingUpdateConfiguration{
+		MaxUnavailable: ptr.To(intstr.FromString("25%")), MaxSurge: ptr.To(intstr.FromInt32(0)),
+	}
+	createAndWaitForModelServing(t, ctx, client, ms)
+	original := waitHashAvailable(t, ctx, client, ms.Name)
+	servings := client.WorkloadV1alpha1().ModelServings(testNamespace)
+	invalid := original.DeepCopy()
+	invalid.Spec.Replicas = ptr.To(int32(3))
+	_, err := servings.Update(ctx, invalid, metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}})
+	require.ErrorContains(t, err, "cannot both resolve to 0")
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	events, err := servings.Watch(ctx, metav1.ListOptions{
+		FieldSelector:   fields.OneTermEqualSelector("metadata.name", ms.Name).String(),
+		ResourceVersion: original.ResourceVersion,
+	})
+	require.NoError(t, err)
+	defer events.Stop()
+	payload, err := json.Marshal(map[string]any{"spec": autoscalingv1.ScaleSpec{Replicas: 3}})
+	require.NoError(t, err)
+	_, err = client.WorkloadV1alpha1().RESTClient().Patch(types.MergePatchType).Namespace(testNamespace).
+		Resource("modelservings").Name(ms.Name).SubResource("scale").Body(payload).DoRaw(ctx)
+	require.NoError(t, err)
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatal("scale did not converge")
+		case event, open := <-events.ResultChan():
+			require.True(t, open, "watch closed before convergence")
+			if event.Type == watch.Bookmark {
+				continue
+			}
+			require.Equal(t, watch.Modified, event.Type)
+			current := event.Object.(*workload.ModelServing)
+			require.Equal(t, original.UID, current.UID)
+			require.True(t, meta.IsStatusConditionTrue(current.Status.Conditions, string(workload.ModelServingAvailable)), "%+v", current.Status)
+			require.NotContains(t, current.Annotations, "modelserving.volcano.sh/settled-quotas")
+			if current.Generation <= original.Generation || current.Status.ObservedGeneration != current.Generation || current.Status.Replicas != 3 {
+				continue
+			}
+			require.Equal(t, int32(3), current.Status.AvailableReplicas)
+			require.Equal(t, original.Status.CurrentRevision, current.Status.CurrentRevision)
+			pods, err := kube.CoreV1().Pods(testNamespace).List(ctx, metav1.ListOptions{LabelSelector: modelServingLabelSelector(ms.Name)})
+			require.NoError(t, err)
+			require.Len(t, pods.Items, 3)
+			return
+		}
+	}
+}
+
+func TestModelServingHashDormantRoleWakeup(t *testing.T) {
+	for _, byRole := range []bool{false, true} {
+		name := "test-hash-wake-sg"
+		if byRole {
+			name = "test-hash-wake-role"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, client, kube := setupControllerManagerE2ETest(t)
+			ms := newHashPool(name, byRole, 1)
+			dormant := ms.Spec.Template.Roles[0].DeepCopy()
+			dormant.Name, dormant.Replicas = "decode", ptr.To(int32(0))
+			ms.Spec.Template.Roles = append(ms.Spec.Template.Roles, *dormant)
+			createAndWaitForModelServing(t, ctx, client, ms)
+			initial := waitHashAvailable(t, ctx, client, name)
+			require.NotEmpty(t, initial.Status.CurrentRevision)
+			pods := kube.CoreV1().Pods(testNamespace)
+			selector := metav1.ListOptions{LabelSelector: modelServingLabelSelector(name)}
+			list, err := pods.List(ctx, selector)
+			require.NoError(t, err)
+			require.Len(t, list.Items, 1)
+			updateModelServingWithRetry(t, ctx, client, name, func(ms *workload.ModelServing) {
+				ms.Spec.Template.Roles[1].EntryTemplate.Spec.Containers[0].Image = nginxAlpineImage
+			})
+			promoted := waitHashAvailable(t, ctx, client, name)
+			require.NotEqual(t, initial.Status.CurrentRevision, promoted.Status.CurrentRevision)
+			require.Equal(t, promoted.Status.UpdateRevision, promoted.Status.CurrentRevision)
+			updateModelServingWithRetry(t, ctx, client, name, func(ms *workload.ModelServing) {
+				ms.Spec.Template.Roles[1].Replicas = ptr.To(int32(1))
+				if byRole {
+					ms.Spec.Template.Roles[1].Partition = ptr.To(intstr.FromInt32(1))
+				} else {
+					ms.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition = ptr.To(intstr.FromInt32(1))
+				}
+			})
+			awake := waitHashAvailable(t, ctx, client, name)
+			require.Equal(t, promoted.Status.CurrentRevision, awake.Status.CurrentRevision)
+			after, err := pods.List(ctx, selector)
+			require.NoError(t, err)
+			require.Len(t, after.Items, 2)
+			for _, pod := range after.Items {
+				require.True(t, utils.IsPodReady(pod))
+				if pod.Labels[workload.RoleLabelKey] == "decode" {
+					require.Equal(t, nginxAlpineImage, pod.Spec.Containers[0].Image)
+				} else {
+					require.Equal(t, list.Items[0].UID, pod.UID)
+				}
+			}
+		})
+	}
+}
+
+// Use the real Pod objects through the built-in collector's lister API.
+// External /scale users should see one representative per group. The
+// built-in collector needs all entries that match the user's selector.
+func TestModelServingHashMetricSelectors(t *testing.T) {
+	ctx, client, kube := setupControllerManagerE2ETest(t)
+	ms := newHashPool("test-hash-samples", false, 2)
+	ms.Spec.Template.Roles[0].Replicas = ptr.To(int32(2))
+	decode := ms.Spec.Template.Roles[0].DeepCopy()
+	decode.Name = "decode"
+	decode.Replicas = ptr.To(int32(1))
+	ms.Spec.Template.Roles = append(ms.Spec.Template.Roles, *decode)
+	createAndWaitForModelServing(t, ctx, client, ms)
+	ready := waitHashAvailable(t, ctx, client, ms.Name)
+	raw, err := client.WorkloadV1alpha1().RESTClient().Get().Namespace(testNamespace).Resource("modelservings").Name(ms.Name).SubResource("scale").DoRaw(ctx)
+	require.NoError(t, err)
+	var scale autoscalingv1.Scale
+	require.NoError(t, json.Unmarshal(raw, &scale))
+	require.Contains(t, scale.Status.Selector, workload.ScaleRepresentativeLabelKey+"="+string(ready.UID))
+	pods := kube.CoreV1().Pods(testNamespace)
+	samples, err := pods.List(ctx, metav1.ListOptions{LabelSelector: scale.Status.Selector})
+	require.NoError(t, err)
+	require.Len(t, samples.Items, 2)
+	require.NotEqual(t, samples.Items[0].Labels[workload.GroupInstanceIDLabelKey], samples.Items[1].Labels[workload.GroupInstanceIDLabelKey])
+	live, err := pods.List(ctx, metav1.ListOptions{LabelSelector: modelServingLabelSelector(ms.Name)})
+	require.NoError(t, err)
+	index := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	for i := range live.Items {
+		require.NoError(t, index.Add(&live.Items[i]))
+	}
+	target := &workload.Target{TargetRef: corev1.ObjectReference{Name: ms.Name, Kind: workload.ModelServingKind.Kind}}
+	lister := corelisters.NewPodLister(index)
+	all, err := metrics.GetMetricPods(lister, testNamespace, target, nil)
+	require.NoError(t, err)
+	require.Len(t, all, 6)
+	source := &workload.PodMetricSource{LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{workload.RoleLabelKey: "prefill"}}}
+	filtered, err := metrics.GetMetricPods(lister, testNamespace, target, source)
+	require.NoError(t, err)
+	require.Len(t, filtered, 4)
+	for _, pod := range filtered {
+		require.Equal(t, "prefill", pod.Labels[workload.RoleLabelKey])
+		require.Equal(t, "true", pod.Labels[workload.EntryLabelKey])
 	}
 }

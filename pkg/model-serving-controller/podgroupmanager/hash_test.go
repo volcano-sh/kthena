@@ -238,3 +238,24 @@ func TestHashPodGroupOptional(t *testing.T) {
 		require.Empty(t, v.Actions())
 	}
 }
+
+func TestHashPodGroupBatchChecksReferencesOnce(t *testing.T) {
+	m, ms, v := newHashManager()
+	ctx := WithHashMemberSnapshot(t.Context())
+	foreign := utils.NewInstanceID()
+	p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: ms.Namespace, Annotations: map[string]string{scheduling.KubeGroupNameAnnotationKey: utils.HashGroupName(ms.Name, foreign)}}}
+	kube := m.kubeClient.(*fake.Clientset)
+	require.NoError(t, kube.Tracker().Add(p))
+	for range 16 {
+		require.NoError(t, m.EnsureHashPodGroup(ctx, ms, utils.NewInstanceID()))
+	}
+	require.ErrorContains(t, m.EnsureHashPodGroup(ctx, ms, foreign), "conflicting reference")
+	require.Len(t, kube.Actions(), 1)
+	require.True(t, kube.Actions()[0].Matches("list", "pods"))
+	groups, err := m.ListHashPodGroups(ctx, ms)
+	require.NoError(t, err)
+	require.Len(t, groups, 16)
+	require.NotEmpty(t, v.Actions())
+	require.NoError(t, m.EnsureHashPodGroup(WithHashMemberSnapshot(t.Context()), ms, utils.NewInstanceID()))
+	require.Len(t, kube.Actions(), 2)
+}

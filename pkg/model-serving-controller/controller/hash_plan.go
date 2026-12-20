@@ -34,20 +34,33 @@ const (
 	hashOther
 )
 
+// hashUnit is an immutable projection for this round. A patch occupies its
+// destination quota, but supplies neither readiness nor general exit credit.
 type hashUnit struct {
-	id                       string
-	version                  hashVersion
-	ready, leaving, updating bool
-	cost                     int
-	pods                     []*corev1.Pod
+	state                              hashUnitState
+	epoch                              uint64
+	protected, reserved, unschedulable bool
+	retry                              bool
+	patch                              *hashPatch
+	fault                              bool
+	id                                 string
+	version                            hashVersion
+	ready, leaving, updating           bool
+	cost                               int
+	pods                               []*corev1.Pod
 }
 
+// hashPool counts physical units separately from active version quotas.
 type hashPool struct {
+	// A witnessed change from a partial partition to an endpoint releases
+	// the ambiguous shrink hold without treating an ongoing surge as scaling.
+	released, distinct               bool
 	n, partition, surge, unavailable int
 	target, stable                   string
 	units                            []*hashUnit
 	counts                           [3]int
 	active, ready                    int
+	rollErr                          error
 	limits, reverse                  *roleRolloutLimits
 }
 
@@ -85,7 +98,22 @@ func (p *hashPool) versionWork() bool {
 	}
 	for v, count := range p.counts {
 		quota := p.quota(hashVersion(v))
-		if (quota == 0 && count > 0) || (count < quota && p.active >= p.n) {
+		if (count > quota && (quota == 0 || p.active < p.n)) || (count < quota && p.active >= p.n) {
+			return true
+		}
+	}
+	return false
+}
+
+// Report version work separately from the decision to spend rollout
+// budget. At an exact partition only loss of target readiness is rollout
+// work. A stable replica losing readiness needs ordinary repair.
+func (p *hashPool) updatingStatus() bool {
+	if p.distinct && !p.exact() {
+		return true
+	}
+	for _, u := range p.units {
+		if u.updating || u.version == hashOther || p.distinct && u.version == hashTarget && !u.ready {
 			return true
 		}
 	}
@@ -94,7 +122,7 @@ func (p *hashPool) versionWork() bool {
 
 func (p *hashPool) deficit() string {
 	allowed := func(limits *roleRolloutLimits) bool {
-		return limits == nil || (limits.allowTargetStart && (p.active < p.n || limits.remainingDeletions > 0))
+		return limits == nil || (limits.allowTargetStart && (len(p.units) < p.n || limits.remainingDeletions > 0))
 	}
 	if p.counts[hashStable] < p.partition && allowed(p.reverse) {
 		return p.stable
@@ -105,20 +133,120 @@ func (p *hashPool) deficit() string {
 	return ""
 }
 
-func (p *hashPool) surplus(u *hashUnit) bool {
-	if u.leaving || (u.updating && p.n > 0) || p.counts[u.version] <= p.quota(u.version) {
+func (u *hashUnit) canMark() bool {
+	for _, p := range u.pods {
+		if p.DeletionTimestamp == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *hashPool) eligible(u *hashUnit) bool {
+	if len(u.pods) > 0 && !u.canMark() {
 		return false
 	}
-	if p.limits != nil && p.limits.retainOldReplica && u.version != hashTarget && p.active-p.counts[hashTarget] <= 1 {
+	if u.leaving || u.state == unitGuard || u.state == unitMarked || u.state == unitReserve {
 		return false
 	}
-	if p.reverse != nil && p.reverse.retainOldReplica && u.version != hashStable && p.active-p.counts[hashStable] <= 1 {
-		return false
+	if p.n == 0 {
+		// Local scale-to-zero still owes a terminating caller its last path.
+		return !u.protected
 	}
-	return true
+	return !u.protected && !u.reserved && !u.updating
+}
+
+// An outstanding in-place change, a reservation or an ambiguous identity
+// cannot justify discarding an otherwise required version.
+func (p *hashPool) exitCapacity() (excess [3]int, credit int) {
+	var bad [3]int
+	for _, u := range p.units {
+		if p.eligible(u) {
+			excess[u.version]++
+			if !u.ready {
+				bad[u.version]++
+			}
+		} else if !u.leaving && !u.updating && u.state != unitGuard && u.state != unitReserve {
+			// Retained replicas still satisfy their own version quota.
+			excess[u.version]++
+		}
+	}
+	credit = p.ready - max(0, p.n-p.unavailable)
+	for v := range excess {
+		excess[v] = max(0, excess[v]-p.quota(hashVersion(v)))
+		credit += min(excess[v], bad[v])
+	}
+	return excess, credit
+}
+
+func (p *hashPool) scaleDown() int {
+	s := p.surge
+	if p.released || (!p.versionWork() && (p.partition == 0 || p.partition == p.n)) {
+		s = 0
+	}
+	return max(0, p.active-p.n-s)
+}
+
+// directVictims is independent of create-first preference. Simulate each
+// debit, including the extra healthy floor for a Ready victim. Patch exit
+// credit belongs exclusively to that candidate.
+func (p *hashPool) directVictims() []*hashUnit {
+	excess, credit := p.exitCapacity()
+	healthy := max(0, p.ready-max(0, p.n-p.unavailable))
+	shrink := p.scaleDown()
+	var victims []*hashUnit
+	for _, u := range p.units {
+		if p.eligible(u) && excess[u.version] > 0 || u.patch != nil && u.patch.rule == patchExitObsolete && !u.protected && !u.reserved && !u.leaving {
+			victims = append(victims, u)
+		}
+	}
+	slices.SortFunc(victims, compareHashVictims)
+	selected := victims[:0]
+	left := p.counts
+	for _, u := range victims {
+		v := u.version
+		if left[v] <= p.quota(v) || (u.ready && healthy <= 0 && p.n > 0) {
+			continue
+		}
+		if p.n > 0 && p.active-len(selected) <= p.n && (p.rollErr != nil || p.deficit() == "") {
+			break
+		}
+		if u.updating && p.n > 0 {
+			if u.patch == nil || u.patch.rule != patchExitObsolete {
+				continue
+			}
+		} else {
+			if excess[v] == 0 || (credit <= 0 && (shrink <= 0 || u.ready) && p.n > 0) {
+				continue
+			}
+			excess[v]--
+			credit--
+		}
+		if u.ready {
+			healthy--
+		}
+		left[v]--
+		shrink--
+		selected = append(selected, u)
+	}
+	return selected
 }
 
 func compareHashVictims(a, b *hashUnit) int {
+	// Preserve an already allocated permit ahead of mutable sort keys.
+	// Eligibility, dependency checks and budget debits still apply.
+	if a.retry != b.retry {
+		if a.retry {
+			return -1
+		}
+		return 1
+	}
+	if a.unschedulable != b.unschedulable {
+		if a.unschedulable {
+			return -1
+		}
+		return 1
+	}
 	if a.ready != b.ready {
 		if a.ready {
 			return 1
@@ -141,63 +269,59 @@ type hashAction struct {
 	retire *hashUnit
 }
 
+// next returns the first action in the simulated prefix. Net growth never
+// consumes a rollout slot. A terminating unit always occupies physical space.
 func (p *hashPool) next(inPlace bool) hashAction {
 	deficit := p.deficit()
-	allowed := deficit != ""
-	physical := len(p.units)
 	if p.active < p.n {
-		if allowed && physical < p.n {
+		// A terminating UID still occupies its slot. Only an independent
+		// version deficit may borrow surge during a shrink and regrowth.
+		if len(p.units) < p.n || (p.rollErr == nil && p.versionWork() && len(p.units)-p.n < p.surge) {
 			return hashAction{create: deficit}
 		}
 		return hashAction{}
 	}
-	var victims []*hashUnit
-	var unhealthy [3]int
-	for _, u := range p.units {
-		if !p.surplus(u) {
-			continue
-		}
-		if u.ready && p.n > 0 && p.ready <= p.n-p.unavailable {
-			continue
-		}
-		victims = append(victims, u)
-		if !u.ready {
-			unhealthy[u.version]++
-		}
+	victims := p.directVictims()
+	if len(victims) > 0 && (p.n == 0 || p.scaleDown() > 0) {
+		return hashAction{retire: victims[0]}
 	}
-	// Only unhealthy units in excess of their own version quota can
-	// contribute disruption credit. A pending target supplies none.
-	credit := p.ready - max(0, p.n-p.unavailable)
-	for v, count := range unhealthy {
-		credit += min(count, max(0, p.counts[v]-p.quota(hashVersion(v))))
-	}
-	// Surge belongs only to a rollout. Scaling down a pool of identical
-	// pending units must still free capacity when none can be scheduled.
-	surge := p.surge
-	if !p.versionWork() && (p.partition == 0 || p.partition == p.n) {
-		surge = 0
-	}
-	if credit <= 0 && p.n > 0 && p.active-p.n <= surge {
-		victims = nil
-	}
-	slices.SortFunc(victims, compareHashVictims)
-	if len(victims) > 0 {
-		if p.active > p.n {
-			return hashAction{retire: victims[0]}
-		}
-		if allowed && inPlace && p.unavailable > 0 && victims[0].ready {
-			return hashAction{create: deficit, retire: victims[0]}
-		}
-	}
-	if !allowed {
+	if p.rollErr != nil {
 		return hashAction{}
 	}
-	// A terminating unit occupies its slot until the last member disappears.
-	if physical-p.n < surge {
+	if len(victims) > 0 && inPlace && p.unavailable > 0 && deficit != "" && victims[0].ready {
+		return hashAction{create: deficit, retire: victims[0]}
+	}
+	if deficit != "" && len(p.units)-p.n < p.surge {
 		return hashAction{create: deficit}
 	}
-	if len(victims) > 0 && physical == p.active {
+	if len(victims) > 0 && (p.active > p.n || deficit != "" && len(p.units) == p.active) {
 		return hashAction{retire: victims[0]}
 	}
 	return hashAction{}
+}
+
+type hashFate uint8
+
+const (
+	fateRetained hashFate = iota
+	fateDispensable
+	fateExiting
+)
+
+// classifyFates is a pure projection. It does not reserve a replacement or
+// commit a retirement. A group can be dispensable even if surge is available.
+func (r *hashRound) classifyFates() map[string]hashFate {
+	fates := make(map[string]hashFate, len(r.groups))
+	for _, g := range r.groups {
+		fates[g.id] = fateRetained
+		if r.pool.n == 0 || g.leaving || g.state == unitCleanup || g.state == unitSealGuard {
+			fates[g.id] = fateExiting
+		}
+	}
+	for _, u := range r.pool.directVictims() {
+		if fates[u.id] != fateExiting {
+			fates[u.id] = fateDispensable
+		}
+	}
+	return fates
 }

@@ -96,3 +96,8 @@ func MemberName(ms *workload.ModelServing, groupName, roleID string, rank int) s
 	}
 	return GeneratePodName(groupName, roleID, rank)
 }
+
+// HashTrackerName is shared by the eviction writer and the read-only cache.
+func HashTrackerName(modelServingName string) string {
+	return "kthena-eviction-tracker-" + modelServingName
+}

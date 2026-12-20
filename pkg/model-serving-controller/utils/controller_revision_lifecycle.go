@@ -14,8 +14,10 @@ limitations under the License.
 package utils
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"reflect"
 
 	appsv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -53,6 +55,9 @@ func RecordModelServingRevision(
 	selector := labels.SelectorFromSet(map[string]string{
 		ControllerRevisionLabelKey: ms.Name,
 	})
+	if err := HashRequest(ctx, false, nil); err != nil {
+		return nil, nil, err
+	}
 	history, err := client.AppsV1().ControllerRevisions(ms.Namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: selector.String(),
 	})
@@ -60,45 +65,11 @@ func RecordModelServingRevision(
 		return nil, nil, fmt.Errorf("list controller revisions: %w", err)
 	}
 
-	var latest *appsv1.ControllerRevision
-	var equivalent *appsv1.ControllerRevision
-	var maxRevision int64
+	items := make([]*appsv1.ControllerRevision, len(history.Items))
 	for i := range history.Items {
-		revision := &history.Items[i]
-		owner := metav1.GetControllerOfNoCopy(revision)
-		if owner == nil || owner.UID != ms.UID {
-			continue
-		}
-		identity := revision.Labels[ControllerRevisionRevisionLabelKey]
-		if identity == "" || revision.Name != GenerateControllerRevisionName(ms.Name, identity) {
-			continue
-		}
-		if latest == nil || controllerRevisionLess(latest, revision) {
-			latest = revision
-		}
-		if revision.Revision > maxRevision {
-			maxRevision = revision.Revision
-		}
-		comparison := revision.Data.Raw
-		if revision.Annotations[ControllerRevisionDataVersionAnnotation] == "" {
-			workload, err := ModelServingForControllerRevision(ms, revision)
-			if err != nil {
-				continue
-			}
-			comparison, err = BuildRevisionData(workload)
-			if err != nil {
-				continue
-			}
-		} else if revision.Annotations[ControllerRevisionDataVersionAnnotation] != ControllerRevisionDataVersionV1 {
-			continue
-		}
-		if revisionDataEqual(comparison, data) {
-			if equivalent == nil || controllerRevisionLess(equivalent, revision) {
-				equivalent = revision
-			}
-		}
+		items[i] = &history.Items[i]
 	}
-
+	latest, equivalent, maxRevision := FindModelServingRevision(ms, data, items)
 	if latest != nil && equivalent != nil && latest.Name == equivalent.Name {
 		return latest.DeepCopy(), modelServingCollisionCount(ms), nil
 	}
@@ -134,8 +105,14 @@ func RecordModelServingRevision(
 				Raw: append([]byte(nil), data...),
 			},
 		}
+		if err := HashRequest(ctx, true, nil); err != nil {
+			return nil, nil, err
+		}
 		created, err := client.AppsV1().ControllerRevisions(ms.Namespace).Create(ctx, revision, metav1.CreateOptions{})
 		if apierrors.IsAlreadyExists(err) {
+			if err := HashRequest(ctx, false, nil); err != nil {
+				return nil, nil, err
+			}
 			existing, getErr := client.AppsV1().ControllerRevisions(ms.Namespace).Get(ctx, name, metav1.GetOptions{})
 			if getErr != nil {
 				return nil, nil, fmt.Errorf("get existing controller revision %s: %w", name, getErr)
@@ -160,6 +137,48 @@ func RecordModelServingRevision(
 		}
 		return created, collisionCount, nil
 	}
+}
+
+// FindModelServingRevision is the read-only half of revision binding. The
+// Hash planner uses the same ownership, legacy and equality checks as the
+// live writer. An equivalent but older revision still requires a Bind.
+func FindModelServingRevision(ms *workloadv1alpha1.ModelServing, data []byte, history []*appsv1.ControllerRevision) (latest, equivalent *appsv1.ControllerRevision, maxRevision int64) {
+	for _, revision := range history {
+		owner := metav1.GetControllerOfNoCopy(revision)
+		if owner == nil || owner.UID != ms.UID {
+			continue
+		}
+		identity := revision.Labels[ControllerRevisionRevisionLabelKey]
+		if identity == "" || revision.Name != GenerateControllerRevisionName(ms.Name, identity) {
+			continue
+		}
+		if latest == nil || controllerRevisionLess(latest, revision) {
+			latest = revision
+		}
+		if revision.Revision > maxRevision {
+			maxRevision = revision.Revision
+		}
+		comparison := revision.Data.Raw
+		if revision.Annotations[ControllerRevisionDataVersionAnnotation] == "" {
+			workload, err := ModelServingForControllerRevision(ms, revision)
+			if err != nil {
+				continue
+			}
+			comparison, err = BuildRevisionData(workload)
+			if err != nil {
+				continue
+			}
+		} else if revision.Annotations[ControllerRevisionDataVersionAnnotation] != ControllerRevisionDataVersionV1 {
+			continue
+		}
+		if revisionDataEqual(comparison, data) {
+			if equivalent == nil || controllerRevisionLess(equivalent, revision) {
+				equivalent = revision
+			}
+		}
+	}
+
+	return latest, equivalent, maxRevision
 }
 
 // controllerRevisionLess matches the ordering used by Kubernetes controller
@@ -187,6 +206,9 @@ func updateControllerRevision(
 		}
 		candidate := clone.DeepCopy()
 		candidate.Revision = newRevision
+		if err := HashRequest(ctx, true, nil); err != nil {
+			return err
+		}
 		updated, err := client.AppsV1().ControllerRevisions(candidate.Namespace).Update(ctx, candidate, metav1.UpdateOptions{})
 		if err == nil {
 			clone = updated
@@ -195,9 +217,22 @@ func updateControllerRevision(
 		if !apierrors.IsConflict(err) {
 			return err
 		}
+		if err := HashRequest(ctx, false, nil); err != nil {
+			return err
+		}
 		current, getErr := client.AppsV1().ControllerRevisions(clone.Namespace).Get(ctx, clone.Name, metav1.GetOptions{})
 		if getErr != nil {
 			return fmt.Errorf("refresh controller revision %s after conflict: %w", clone.Name, getErr)
+		}
+		// A conflict can also be a delete/recreate. Never promote a
+		// different history under the earlier comparison's authority.
+		if current.UID != revision.UID || current.DeletionTimestamp != nil ||
+			!reflect.DeepEqual(metav1.GetControllerOfNoCopy(current), metav1.GetControllerOfNoCopy(revision)) ||
+			current.Labels[ControllerRevisionLabelKey] != revision.Labels[ControllerRevisionLabelKey] ||
+			current.Labels[ControllerRevisionRevisionLabelKey] != revision.Labels[ControllerRevisionRevisionLabelKey] ||
+			current.Annotations[ControllerRevisionDataVersionAnnotation] != revision.Annotations[ControllerRevisionDataVersionAnnotation] ||
+			!bytes.Equal(current.Data.Raw, revision.Data.Raw) {
+			return fmt.Errorf("controller revision %s changed identity or content after conflict", clone.Name)
 		}
 		clone = current
 		return err

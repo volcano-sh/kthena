@@ -89,6 +89,7 @@ func SetupController(ctx context.Context, cc Config) {
 				msc, err = modelserving.NewModelServingController(kubeClient, client, volcanoClient, apiextClient,
 					modelserving.WithHashProtection(cc.HashProtectionEnabled, mswebhook.ValidateHashReconcile),
 					modelserving.WithEvictionTracking(cc.EvictionEnabled, mswebhook.HashReservations),
+					modelserving.WithEvictionTrackerCache(mswebhook.HashReservationSnapshot),
 					modelserving.WithModelExpressServerAddress(cc.ModelExpressServerAddress))
 				if err != nil {
 					klog.Fatalf("failed to create ModelServing controller: %v", err)

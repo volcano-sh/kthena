@@ -29,6 +29,7 @@ import (
 
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -49,9 +50,8 @@ import (
 
 const (
 	// defaultDisruptionTTL defines how long a logical disruption unit is kept in the tracker to wait for Informer sync.
-	defaultDisruptionTTL   = 60 * time.Second
-	trackerConfigMapPrefix = "kthena-eviction-tracker-"
-	trackerEntriesKey      = "entries"
+	defaultDisruptionTTL = 60 * time.Second
+	trackerEntriesKey    = "entries"
 )
 
 type disruptionUnit struct {
@@ -208,7 +208,18 @@ func (h *EvictionHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	allowed, reason := h.checkEvictionWithTracker(r.Context(), ms, pod)
+	// The API server also accepts dry-run in the Eviction body. Only the
+	// create query parameter is reflected in AdmissionRequest.DryRun.
+	dryRun := ar.DryRun != nil && *ar.DryRun
+	if !dryRun && len(ar.Object.Raw) > 0 {
+		var eviction policyv1.Eviction
+		if err := json.Unmarshal(ar.Object.Raw, &eviction); err != nil {
+			h.deny(&admissionReview, "Eviction denied: invalid eviction object.", w)
+			return
+		}
+		dryRun = eviction.DeleteOptions != nil && len(eviction.DeleteOptions.DryRun) > 0
+	}
+	allowed, reason := h.checkEvictionWithTracker(r.Context(), ms, pod, dryRun)
 
 	if allowed {
 		h.allow(&admissionReview, w)
@@ -217,7 +228,7 @@ func (h *EvictionHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *EvictionHandler) checkEvictionWithTracker(ctx context.Context, ms *workloadv1alpha1.ModelServing, targetPod *corev1.Pod) (bool, string) {
+func (h *EvictionHandler) checkEvictionWithTracker(ctx context.Context, ms *workloadv1alpha1.ModelServing, targetPod *corev1.Pod, dryRun bool) (bool, string) {
 	strategy := ms.Spec.RolloutStrategy.EvictionStrategy
 	lockKey := fmt.Sprintf("%s/%s", ms.Namespace, ms.Name)
 	lockValue, _ := evictionTrackerLocks.LoadOrStore(lockKey, &sync.Mutex{})
@@ -244,16 +255,18 @@ func (h *EvictionHandler) checkEvictionWithTracker(ctx context.Context, ms *work
 	attempt := 0
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		attempt++
-		if hash && attempt > 1 {
+		// Admission may have waited behind another request for this MS.
+		// Revalidate inside the lock, including the first attempt.
+		if hash {
 			current, err := h.kthenaClient.WorkloadV1alpha1().ModelServings(ms.Namespace).Get(ctx, ms.Name, metav1.GetOptions{})
 			if err != nil {
 				return err
 			}
-			if current.UID != ms.UID || current.Generation != ms.Generation {
+			if current.UID != ms.UID || current.Generation != ms.Generation || current.DeletionTimestamp != nil || current.Spec.ReplicaIdentity != ms.Spec.ReplicaIdentity {
 				return fmt.Errorf("ModelServing changed during eviction, retry with the current budget")
 			}
 		}
-		cm, err := h.getOrCreateTrackerConfigMap(ctx, ms)
+		cm, err := h.trackerForEviction(ctx, ms, dryRun)
 		if err != nil {
 			return err
 		}
@@ -297,7 +310,7 @@ func (h *EvictionHandler) checkEvictionWithTracker(ctx context.Context, ms *work
 			targetPod.Labels[workloadv1alpha1.RoleIDKey],
 			strategy.ProtectionLevel, allowed, reason, cm.Name, cm.ResourceVersion,
 			len(entries), disruptionEntryKeys(entries), len(allPods), unitKey)
-		if !allowed || unit == nil {
+		if !allowed || unit == nil || dryRun {
 			return nil
 		}
 
@@ -803,26 +816,28 @@ func modelServingOwnerReference(ms *workloadv1alpha1.ModelServing) metav1.OwnerR
 	}
 }
 
-func (h *EvictionHandler) getOrCreateTrackerConfigMap(ctx context.Context, ms *workloadv1alpha1.ModelServing) (*corev1.ConfigMap, error) {
+func (h *EvictionHandler) trackerForEviction(ctx context.Context, ms *workloadv1alpha1.ModelServing, dryRun bool) (*corev1.ConfigMap, error) {
 	name := trackerConfigMapName(ms.Name)
 	cm, err := h.kubeClient.CoreV1().ConfigMaps(ms.Namespace).Get(ctx, name, metav1.GetOptions{})
 	if err == nil {
 		if ms.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash {
 			return cm, validateHashTracker(cm, ms)
 		}
-		if !isOwnedByCurrentModelServing(cm, ms) {
-			if metav1.GetControllerOfNoCopy(cm) != nil {
-				return nil, fmt.Errorf("eviction tracker %s/%s has a different controller", cm.Namespace, cm.Name)
-			}
+		if isOwnedByCurrentModelServing(cm, ms) {
+			return cm, nil
+		}
+		if metav1.GetControllerOfNoCopy(cm) != nil {
+			return nil, fmt.Errorf("eviction tracker %s/%s has a different controller", cm.Namespace, cm.Name)
+		}
+		if !dryRun {
 			klog.Warningf("Resetting stale eviction tracker ConfigMap %s/%s because owner does not match current ModelServing uid=%s",
 				cm.Namespace, cm.Name, ms.UID)
 			return h.resetTrackerConfigMap(ctx, ms, cm)
 		}
-		return cm, nil
-	}
-	if !apierrors.IsNotFound(err) {
+	} else if !apierrors.IsNotFound(err) {
 		return nil, err
 	}
+	// Simulate both initial creation and an Index tracker reset in memory.
 
 	cm = &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
@@ -838,6 +853,9 @@ func (h *EvictionHandler) getOrCreateTrackerConfigMap(ctx context.Context, ms *w
 	}
 	if ms.UID != "" {
 		cm.OwnerReferences = []metav1.OwnerReference{modelServingOwnerReference(ms)}
+	}
+	if dryRun {
+		return cm, nil
 	}
 	cm, err = h.kubeClient.CoreV1().ConfigMaps(ms.Namespace).Create(ctx, cm, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
@@ -878,7 +896,7 @@ func disruptionUnitKey(unit *disruptionUnit) string {
 }
 
 func trackerConfigMapName(modelServingName string) string {
-	return trackerConfigMapPrefix + modelServingName
+	return utils.HashTrackerName(modelServingName)
 }
 
 func decodeDisruptionEntries(cm *corev1.ConfigMap) (disruptionEntries, error) {
@@ -1101,21 +1119,33 @@ func HashReservations(ctx context.Context, client kubernetes.Interface, ms *work
 	if err != nil {
 		return nil, err
 	}
-	if err = validateHashTracker(cm, ms); err != nil {
-		return nil, err
+	reserved, _, err := HashReservationSnapshot(ms, cm, time.Now())
+	return reserved, err
+}
+
+// HashReservationSnapshot projects an informer object and the earliest
+// expiration. Expiration by itself generates no ConfigMap watch event.
+func HashReservationSnapshot(ms *workloadv1alpha1.ModelServing, cm *corev1.ConfigMap, now time.Time) (func(*corev1.Pod) bool, time.Time, error) {
+	var earliest time.Time
+	if err := validateHashTracker(cm, ms); err != nil {
+		return nil, earliest, err
 	}
 	entries, err := decodeDisruptionEntries(cm)
 	if err != nil {
-		return nil, err
+		return nil, earliest, err
 	}
-	now := time.Now()
+	for _, e := range entries {
+		if now.Before(e.expiresAt) && (earliest.IsZero() || e.expiresAt.Before(earliest)) {
+			earliest = e.expiresAt
+		}
+	}
 	return func(pod *corev1.Pod) bool {
 		if !isOwnedByCurrentModelServing(pod, ms) {
 			return false
 		}
 		group, role := hashPodUnits(ms, pod)
 		return now.Before(entries[group.key()].expiresAt) || now.Before(entries[role.key()].expiresAt)
-	}, nil
+	}, earliest, nil
 }
 
 // Count Role instances using each instance's applied layout. A new template

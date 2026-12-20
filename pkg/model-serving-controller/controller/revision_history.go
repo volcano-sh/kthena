@@ -67,6 +67,7 @@ func onlyRevisionErrors(err error) bool {
 }
 
 type revisionSnapshot struct {
+	sequence int64
 	workload *workloadv1alpha1.ModelServing
 	roles    []workloadv1alpha1.Role
 	err      error
@@ -147,7 +148,7 @@ func (h *revisionHistory) decode(cr *appsv1.ControllerRevision) revisionSnapshot
 	if len(roles) == 0 {
 		err = fmt.Errorf("ControllerRevision %s has no Role templates", cr.Name)
 	}
-	return revisionSnapshot{workload: workload, roles: roles, err: err}
+	return revisionSnapshot{sequence: cr.Revision, workload: workload, roles: roles, err: err}
 }
 
 func (h *revisionHistory) roles(ctx context.Context, revision string) ([]workloadv1alpha1.Role, error) {
