@@ -110,9 +110,9 @@ class EventPublisher:
     def __init__(self):
         self._subscribers: Dict[EventType, List[EventHandler]] = {}
         self._global_subscribers: List[EventHandler] = []
-        self._event_queue: asyncio.Queue = asyncio.Queue()
+        self._event_queue: asyncio.Queue[Optional[EventData]]
         self._running = False
-        self._worker_task: Optional[asyncio.Task] = None
+        self._worker_task: asyncio.Task[None]
 
     def subscribe(self, event_type: EventType, handler: EventHandler) -> None:
         if event_type not in self._subscribers:
@@ -130,9 +130,9 @@ class EventPublisher:
         if self._running:
             return
 
+        self._event_queue = asyncio.Queue()
         self._running = True
-        loop = asyncio.get_running_loop()
-        self._worker_task = loop.create_task(self._worker())
+        self._worker_task = asyncio.create_task(self._worker(self._event_queue))
 
     async def stop(self) -> None:
         if not self._running:
@@ -140,53 +140,23 @@ class EventPublisher:
 
         self._running = False
 
+        self._event_queue.put_nowait(None)
         try:
-            await self._event_queue.put(None)
-        except (asyncio.QueueFull, RuntimeError):
-            pass
+            await asyncio.wait_for(self._worker_task, timeout=2.0)
+        except asyncio.TimeoutError:
+            logger.warning("Timed out draining the KV event queue")
 
-        if self._worker_task:
+    async def _worker(self, queue: asyncio.Queue[Optional[EventData]]) -> None:
+        while True:
+            event_data = await queue.get()
             try:
-                await asyncio.wait_for(self._worker_task, timeout=2.0)
-            except asyncio.TimeoutError:
-                self._worker_task.cancel()
-                try:
-                    await self._worker_task
-                except asyncio.CancelledError:
-                    pass
-
-    async def _worker(self) -> None:
-        while self._running:
-            try:
-                if self._event_queue.qsize() > 0:
-                    while not self._event_queue.empty() and self._running:
-                        try:
-                            event_data = self._event_queue.get_nowait()
-
-                            if event_data is None:
-                                self._event_queue.task_done()
-                                return
-
-                            await self._process_event(event_data)
-                            self._event_queue.task_done()
-
-                        except asyncio.QueueEmpty:
-                            break
-                        except (RuntimeError, ValueError, TypeError) as e:
-                            logger.error(f"Error processing event: {e}")
-                        except Exception as e:
-                            logger.error(f"Unexpected error processing event: {e}", exc_info=True)
-                else:
-                    await asyncio.sleep(0.01)
-
-            except asyncio.CancelledError:
-                raise
-            except (RuntimeError, ValueError, TypeError) as e:
-                logger.error(f"Error in worker: {e}")
-                await asyncio.sleep(0.01)
-            except Exception as e:
-                logger.error(f"Unexpected error in worker: {e}", exc_info=True)
-                await asyncio.sleep(0.01)
+                if event_data is None:
+                    return
+                await self._process_event(event_data)
+            except Exception:
+                logger.exception("Unexpected error processing event")
+            finally:
+                queue.task_done()
 
     async def _process_event(self, event_data: EventData) -> None:
         handlers = []
