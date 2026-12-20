@@ -46,6 +46,11 @@ class PVCDownloader(ModelDownloader):
         if not pvc_path_obj.is_dir():
             raise FileNotFoundError(f"PVC source path '{pvc_path}' exists but is not a directory")
 
+        if pvc_path_obj in output_dir_obj.parents:
+            raise ValueError(
+                f"Output directory '{output_dir}' is inside the PVC source directory '{pvc_path}'"
+            )
+
         output_dir_obj.mkdir(parents=True, exist_ok=True)
 
         cmd = [
