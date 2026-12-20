@@ -193,6 +193,10 @@ networking:
       maxTokenizers: 8
       # -- Extra environment variables for the tokenizer container (e.g. HF_TOKEN).
       extraEnv: []
+      # -- Extra volumes for the pod running the tokenizer service.
+      extraVolumes: []
+      # -- Extra volume mounts for the tokenizer container.
+      extraVolumeMounts: []
       # -- Resources for the tokenizer container.
       resources:
         limits:
