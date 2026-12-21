@@ -13,7 +13,7 @@ The Model Booster Controller provides one-stop deployment capabilities, enabling
 
 <LightboxImage src={modelBoosterControllerArchitecture} alt="Architecture Overview"></LightboxImage>
 
-The Model Booster Controller subscribes to the creation/modification/deletion events of the `ModelBooster` CR and synchronizes them to the CRs of `ModelServer`, `ModelRoute`, `ModelServing`, `AutoscalingPolicy`, and `AutoscalingPolicyBinding` that have the same semantic content as the corresponding events. All these CRs will carry the label `registry.volcano.sh/managed-by=registry.volcano.sh`.
+The Model Booster Controller subscribes to the creation/modification/deletion events of the `ModelBooster` CR and synchronizes them to the CRs of `ModelServer`, `ModelRoute`, `ModelServing`, `AutoscalingPolicy`, and `AutoscalingPolicyBinding` that have the same semantic content as the corresponding events. All these CRs will carry the label `workload.serving.volcano.sh/managed-by=workload.serving.volcano.sh`.
 
 ## Example
 
