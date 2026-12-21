@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -41,23 +40,11 @@ import (
 
 const harnessPrompt = "Reply with OK only. Do not use tools."
 
-type harnessRequest struct {
-	id  string
-	key string
-}
-
 type harnessProxy struct {
 	url      string
 	shutdown func()
 	mu       sync.Mutex
-	reqs     []harnessRequest
-	key      func(http.Header) string
-}
-
-func (p *harnessProxy) close() {
-	if p != nil && p.shutdown != nil {
-		p.shutdown()
-	}
+	ids      []string
 }
 
 func testNativeHarnessSessions(t *testing.T, testCtx *routercontext.RouterTestContext, kthenaNamespace, chatURL, modelName string) {
@@ -67,87 +54,39 @@ func testNativeHarnessSessions(t *testing.T, testCtx *routercontext.RouterTestCo
 
 	harnesses := []struct {
 		name string
-		bin  string
-		key  func(http.Header) string
-		run  func(*testing.T, string, string, string)
+		run  func(*testing.T, string, string)
 	}{
-		{name: "codex", bin: "codex", key: headerKey("thread-id"), run: runCodexHarness},
-		{name: "claude", bin: "claude", key: claudeSessionKey, run: runClaudeHarness},
-		{name: "dsh", bin: "dsh", key: headerKey("x-deepseek-harness-session-id"), run: runDeepSeekHarness},
+		{name: "codex", run: runCodexHarness},
+		{name: "claude", run: runClaudeHarness},
+		{name: "dsh", run: runDeepSeekHarness},
 	}
 	for _, h := range harnesses {
 		t.Run(h.name, func(t *testing.T) {
-			bin := harnessBinary(t, h.bin)
-			proxy := startHarnessProxy(t, routerBase, h.key)
+			proxy := startHarnessProxy(t, routerBase)
 			defer proxy.close()
-			h.run(t, bin, proxy.url, modelName)
-			requireHarnessSticky(t, testCtx, kthenaNamespace, h.name, proxy.requests())
+			h.run(t, proxy.url, modelName)
+			requireSameSelectedPod(t, testCtx, kthenaNamespace, h.name, proxy.requestIDs())
 		})
 	}
 }
 
-func headerKey(name string) func(http.Header) string {
-	return func(h http.Header) string {
-		return strings.TrimSpace(h.Get(name))
-	}
-}
-
-func claudeSessionKey(h http.Header) string {
-	if child := strings.TrimSpace(h.Get("x-claude-code-agent-id")); child != "" {
-		return child
-	}
-	return strings.TrimSpace(h.Get("x-claude-code-session-id"))
-}
-
-func harnessBinary(t *testing.T, name string) string {
-	t.Helper()
-	if prefix := harnessPrefix(); prefix != "" {
-		candidate := filepath.Join(prefix, "bin", name)
-		if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
-			return candidate
-		}
-	}
-	bin, err := exec.LookPath(name)
-	require.NoError(t, err, "%s must be installed by test/e2e/install-harnesses.sh", name)
-	return bin
-}
-
-func harnessPrefix() string {
-	if prefix := strings.TrimSpace(os.Getenv("E2E_HARNESS_PREFIX")); prefix != "" {
-		return prefix
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(home, ".local")
-}
-
-func startHarnessProxy(t *testing.T, routerBase string, key func(http.Header) string) *harnessProxy {
+func startHarnessProxy(t *testing.T, routerBase string) *harnessProxy {
 	t.Helper()
 	target, err := url.Parse(routerBase)
 	require.NoError(t, err)
 
-	p := &harnessProxy{key: key}
+	p := &harnessProxy{}
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	proxy.FlushInterval = -1
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		_ = r.Body.Close()
-		r.Body = io.NopCloser(bytes.NewReader(body))
-		r.ContentLength = int64(len(body))
 		if r.Header.Get("x-request-id") == "" {
 			r.Header.Set("x-request-id", "e2e-harness-"+utils.RandomString(16))
 		}
-		if sessionKey := p.key(r.Header); sessionKey != "" {
-			p.add(harnessRequest{id: r.Header.Get("x-request-id"), key: sessionKey})
+		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/") {
+			p.add(r.Header.Get("x-request-id"))
 		}
 		proxy.ServeHTTP(w, r)
 	})}
@@ -161,69 +100,84 @@ func startHarnessProxy(t *testing.T, routerBase string, key func(http.Header) st
 	return p
 }
 
-func (p *harnessProxy) add(req harnessRequest) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.reqs = append(p.reqs, req)
+func (p *harnessProxy) close() {
+	if p != nil && p.shutdown != nil {
+		p.shutdown()
+	}
 }
 
-func (p *harnessProxy) requests() []harnessRequest {
+func (p *harnessProxy) add(id string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	out := make([]harnessRequest, len(p.reqs))
-	copy(out, p.reqs)
+	p.ids = append(p.ids, id)
+}
+
+func (p *harnessProxy) requestIDs() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]string, len(p.ids))
+	copy(out, p.ids)
 	return out
 }
 
-func requireHarnessSticky(t *testing.T, testCtx *routercontext.RouterTestContext, kthenaNamespace, harness string, reqs []harnessRequest) {
+func requireSameSelectedPod(t *testing.T, testCtx *routercontext.RouterTestContext, kthenaNamespace, harness string, ids []string) {
 	t.Helper()
-	require.GreaterOrEqual(t, len(reqs), 2, "%s must send at least two requests with its session header", harness)
+	require.GreaterOrEqual(t, len(ids), 2, "%s must send at least two model requests", harness)
 
-	byKey := map[string][]harnessRequest{}
-	for _, req := range reqs {
-		byKey[req.key] = append(byKey[req.key], req)
-	}
-	pods := waitHarnessSelectedPods(t, testCtx, kthenaNamespace, reqs)
-	for key, keyed := range byKey {
-		require.GreaterOrEqual(t, len(keyed), 2, "%s session %s must send at least two requests", harness, key)
-		first := pods[keyed[0].id]
-		require.NotEmpty(t, first)
-		for _, req := range keyed[1:] {
-			require.Equal(t, first, pods[req.id], "%s session %s must stay on one pod", harness, key)
-		}
+	var pods map[string]string
+	require.Eventually(t, func() bool {
+		pods = selectedPodsByRequestID(t, testCtx, kthenaNamespace, ids)
+		return len(pods) == len(ids)
+	}, 45*time.Second, 300*time.Millisecond, "selected_pod missing for %s requests", harness)
+
+	first := pods[ids[0]]
+	require.NotEmpty(t, first)
+	for _, id := range ids[1:] {
+		require.Equal(t, first, pods[id], "%s requests must stick to one pod", harness)
 	}
 }
 
-func waitHarnessSelectedPods(t *testing.T, testCtx *routercontext.RouterTestContext, kthenaNamespace string, reqs []harnessRequest) map[string]string {
+func selectedPodsByRequestID(t *testing.T, testCtx *routercontext.RouterTestContext, kthenaNamespace string, ids []string) map[string]string {
 	t.Helper()
-	want := make(map[string]struct{}, len(reqs))
-	for _, req := range reqs {
-		want[req.id] = struct{}{}
+	want := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		want[id] = struct{}{}
 	}
 	found := map[string]string{}
-	require.Eventually(t, func() bool {
-		for _, pod := range utils.GetReadyRouterPods(t, testCtx.KubeClient, kthenaNamespace) {
-			tail := int64(4000)
-			raw, err := testCtx.KubeClient.CoreV1().Pods(kthenaNamespace).GetLogs(pod.Name, &corev1.PodLogOptions{TailLines: &tail}).Do(context.Background()).Raw()
-			if err != nil {
+	for _, pod := range utils.GetReadyRouterPods(t, testCtx.KubeClient, kthenaNamespace) {
+		tail := int64(4000)
+		raw, err := testCtx.KubeClient.CoreV1().Pods(kthenaNamespace).GetLogs(pod.Name, &corev1.PodLogOptions{TailLines: &tail}).Do(context.Background()).Raw()
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			entry, ok := utils.ParseRouterAccessLogLine([]byte(line))
+			if !ok || entry.RequestID == "" || entry.SelectedPod == "" {
 				continue
 			}
-			for _, line := range strings.Split(string(raw), "\n") {
-				entry, ok := utils.ParseRouterAccessLogLine([]byte(line))
-				if !ok || entry.RequestID == "" || entry.SelectedPod == "" {
-					continue
-				}
-				if _, needed := want[entry.RequestID]; needed {
-					found[entry.RequestID] = entry.SelectedPod
-				}
+			if _, needed := want[entry.RequestID]; needed {
+				found[entry.RequestID] = entry.SelectedPod
 			}
 		}
-		return len(found) == len(want)
-	}, 45*time.Second, 300*time.Millisecond, "selected_pod missing for harness requests")
+	}
 	return found
 }
 
-func runCodexHarness(t *testing.T, bin, proxyURL, modelName string) {
+func harnessBinary(t *testing.T, name string) string {
+	t.Helper()
+	prefix := strings.TrimSpace(os.Getenv("E2E_HARNESS_PREFIX"))
+	if prefix == "" {
+		home, err := os.UserHomeDir()
+		require.NoError(t, err)
+		prefix = filepath.Join(home, ".local")
+	}
+	bin := filepath.Join(prefix, "bin", name)
+	_, err := os.Stat(bin)
+	require.NoError(t, err, "%s must be installed by test/e2e/install-harnesses.sh", name)
+	return bin
+}
+
+func runCodexHarness(t *testing.T, proxyURL, modelName string) {
 	t.Helper()
 	home := t.TempDir()
 	work := t.TempDir()
@@ -240,7 +194,7 @@ supports_websockets = false
 `, modelName, proxyURL+"/v1")
 	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte(cfg), 0o600))
 
-	cmd := exec.Command(bin, "exec", "--skip-git-repo-check", "--json",
+	cmd := exec.Command(harnessBinary(t, "codex"), "exec", "--skip-git-repo-check", "--json",
 		"-m", modelName, "-c", `model_reasoning_effort="low"`,
 		"-C", work, "-s", "read-only", "-c", `approval_policy="never"`, harnessPrompt)
 	cmd.Dir = work
@@ -248,9 +202,9 @@ supports_websockets = false
 	runHarnessCommand(t, cmd, 2*time.Minute)
 }
 
-func runClaudeHarness(t *testing.T, bin, proxyURL, modelName string) {
+func runClaudeHarness(t *testing.T, proxyURL, modelName string) {
 	t.Helper()
-	cmd := exec.Command(bin, "-p", harnessPrompt, "--model", modelName,
+	cmd := exec.Command(harnessBinary(t, "claude"), "-p", harnessPrompt, "--model", modelName,
 		"--output-format", "json", "--max-turns", "3",
 		"--permission-mode", "acceptEdits", "--allowedTools", "")
 	cmd.Dir = t.TempDir()
@@ -264,14 +218,14 @@ func runClaudeHarness(t *testing.T, bin, proxyURL, modelName string) {
 	runHarnessCommand(t, cmd, 2*time.Minute)
 }
 
-func runDeepSeekHarness(t *testing.T, bin, proxyURL, modelName string) {
+func runDeepSeekHarness(t *testing.T, proxyURL, modelName string) {
 	t.Helper()
 	home := t.TempDir()
 	patch := filepath.Join(home, "model.yml")
 	body := fmt.Sprintf("- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: %s\n", modelName)
 	require.NoError(t, os.WriteFile(patch, []byte(body), 0o600))
 
-	cmd := exec.Command(bin, "--profile", "headless", "--patch", patch, "--approval-policy", "never", harnessPrompt)
+	cmd := exec.Command(harnessBinary(t, "dsh"), "--profile", "headless", "--patch", patch, "--approval-policy", "never", harnessPrompt)
 	cmd.Dir = t.TempDir()
 	cmd.Env = append(os.Environ(),
 		"DSH_HOME="+home,
