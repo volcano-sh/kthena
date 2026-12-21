@@ -17,7 +17,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from kthena.runtime.events import EventType
+from kthena.runtime.events import EventPublisher, EventType
+from kthena.runtime.kv_cache_manager import VLLMKVCacheEventHandler
+from kthena.runtime.memory_kv_manager import MemoryKVCacheManager
 from kthena.runtime.tensorrtllm_kv_events import (
     TensorRTLLMKVEventPoller,
     _token_ids_from_block,
@@ -74,6 +76,70 @@ async def test_publish_stored_events():
     assert published[0].vllm_event.parent_block_hash == 11
     assert published[1].vllm_event.block_hashes == [102]
     assert published[1].vllm_event.parent_block_hash is None
+
+
+def _stored(parent_hash, *blocks):
+    """A TRT-LLM stored event; each block is (block_hash, token_ids)."""
+    return {
+        "type": "stored",
+        "parent_hash": parent_hash,
+        "blocks": [
+            {
+                "type": "stored_block",
+                "block_hash": block_hash,
+                "tokens": [{"type": "unique_token", "token_id": t, "token_extra_id": 0}
+                           for t in token_ids],
+            }
+            for block_hash, token_ids in blocks
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_publish_stored_chains_blocks_of_one_event():
+    poller = TensorRTLLMKVEventPoller(
+        engine_base_url="http://127.0.0.1:9",
+        pod_identifier="pod-a",
+        model_name="TinyLlama-1.1B-Chat-v1.0",
+        client=AsyncMock(),
+    )
+    published = []
+
+    async def fake_publish(event):
+        published.append(event)
+
+    poller.event_publisher = AsyncMock()
+    poller.event_publisher.publish = fake_publish
+
+    # Three full blocks and a short last one, then a short block on its own.
+    await poller._publish_stored(
+        _stored(11, (101, [1, 2]), (102, [3, 4]), (103, [5, 6]), (104, [7])),
+        datetime.now())
+    await poller._publish_stored(_stored(103, (105, [8])), datetime.now())
+
+    parents = {p.vllm_event.block_hashes[0]: p.vllm_event.parent_block_hash for p in published}
+    assert parents == {101: 11, 102: 101, 103: 102, 104: None, 105: None}
+
+
+@pytest.mark.asyncio
+async def test_stored_event_indexes_the_hashes_the_router_looks_up():
+    # Same vector as TestTokenBlockProcessor_ChainedHashGolden in the router:
+    # tokens 0..63 in blocks of 16.
+    golden = [6473494984593326032, 8529154092578337085, 7004526854457690277, 6210590132355917408]
+    manager = MemoryKVCacheManager()
+    poller = TensorRTLLMKVEventPoller(
+        engine_base_url="http://127.0.0.1:9",
+        pod_identifier="pod-a",
+        model_name="tiny",
+        client=AsyncMock(),
+    )
+    poller.event_publisher = EventPublisher()
+    poller.event_publisher.subscribe(EventType.VLLM_BLOCK_STORED, VLLMKVCacheEventHandler(manager))
+
+    blocks = [(100 + i, list(range(i * 16, (i + 1) * 16))) for i in range(4)]
+    await poller._handle_events([{"event_id": 0, "data": _stored(None, *blocks)}])
+
+    assert sorted(manager._blocks["tiny"]) == sorted(golden)
 
 
 @pytest.mark.asyncio
