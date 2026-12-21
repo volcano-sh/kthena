@@ -22,10 +22,14 @@ logger = setup_logger()
 
 
 class S3Downloader(ModelDownloader):
-    def __init__(self, model_uri: str, access_key: str = None, secret_key: str = None, endpoint: str = None):
+    def __init__(
+        self, model_uri: str, access_key: str = None, secret_key: str = None,
+        endpoint: str = None, *, session_token: str = None,
+    ):
         super().__init__()
         self.access_key = access_key
         self.secret_key = secret_key
+        self.session_token = session_token
         self.endpoint = endpoint
         self.model_uri = model_uri
 
@@ -37,6 +41,8 @@ class S3Downloader(ModelDownloader):
             # An inherited token belongs to the ambient key pair.
             env.pop('AWS_SESSION_TOKEN', None)
             env.pop('AWS_SECURITY_TOKEN', None)
+            if self.session_token:
+                env['AWS_SESSION_TOKEN'] = self.session_token
         if self.endpoint:
             env['AWS_ENDPOINT_URL'] = self.endpoint
         return env
@@ -77,6 +83,8 @@ class S3Downloader(ModelDownloader):
 
         if bool(self.access_key) != bool(self.secret_key):
             raise ValueError("access_key and secret_key must be provided together")
+        if self.session_token and not self.access_key:
+            raise ValueError("session_token requires explicit access_key and secret_key")
 
         os.makedirs(output_dir, exist_ok=True)
         bucket_name, bucket_path = parse_bucket_from_model_url(self.model_uri, "s3")

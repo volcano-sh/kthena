@@ -16,6 +16,7 @@ import os
 import unittest
 from unittest.mock import MagicMock, patch
 
+from kthena.downloader.app import load_config
 from kthena.downloader.base import get_downloader
 from kthena.downloader.downloader import download_model
 from kthena.downloader.s3 import S3Downloader
@@ -194,6 +195,26 @@ class TestDownloadModel(unittest.TestCase):
 
         _, env = mock_execute.call_args.args
         self.assertEqual(env, credential_env)
+
+    @patch.object(S3Downloader, "_execute_command")
+    def test_explicit_session_token_is_forwarded_to_aws_cli(self, mock_execute):
+        credential_env = {
+            "ACCESS_KEY": "temporary-access-key",
+            "SECRET_KEY": "temporary-secret-key",
+            "SESSION_TOKEN": "matching-token",
+            "AWS_SESSION_TOKEN": "unrelated-token",
+            "AWS_SECURITY_TOKEN": "unrelated-legacy-token",
+        }
+
+        with patch.dict(os.environ, credential_env, clear=True):
+            downloader = get_downloader(self.source, load_config())
+            downloader.download(self.output_dir)
+
+        _, env = mock_execute.call_args.args
+        self.assertEqual(env["AWS_ACCESS_KEY_ID"], "temporary-access-key")
+        self.assertEqual(env["AWS_SECRET_ACCESS_KEY"], "temporary-secret-key")
+        self.assertEqual(env.get("AWS_SESSION_TOKEN"), "matching-token")
+        self.assertNotIn("AWS_SECURITY_TOKEN", env)
 
     def test_get_s3_downloader(self):
         downloader = get_downloader(self.source, self.credentials)
