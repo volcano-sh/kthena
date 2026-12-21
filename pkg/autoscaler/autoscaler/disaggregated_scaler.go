@@ -143,29 +143,24 @@ func (autoscaler *DisaggregatedAutoscaler) Scale(ctx context.Context, podLister 
 	bounds := make(map[string]algorithm.ReplicaBounds, len(autoscaler.Meta.Config.Roles))
 	roleNames := make([]string, 0, len(autoscaler.Meta.Config.Roles))
 
-	// Build deterministic role order for stable status output and resolve the
-	// scheduled bounds once per cycle.
-	effectiveBounds := make(map[string]algorithm.ReplicaBounds, len(autoscaler.Meta.Config.Roles))
-	for roleName, roleParam := range autoscaler.Meta.Config.Roles {
+	// Build deterministic role order for stable status output.
+	for roleName := range autoscaler.Meta.Config.Roles {
 		roleNames = append(roleNames, roleName)
-		minReplicas, maxReplicas := scheduleBounds(active, roleName, roleParam.MinReplicas, roleParam.MaxReplicas)
-		effectiveBounds[roleName] = algorithm.ReplicaBounds{Min: minReplicas, Max: maxReplicas}
-		bounds[roleName] = effectiveBounds[roleName]
 	}
 	sort.Strings(roleNames)
 
 	for _, roleName := range roleNames {
 		roleParam := autoscaler.Meta.Config.Roles[roleName]
-		effective := effectiveBounds[roleName]
-		effectiveParam := roleParam
-		effectiveParam.MinReplicas = effective.Min
-		effectiveParam.MaxReplicas = effective.Max
+		// Apply the active schedule to this role's bounds. roleParam is a value
+		// copy, so the policy config is not mutated.
+		roleParam.MinReplicas, roleParam.MaxReplicas = scheduleBounds(active, roleName, roleParam.MinReplicas, roleParam.MaxReplicas)
+		bounds[roleName] = algorithm.ReplicaBounds{Min: roleParam.MinReplicas, Max: roleParam.MaxReplicas}
 		current := currentReplicas[roleName]
-		if isFixedRole(effectiveParam) {
+		if isFixedRole(roleParam) {
 			// A fixed role is intentionally not autoscaled. This allows policies that
 			// scale only one role while keeping peer roles at a constant size.
-			desiredReplicas[roleName] = effective.Min
-			correctedReplicas[roleName] = effective.Min
+			desiredReplicas[roleName] = roleParam.MinReplicas
+			correctedReplicas[roleName] = roleParam.MinReplicas
 			continue
 		}
 
@@ -189,8 +184,8 @@ func (autoscaler *DisaggregatedAutoscaler) Scale(ctx context.Context, podLister 
 		scaleResult := scaleOneTarget(scaleOneTargetInput{
 			Status:                        status,
 			Behavior:                      &policy.Spec.Behavior,
-			MinReplicas:                   effective.Min,
-			MaxReplicas:                   effective.Max,
+			MinReplicas:                   roleParam.MinReplicas,
+			MaxReplicas:                   roleParam.MaxReplicas,
 			CurrentReplicas:               current,
 			TolerancePercent:              policy.Spec.TolerancePercent,
 			MetricTargets:                 collector.MetricTargets,
