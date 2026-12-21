@@ -248,7 +248,7 @@ func runHarnessCommand(t *testing.T, cmd *exec.Cmd, timeout time.Duration) {
 		require.NoError(t, err, "%s failed\nstdout:\n%s\nstderr:\n%s", cmd.Path, stdout.String(), stderr.String())
 	case <-time.After(timeout):
 		_ = cmd.Process.Kill()
-		<-done
+		_ = <-done
 		t.Fatalf("%s timed out after %s\nstdout:\n%s\nstderr:\n%s", cmd.Path, timeout, stdout.String(), stderr.String())
 	}
 }
