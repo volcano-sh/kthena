@@ -166,8 +166,6 @@ func (c *ModelServingController) rolloutDeletionPending(ms *api.ModelServing, gr
 
 // A persisted origin distinguishes temporary capacity from unmarked sparse
 // binpack survivors. A marked instance inside the new desired range is formal.
-type coordinatedSurgeKey struct{}
-
 const (
 	surgeAnnotation   = "modelserving.volcano.sh/surge"
 	surgeServingGroup = "serving-group"
