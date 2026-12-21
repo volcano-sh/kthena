@@ -100,10 +100,6 @@ const (
 	metricsScrapeIntervalEnv     = "METRICS_SCRAPE_INTERVAL"
 	// maxConcurrentPodScrapes caps goroutines spawned per metrics scrape cycle.
 	maxConcurrentPodScrapes = 100
-	// onFlightSyncInterval caps Redis read traffic from SyncOnFlightCounts.
-	// At most one read of the other routers' counts is issued per interval
-	// regardless of request rate; all other callers use the values held locally.
-	onFlightSyncInterval = 50 * time.Millisecond
 )
 
 // createTokenTracker creates a token tracker with configuration from environment variables
@@ -221,7 +217,6 @@ func WithPodRuntimeInspector(inspector PodRuntimeInspector) Option {
 func WithRedisOnFlightCounter(counter OnFlightCounter) Option {
 	return func(s *store) {
 		s.onFlightCounter = counter
-		s.onFlightSyncRequests = make(chan struct{}, 1)
 	}
 }
 
@@ -292,15 +287,6 @@ type Store interface {
 
 	// GetPodInfo returns the pod info for a given pod name (for testing)
 	GetPodInfo(podName types.NamespacedName) *PodInfo
-
-	// SyncOnFlightCounts asks for the on-flight counts that the other router
-	// replicas published to Redis to be read in the background and added to
-	// this router's own counts. It does not wait for Redis. Call this before
-	// scheduling so scores keep reflecting cross-router traffic. Reads are
-	// rate-limited to at most one Redis read per onFlightSyncInterval; scoring
-	// uses the values computed last, which Incr/Decr keep up to date. No-op
-	// when no Redis counter is configured.
-	SyncOnFlightCounts()
 
 	// IncrPodOnFlightRequests counts one more request of this router in flight to
 	// the given pod. It updates only this router's in-memory count, without
@@ -451,14 +437,6 @@ type store struct {
 	// adds theirs to its own. When nil, only this router's counts are used
 	// (suitable for single-router setups).
 	onFlightCounter OnFlightCounter
-	// lastOnFlightSync is the Unix nanosecond timestamp of the last sync attempt.
-	// Updated before the Redis call (not after) to prevent concurrent goroutines
-	// from all hitting Redis within the same window. Gates SyncOnFlightCounts to
-	// at most one Redis read per onFlightSyncInterval.
-	lastOnFlightSync atomic.Int64
-	// onFlightSyncRequests carries the requests of SyncOnFlightCounts to
-	// refreshOnFlightCounts. It holds at most one pending request.
-	onFlightSyncRequests chan struct{}
 	// onFlightMu guards the fields below. Every write of a PodInfo's
 	// onFlightRequestNum holds it, so the last write always holds the current sum.
 	onFlightMu sync.Mutex
@@ -764,45 +742,17 @@ func (s *store) publishOnFlightCountsOnce(ctx context.Context) error {
 	return s.onFlightCounter.Publish(ctx, counts)
 }
 
-// SyncOnFlightCounts asks for the on-flight counts that the other routers
-// published to Redis to be read again, and returns without waiting for Redis:
-// the read runs in refreshOnFlightCounts, and the caller uses the counts
-// computed last. Requests are rate-limited by onFlightSyncInterval: at most
-// one goroutine per interval wins the CAS on lastOnFlightSync; all other
-// callers return immediately.
-func (s *store) SyncOnFlightCounts() {
-	if s.onFlightCounter == nil {
-		return
-	}
-
-	// Rate-gate: skip Redis if we synced recently.
-	now := time.Now().UnixNano()
-	lastSync := s.lastOnFlightSync.Load()
-	if now-lastSync < int64(onFlightSyncInterval) {
-		return
-	}
-	// CAS ensures exactly one goroutine wins the sync slot per interval.
-	// Using the previously loaded lastSync as the expected value prevents multiple
-	// goroutines from all winning the CAS when they observe the same stale timestamp.
-	if !s.lastOnFlightSync.CompareAndSwap(lastSync, now) {
-		return
-	}
-	select {
-	case s.onFlightSyncRequests <- struct{}{}:
-	default:
-		// A read is already pending.
-	}
-}
-
-// refreshOnFlightCounts reads the other routers' on-flight counts each time
-// SyncOnFlightCounts asks for it, until ctx is done. Running the read here
-// keeps scheduling from waiting for Redis.
+// refreshOnFlightCounts reads the other routers' on-flight counts every
+// onFlightPublishInterval until ctx is done, so that scheduling always has
+// recent counts without waiting for Redis, even after this router was idle.
 func (s *store) refreshOnFlightCounts(ctx context.Context) {
+	ticker := time.NewTicker(onFlightPublishInterval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-s.onFlightSyncRequests:
+		case <-ticker.C:
 		}
 		s.refreshOnFlightCountsOnce(ctx)
 	}

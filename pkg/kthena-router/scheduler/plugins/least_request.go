@@ -37,15 +37,12 @@ const (
 
 var _ framework.ScorePlugin = &LeastRequest{}
 var _ framework.FilterPlugin = &LeastRequest{}
-var _ framework.PreScheduleHook = &LeastRequest{}
 
 type LeastRequest struct {
 	name                  string
 	maxWaitingRequests    int
 	inflightRequestWeight int
 	waitingRequestWeight  int
-	// store syncs cross-router on-flight counts before scoring (see PreSchedule).
-	store datastore.Store
 }
 
 type LeastRequestArgs struct {
@@ -121,21 +118,11 @@ func NewLeastRequest(buildCtx BuildContext) *LeastRequest {
 		maxWaitingRequests:    leastRequestArgs.MaxWaitingRequests,
 		inflightRequestWeight: leastRequestArgs.InflightRequestWeight,
 		waitingRequestWeight:  waitingRequestWeight,
-		store:                 buildCtx.Store,
 	}
 }
 
 func (l *LeastRequest) Name() string {
 	return l.name
-}
-
-// PreSchedule asks the store to refresh the other routers' on-flight counts
-// from Redis before scoring, so scores reflect cross-router traffic. It does not
-// wait for Redis: scoring uses the counts read last.
-func (l *LeastRequest) PreSchedule(_ *framework.Context) {
-	if l.store != nil {
-		l.store.SyncOnFlightCounts()
-	}
 }
 
 func (l *LeastRequest) Filter(ctx *framework.Context, pods []*datastore.PodInfo) []*datastore.PodInfo {

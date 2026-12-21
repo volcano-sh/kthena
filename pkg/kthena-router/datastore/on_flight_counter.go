@@ -45,7 +45,7 @@ const (
 	// died keep being counted by the others.
 	onFlightTTL = 3 * time.Second
 	// onFlightPublishInterval is how often a router publishes its counts, which
-	// also refreshes their expiry.
+	// also refreshes their expiry, and reads the other routers' counts.
 	onFlightPublishInterval = 100 * time.Millisecond
 	// onFlightRouterIdleTimeout is how long after its last publish a router's
 	// ID is removed from onFlightRoutersKey. The counts of a router stop being

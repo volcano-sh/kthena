@@ -105,8 +105,8 @@ func addOnFlightTestPod(t *testing.T, s *store, pod OnFlightPod) *PodInfo {
 	return value.(*PodInfo)
 }
 
-// syncOnFlightNow reads the other routers' counts as the background read
-// that SyncOnFlightCounts asks for does.
+// syncOnFlightNow reads the other routers' counts as the periodic background
+// read does.
 func syncOnFlightNow(s *store) {
 	s.refreshOnFlightCountsOnce(context.Background())
 }
@@ -344,7 +344,10 @@ func TestStorePublishesOnFlightCountsPeriodically(t *testing.T) {
 	})
 }
 
-func TestStoreSyncOnFlightCountsDoesNotWaitForRedis(t *testing.T) {
+// TestStoreReadsOnFlightCountsOfOtherRoutersPeriodically checks that an idle
+// router keeps reading the other routers' counts, so that its first request
+// after a quiet period sees the pods they keep busy.
+func TestStoreReadsOnFlightCountsOfOtherRoutersPeriodically(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		counter := &fakeOnFlightCounter{
 			others:     map[OnFlightPod]int64{onFlightPodA: 5},
@@ -354,30 +357,27 @@ func TestStoreSyncOnFlightCountsDoesNotWaitForRedis(t *testing.T) {
 		s.metricsScrapeInterval = time.Hour
 		podInfo := addOnFlightTestPod(t, s, onFlightPodA)
 		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
 		s.Run(ctx)
-		synctest.Wait()
 
-		s.SyncOnFlightCounts()
+		time.Sleep(onFlightPublishInterval + counter.fetchDelay)
 		synctest.Wait()
-		assert.Equal(t, int64(0), podInfo.GetOnFlightRequestNum(),
-			"SyncOnFlightCounts must return before Redis answers")
-
-		time.Sleep(counter.fetchDelay)
-		synctest.Wait()
-		assert.Equal(t, int64(5), podInfo.GetOnFlightRequestNum(),
-			"the background read must update the counts")
+		assert.Equal(t, int64(5), podInfo.GetOnFlightRequestNum())
 		assert.Equal(t, [][]OnFlightPod{{onFlightPodA}}, counter.fetchedPods(),
 			"only the pods in the store must be read")
 
-		s.SyncOnFlightCounts()
+		// The other routers get busier while this one gets no requests.
+		counter.setOthers(map[OnFlightPod]int64{onFlightPodA: 50}, nil)
+		time.Sleep(5 * time.Second)
 		synctest.Wait()
-		assert.Len(t, counter.fetchedPods(), 1, "reads must be rate-limited")
-		time.Sleep(onFlightSyncInterval)
-		s.SyncOnFlightCounts()
-		time.Sleep(counter.fetchDelay)
+		assert.Equal(t, int64(50), podInfo.GetOnFlightRequestNum(),
+			"an idle router must still see the other routers' counts")
+
+		cancel()
 		synctest.Wait()
-		assert.Len(t, counter.fetchedPods(), 2)
+		n := len(counter.fetchedPods())
+		time.Sleep(time.Second)
+		synctest.Wait()
+		assert.Len(t, counter.fetchedPods(), n, "reads must stop with the store's context")
 	})
 }
 
