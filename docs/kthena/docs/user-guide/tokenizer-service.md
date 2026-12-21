@@ -123,7 +123,8 @@ Service environment variables (advanced, set via `extraEnv`):
 | `WATCH_NAMESPACE`                  | `""` (all) | Restrict the ModelServer watch to one namespace                                |
 | `VLLM_RENDER_EXTRA_ARGS`           | —          | Extra arguments appended to every renderer command, e.g. `--trust-remote-code` |
 | `RENDERER_STARTUP_TIMEOUT_SECONDS` | `600`      | Max time for a renderer to become healthy (includes tokenizer download)        |
-| `RENDERER_STABLE_WINDOW_SECONDS`   | `600`      | How long a renderer must run while ready before its restart backoff resets     |
+| `RENDERER_MAX_RESTARTS`            | unset      | Optional cap on consecutive restarts of a failing renderer; `0` disables restarts. Unset keeps retrying with backoff |
+| `RENDERER_STABLE_WINDOW_SECONDS`   | `600`      | How long a renderer must run while ready before its backoff and restart count reset |
 | `RENDERER_BACKOFF_BASE_SECONDS`    | `10`       | Delay before restarting a failed renderer; doubles on each consecutive failure |
 | `RENDERER_BACKOFF_MAX_SECONDS`     | `300`      | Cap on the restart delay                                                       |
 | `MAX_REQUEST_BODY_BYTES`           | `10485760` | Max proxied request body; raise it for larger inline media. Larger requests get `413` and the router falls back to engine rendering (unless fallback is disabled) |
@@ -169,6 +170,6 @@ Service environment variables (advanced, set via `extraEnv`):
 ## Troubleshooting
 
 - **Model stays in `loading`**: the renderer is starting and downloading tokenizer files from the model hub. For gated models, set `HF_TOKEN` via `extraEnv`; for air-gapped clusters, mount the tokenizer files and use a local path in `models`.
-- **Model shows `failed`**: check `lastError` in `/models` and the pod logs. Common causes: wrong tokenizer source in `models`, hub unreachable, renderer startup timeout, or `maxTokenizers` reached (increase it or use standalone mode). A failed renderer is retried with exponential backoff, so it recovers once the cause is gone.
+- **Model shows `failed`**: check `lastError` in `/models` and the pod logs. Common causes: wrong tokenizer source in `models`, hub unreachable, renderer startup timeout, or `maxTokenizers` reached (increase it or use standalone mode). A failed renderer is retried with exponential backoff (at most `RENDERER_MAX_RESTARTS` times in a row, if set), so it recovers once the cause is gone.
 - **Model missing from `/models`**: the served name has no entry in the `models` map; add one, otherwise the router keeps using engine-side tokenization for it.
 - **Router never uses the service**: verify `tokenizerService.enabled: true` and a non-empty `endpoint` in the kvcache-aware plugin args, then restart the router.

@@ -66,6 +66,7 @@ func testConfig(t *testing.T, basePort int, models map[string]string) Config {
 		RendererBasePort:       basePort,
 		RendererCommand:        []string{os.Args[0], "-test.run=TestHelperRenderer", "--"},
 		RendererStartupTimeout: 30 * time.Second,
+		RendererMaxRestarts:    -1,
 		RendererStableWindow:   time.Second,
 		ProxyTimeout:           5 * time.Second,
 	}
@@ -165,26 +166,43 @@ func TestRendererManagerRestartsStartupFailures(t *testing.T) {
 	assert.GreaterOrEqual(t, infos[0].Restarts, 1)
 }
 
-func TestRendererManagerKeepsRetryingStartupFailures(t *testing.T) {
-	// A renderer that always fails to start is never given up on: it keeps
-	// being retried, only with a growing delay.
-	cfg := testConfig(t, 18350, map[string]string{"served": "some/source"})
-	cfg.RendererCommand = []string{filepath.Join(t.TempDir(), "no-such-renderer")}
-	m := NewRendererManager(cfg)
-	defer m.shutdown()
-
-	m.SetModels(map[string]struct{}{"served": {}})
-	waitForStatus(t, m, "served", StatusFailed)
-
-	for i := 0; i < 5; i++ {
-		m.restartCrashed()
-		waitForStatus(t, m, "served", StatusFailed)
+func TestRendererManagerStartupRestartLimit(t *testing.T) {
+	// A renderer that always fails to start keeps being retried unless
+	// RendererMaxRestarts caps it.
+	tests := []struct {
+		name         string
+		maxRestarts  int
+		wantRestarts int
+	}{
+		{name: "no limit keeps retrying", maxRestarts: -1, wantRestarts: 5},
+		{name: "limit stops retries", maxRestarts: 2, wantRestarts: 2},
+		{name: "zero disables restarts", maxRestarts: 0, wantRestarts: 0},
 	}
-	infos := m.Snapshot()
-	require.Len(t, infos, 1)
-	assert.Equal(t, 5, infos[0].Restarts)
-	failures, _ := backoffState(t, m, "served")
-	assert.Equal(t, 6, failures)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testConfig(t, 18350, map[string]string{"served": "some/source"})
+			cfg.RendererCommand = []string{filepath.Join(t.TempDir(), "no-such-renderer")}
+			cfg.RendererMaxRestarts = tt.maxRestarts
+			m := NewRendererManager(cfg)
+			defer m.shutdown()
+
+			m.SetModels(map[string]struct{}{"served": {}})
+			waitForStatus(t, m, "served", StatusFailed)
+
+			for i := 0; i < 5; i++ {
+				m.restartCrashed()
+				waitForStatus(t, m, "served", StatusFailed)
+			}
+			infos := m.Snapshot()
+			require.Len(t, infos, 1)
+			assert.Equal(t, tt.wantRestarts, infos[0].Restarts)
+			if tt.maxRestarts >= 0 {
+				assert.Contains(t, infos[0].LastError, "restart limit reached")
+			} else {
+				assert.NotContains(t, infos[0].LastError, "restart limit reached")
+			}
+		})
+	}
 }
 
 func TestRendererManagerUnloadsRendererThatNeverStarted(t *testing.T) {

@@ -68,8 +68,12 @@ type Config struct {
 	// RendererStartupTimeout is how long a renderer may take to become
 	// healthy before it is marked failed.
 	RendererStartupTimeout time.Duration
+	// RendererMaxRestarts optionally caps how many times in a row a failing
+	// renderer is restarted; the count resets after it stays ready for
+	// RendererStableWindow. Negative (the default) means no cap.
+	RendererMaxRestarts int
 	// RendererStableWindow is how long a renderer must run while ready before
-	// its restart backoff resets.
+	// its restart backoff and restart count reset.
 	RendererStableWindow time.Duration
 	// RendererBackoffBase is how long a failed renderer waits before it is
 	// restarted. The delay doubles with every consecutive failure, up to
@@ -100,6 +104,7 @@ func ConfigFromEnv() Config {
 		RendererCommand:        envFields("VLLM_RENDER_COMMAND", "vllm launch render"),
 		RendererExtraArgs:      envFields("VLLM_RENDER_EXTRA_ARGS", ""),
 		RendererStartupTimeout: time.Duration(envPositiveInt("RENDERER_STARTUP_TIMEOUT_SECONDS", 600)) * time.Second,
+		RendererMaxRestarts:    envInt("RENDERER_MAX_RESTARTS", -1),
 		RendererStableWindow:   time.Duration(envInt("RENDERER_STABLE_WINDOW_SECONDS", 600)) * time.Second,
 		RendererBackoffBase:    time.Duration(envPositiveInt("RENDERER_BACKOFF_BASE_SECONDS", 10)) * time.Second,
 		RendererBackoffMax:     time.Duration(envPositiveInt("RENDERER_BACKOFF_MAX_SECONDS", 300)) * time.Second,

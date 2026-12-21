@@ -32,6 +32,7 @@ func TestConfigFromEnvDefaults(t *testing.T) {
 	assert.Equal(t, []string{"vllm", "launch", "render"}, cfg.RendererCommand)
 	assert.Empty(t, cfg.RendererExtraArgs)
 	assert.Equal(t, 10*time.Minute, cfg.RendererStartupTimeout)
+	assert.Equal(t, -1, cfg.RendererMaxRestarts)
 	assert.Equal(t, 10*time.Second, cfg.RendererBackoffBase)
 	assert.Equal(t, 5*time.Minute, cfg.RendererBackoffMax)
 	assert.Equal(t, 5*time.Second, cfg.ProxyTimeout)
@@ -79,4 +80,9 @@ func TestConfigFromEnvRejectsNonPositiveValues(t *testing.T) {
 			assert.Equal(t, 5*time.Second, cfg.ProxyTimeout)
 		})
 	}
+}
+
+func TestConfigFromEnvAllowsZeroRestarts(t *testing.T) {
+	t.Setenv("RENDERER_MAX_RESTARTS", "0")
+	assert.Equal(t, 0, ConfigFromEnv().RendererMaxRestarts)
 }

@@ -345,9 +345,25 @@ func (m *RendererManager) setFailed(r *renderer, msg string) {
 	}
 	r.status = StatusFailed
 	r.lastErr = msg
+	m.recordFailureLocked(r, time.Now())
+	klog.Errorf("Renderer for model %s failed: %s", r.model, r.lastErr)
+}
+
+// recordFailureLocked counts a failure seen at failedAt and schedules the
+// renderer's next restart after the backoff.
+func (m *RendererManager) recordFailureLocked(r *renderer, failedAt time.Time) {
 	r.failures++
-	r.retryAt = time.Now().Add(rendererBackoffDelay(m.config, r.failures))
-	klog.Errorf("Renderer for model %s failed: %s", r.model, msg)
+	r.retryAt = failedAt.Add(rendererBackoffDelay(m.config, r.failures))
+	if m.outOfRestarts(r) {
+		r.lastErr += " (restart limit reached)"
+		klog.Errorf("Renderer for model %s failed %d times in a row, not restarting it", r.model, r.failures)
+	}
+}
+
+// outOfRestarts reports whether the renderer has used up the optional
+// RendererMaxRestarts; a negative limit means no limit.
+func (m *RendererManager) outOfRestarts(r *renderer) bool {
+	return m.config.RendererMaxRestarts >= 0 && r.failures > m.config.RendererMaxRestarts
 }
 
 // restartCrashed relaunches renderers whose subprocess exited — whether they
@@ -376,8 +392,7 @@ func (m *RendererManager) restartCrashed() {
 			}
 			r.status = StatusFailed
 			r.lastErr = "renderer exited after becoming ready"
-			r.failures++
-			r.retryAt = r.exitedAt.Add(rendererBackoffDelay(m.config, r.failures))
+			m.recordFailureLocked(r, r.exitedAt)
 		case StatusFailed:
 			// Startup failures (spawn error, crash before healthy, or health
 			// timeout) are retried once the previous subprocess, if any, has
@@ -393,7 +408,7 @@ func (m *RendererManager) restartCrashed() {
 		default:
 			continue
 		}
-		if now.Before(r.retryAt) {
+		if now.Before(r.retryAt) || m.outOfRestarts(r) {
 			continue
 		}
 		r.restarts++
