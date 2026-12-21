@@ -173,12 +173,7 @@ func (l *LeastRequest) Score(ctx *framework.Context, pods []*datastore.PodInfo) 
 		onFlight := float64(info.GetOnFlightRequestNum())
 		base := float64(l.inflightRequestWeight) * onFlight
 		if l.waitingRequestWeight > 0 {
-			running := info.GetRequestRunningNum()
-			if running < 0 || math.IsNaN(running) || math.IsInf(running, 0) {
-				// An unusable scrape must not affect normalization across Pods.
-				running = 0
-			}
-			base += float64(l.waitingRequestWeight) * math.Max(onFlight-running, 0)
+			base += float64(l.waitingRequestWeight) * math.Max(onFlight-info.GetRequestRunningNum(), 0)
 		}
 		baseScores[i] = base
 		if base > maxScore {

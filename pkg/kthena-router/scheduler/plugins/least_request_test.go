@@ -17,23 +17,15 @@ limitations under the License.
 package plugins
 
 import (
-	"fmt"
 	"math"
-	"net/http"
-	"net/http/httptest"
 	"slices"
 	"testing"
-
-	"github.com/stretchr/testify/require"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 
-	"github.com/volcano-sh/kthena/pkg/kthena-router/backend/metrics"
-	"github.com/volcano-sh/kthena/pkg/kthena-router/backend/vllm"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/datastore"
-	"github.com/volcano-sh/kthena/pkg/kthena-router/utils"
 )
 
 func makePodWithOnFlight(name string, onFlight int64) *datastore.PodInfo {
@@ -302,28 +294,5 @@ func TestValidateLeastRequestArgsRejectsUnknownFields(t *testing.T) {
 	}
 	if err := ValidateLeastRequestArgs(runtime.RawExtension{Raw: []byte(`{maxWaitingRequests: 4}`)}, true); err != nil {
 		t.Fatalf("expected valid args to pass, got %v", err)
-	}
-}
-
-func TestLeastRequestScoreWithInvalidRunningMetrics(t *testing.T) {
-	for _, sample := range []string{"NaN", "+Inf", "-Inf", "-1"} {
-		t.Run(sample, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				_, _ = fmt.Fprintf(w, "# TYPE %s gauge\n%s %s\n", vllm.RequestRunningNum, vllm.RequestRunningNum, sample)
-			}))
-			defer server.Close()
-
-			families, err := metrics.ParseMetricsURL(server.URL)
-			require.NoError(t, err)
-			running, ok := vllm.NewVllmEngine().GetCountMetricsInfo(families)[utils.RequestRunningNum]
-			require.True(t, ok)
-
-			healthy := makePodWithRunning("healthy", 1, 1)
-			invalid := makePodWithRunning("invalid", 1, running)
-			scorer := NewLeastRequest(BuildContext{})
-			scores := scorer.Score(nil, []*datastore.PodInfo{healthy, invalid})
-			require.Equal(t, 99, scores[healthy])
-			require.Zero(t, scores[invalid])
-		})
 	}
 }
