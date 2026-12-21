@@ -196,6 +196,7 @@ supports_websockets = false
 
 	cmd := exec.Command(harnessBinary(t, "codex"), "exec", "--skip-git-repo-check", "--json",
 		"-m", modelName, "-c", `model_reasoning_effort="low"`,
+		"-c", "agents.enabled=false",
 		"-C", work, "-s", "read-only", "-c", `approval_policy="never"`, harnessPrompt)
 	cmd.Dir = work
 	cmd.Env = append(os.Environ(), "CODEX_HOME="+home, "KTHENA_API_KEY=e2e")

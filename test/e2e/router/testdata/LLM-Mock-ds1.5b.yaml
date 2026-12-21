@@ -27,6 +27,7 @@ spec:
             - --time-to-first-token=0
             - --inter-token-latency=0
             - --skip-tool-validation
+            - --max-model-len=8192
           ports:
             - containerPort: 8000
           readinessProbe:
