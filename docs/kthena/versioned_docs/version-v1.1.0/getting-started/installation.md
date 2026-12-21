@@ -172,7 +172,7 @@ After installation, verify that all components are running:
 kubectl get pods -n kthena-system
 
 # Check CRDs are installed (CRDs are included in the main manifest/chart)
-kubectl get crd | grep kthena
+kubectl get crd | grep serving.volcano.sh
 
 # Check services
 kubectl get svc -n kthena-system
