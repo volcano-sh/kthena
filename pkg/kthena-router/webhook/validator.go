@@ -379,7 +379,7 @@ func ValidateModelServer(modelServer *networkingv1alpha1.ModelServer) (bool, str
 		for _, err := range allErrs {
 			messages = append(messages, fmt.Sprintf("  - %s", err.Error()))
 		}
-		return false, fmt.Sprintf("validation failed: %s", strings.Join(messages, ""))
+		return false, fmt.Sprintf("validation failed:\n%s", strings.Join(messages, "\n"))
 	}
 	return true, ""
 }
