@@ -240,7 +240,11 @@ func TestServerProxyCancelsOnClientDisconnect(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	frontend := httptest.NewServer(newTestServer(t, backend).Handler())
+	s := newTestServer(t, backend)
+	// Keep ProxyTimeout well past the guard below, so only the client's
+	// cancellation can end the renderer call in time.
+	s.client.Timeout = 30 * time.Second
+	frontend := httptest.NewServer(s.Handler())
 	defer frontend.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
