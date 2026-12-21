@@ -183,7 +183,8 @@ async def test_vllm_subscriber_waits_for_rcvtimeo_and_delivers_events(monkeypatc
     pub = pub_ctx.socket(zmq.PUB)
     port = pub.bind_to_random_port("tcp://127.0.0.1")
     sub = VLLMZMQSubscriber(pod_identifier="pod-a", model_name="m")
-    sub.config = replace(sub.config, zmq_endpoint=f"tcp://127.0.0.1:{port}", zmq_poll_timeout=100)
+    sub.config = replace(sub.config, zmq_endpoint=f"tcp://127.0.0.1:{port}",
+                         zmq_topic_filter="kv-events", zmq_poll_timeout=100)
     publisher = _CapturePublisher()
     sub.event_publisher = publisher
     flags_seen, real_ctx = [], zmq_subscriber.zmq.asyncio.Context

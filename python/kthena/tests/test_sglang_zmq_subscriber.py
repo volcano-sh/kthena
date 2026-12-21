@@ -268,7 +268,8 @@ async def test_sglang_subscriber_waits_for_rcvtimeo_and_delivers_events(monkeypa
     pub = pub_ctx.socket(zmq.PUB)
     port = pub.bind_to_random_port("tcp://127.0.0.1")
     sub = sglang_zmq_subscriber.SGLangZMQSubscriber(pod_identifier="pod-a", model_name="m")
-    sub.config = replace(sub.config, zmq_endpoint=f"tcp://127.0.0.1:{port}", zmq_poll_timeout=100)
+    sub.config = replace(sub.config, zmq_endpoint=f"tcp://127.0.0.1:{port}",
+                         zmq_topic_filter="", zmq_poll_timeout=100)
     received = asyncio.Event()
     sub.event_publisher = AsyncMock()
     sub.event_publisher.publish.side_effect = lambda _: received.set()
