@@ -64,6 +64,12 @@ func (m *metricsRecorder) Write(b []byte) (int, error) {
 	return m.ResponseWriter.Write(b)
 }
 
+// Unwrap lets http.ResponseController reach the server's writer, for example
+// to set write deadlines.
+func (m *metricsRecorder) Unwrap() http.ResponseWriter {
+	return m.ResponseWriter
+}
+
 // setRequestModel records the model of the current request for its metrics.
 func setRequestModel(w http.ResponseWriter, model string) {
 	if rec, ok := w.(*metricsRecorder); ok {

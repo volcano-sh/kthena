@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -113,4 +114,18 @@ func TestServerRecordsRequestMetrics(t *testing.T) {
 		})
 	}
 	assert.Zero(t, scrape(t, up.URL, `kthena_tokenizer_requests_total{code="503",model="random-name",path="/v1/messages/render"}`))
+}
+
+func TestMetricsRecorderSupportsResponseController(t *testing.T) {
+	errs := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := &metricsRecorder{ResponseWriter: w}
+		errs <- http.NewResponseController(rec).SetWriteDeadline(time.Now().Add(time.Second))
+	}))
+	defer server.Close()
+
+	resp, err := http.Get(server.URL)
+	require.NoError(t, err)
+	resp.Body.Close()
+	assert.NoError(t, <-errs)
 }
