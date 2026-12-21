@@ -244,6 +244,37 @@ func TestReconcileUsesRecreatedPolicySpec(t *testing.T) {
 	}
 }
 
+func TestDoOptimizeRejectsDuplicateTargets(t *testing.T) {
+	target := workload.HeterogeneousTargetParam{
+		Target:      workload.Target{TargetRef: corev1.ObjectReference{Kind: workload.ModelServingKind.Kind, Name: "model"}},
+		MinReplicas: 1,
+		MaxReplicas: 5,
+	}
+	duplicate := target
+	duplicate.Target.TargetRef.Namespace = "serving"
+	policy := &workload.AutoscalingPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "policy", Namespace: "serving"},
+		Spec: workload.AutoscalingPolicySpec{
+			HeterogeneousTarget: &workload.HeterogeneousTarget{
+				Params: []workload.HeterogeneousTargetParam{target, duplicate},
+			},
+		},
+	}
+	client := clientfake.NewSimpleClientset()
+	ac := &AutoscaleController{
+		client:             client,
+		modelServingLister: workloadLister.NewModelServingLister(newModelServingIndexer()),
+		optimizerMap:       map[string]*autoscalerOptimizer{},
+	}
+	err := ac.doOptimize(context.Background(), policy)
+	if err == nil || !strings.Contains(err.Error(), "duplicate ModelServing target serving/model") {
+		t.Errorf("expected duplicate target error, got %v", err)
+	}
+	if len(ac.optimizerMap) != 0 || len(client.Actions()) != 0 {
+		t.Error("duplicate policy must be rejected before creating an optimizer or writing replicas")
+	}
+}
+
 func TestTwoBackends_then_DoOptimize_expect_PatchActions(t *testing.T) {
 	ns := "ns"
 	msA := &workload.ModelServing{ObjectMeta: metav1.ObjectMeta{Name: "ms-a", Namespace: ns}, Spec: workload.ModelServingSpec{Replicas: ptrInt32(1)}}
