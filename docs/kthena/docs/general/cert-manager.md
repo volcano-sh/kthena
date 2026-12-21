@@ -130,8 +130,8 @@ networking:
 
 Webhook certificates are automatically configured when cert-manager is enabled. Each subchart (workload, networking) creates its own webhook certificates with internal DNS names:
 
-- `<subchart-name>-webhook.<namespace>.svc`
-- `<subchart-name>-webhook.<namespace>.svc.cluster.local`
+- `kthena-controller-manager-webhook.<namespace>.svc` and `kthena-controller-manager-webhook.<namespace>.svc.cluster.local` (Workload)
+- `kthena-router-webhook.<namespace>.svc` and `kthena-router-webhook.<namespace>.svc.cluster.local` (Networking)
 
 ## Mode 3: Manual Certificate Management
 
