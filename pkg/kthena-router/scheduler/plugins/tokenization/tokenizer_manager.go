@@ -240,7 +240,7 @@ func tokenizerFallbackReason(err error) string {
 		return metrics.TokenizerFallbackUnavailable
 	case errors.As(err, &netErr) && netErr.Timeout():
 		return metrics.TokenizerFallbackTimeout
-	case errors.As(err, &opErr):
+	case errors.As(err, &opErr) && opErr.Op == "dial":
 		return metrics.TokenizerFallbackUnreachable
 	default:
 		return metrics.TokenizerFallbackError

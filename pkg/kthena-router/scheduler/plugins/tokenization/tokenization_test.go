@@ -428,6 +428,20 @@ func TestTokenizerServiceFallbackMetric(t *testing.T) {
 			},
 			reason: metrics.TokenizerFallbackError,
 		},
+		{
+			name: "connection reset",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					return
+				}
+				// A zero linger makes Close send a RST, so the client read fails with ECONNRESET.
+				_ = conn.(*net.TCPConn).SetLinger(0)
+				_ = conn.Close()
+			},
+			reason: metrics.TokenizerFallbackError,
+		},
 	}
 
 	for _, tt := range tests {
