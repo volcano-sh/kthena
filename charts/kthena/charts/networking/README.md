@@ -54,7 +54,8 @@ restricted.
 
 When `kthenaRouter.tokenizerService.enabled` is true, the chart also creates the
 `kthena-tokenizer-metrics` ClusterIP Service in both `sidecar` and `standalone`
-modes. Its `metrics` port is the tokenizer port, which serves `/metrics`.
+modes. Its `metrics` port is the tokenizer port, which serves `/metrics` and
+also the tokenizer API, so restrict it to Prometheus with a NetworkPolicy.
 
 #### Request Scheduling Configuration
 
