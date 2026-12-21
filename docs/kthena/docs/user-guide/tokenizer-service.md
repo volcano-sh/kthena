@@ -151,7 +151,7 @@ Service environment variables (advanced, set via `extraEnv`):
    Look for `"status": "ready"` for the model you want to test. For the `qwen3` mapping above, the response looks like this:
 
    ```json
-   {"models": [{"model": "qwen3", "source": "/models/qwen3", "status": "ready", "port": 8200, "restarts": 0, "lastError": ""}]}
+   {"models": [{"model": "qwen3", "source": "/models/qwen3", "status": "ready", "port": 8200, "restarts": 0, "inFlight": 0, "lastError": ""}]}
    ```
 
 3. Tokenize directly against the service. Substitute a model name listed as ready in the previous step:
