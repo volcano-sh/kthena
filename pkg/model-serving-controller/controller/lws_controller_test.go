@@ -410,6 +410,7 @@ func TestLWSSyncHandlerModelServingOwnership(t *testing.T) {
 				},
 			},
 		},
+		Status: lwsv1.LeaderWorkerSetStatus{HPAPodSelector: "leaderworkerset.sigs.k8s.io/name=team-llm,leaderworkerset.sigs.k8s.io/worker-index=0"},
 	}
 	// A ModelServing a user created with the same name as the LWS.
 	userMS := func() *workloadv1alpha1.ModelServing {
@@ -677,6 +678,7 @@ func TestBuildLWSStatus(t *testing.T) {
 	assert.Equal(t, int32(2), status.Replicas)
 	assert.Equal(t, int32(2), status.ReadyReplicas)
 	assert.Equal(t, int32(2), status.UpdatedReplicas)
+	assert.Equal(t, "leaderworkerset.sigs.k8s.io/name=sample,leaderworkerset.sigs.k8s.io/worker-index=0", status.HPAPodSelector)
 	require.Len(t, status.Conditions, 1)
 	assert.Equal(t, string(lwsv1.LeaderWorkerSetAvailable), status.Conditions[0].Type)
 	assert.Equal(t, metav1.ConditionTrue, status.Conditions[0].Status)

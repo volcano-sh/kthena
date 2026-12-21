@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	kubeinformers "k8s.io/client-go/informers"
@@ -426,6 +427,10 @@ func buildLWSStatus(lws *lwsv1.LeaderWorkerSet, ms *workloadv1alpha1.ModelServin
 	newStatus.Replicas = ms.Status.Replicas
 	newStatus.ReadyReplicas = ms.Status.AvailableReplicas
 	newStatus.UpdatedReplicas = ms.Status.UpdatedReplicas
+	newStatus.HPAPodSelector = labels.SelectorFromSet(labels.Set{
+		lwsv1.SetNameLabelKey:     lws.Name,
+		lwsv1.WorkerIndexLabelKey: "0",
+	}).String()
 	newStatus.Conditions = projectLWSConditions(lws, ms, now)
 	return newStatus
 }
