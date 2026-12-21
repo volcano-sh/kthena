@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -109,13 +110,18 @@ class TensorRTLLMKVEventPoller:
                 "TRTLLM_KV_EVENTS_BACKOFF_FACTOR", DEFAULT_BACKOFF_FACTOR
             )
         )
-        if self.min_sleep <= 0 or self.max_sleep < self.min_sleep:
+        if (
+            not math.isfinite(self.min_sleep)
+            or not math.isfinite(self.max_sleep)
+            or not 0 < self.min_sleep <= self.max_sleep
+        ):
             raise ValueError(
-                f"invalid KV poll sleep bounds: min={self.min_sleep}, max={self.max_sleep}"
+                f"invalid KV poll sleep bounds: min={self.min_sleep}, max={self.max_sleep}; "
+                "must be finite and satisfy 0 < min <= max"
             )
-        if self.backoff_factor < 1.0:
+        if not math.isfinite(self.backoff_factor) or self.backoff_factor < 1.0:
             raise ValueError(
-                f"invalid KV poll backoff_factor={self.backoff_factor}, must be >= 1"
+                f"invalid KV poll backoff_factor={self.backoff_factor}, must be finite and >= 1"
             )
 
         self._owns_client = client is None
