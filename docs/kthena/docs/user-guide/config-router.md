@@ -6,6 +6,18 @@ ConfigMap is a Kubernetes API object used to store configuration data. Kthena Ro
 
 **NOTICE:** The ConfigMap must be prepared before launching the router pod, otherwise it will not take effect. Because we do not support hot reload.
 
+## HTTPS for direct inference
+
+Set `ModelServer.spec.workloadPort.protocol: https` for direct inference to a
+TLS-enabled backend. PD traffic, metrics scraping, and model discovery still
+use HTTP. A TLS-only workload port cannot serve those HTTP calls.
+
+The router uses the trust roots available inside its container. For an internal
+CA, mount a PEM trust bundle that includes that CA and set `SSL_CERT_FILE` to its
+path in the router container. The certificate must cover the address the router
+dials. For a Pod IP, include that IP in the certificate's subject alternative
+names.
+
 ## Configuration options
 
 ### Scheduler Configuration

@@ -772,7 +772,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `port` _integer_ | The port of the model server. The number must be between 1 and 65535. |  | Maximum: 65535 <br />Minimum: 1 <br />Required: \{\} <br /> |
-| `protocol` _string_ | The protocol of the model server. Supported values are "http" and "https". | http | Enum: [http https] <br /> |
+| `protocol` _string_ | The protocol of the model server. Supported values are "http" and "https". HTTPS applies only to direct inference proxying. PD traffic, metrics scraping, and model discovery use HTTP. | http | Enum: [http https] <br /> |
 
 
 #### WorkloadSelector
