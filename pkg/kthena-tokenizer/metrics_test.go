@@ -19,6 +19,7 @@ package tokenizer
 import (
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -142,7 +143,13 @@ func statusSeries(model string, status RendererStatus) string {
 
 func TestRendererManagerRecordsLifecycleMetrics(t *testing.T) {
 	const model = "metrics-model"
-	cfg := testConfig(t, 18390, map[string]string{model: "some/source"})
+	// Take a free port: a fixed one can still be held by the renderer of a
+	// previous run, since removing a model does not wait for its process to exit.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := l.Addr().(*net.TCPAddr).Port
+	require.NoError(t, l.Close())
+	cfg := testConfig(t, port, map[string]string{model: "some/source"})
 	marker := filepath.Join(t.TempDir(), "started-once")
 	// Fail the first start, then serve health (see TestRendererManagerRestartsStartupFailures).
 	cfg.RendererCommand = []string{"sh", "-c", fmt.Sprintf(
