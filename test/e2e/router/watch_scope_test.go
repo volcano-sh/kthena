@@ -29,6 +29,8 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 
@@ -105,7 +107,46 @@ func TestRouterWatchScope(t *testing.T) {
 		}
 	})
 
-	t.Run("LabelChangesAreFollowed", func(t *testing.T) {
+	t.Run("ModelServerLabelChangesAreFollowed", func(t *testing.T) {
+		// Keep the route selected throughout so a missing route cannot mask a missing backend.
+		servers := testCtx.KthenaClient.NetworkingV1alpha1().ModelServers(testNamespace)
+		setServerLabel := func(value *string) {
+			t.Helper()
+			patch, err := json.Marshal(map[string]any{
+				"metadata": map[string]any{"labels": map[string]*string{watchScopeLabelKey: value}},
+			})
+			require.NoError(t, err)
+			_, err = servers.Patch(ctx, inServer, types.MergePatchType, patch, metav1.PatchOptions{})
+			require.NoError(t, err)
+		}
+
+		setServerLabel(nil)
+		want := "can't find model server: " + testNamespace + "/" + inServer
+		err := wait.PollUntilContextTimeout(ctx, time.Second, watchScopeWait, true, func(context.Context) (bool, error) {
+			resp := utils.SendChatRequestWithURL(t, chatURL, inModel, messages)
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusNotFound {
+				return false, nil
+			}
+			var reason string
+			if err := json.NewDecoder(resp.Body).Decode(&reason); err != nil {
+				return false, err
+			}
+			require.Equal(t, want, reason)
+			return len(routerDebugPods(t)) == 0, nil
+		})
+		require.NoError(t, err, "unselected ModelServer and its Pods should leave the router cache")
+
+		setServerLabel(ptr.To(watchScopeLabelValue))
+		utils.WaitForChatModelReady(t, chatURL, inModel, messages, watchScopeWait)
+		pods := routerDebugPods(t)
+		require.NotEmpty(t, pods)
+		for _, pod := range pods {
+			assert.Equal(t, []string{testNamespace + "/" + inServer}, pod.ModelServers)
+		}
+	})
+
+	t.Run("ModelRouteLabelChangesAreFollowed", func(t *testing.T) {
 		setModelRouteLabels(t, testNamespace, unlabeledModel, selected)
 		utils.WaitForChatModelReady(t, chatURL, unlabeledModel, messages, watchScopeWait)
 

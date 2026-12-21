@@ -84,12 +84,14 @@ helm upgrade --install blue oci://ghcr.io/volcano-sh/charts/kthena \
 
 The target namespace must exist before installation unless Helm creates it
 as the release namespace. The chart renders the scope into `kthena-blue-router-config`
-and rolls out the router when the rendered configuration changes. If you edit
-the ConfigMap directly, restart the router yourself:
+and rolls out the router when the rendered configuration changes.
 
-```bash
-kubectl -n kthena-system rollout restart deployment/kthena-blue-router
-```
+To change the watch namespace or label selector, update `watch-scope-values.yaml`
+and rerun the `helm upgrade --install` command above with the release's full
+values. **Do not edit the generated ConfigMap directly.** Restarting the router
+alone leaves the tokenizer's environment variables, webhook selectors and
+RBAC bindings unchanged. After a namespace change, the router may lack
+permission to list or watch resources in the new namespace.
 
 The chart rejects a non-empty scope with `networking.kthenaRouter.gatewayAPI.enabled`,
 unknown scope fields and non-string namespace or label values. For names such
@@ -113,6 +115,11 @@ watchScope:
     matchLabels:
       kthena.io/router: team-a
 ```
+
+For a non-Helm deployment, update the router configuration, the tokenizer's
+`WATCH_NAMESPACE` and `WATCH_LABEL_SELECTOR`, webhook selectors and RBAC
+permissions together as applicable. Restart the router and any affected
+tokenizers to pick up the new settings.
 
 When the router starts with a watch scope, it logs it:
 
@@ -145,10 +152,13 @@ The label selector is evaluated by the API server on every change, so:
 
 - Adding the labels to an object makes the router pick it up, just like a
   newly created object.
-- Removing the labels from an object makes the router drop it, just like a
-  deleted object. Requests for its model then fail with `404 route not found`.
+- Removing a required label from a ModelRoute makes the router drop the route
+  (`404 route not found`). Removing it from a ModelServer instead leaves the
+  route selected but makes that backend unavailable (`404 can't find model server`).
+  The router stops tracking Pods that no other selected ModelServer uses.
 
-Changing the `watchScope` itself requires a router restart.
+This applies to resource labels, not to the router's `watchScope` configuration.
+For Helm deployments, [upgrade the release](#with-helm) to change the scope.
 
 ### Validation
 
