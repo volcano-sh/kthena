@@ -29,6 +29,17 @@ class PVCDownloader(ModelDownloader):
             raise ValueError("PVC source URI must be provided")
         self.source_path = source_path
 
+    def download_model(self, output_dir: str):
+        self._validate_destination(Path(self._parse_pvc_path()).resolve(), Path(output_dir).resolve())
+        super().download_model(output_dir)
+
+    @staticmethod
+    def _validate_destination(pvc_path: Path, output_dir: Path) -> None:
+        if pvc_path in output_dir.parents:
+            raise ValueError(
+                f"Output directory '{output_dir}' is inside the PVC source directory '{pvc_path}'"
+            )
+
     @staticmethod
     def _copy_from_pvc(pvc_path: str, output_dir: str) -> bool:
         pvc_path_obj = Path(pvc_path).resolve()
@@ -46,10 +57,7 @@ class PVCDownloader(ModelDownloader):
         if not pvc_path_obj.is_dir():
             raise FileNotFoundError(f"PVC source path '{pvc_path}' exists but is not a directory")
 
-        if pvc_path_obj in output_dir_obj.parents:
-            raise ValueError(
-                f"Output directory '{output_dir}' is inside the PVC source directory '{pvc_path}'"
-            )
+        PVCDownloader._validate_destination(pvc_path_obj, output_dir_obj)
 
         output_dir_obj.mkdir(parents=True, exist_ok=True)
 
@@ -99,7 +107,6 @@ class PVCDownloader(ModelDownloader):
     def download(self, output_dir: str):
         try:
             pvc_path = self._parse_pvc_path()
-            os.makedirs(output_dir, exist_ok=True)
             self._copy_from_pvc(pvc_path, output_dir)
             logger.info(f"Files copied from {pvc_path} to {output_dir}")
         except FileNotFoundError as e:

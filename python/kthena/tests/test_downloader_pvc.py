@@ -177,6 +177,8 @@ class TestDownloadModel(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "inside the PVC source directory"):
                 downloader.download_model(str(alias / "cache"))
 
+            self.assertFalse((source / "cache").exists())
+
         mock_popen.assert_not_called()
 
     @patch("os.path.exists")
