@@ -2526,15 +2526,17 @@ func TestScaleUpServingGroupsStopsWhenControllerRevisionCreationFails(t *testing
 
 func TestRoleRolloutScaleUpStartsNewServingGroupFromCurrentRevision(t *testing.T) {
 	tests := []struct {
-		name        string
-		coordinated bool
-		partition   *intstr.IntOrString
-		finished    bool
-		wantCurrent bool
+		name             string
+		coordinated      bool
+		partition        *intstr.IntOrString
+		finished         bool
+		existingOnTarget bool
+		wantCurrent      bool
 	}{
 		{name: "coordinated canary", coordinated: true, partition: ptr.To(intstr.FromInt(1)), wantCurrent: true},
 		{name: "partitioned rollout", partition: ptr.To(intstr.FromInt(1)), wantCurrent: true},
-		{name: "coordinated rollout", coordinated: true, wantCurrent: true},
+		{name: "coordinated rollout uses target", coordinated: true},
+		{name: "coordinated rollout with lagging status uses target", coordinated: true, existingOnTarget: true},
 		{name: "independent rollout uses target"},
 		{name: "zero partition uses target", partition: ptr.To(intstr.FromInt(0))},
 		{name: "finished rollout uses target", coordinated: true, partition: ptr.To(intstr.FromInt(1)), finished: true},
@@ -2565,6 +2567,9 @@ func TestRoleRolloutScaleUpStartsNewServingGroupFromCurrentRevision(t *testing.T
 			if tt.finished {
 				existing = ms
 				ms.Status.CurrentRevision = newRevision
+			}
+			if tt.existingOnTarget {
+				existing = ms
 			}
 			ms.Status.UpdateRevision = newRevision
 			c := newRevisionTestController(t, ms)

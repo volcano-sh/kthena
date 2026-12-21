@@ -1002,7 +1002,7 @@ func (c *ModelServingController) scaleDownOnRevisionError(ctx context.Context, m
 }
 
 // scaleUpServingGroups fills missing ordinals in [0, expectedCount).
-// Ordinals below partition, or every ordinal while a guarded Role rollout is unfinished, use CurrentRevision; the rest use newRevision.
+// Missing ordinals below partition use CurrentRevision; the rest use newRevision.
 func (c *ModelServingController) scaleUpServingGroups(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroupList []datastore.ServingGroup, expectedCount int, newRevision string) error {
 	partition, _, err := c.getPartition(modelServingPartition(ms), modelServingReplicas(ms))
 	if err != nil {
@@ -1022,6 +1022,7 @@ func (c *ModelServingController) scaleUpServingGroups(ctx context.Context, ms *w
 	var scaleUpErr error
 	forEachMissingOrdinal(expectedCount, existingOrdinals, max(0, expectedCount-len(servingGroupList)), func(ordinal int) bool {
 		revision := newRevision
+		// A new group joins an unfinished partitioned Role rollout from CurrentRevision.
 		if (ordinal < partition || joinRoleRollout) && ms.Status.CurrentRevision != "" {
 			revision = ms.Status.CurrentRevision
 		}
@@ -3020,14 +3021,12 @@ func rolePartition(ms *workloadv1alpha1.ModelServing, role workloadv1alpha1.Role
 	return role.Partition
 }
 
-// newServingGroupJoinsRoleRollout is true when a new ServingGroup must start from CurrentRevision so the unfinished Role rollout applies its partitions and dependency gates to it.
+// newServingGroupJoinsRoleRollout reports whether a partitioned Role rollout is unfinished.
 func (c *ModelServingController) newServingGroupJoinsRoleRollout(ms *workloadv1alpha1.ModelServing, newRevision string) (bool, error) {
 	if servingGroupRollout(ms) || ms.Status.CurrentRevision == "" || ms.Status.CurrentRevision == newRevision {
 		return false, nil
 	}
-	if roleCoordination(ms) != nil {
-		return true, nil
-	}
+	// Coordination alone does not count: a new group has no old instances for its gate to protect.
 	for _, role := range ms.Spec.Template.Roles {
 		partition, _, err := c.getPartition(rolePartition(ms, role), roleReplicas(role))
 		if err != nil {
