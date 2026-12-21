@@ -130,6 +130,7 @@ test-e2e-gateway-api: ## Run gateway-api e2e tests.
 .PHONY: test-e2e-tokenizer
 test-e2e-tokenizer: ## Run tokenizer service e2e tests.
 	@command -v kind >/dev/null 2>&1 || { echo "Kind is not installed."; exit 1; }
+	@go test ./test/e2e/framework/
 	@TEST_CATEGORY=tokenizer ./test/e2e/setup.sh
 	@KUBECONFIG=/tmp/kubeconfig-e2e go test -p 1 -v -timeout=20m ./test/e2e/router/tokenizer/...
 
