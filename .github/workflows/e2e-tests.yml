@@ -58,10 +58,6 @@ jobs:
         with:
           node-version: '24.9.0'
 
-      - name: Install agent harnesses
-        if: matrix.category == 'router' || matrix.category == 'gateway-api'
-        run: make install-e2e-harnesses
-
       - name: Install helm
         shell: bash
         run: |

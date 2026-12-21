@@ -107,7 +107,7 @@ test-e2e: ## Run all e2e tests sequentially (legacy).
 	@echo "Setting up Kind cluster for E2E tests..."
 	@E2E_EXTERNAL_PROVIDER_MOCK_IMAGE=${IMG_E2E_EXTERNAL_PROVIDER_MOCK} ./test/e2e/setup.sh
 	@echo "Running E2E tests sequentially..."
-	@export PATH="$(E2E_HARNESS_PREFIX)/bin:$$PATH"; E2E_EXTERNAL_PROVIDER_MOCK_IMAGE=${IMG_E2E_EXTERNAL_PROVIDER_MOCK} KUBECONFIG=/tmp/kubeconfig-e2e go test -p 1 $$(go list ./... | grep /test/e2e) -v -timeout=25m
+	@export PATH="$(E2E_HARNESS_PREFIX)/bin:$$PATH" E2E_HARNESS_PREFIX="$(E2E_HARNESS_PREFIX)"; E2E_EXTERNAL_PROVIDER_MOCK_IMAGE=${IMG_E2E_EXTERNAL_PROVIDER_MOCK} KUBECONFIG=/tmp/kubeconfig-e2e go test -p 1 $$(go list ./... | grep /test/e2e) -v -timeout=25m
 	@echo "E2E tests completed"
 
 .PHONY: test-e2e-controller-manager
@@ -122,7 +122,7 @@ test-e2e-router: ## Run router e2e tests.
 	@$(MAKE) install-e2e-harnesses
 	@E2E_EXTERNAL_PROVIDER_MOCK_IMAGE=${IMG_E2E_EXTERNAL_PROVIDER_MOCK} TEST_CATEGORY=router ./test/e2e/setup.sh
 	@go test -v ./test/e2e/external-provider-mock
-	@export PATH="$(E2E_HARNESS_PREFIX)/bin:$$PATH"; E2E_EXTERNAL_PROVIDER_MOCK_IMAGE=${IMG_E2E_EXTERNAL_PROVIDER_MOCK} KUBECONFIG=/tmp/kubeconfig-e2e go test -v -timeout=30m ./test/e2e/router
+	@export PATH="$(E2E_HARNESS_PREFIX)/bin:$$PATH" E2E_HARNESS_PREFIX="$(E2E_HARNESS_PREFIX)"; E2E_EXTERNAL_PROVIDER_MOCK_IMAGE=${IMG_E2E_EXTERNAL_PROVIDER_MOCK} KUBECONFIG=/tmp/kubeconfig-e2e go test -v -timeout=30m ./test/e2e/router
 
 .PHONY: test-e2e-router-kvcache-aware
 test-e2e-router-kvcache-aware: ## Run KV-cache-aware router e2e tests.
@@ -135,7 +135,7 @@ test-e2e-gateway-api: ## Run gateway-api e2e tests.
 	@command -v kind >/dev/null 2>&1 || { echo "Kind is not installed."; exit 1; }
 	@$(MAKE) install-e2e-harnesses
 	@TEST_CATEGORY=gateway-api ./test/e2e/setup.sh
-	@export PATH="$(E2E_HARNESS_PREFIX)/bin:$$PATH"; KUBECONFIG=/tmp/kubeconfig-e2e go test -v -timeout=22m ./test/e2e/router/gateway-api/...
+	@export PATH="$(E2E_HARNESS_PREFIX)/bin:$$PATH" E2E_HARNESS_PREFIX="$(E2E_HARNESS_PREFIX)"; KUBECONFIG=/tmp/kubeconfig-e2e go test -v -timeout=22m ./test/e2e/router/gateway-api/...
 
 .PHONY: test-e2e-gateway-inference-extension
 test-e2e-gateway-inference-extension: ## Run gateway-inference-extension e2e tests.
