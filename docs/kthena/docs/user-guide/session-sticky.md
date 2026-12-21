@@ -13,7 +13,7 @@ Omit `trafficPolicy.sessionSticky` when you want normal load balancing inside th
 ## How it works
 
 1. `ModelRoute` selects a destination ModelServer.
-2. If that ModelServer has `sessionSticky`, the router evaluates `sources` in order and takes the first non-empty value as the session key. An empty key skips sticky for that request.
+2. If that ModelServer has `sessionSticky`, the router evaluates `sources` in order and takes the first non-empty value as the session key. If those sources are empty, it falls back to native agent session identities. An empty key skips sticky for that request.
 3. The router looks up a binding keyed by ModelServer identity + session key.
 4. If a valid binding remains selectable, scheduling pins that Pod (or Prefill/Decode pair); the pinned backend bypasses scoring. Otherwise the stale binding is cleared and a new backend is chosen, then committed.
 5. Each successful sticky schedule refreshes the TTL (sliding expiry).
@@ -64,6 +64,20 @@ Admission rejects `sessionSticky` with an empty `sources` list.
 | `Query` | Query parameter | |
 | `Cookie` | Cookie name | Case-sensitive. |
 | `JWTClaim` | Claim name | Requires router JWT auth so the claim is available. |
+
+### Native agent identities
+
+When configured `sources` do not yield a key, sticky uses the first non-empty value below. Parent IDs are ignored: each chain pins on its own session key.
+
+1. `/v1/responses` body `conversation_params.conversation_id`
+2. Native headers:
+   - Claude Code: `x-claude-code-agent-id` when present, otherwise `x-claude-code-session-id`
+   - Codex: `thread-id`
+   - OpenCode: `x-session-id`
+   - DeepSeek Harness: `x-deepseek-harness-session-id`
+3. Body `client_metadata.thread_id`, then `client_metadata.session_id`
+
+`prompt_cache_key` is not used. The DeepSeek Harness Messages adapter sends `x-deepseek-harness-session-id`.
 
 ## Store backend (router config)
 

@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	networkingv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
+	"github.com/volcano-sh/kthena/pkg/kthena-router/common"
 )
 
 func TestExtractSessionKey_HeaderFirstWins(t *testing.T) {
@@ -88,6 +89,134 @@ func TestExtractSessionKey_NilSpec(t *testing.T) {
 	require.Equal(t, "", ExtractSessionKey(c, nil))
 }
 
+func TestExtractSessionKey_ConfiguredSourceBeatsNativeHarness(t *testing.T) {
+	c := nativeStickyContext(t)
+	c.Request.Header.Set("X-Session-ID", "configured")
+	c.Request.Header.Set("thread-id", "codex-thread")
+	c.Request.Header.Set("x-deepseek-harness-session-id", "dsh-sess")
+
+	spec := &networkingv1alpha1.SessionSticky{
+		Sources: []networkingv1alpha1.SessionKeySource{
+			{Type: networkingv1alpha1.SessionKeySourceHeader, Name: "X-Session-ID"},
+		},
+	}
+	require.Equal(t, "configured", ExtractSessionKey(c, spec))
+}
+
+func TestExtractSessionKey_NativeIdentities(t *testing.T) {
+	spec := headerSpecForNative()
+	tests := []struct {
+		name    string
+		path    string
+		headers map[string]string
+		body    string
+		want    string
+	}{
+		{
+			name:    "codex thread-id",
+			headers: map[string]string{"thread-id": "codex-thread", "session-id": "codex-sess"},
+			want:    "codex-thread",
+		},
+		{
+			name:    "codex session-id alone is ignored",
+			headers: map[string]string{"session-id": "codex-sess"},
+			want:    "",
+		},
+		{
+			name: "claude child agent",
+			headers: map[string]string{
+				"x-claude-code-session-id": "claude-root",
+				"x-claude-code-agent-id":   "claude-child",
+			},
+			want: "claude-child",
+		},
+		{
+			name:    "claude root session",
+			headers: map[string]string{"x-claude-code-session-id": "claude-root"},
+			want:    "claude-root",
+		},
+		{
+			name:    "opencode session",
+			headers: map[string]string{"x-session-id": "oc-1"},
+			want:    "oc-1",
+		},
+		{
+			name:    "deepseek harness session",
+			headers: map[string]string{"x-deepseek-harness-session-id": "dsh-sess"},
+			want:    "dsh-sess",
+		},
+		{
+			name: "responses conversation_id beats thread header",
+			path: "/v1/responses",
+			headers: map[string]string{
+				"thread-id": "codex-thread",
+			},
+			body: `{"conversation_params":{"conversation_id":"conv-1"}}`,
+			want: "conv-1",
+		},
+		{
+			name: "conversation_id ignored off responses",
+			path: "/v1/chat/completions",
+			body: `{"conversation_params":{"conversation_id":"conv-1"}}`,
+			want: "",
+		},
+		{
+			name: "client_metadata thread_id",
+			body: `{"client_metadata":{"thread_id":"meta-thread","session_id":"meta-sess"}}`,
+			want: "meta-thread",
+		},
+		{
+			name: "client_metadata session_id",
+			body: `{"client_metadata":{"session_id":"meta-sess"}}`,
+			want: "meta-sess",
+		},
+		{
+			name: "prompt_cache_key ignored",
+			body: `{"prompt_cache_key":"cache-1"}`,
+			want: "",
+		},
+		{
+			name:    "thread header beats client_metadata",
+			headers: map[string]string{"thread-id": "codex-thread"},
+			body:    `{"client_metadata":{"thread_id":"meta-thread"}}`,
+			want:    "codex-thread",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := nativeStickyContext(t)
+			if tt.path != "" {
+				c.Request = httptest.NewRequest(http.MethodPost, tt.path, nil)
+			}
+			for k, v := range tt.headers {
+				c.Request.Header.Set(k, v)
+			}
+			if tt.body != "" {
+				c.Set(common.RawRequestBodyKey, []byte(tt.body))
+			}
+			require.Equal(t, tt.want, ExtractSessionKey(c, spec))
+		})
+	}
+}
+
+func nativeStickyContext(t *testing.T) *gin.Context {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	return c
+}
+
+func headerSpecForNative() *networkingv1alpha1.SessionSticky {
+	return &networkingv1alpha1.SessionSticky{
+		Sources: []networkingv1alpha1.SessionKeySource{
+			{Type: networkingv1alpha1.SessionKeySourceHeader, Name: "X-Session-ID"},
+		},
+	}
+}
+
 func TestLookupBinding_NilGuards(t *testing.T) {
 	spec := &networkingv1alpha1.SessionSticky{
 		Sources: []networkingv1alpha1.SessionKeySource{
@@ -136,6 +265,44 @@ func TestLookupBinding_NilGuards(t *testing.T) {
 	require.Equal(t, "", sessKey)
 	require.Equal(t, "", storeKey)
 	require.Equal(t, Binding{}, binding)
+}
+
+func TestLookupBinding_NativeHarnessFallback(t *testing.T) {
+	owner := types.NamespacedName{Namespace: "ns", Name: "llama"}
+	bound := Binding{ModelServer: "llama", Pod: "llama-0"}
+	spec := headerSpecForNative()
+
+	t.Run("codex thread-id", func(t *testing.T) {
+		store := NewMemoryStore()
+		defer func() { require.NoError(t, store.Close()) }()
+		c := nativeStickyContext(t)
+		c.Request.Header.Set("thread-id", "codex-1")
+		key := MappingKey(owner, "codex-1")
+		_, err := store.Commit(c.Request.Context(), key, bound, time.Minute)
+		require.NoError(t, err)
+
+		sessionKey, storeKey, binding, ok := LookupBinding(c, owner, spec, store)
+		require.True(t, ok)
+		require.Equal(t, "codex-1", sessionKey)
+		require.Equal(t, key, storeKey)
+		require.Equal(t, bound, binding)
+	})
+
+	t.Run("deepseek harness session header", func(t *testing.T) {
+		store := NewMemoryStore()
+		defer func() { require.NoError(t, store.Close()) }()
+		c := nativeStickyContext(t)
+		c.Request.Header.Set("x-deepseek-harness-session-id", "dsh-1")
+		key := MappingKey(owner, "dsh-1")
+		_, err := store.Commit(c.Request.Context(), key, bound, time.Minute)
+		require.NoError(t, err)
+
+		sessionKey, storeKey, binding, ok := LookupBinding(c, owner, spec, store)
+		require.True(t, ok)
+		require.Equal(t, "dsh-1", sessionKey)
+		require.Equal(t, key, storeKey)
+		require.Equal(t, bound, binding)
+	})
 }
 
 func TestMemoryStore_GetSetTTL(t *testing.T) {

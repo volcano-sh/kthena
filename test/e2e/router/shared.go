@@ -2069,6 +2069,10 @@ func TestSessionStickyShared(t *testing.T, testCtx *routercontext.RouterTestCont
 	messages := []utils.ChatMessage{utils.NewChatMessage("user", "Hi")}
 	utils.WaitForChatModelReady(t, routerConn.URL, created.Spec.ModelName, messages, 5*time.Minute)
 
+	t.Run("NativeHarnessSessions", func(t *testing.T) {
+		testNativeHarnessSessions(t, testCtx, kthenaNamespace, routerConn.URL, created.Spec.ModelName)
+	})
+
 	t.Run("SourceStickiness", func(t *testing.T) {
 		cases := []struct {
 			name      string
