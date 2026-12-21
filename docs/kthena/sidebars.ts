@@ -83,6 +83,7 @@ const sidebars: SidebarsConfig = {
             'user-guide/external-model-provider',
             'user-guide/config-router',
             'user-guide/standalone-router',
+            'user-guide/router-watch-scope',
             'user-guide/prefix-cache',
             'user-guide/kvcache-aware',
             'user-guide/tokenizer-service',

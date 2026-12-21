@@ -1,7 +1,8 @@
+{{- if .Values.kthenaRouter.webhook.enabled }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: kthena-router
+  name: {{ include "kthena.router.prefix" . }}router
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/component: kthena-router
@@ -18,6 +19,7 @@ rules:
     resources:
       - secrets
     resourceNames:
-      - {{ .Values.kthenaRouter.webhook.tls.secretName }}
+      - {{ include "kthena.router.webhookSecret" . }}
     verbs:
       - get
+{{- end }}

@@ -3,7 +3,7 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: kthena-tokenizer
+  name: {{ include "kthena.router.prefix" $ }}tokenizer
   namespace: {{ $.Release.Namespace }}
   labels:
     app.kubernetes.io/component: kthena-tokenizer

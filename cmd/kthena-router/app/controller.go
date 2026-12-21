@@ -42,6 +42,7 @@ import (
 	"github.com/volcano-sh/kthena/pkg/kthena-router/common"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/controller"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/datastore"
+	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler/plugins/conf"
 	"github.com/volcano-sh/kthena/pkg/kube"
 )
 
@@ -57,7 +58,7 @@ type aggregatedController struct {
 
 var _ Controller = &aggregatedController{}
 
-func startControllers(store datastore.Store, stop <-chan struct{}, enableGatewayAPI bool, defaultPort string, enableGatewayAPIInferenceExtension bool, kubeAPIQPS float32, kubeAPIBurst int, transportRegistry *common.TransportRegistry) Controller {
+func startControllers(store datastore.Store, stop <-chan struct{}, enableGatewayAPI bool, defaultPort string, enableGatewayAPIInferenceExtension bool, kubeAPIQPS float32, kubeAPIBurst int, transportRegistry *common.TransportRegistry, watchScope *conf.WatchScopeConfig) Controller {
 	cfg, err := kube.BuildConfig("", "")
 	if err != nil {
 		klog.Fatalf("Error building kubeconfig: %s", err.Error())
@@ -80,9 +81,13 @@ func startControllers(store datastore.Store, stop <-chan struct{}, enableGateway
 		klog.Fatalf("Error building kthena clientset: %s", err.Error())
 	}
 
-	kubeInformerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
-	externalProviderSecretInformerFactory := controller.NewExternalModelProviderSecretInformerFactory(kubeClient)
-	kthenaInformerFactory := kthenaInformers.NewSharedInformerFactory(kthenaClient, 0)
+	scope := newControllerWatchScope(watchScope)
+	if watchScope.IsSet() {
+		klog.Infof("Router watch scope: %s", watchScope)
+	}
+	kubeInformerFactory := informers.NewSharedInformerFactoryWithOptions(kubeClient, 0, scope.KubeInformerOptions()...)
+	externalProviderSecretInformerFactory := controller.NewExternalModelProviderSecretInformerFactory(kubeClient, scope.Namespace)
+	kthenaInformerFactory := kthenaInformers.NewSharedInformerFactoryWithOptions(kthenaClient, 0, scope.KthenaInformerOptions()...)
 	modelRouteController, err := controller.NewModelRouteController(kthenaInformerFactory, store)
 	if err != nil {
 		klog.Fatalf("Error creating model route controller: %s", err.Error())

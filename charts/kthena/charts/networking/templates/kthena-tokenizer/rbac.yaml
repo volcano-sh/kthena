@@ -1,18 +1,24 @@
 {{- with .Values.kthenaRouter.tokenizerService }}
 {{- if and .enabled (eq .mode "standalone") }}
+{{- $ns := ($.Values.kthenaRouter.watchScope | default dict).namespace }}
+{{- $role := ternary "Role" "ClusterRole" (not (empty $ns)) }}
+{{- $name := ternary (printf "kthena-tokenizer-watch-%s" (include "kthena.router.releaseID" $)) "kthena-tokenizer" (not (empty $ns)) }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: kthena-tokenizer
+  name: {{ include "kthena.router.prefix" $ }}tokenizer
   namespace: {{ $.Release.Namespace }}
   labels:
     app.kubernetes.io/component: kthena-tokenizer
     {{- include "kthena.labels" $ | nindent 4 }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+kind: {{ $role }}
 metadata:
-  name: kthena-tokenizer
+  name: {{ $name }}
+  {{- with $ns }}
+  namespace: {{ . | quote }}
+  {{- end }}
   labels:
     app.kubernetes.io/component: kthena-tokenizer
     {{- include "kthena.labels" $ | nindent 4 }}
@@ -27,19 +33,22 @@ rules:
       - watch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
+kind: {{ $role }}Binding
 metadata:
-  name: kthena-tokenizer
+  name: {{ $name }}
+  {{- with $ns }}
+  namespace: {{ . | quote }}
+  {{- end }}
   labels:
     app.kubernetes.io/component: kthena-tokenizer
     {{- include "kthena.labels" $ | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: kthena-tokenizer
+  kind: {{ $role }}
+  name: {{ $name }}
 subjects:
   - kind: ServiceAccount
-    name: kthena-tokenizer
+    name: {{ include "kthena.router.prefix" $ }}tokenizer
     namespace: {{ $.Release.Namespace }}
 {{- end }}
 {{- end }}

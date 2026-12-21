@@ -54,6 +54,9 @@ type Config struct {
 	// WatchNamespace restricts the ModelServer watch; empty means all
 	// namespaces.
 	WatchNamespace string
+	// WatchLabelSelector restricts the ModelServer watch to ModelServers
+	// matching this label selector, e.g. "team=a"; empty means all.
+	WatchLabelSelector string
 	// ResyncPeriod is the informer resync period.
 	ResyncPeriod time.Duration
 	// RendererBasePort is the first local port assigned to a renderer; each
@@ -92,6 +95,7 @@ func ConfigFromEnv() Config {
 		ModelTokenizers:        envModelTokenizers(),
 		MaxTokenizers:          envPositiveInt("MAX_TOKENIZERS", 8),
 		WatchNamespace:         envString("WATCH_NAMESPACE", ""),
+		WatchLabelSelector:     envString("WATCH_LABEL_SELECTOR", ""),
 		ResyncPeriod:           time.Duration(envInt("RESYNC_PERIOD_SECONDS", 300)) * time.Second,
 		RendererBasePort:       envPositiveInt("RENDERER_BASE_PORT", 8200),
 		RendererCommand:        envFields("VLLM_RENDER_COMMAND", "vllm launch render"),

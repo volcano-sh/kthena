@@ -3,7 +3,7 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: kthena-tokenizer
+  name: {{ include "kthena.router.prefix" $ }}tokenizer
   namespace: {{ $.Release.Namespace }}
   labels:
     app.kubernetes.io/component: kthena-tokenizer
@@ -20,7 +20,7 @@ spec:
         app.kubernetes.io/component: kthena-tokenizer
         {{- include "kthena.labels" $ | nindent 8 }}
     spec:
-      serviceAccountName: kthena-tokenizer
+      serviceAccountName: {{ include "kthena.router.prefix" $ }}tokenizer
       containers:
         - name: kthena-tokenizer
           image: "{{ .image.repository }}:{{ .image.tag }}"
@@ -33,6 +33,9 @@ spec:
             {{- with .models }}
             - name: MODEL_TOKENIZERS
               value: {{ toJson . | quote }}
+            {{- end }}
+            {{- with include "kthena.tokenizer.watchScopeEnv" $ }}
+            {{- . | trim | nindent 12 }}
             {{- end }}
             {{- with .extraEnv }}
             {{- toYaml . | nindent 12 }}
