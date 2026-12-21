@@ -124,6 +124,29 @@ async def test_handle_events_wraps_created_and_stored():
     assert len(published[0].vllm_event.token_ids) == 32
 
 
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        ({"MIN_SLEEP_SEC": "nan"}, "sleep bounds"),
+        ({"MIN_SLEEP_SEC": "inf", "MAX_SLEEP_SEC": "inf"}, "sleep bounds"),
+        ({"MAX_SLEEP_SEC": "inf"}, "sleep bounds"),
+        ({"BACKOFF_FACTOR": "nan"}, "backoff_factor"),
+        ({"BACKOFF_FACTOR": "inf"}, "backoff_factor"),
+    ],
+)
+def test_rejects_nonfinite_poll_timing(monkeypatch, settings, message):
+    for suffix, value in settings.items():
+        monkeypatch.setenv(f"TRTLLM_KV_EVENTS_{suffix}", value)
+
+    with pytest.raises(ValueError, match=message):
+        TensorRTLLMKVEventPoller(
+            engine_base_url="http://127.0.0.1:9",
+            pod_identifier="pod-a",
+            model_name="m",
+            client=AsyncMock(),
+        )
+
+
 def test_dynamo_style_backoff_defaults():
     poller = TensorRTLLMKVEventPoller(
         engine_base_url="http://127.0.0.1:9",
