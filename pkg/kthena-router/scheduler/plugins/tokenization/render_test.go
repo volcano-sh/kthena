@@ -506,6 +506,18 @@ func TestTokenizerManagerRenderPrompt(t *testing.T) {
 		assert.Equal(t, int32(5), engineRequests.Load())
 	})
 
+	t.Run("service 503 is not retried but engine 503 is", func(t *testing.T) {
+		service, serviceRequests := newRenderTestServer(t, nil, http.StatusServiceUnavailable)
+		engine, engineRequests := newRenderTestServer(t, nil, http.StatusServiceUnavailable)
+		engineAddr := engine.Listener.Addr().(*net.TCPAddr)
+		pod := testutil.PodInfoWithEngine("pod-vllm", "default", engineAddr.IP.String(), EngineVLLM)
+
+		_, err := newManager(service.URL, true, engineAddr.Port).RenderPrompt(context.Background(), "model", prompt, []*datastore.PodInfo{pod})
+		assert.Error(t, err)
+		assert.Equal(t, int32(1), serviceRequests.Load())
+		assert.Greater(t, engineRequests.Load(), int32(1))
+	})
+
 	t.Run("service failure without fallback returns error", func(t *testing.T) {
 		service, _ := newRenderTestServer(t, nil, http.StatusNotFound)
 		engine, engineRequests := newRenderTestServer(t, []uint32{9}, http.StatusOK)
