@@ -41,8 +41,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
-const harnessPrompt = "Reply with OK only. Do not use tools."
-
 type harnessRequest struct {
 	id      string
 	session string
@@ -253,14 +251,14 @@ supports_websockets = false
 	env := append(os.Environ(), "CODEX_HOME="+home, "KTHENA_API_KEY=e2e")
 	cmd := exec.Command(harnessBinary(t, "codex"), "exec", "--skip-git-repo-check", "--json",
 		"-m", modelName, "-c", `model_reasoning_effort="low"`, "-c", "agents.enabled=false",
-		"-C", work, "-s", "read-only", "-c", `approval_policy="never"`, harnessPrompt)
+		"-C", work, "-s", "read-only", "-c", `approval_policy="never"`, "OK")
 	cmd.Dir = work
 	cmd.Env = env
 	runHarnessCommand(t, cmd, 2*time.Minute)
 
 	resume := exec.Command(harnessBinary(t, "codex"), "exec", "resume", "--last", "--skip-git-repo-check", "--json",
 		"-m", modelName, "-c", `model_reasoning_effort="low"`, "-c", "agents.enabled=false",
-		"-c", `approval_policy="never"`, harnessPrompt)
+		"-c", `approval_policy="never"`, "OK")
 	resume.Dir = work
 	resume.Env = env
 	runHarnessCommand(t, resume, 2*time.Minute)
@@ -271,7 +269,7 @@ func runClaudeHarness(t *testing.T, proxyURL, modelName string) {
 	configDir := t.TempDir()
 	work := t.TempDir()
 	for i := 0; i < 2; i++ {
-		args := []string{"-p", harnessPrompt, "--model", modelName, "--output-format", "json",
+		args := []string{"-p", "OK", "--model", modelName, "--output-format", "json",
 			"--max-turns", "3", "--permission-mode", "acceptEdits", "--allowedTools", ""}
 		if i == 1 {
 			args = append([]string{"--continue"}, args...)
@@ -296,7 +294,7 @@ func runDeepSeekHarness(t *testing.T, proxyURL, modelName string) {
 	body := fmt.Sprintf("- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: %s\n", modelName)
 	require.NoError(t, os.WriteFile(patch, []byte(body), 0o600))
 
-	cmd := exec.Command(harnessBinary(t, "dsh"), "--profile", "headless", "--patch", patch, "--approval-policy", "never", harnessPrompt)
+	cmd := exec.Command(harnessBinary(t, "dsh"), "--profile", "headless", "--patch", patch, "--approval-policy", "never", "OK")
 	cmd.Dir = t.TempDir()
 	cmd.Env = append(os.Environ(),
 		"DSH_HOME="+home,
