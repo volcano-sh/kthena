@@ -187,7 +187,10 @@ func TestTokenizerUnloadsDeletedModelServer(t *testing.T) {
 		status, err := utils.TokenizerModelStatus(baseURL, lifecycleModel)
 		return err == nil && status == ""
 	}, time.Minute, 2*time.Second, "renderer for %q was not unloaded", lifecycleModel)
-	require.Equal(t, restarts, tokenizerRestarts(t), "tokenizer container restarted while unloading")
+	// Poll in the test goroutine: tokenizerRestarts uses require, which must not run inside require.Never.
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(time.Second) {
+		require.Equal(t, restarts, tokenizerRestarts(t), "tokenizer container restarted while unloading")
+	}
 	utils.WaitForTokenizerModelReady(t, baseURL, plugincontext.ModelName)
 }
 
