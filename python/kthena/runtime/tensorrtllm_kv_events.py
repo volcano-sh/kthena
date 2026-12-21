@@ -123,6 +123,8 @@ class TensorRTLLMKVEventPoller:
         self.event_publisher = get_event_publisher()
         self.running = False
         self._task: Optional[asyncio.Task] = None
+        # Tokens in a full block: the longest block seen so far.
+        self._block_size = 0
 
     async def start(self) -> None:
         if self.running:
@@ -207,22 +209,30 @@ class TensorRTLLMKVEventPoller:
 
     async def _publish_stored(self, data: Dict[str, Any], timestamp: datetime) -> None:
         blocks = data.get("blocks") or []
+        # TRT-LLM sends the new blocks of a sequence in one event, in order.
+        # parent_hash is the parent of the first block only; every later block
+        # follows the block before it.
         parent = data.get("parent_hash")
         # Publish one vLLM-compatible stored event per block so uneven last
         # blocks still standardize correctly.
-        for i, block in enumerate(blocks):
+        for block in blocks:
             if not isinstance(block, dict):
                 continue
             block_hash = block.get("block_hash")
             token_ids = _token_ids_from_block(block)
             if block_hash is None or not token_ids:
                 continue
+            self._block_size = max(self._block_size, len(token_ids))
+            # The router hashes a short last chunk without its parent, so a
+            # block that is not full is stored without one too.
+            is_full = len(token_ids) == self._block_size
             vllm_event = VLLMBlockStoredEvent(
                 block_hashes=[int(block_hash)],
-                parent_block_hash=int(parent) if (i == 0 and parent is not None) else None,
+                parent_block_hash=int(parent) if (is_full and parent is not None) else None,
                 token_ids=token_ids,
                 block_size=len(token_ids),
             )
+            parent = block_hash
             await self.event_publisher.publish(
                 VLLMEventData(
                     event_type=EventType.VLLM_BLOCK_STORED,
