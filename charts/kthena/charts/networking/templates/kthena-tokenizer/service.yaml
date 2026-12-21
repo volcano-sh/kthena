@@ -18,4 +18,24 @@ spec:
       name: http
   type: ClusterIP
 {{- end }}
+{{- if and .enabled (or (eq .mode "sidecar") (eq .mode "standalone")) }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kthena-tokenizer-metrics
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    app.kubernetes.io/component: kthena-tokenizer-metrics
+    {{- include "kthena.labels" $ | nindent 4 }}
+spec:
+  selector:
+    app.kubernetes.io/component: {{ ternary "kthena-router" "kthena-tokenizer" (eq .mode "sidecar") }}
+    {{- include "kthena.selectorLabels" $ | nindent 4 }}
+  ports:
+    - port: {{ .port }}
+      targetPort: tokenizer
+      name: metrics
+  type: ClusterIP
+{{- end }}
 {{- end }}
