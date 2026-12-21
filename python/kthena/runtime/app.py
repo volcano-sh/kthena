@@ -376,7 +376,7 @@ def create_application(args: argparse.Namespace) -> FastAPI:
     state = get_app_state(app)
     state.metric_standard = MetricStandard(args.engine)
     state.engine_base_url = args.engine_base_url.rstrip("/")
-    state.engine_metrics_url = args.engine_base_url
+    state.engine_metrics_url = state.engine_base_url
     if args.engine_metrics_path:
         state.engine_metrics_url = f"{state.engine_base_url}/{args.engine_metrics_path.lstrip('/')}"
     state.pod_identifier = args.pod
