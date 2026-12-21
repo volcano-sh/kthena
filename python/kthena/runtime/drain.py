@@ -14,6 +14,7 @@
 
 import asyncio
 import logging
+from pathlib import Path
 
 import httpx
 from prometheus_client.parser import text_string_to_metric_families
@@ -23,6 +24,26 @@ from kthena.runtime.standard import EngineType, MetricStandard, StandardMetricNa
 logger = logging.getLogger(__name__)
 POLL_SECONDS = 5
 SCRAPE_SECONDS = 2
+TERMINATION_LOG = Path("/dev/termination-log")
+
+
+def _record_drain_result(result: str) -> None:
+    """Keep only the latest drain failure across in-place engine restarts."""
+    prefix = b"Kthena drain incomplete: "
+    try:
+        with TERMINATION_LOG.open("r+b") as log:
+            previous = log.read(len(prefix))
+            if previous and previous != prefix:
+                return  # Preserve diagnostics from other Runtime components.
+            log.seek(0)
+            if result != "drained":
+                log.write(prefix + result.encode())
+            log.truncate()
+    except FileNotFoundError:
+        # Kubernetes mounts this file only when using the default termination path.
+        return
+    except OSError as exc:
+        logger.warning("Could not record drain result in %s: %s", TERMINATION_LOG, exc)
 
 
 def is_idle(text: str, standards: list[MetricStandard]) -> bool:
@@ -58,8 +79,13 @@ class DrainManager:
 
     async def drain(self, client: httpx.AsyncClient) -> str:
         if self.task is None or self.task.done():
-            self.task = asyncio.create_task(self._wait(client))
+            self.task = asyncio.create_task(self._run(client))
         return await asyncio.shield(self.task)
+
+    async def _run(self, client: httpx.AsyncClient) -> str:
+        result = await self._wait(client)
+        _record_drain_result(result)
+        return result
 
     async def _poll(self, client: httpx.AsyncClient) -> None:
         while True:

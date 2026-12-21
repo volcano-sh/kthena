@@ -17,12 +17,15 @@ limitations under the License.
 package utils
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/kubernetes/pkg/apis/core/v1/helper/qos"
 	"k8s.io/utils/ptr"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
@@ -134,6 +137,15 @@ func TestApplyDrain(t *testing.T) {
 	assert.Equal(t, "registry/runtime:test", runtime.Image)
 	assert.Equal(t, ptr.To(corev1.ContainerRestartPolicyAlways), runtime.RestartPolicy)
 	assert.Contains(t, runtime.Args, "--drain-only")
+	assert.Contains(t, runtime.Env, corev1.EnvVar{
+		Name: "POD_IP", ValueFrom: &corev1.EnvVarSource{
+			FieldRef: &corev1.ObjectFieldSelector{FieldPath: "status.podIP"},
+		},
+	})
+	host := slices.Index(runtime.Args, "--host")
+	require.GreaterOrEqual(t, host, 0)
+	require.Greater(t, len(runtime.Args), host+1)
+	assert.Equal(t, "$(POD_IP)", runtime.Args[host+1])
 	assert.Contains(t, runtime.Args, "http://localhost:8001")
 	assert.Contains(t, runtime.Env, corev1.EnvVar{Name: "DRAIN_BUDGET_SECONDS", Value: "21"})
 }
@@ -178,15 +190,57 @@ func TestDrainRuntimeDefaults(t *testing.T) {
 	}
 }
 
+func TestDrainRuntimeResources(t *testing.T) {
+	for _, tc := range []struct {
+		name, cpu, memory, wantCPU, wantMemory string
+	}{
+		{"defaults", "", "", "100m", "128Mi"},
+		{"custom", "250m", "256Mi", "250m", "256Mi"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("KTHENA_DRAIN_RUNTIME_CPU", tc.cpu)
+			t.Setenv("KTHENA_DRAIN_RUNTIME_MEMORY", tc.memory)
+			pod := drainTestPod(true)
+			engine := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("8Gi")}
+			pod.Spec.Containers[0].Resources = corev1.ResourceRequirements{Requests: engine, Limits: engine.DeepCopy()}
+			before := pod.DeepCopy()
+			require.NoError(t, ApplyDrain(pod, workloadv1alpha1.Role{}, msWithAnnotation("0s")))
+			assert.Equal(t, before, pod)
+			require.NoError(t, ApplyDrain(pod, workloadv1alpha1.Role{}, msWithAnnotation("60s")))
+			require.Len(t, pod.Spec.InitContainers, 1)
+			assert.Equal(t, corev1.PodQOSGuaranteed, qos.ComputePodQOS(pod))
+			assert.Equal(t, before.Spec.Containers[0].Resources, pod.Spec.Containers[0].Resources)
+			requests := pod.Spec.InitContainers[0].Resources.Requests
+			assert.Equal(t, tc.wantCPU, requests.Cpu().String())
+			assert.Equal(t, tc.wantMemory, requests.Memory().String())
+		})
+	}
+}
+
+func TestInvalidDrainRuntimeResources(t *testing.T) {
+	for _, value := range []string{"invalid", "0", "-1"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv("KTHENA_DRAIN_RUNTIME_MEMORY", value)
+			pod := drainTestPod(true)
+			before := pod.DeepCopy()
+			require.ErrorContains(t, ApplyDrain(pod, workloadv1alpha1.Role{}, msWithAnnotation("60s")), "KTHENA_DRAIN_RUNTIME_MEMORY")
+			assert.Equal(t, before, pod)
+		})
+	}
+}
+
 func TestReuseDrainRuntime(t *testing.T) {
+	t.Setenv("KTHENA_DRAIN_RUNTIME_CPU", "invalid")
 	pod := drainTestPod(true)
 	pod.Spec.HostNetwork = true
 	pod.Spec.TerminationGracePeriodSeconds = ptr.To[int64](300)
 	pod.Spec.InitContainers = []corev1.Container{{
 		Name: "runtime", RestartPolicy: ptr.To(corev1.ContainerRestartPolicyAlways),
-		Ports: []corev1.ContainerPort{{ContainerPort: 9100}},
-		Args:  []string{"--port", "9100"}, Env: []corev1.EnvVar{{Name: "KV_EVENT_SYNC_MODE", Value: "memory"}},
+		Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}},
+		Ports:     []corev1.ContainerPort{{ContainerPort: 9100}},
+		Args:      []string{"--port", "9100"}, Env: []corev1.EnvVar{{Name: "KV_EVENT_SYNC_MODE", Value: "memory"}},
 	}}
+	resources := pod.Spec.InitContainers[0].Resources.DeepCopy()
 	role := workloadv1alpha1.Role{}
 	role.EntryTemplate.Metadata = &workloadv1alpha1.Metadata{
 		Annotations: map[string]string{workloadv1alpha1.DrainKVBufferAnnotationKey: "30s"},
@@ -195,7 +249,11 @@ func TestReuseDrainRuntime(t *testing.T) {
 	require.Len(t, pod.Spec.InitContainers, 1)
 	runtime := pod.Spec.InitContainers[0]
 	assert.Nil(t, runtime.SecurityContext, "do not change a user-supplied Runtime's security context")
+	assert.Equal(t, *resources, runtime.Resources)
 	assert.Equal(t, []string{"--port", "9100"}, runtime.Args)
+	for _, env := range runtime.Env {
+		assert.NotEqual(t, "POD_IP", env.Name)
+	}
 	assert.Contains(t, runtime.Env, corev1.EnvVar{Name: "KV_EVENT_SYNC_MODE", Value: "memory"})
 	assert.Contains(t, runtime.Env, corev1.EnvVar{Name: "DRAIN_BUDGET_SECONDS", Value: "60"})
 	assert.Contains(t, runtime.Env, corev1.EnvVar{Name: "DRAIN_BUFFER_SECONDS", Value: "30"})

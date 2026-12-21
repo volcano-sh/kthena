@@ -381,7 +381,7 @@ async def get_metrics(request: Request) -> Response:
 async def drain(request: Request) -> JSONResponse:
     state = get_app_state(request.app)
     result = await state.drain_manager.drain(state.client)
-    # Non-2xx lets kubelet record FailedPreStopHook for incomplete drains.
+    # HTTP lifecycle hooks may ignore the status code; 503 is for API clients.
     return JSONResponse({"status": result}, status_code=200 if result == "drained" else 503)
 
 

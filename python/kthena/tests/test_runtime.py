@@ -170,7 +170,10 @@ async def test_concurrent_drain(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("buffer, expected", [(0, "timeout"), (30, "buffer_truncated")])
-async def test_drain_deadline(monkeypatch, buffer, expected, caplog):
+async def test_drain_deadline(monkeypatch, buffer, expected, caplog, tmp_path):
+    termination_log = tmp_path / "termination-log"
+    termination_log.touch()
+    monkeypatch.setattr(runtime_drain, "TERMINATION_LOG", termination_log)
     monkeypatch.setenv("DRAIN_BUDGET_SECONDS", "1")
     monkeypatch.setenv("DRAIN_BUFFER_SECONDS", str(buffer))
     app = create_application(_make_args())
@@ -189,6 +192,21 @@ async def test_drain_deadline(monkeypatch, buffer, expected, caplog):
             assert response.status_code == 503
             assert response.json() == {"status": expected}
             assert ("KV buffer truncated" if buffer else "timed out") in caplog.text
+            assert termination_log.read_text() == f"Kthena drain incomplete: {expected}"
+
+
+def test_drain_termination_message(monkeypatch, tmp_path, caplog):
+    path = tmp_path / "termination-log"
+    monkeypatch.setattr(runtime_drain, "TERMINATION_LOG", path)
+    path.write_text("Kthena drain incomplete: timeout")
+    runtime_drain._record_drain_result("drained")
+    assert path.read_text() == ""
+    path.write_text("other runtime error")
+    runtime_drain._record_drain_result("timeout")
+    assert path.read_text() == "other runtime error"
+    monkeypatch.setattr(runtime_drain, "TERMINATION_LOG", tmp_path)
+    runtime_drain._record_drain_result("timeout")
+    assert "Could not record drain result" in caplog.text
 
 
 def test_load_lora_adapter_success(monkeypatch):

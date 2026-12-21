@@ -29,6 +29,11 @@ workload:
       repository: ghcr.io/volcano-sh/runtime
       # -- Image tag for the Runtime.
       tag: latest
+    drainRuntimeResources:
+      # -- CPU request and limit for the automatically injected drain-only Runtime.
+      cpu: 100m
+      # -- Memory request and limit for the automatically injected drain-only Runtime.
+      memory: 128Mi
     webhook:
       # -- Enable webhook for the Controller Manager.
       enabled: true

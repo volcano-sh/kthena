@@ -23,6 +23,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 
@@ -122,6 +123,21 @@ func drainSecurityContext(pod *corev1.PodSecurityContext) *corev1.SecurityContex
 	return sc
 }
 
+func drainResourceQuantity(env, defaultValue string) (resource.Quantity, error) {
+	value := os.Getenv(env)
+	if value == "" {
+		value = defaultValue
+	}
+	q, err := resource.ParseQuantity(value)
+	if err != nil {
+		return resource.Quantity{}, fmt.Errorf("invalid %s %q: %w", env, value, err)
+	}
+	if q.Sign() <= 0 {
+		return resource.Quantity{}, fmt.Errorf("%s must be positive, got %q", env, value)
+	}
+	return q, nil
+}
+
 func drainRuntime(spec *corev1.PodSpec, metricsPort int32) (*corev1.Container, error) {
 	for _, c := range spec.Containers {
 		if c.Name == "runtime" {
@@ -151,6 +167,16 @@ func drainRuntime(spec *corev1.PodSpec, metricsPort int32) (*corev1.Container, e
 			}
 		}
 	}
+	cpu, err := drainResourceQuantity("KTHENA_DRAIN_RUNTIME_CPU", "100m")
+	if err != nil {
+		return nil, err
+	}
+	memory, err := drainResourceQuantity("KTHENA_DRAIN_RUNTIME_MEMORY", "128Mi")
+	if err != nil {
+		return nil, err
+	}
+	// Matching requests and limits preserve Guaranteed QoS for the engine Pod.
+	resources := corev1.ResourceList{corev1.ResourceCPU: cpu, corev1.ResourceMemory: memory}
 	image := os.Getenv("KTHENA_RUNTIME_IMAGE")
 	if image == "" {
 		image = "ghcr.io/volcano-sh/runtime:latest"
@@ -158,11 +184,18 @@ func drainRuntime(spec *corev1.PodSpec, metricsPort int32) (*corev1.Container, e
 	spec.InitContainers = append(spec.InitContainers, corev1.Container{
 		Name:            "runtime",
 		Image:           image,
+		Resources:       corev1.ResourceRequirements{Requests: resources, Limits: resources.DeepCopy()},
 		SecurityContext: drainSecurityContext(spec.SecurityContext),
 		RestartPolicy:   ptr.To(corev1.ContainerRestartPolicyAlways),
 		Ports:           []corev1.ContainerPort{{ContainerPort: drainPort}},
+		Env: []corev1.EnvVar{{
+			Name: "POD_IP",
+			ValueFrom: &corev1.EnvVarSource{
+				FieldRef: &corev1.ObjectFieldSelector{FieldPath: "status.podIP"},
+			},
+		}},
 		Args: []string{
-			"--drain-only", "--port", strconv.Itoa(drainPort),
+			"--drain-only", "--host", "$(POD_IP)", "--port", strconv.Itoa(drainPort),
 			"--engine-base-url", fmt.Sprintf("http://localhost:%d", metricsPort),
 		},
 		StartupProbe: &corev1.Probe{

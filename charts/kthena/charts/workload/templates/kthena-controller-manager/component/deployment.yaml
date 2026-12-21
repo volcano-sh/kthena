@@ -58,6 +58,10 @@ spec:
           env:
             - name: KTHENA_RUNTIME_IMAGE
               value: "{{ .Values.controllerManager.runtimeImage.repository }}:{{ .Values.controllerManager.runtimeImage.tag }}"
+            - name: KTHENA_DRAIN_RUNTIME_CPU
+              value: {{ .Values.controllerManager.drainRuntimeResources.cpu | quote }}
+            - name: KTHENA_DRAIN_RUNTIME_MEMORY
+              value: {{ .Values.controllerManager.drainRuntimeResources.memory | quote }}
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:
