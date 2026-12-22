@@ -16,6 +16,17 @@ limitations under the License.
 
 package router
 
+// TestSessionAffinityModeShared covers Hard/Soft session affinity with the same
+// experiment setup as TestSessionStickyShared.
+//  1. Reuse the 1.5B sticky ModelServer/ModelRoute fixtures, random score, Filter
+//     disabled, header X-Sticky-Session, and selected_pod from router access logs.
+//  2. Soft keeps an idle session on one backend, isolates two session keys, and
+//     rebinds after the bound Pod is deleted.
+//  3. For a busy replica, switch to least-request scoring and the latency plugin
+//     mock so router on-flight counts are observable.
+//  4. Under that load, Hard and high-weight Soft keep the bound backend; low-weight
+//     Soft moves the session and persists the new binding.
+
 import (
 	"bytes"
 	"context"
@@ -23,6 +34,7 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -52,9 +64,6 @@ sessionSticky:
   backend: memory
 `
 
-// TestSessionAffinityModeShared covers Hard/Soft conversation stickiness with the
-// same experiment setup as TestSessionStickyShared: 1.5B sticky fixtures, random
-// score, X-Sticky-Session, and selected_pod from router access logs.
 func TestSessionAffinityModeShared(t *testing.T, testCtx *routercontext.RouterTestContext, testNamespace string, useGatewayAPI bool, kthenaNamespace string) {
 	if kthenaNamespace == "" {
 		t.Skip("kthena namespace required for router config patch")
@@ -220,12 +229,20 @@ func TestSessionAffinityModeShared(t *testing.T, testCtx *routercontext.RouterTe
 				if got == "" || got == bound {
 					return false
 				}
+				// Concurrent Soft requests can observe a one-off hop before Rebind
+				// persists. Require consecutive hits on the new backend.
+				for range 3 {
+					if utils.SessionStickySelectedPodAfterChatURLHeaders(t, testCtx.KubeClient, kthenaNamespace, routerConn.URL, weakSoftRoute.Spec.ModelName, messages, hdr) != got {
+						return false
+					}
+				}
 				moved = got
 				return true
 			}, 45*time.Second, time.Second, "weak Soft affinity must leave a busy bound pod")
 			stop()
-			require.Equal(t, moved, utils.SessionStickySelectedPodAfterChatURLHeaders(t, testCtx.KubeClient, kthenaNamespace, routerConn.URL, weakSoftRoute.Spec.ModelName, messages, hdr),
-				"Soft migration must rebind the session")
+			require.Eventually(t, func() bool {
+				return utils.SessionStickySelectedPodAfterChatURLHeaders(t, testCtx.KubeClient, kthenaNamespace, routerConn.URL, weakSoftRoute.Spec.ModelName, messages, hdr) == moved
+			}, 15*time.Second, 500*time.Millisecond, "Soft migration must rebind the session")
 		})
 
 		t.Run("StrongSoftKeepsBusyBackend", func(t *testing.T) {
@@ -299,8 +316,11 @@ func startRouterSessionLoad(t *testing.T, routerURL, model, sessionKey string, c
 
 	client := &http.Client{Timeout: 2 * time.Minute}
 	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
 	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			for ctx.Err() == nil {
 				req, err := http.NewRequestWithContext(ctx, http.MethodPost, routerURL, bytes.NewReader(body))
 				if err != nil {
@@ -320,5 +340,8 @@ func startRouterSessionLoad(t *testing.T, routerURL, model, sessionKey string, c
 		}()
 	}
 	time.Sleep(2 * time.Second)
-	return cancel
+	return func() {
+		cancel()
+		wg.Wait()
+	}
 }
