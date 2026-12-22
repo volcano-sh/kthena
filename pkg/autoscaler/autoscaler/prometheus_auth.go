@@ -136,7 +136,20 @@ type bearerRoundTripper struct {
 }
 
 func (b bearerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if redirectedToOtherHost(req) {
+		return b.next.RoundTrip(req)
+	}
 	req = req.Clone(req.Context())
 	req.Header.Set("Authorization", "Bearer "+b.token)
 	return b.next.RoundTrip(req)
+}
+
+// redirectedToOtherHost reports whether any redirect hop left the original host, which must not get the token.
+func redirectedToOtherHost(req *http.Request) bool {
+	for r := req; r.Response != nil && r.Response.Request != nil; r = r.Response.Request {
+		if r.URL.Hostname() != r.Response.Request.URL.Hostname() {
+			return true
+		}
+	}
+	return false
 }

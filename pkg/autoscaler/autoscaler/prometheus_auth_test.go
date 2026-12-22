@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -138,6 +139,37 @@ func TestFetchPrometheusMetricSendsBearerToken(t *testing.T) {
 		require.NoError(t, err)
 		assert.InDelta(t, 1.0, got, 1e-9)
 	})
+}
+
+func TestBearerTokenStaysOnTheOriginalHost(t *testing.T) {
+	for _, tc := range []struct{ name, redirectHost, wantAuthorization string }{
+		{name: "same host keeps the token", redirectHost: "127.0.0.1", wantAuthorization: "Bearer s3cret"},
+		{name: "other host gets no token", redirectHost: "localhost"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []string
+			final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got = append(got, r.Header.Get("Authorization"))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"scalar","result":[1700000000,"5"]}}`))
+			}))
+			defer final.Close()
+			redirectURL := strings.Replace(final.URL, "127.0.0.1", tc.redirectHost, 1)
+			first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, redirectURL+r.URL.Path, http.StatusTemporaryRedirect)
+			}))
+			defer first.Close()
+
+			collector := newAuthTestCollector(secretGetterFor(newSecret("prom-token", map[string]string{"token": "s3cret"})))
+			_, err := collector.fetchPrometheusMetric(context.Background(), &workload.PrometheusMetricSource{
+				ServerURL: first.URL,
+				Query:     "up",
+				Auth:      &workload.PrometheusAuth{BearerTokenSecret: secretKeyRef("prom-token", "token")},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, []string{tc.wantAuthorization}, got)
+		})
+	}
 }
 
 func TestFetchPrometheusMetricTLS(t *testing.T) {
