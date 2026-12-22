@@ -28,16 +28,45 @@ import (
 	apisnetworkingv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
+	schema "k8s.io/apimachinery/pkg/runtime/schema"
 	watch "k8s.io/apimachinery/pkg/watch"
 	cache "k8s.io/client-go/tools/cache"
 )
 
 // ExternalModelProviderInformer provides access to a shared informer and lister for
-// ExternalModelProviders.
+// ExternalModelProviders. Prefer using the type-safe variant (see [TypedExternalModelProviderInformer]).
 type ExternalModelProviderInformer interface {
 	Informer() cache.SharedIndexInformer
 	Lister() networkingv1alpha1.ExternalModelProviderLister
 }
+
+// TypedExternalModelProviderInformer provides access to a shared informer and lister for
+// ExternalModelProviders, including the type-safe TypedInformer variant.
+// It is a superset of ExternalModelProviderInformer.
+type TypedExternalModelProviderInformer interface {
+	Informer() cache.SharedIndexInformer
+	TypedInformer() ExternalModelProviderIndexInformer
+	Lister() networkingv1alpha1.ExternalModelProviderLister
+}
+
+// ExternalModelProviderIndexInformer is a wrapper around the underlying [cache.SharedIndexInformer]
+// with type-safe variants of several methods.
+type ExternalModelProviderIndexInformer cache.TypedSharedIndexInformer[*apisnetworkingv1alpha1.ExternalModelProvider]
+
+// ExternalModelProviderHandlerFuncs is a specialization of [cache.TypedResourceEventHandlerFuncs] for ExternalModelProvider.
+type ExternalModelProviderHandlerFuncs = cache.TypedResourceEventHandlerFuncs[*apisnetworkingv1alpha1.ExternalModelProvider]
+
+// ExternalModelProviderDetailedHandlerFuncs is a specialization of [cache.TypedResourceEventHandlerDetailedFuncs] for ExternalModelProvider.
+type ExternalModelProviderDetailedHandlerFuncs = cache.TypedResourceEventHandlerDetailedFuncs[*apisnetworkingv1alpha1.ExternalModelProvider]
+
+// ExternalModelProviderFilteringHandler is a specialization of [cache.TypedFilteringResourceEventHandler] for ExternalModelProvider.
+type ExternalModelProviderFilteringHandler = cache.TypedFilteringResourceEventHandler[*apisnetworkingv1alpha1.ExternalModelProvider]
+
+// ExternalModelProviderIndexers is a specialization of [cache.TypedIndexers] for ExternalModelProvider.
+type ExternalModelProviderIndexers = cache.TypedIndexers[*apisnetworkingv1alpha1.ExternalModelProvider]
+
+// DeletedExternalModelProvider is a specialization of [cache.DeletedObject] for ExternalModelProvider.
+type DeletedExternalModelProvider = cache.DeletedObject[*apisnetworkingv1alpha1.ExternalModelProvider]
 
 type externalModelProviderInformer struct {
 	factory          internalinterfaces.SharedInformerFactory
@@ -48,55 +77,132 @@ type externalModelProviderInformer struct {
 // NewExternalModelProviderInformer constructs a new informer for ExternalModelProvider type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedExternalModelProviderInformer]).
 func NewExternalModelProviderInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers) cache.SharedIndexInformer {
-	return NewFilteredExternalModelProviderInformer(client, namespace, resyncPeriod, indexers, nil)
+	return NewExternalModelProviderInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers})
+}
+
+// NewTypedExternalModelProviderInformer constructs a new informer for ExternalModelProvider type.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedExternalModelProviderInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers ExternalModelProviderIndexers) ExternalModelProviderIndexInformer {
+	return NewTypedExternalModelProviderInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.TypedIndexersToIndexers(indexers)})
 }
 
 // NewFilteredExternalModelProviderInformer constructs a new informer for ExternalModelProvider type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedFilteredExternalModelProviderInformer]).
 func NewFilteredExternalModelProviderInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) cache.SharedIndexInformer {
-	return cache.NewSharedIndexInformer(
+	return NewTypedExternalModelProviderInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers, TweakListOptions: tweakListOptions})
+}
+
+// NewTypedFilteredExternalModelProviderInformer constructs a new informer for ExternalModelProvider type.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedFilteredExternalModelProviderInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers ExternalModelProviderIndexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) ExternalModelProviderIndexInformer {
+	return NewTypedExternalModelProviderInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.TypedIndexersToIndexers(indexers), TweakListOptions: tweakListOptions})
+}
+
+// NewExternalModelProviderInformerWithOptions constructs a new informer for ExternalModelProvider type with additional options.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedExternalModelProviderInformerWithOptions]).
+func NewExternalModelProviderInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) cache.SharedIndexInformer {
+	return NewTypedExternalModelProviderInformerWithOptions(client, namespace, options)
+}
+
+// NewTypedExternalModelProviderInformerWithOptions constructs a new informer for ExternalModelProvider type with additional options.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedExternalModelProviderInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) ExternalModelProviderIndexInformer {
+	gvr := schema.GroupVersionResource{Group: "networking.serving.volcano.sh", Version: "v1alpha1", Resource: "externalmodelproviders"}
+	identifier := options.InformerName.WithResource(gvr)
+	tweakListOptions := options.TweakListOptions
+	return cache.NewTypedSharedIndexInformer[*apisnetworkingv1alpha1.ExternalModelProvider](cache.NewSharedIndexInformerWithOptions(
 		cache.ToListWatcherWithWatchListSemantics(&cache.ListWatch{
-			ListFunc: func(options v1.ListOptions) (runtime.Object, error) {
+			ListFunc: func(opts v1.ListOptions) (runtime.Object, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.NetworkingV1alpha1().ExternalModelProviders(namespace).List(context.Background(), options)
+				return client.NetworkingV1alpha1().ExternalModelProviders(namespace).List(context.Background(), opts)
 			},
-			WatchFunc: func(options v1.ListOptions) (watch.Interface, error) {
+			WatchFunc: func(opts v1.ListOptions) (watch.Interface, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.NetworkingV1alpha1().ExternalModelProviders(namespace).Watch(context.Background(), options)
+				return client.NetworkingV1alpha1().ExternalModelProviders(namespace).Watch(context.Background(), opts)
 			},
-			ListWithContextFunc: func(ctx context.Context, options v1.ListOptions) (runtime.Object, error) {
+			ListWithContextFunc: func(ctx context.Context, opts v1.ListOptions) (runtime.Object, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.NetworkingV1alpha1().ExternalModelProviders(namespace).List(ctx, options)
+				return client.NetworkingV1alpha1().ExternalModelProviders(namespace).List(ctx, opts)
 			},
-			WatchFuncWithContext: func(ctx context.Context, options v1.ListOptions) (watch.Interface, error) {
+			WatchFuncWithContext: func(ctx context.Context, opts v1.ListOptions) (watch.Interface, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.NetworkingV1alpha1().ExternalModelProviders(namespace).Watch(ctx, options)
+				return client.NetworkingV1alpha1().ExternalModelProviders(namespace).Watch(ctx, opts)
 			},
 		}, client),
 		&apisnetworkingv1alpha1.ExternalModelProvider{},
-		resyncPeriod,
-		indexers,
-	)
+		cache.SharedIndexInformerOptions{
+			ResyncPeriod: options.ResyncPeriod,
+			Indexers:     options.Indexers,
+			Identifier:   identifier,
+		},
+	))
 }
 
 func (f *externalModelProviderInformer) defaultInformer(client versioned.Interface, resyncPeriod time.Duration) cache.SharedIndexInformer {
-	return NewFilteredExternalModelProviderInformer(client, f.namespace, resyncPeriod, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, f.tweakListOptions)
+	return NewTypedExternalModelProviderInformerWithOptions(client, f.namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, InformerName: f.factory.InformerName(), TweakListOptions: f.tweakListOptions})
 }
 
 func (f *externalModelProviderInformer) Informer() cache.SharedIndexInformer {
-	return f.factory.InformerFor(&apisnetworkingv1alpha1.ExternalModelProvider{}, f.defaultInformer)
+	return f.TypedInformer()
+}
+
+func (f *externalModelProviderInformer) TypedInformer() ExternalModelProviderIndexInformer {
+	return cache.NewTypedSharedIndexInformer[*apisnetworkingv1alpha1.ExternalModelProvider](f.factory.InformerFor(&apisnetworkingv1alpha1.ExternalModelProvider{}, f.defaultInformer))
 }
 
 func (f *externalModelProviderInformer) Lister() networkingv1alpha1.ExternalModelProviderLister {
 	return networkingv1alpha1.NewExternalModelProviderLister(f.Informer().GetIndexer())
+}
+
+// ToTypedExternalModelProviderInformer converts an untyped informer into a TypedExternalModelProviderInformer.
+//
+// WARNING: this conversion is only safe if the informer handles objects of type
+// *ExternalModelProvider. If that is not the case, calling type-safe methods of the returned
+// TypedExternalModelProviderInformer leads to runtime panics. A safer alternative is to pass
+// around a TypedExternalModelProviderInformer instances that was obtained from a
+// SharedInformerFactory.
+func ToTypedExternalModelProviderInformer(informer ExternalModelProviderInformer) TypedExternalModelProviderInformer {
+	if informer, ok := informer.(TypedExternalModelProviderInformer); ok {
+		return informer
+	}
+	return &externalModelProviderTypedInformerAdapter{informer}
+}
+
+type externalModelProviderTypedInformerAdapter struct {
+	ExternalModelProviderInformer
+}
+
+func (a *externalModelProviderTypedInformerAdapter) TypedInformer() ExternalModelProviderIndexInformer {
+	return cache.NewTypedSharedIndexInformer[*apisnetworkingv1alpha1.ExternalModelProvider](a.Informer())
+}
+
+// ToExternalModelProviderIndexInformer converts an untyped informer into a ExternalModelProviderIndexInformer.
+//
+// WARNING: this conversion is only safe if the informer handles objects of type
+// *ExternalModelProvider. If that is not the case, calling type-safe methods of the returned
+// ExternalModelProviderIndexInformer leads to runtime panics. A safer alternative is to pass
+// around a ExternalModelProviderIndexInformer instances that was obtained from a
+// SharedInformerFactory.
+func ToExternalModelProviderIndexInformer(informer cache.SharedIndexInformer) ExternalModelProviderIndexInformer {
+	if informer, ok := informer.(ExternalModelProviderIndexInformer); ok {
+		return informer
+	}
+	return cache.NewTypedSharedIndexInformer[*apisnetworkingv1alpha1.ExternalModelProvider](informer)
 }

@@ -16,9 +16,9 @@ Plugin Configuration (PluginConfig):
 
 | Plugin Name   | Parameters                                                                              | Description                                                                                                                                                                                               |
 | ------------- | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| least-request | maxWaitingRequests                                                                      | Sets the maximum number of waiting requests. Must not be negative; 0 or omitted uses the default of 10.                                                                                                                                                             |
+| least-request | maxWaitingRequests<br />inflightRequestWeight<br />waitingRequestWeight                 | Sets the maximum number of waiting requests (must not be negative; 0 or omitted uses the default of 10) and the two weights of the score formula (see below). |
 | least-latency | TTFTTPOTWeightFactor                                                                    | Sets the TTFT weight factor. Must be between `0.0` and `1.0`.                                                                                                                                             |
-| prefix-cache  | blockSizeToHash<br />maxBlocksToMatch<br />maxHashCacheSize<br />topKMatches            | Configures prefix cache parameters                                                                                                                                                                        |
+| prefix-cache  | blockSizeToHash<br />maxBlocksToMatch<br />maxHashCacheSize<br />topKMatches            | Configures prefix cache parameters. See the [Prefix Cache Plugin](./prefix-cache) guide for their meaning and tuning.                                                                                     |
 | kvcache-aware | blockSizeToHash<br />maxBlocksToMatch<br />indexMode<br />runtimePort                   | Configures KV cache aware token-block matching parameters. Requires the Kthena Runtime sidecar; uses Redis (`indexMode: redis`, default) or an in-memory index streamed from the runtimes (`indexMode: memory`). |
 
 `TTFTTPOTWeightFactor` controls how the least-latency plugin balances Time To First Token (TTFT) and Time Per Output Token (TPOT):
@@ -28,6 +28,20 @@ Plugin Configuration (PluginConfig):
 - `1.0` prioritizes TTFT.
 
 The router exits with a configuration error when this value is outside the `0.0` to `1.0` range, or is non-finite.
+
+`inflightRequestWeight` and `waitingRequestWeight` are the two weights of the least-request score formula. A pod's load is:
+
+```text
+load = inflightRequestWeight × onFlight + waitingRequestWeight × max(onFlight - running, 0)
+```
+
+`onFlight` is the number of requests the router has sent to the pod that have not finished yet. `running` comes from the pod's last metrics scrape (`METRICS_SCRAPE_INTERVAL`), so `max(onFlight - running, 0)` counts the requests that the pod does not report as running yet. The pod with the lowest load gets the highest score. Scores are normalized against the highest load, so only the ratio between the two weights changes the scores.
+
+The defaults are `1` and `100`. A pod that has just received requests can look queued until the next scrape, while a busy pod whose last sample is already high does not. With a long scrape interval, the default ratio can keep sending requests to busy pods. A smaller `waitingRequestWeight` such as `1` reduces this, and `waitingRequestWeight: 0` scores on `onFlight` alone.
+
+`inflightRequestWeight` must not be negative; `0` or omitted uses `1`. `waitingRequestWeight` must not be negative; omitted uses `100`. The router exits with a configuration error for a negative or non-integer value.
+
+The two weights only tune this formula. If you need a different way to measure load, implement your own least-request style score plugin and register it in the scheduler.
 
 Filter Plugins (Filter):
 
@@ -52,6 +66,64 @@ Authentication configuration is used to enable and configure JWT authentication.
 | issuer    | string   | JWT issuer         |
 | audiences | []string | JWT audiences list |
 | jwksUri   | string   | Jwks Provider  URI |
+
+### Access Log Configuration
+
+The `accessLog` section holds access-log options that are not set through the
+`ACCESS_LOG_*` environment variables. Enablement, format and output stay on
+those variables; see [Router Observability](./router-observability.md#access-logs).
+
+| Parameter            | Type | Default | Description |
+| -------------------- | ---- | ------- | ----------- |
+| includeUpstreamUsage | bool | `false` | Record the input and cached-input token counts the upstream reports in its usage as `upstream_input_tokens` and `cached_input_tokens` |
+| claimFields | map[string]string | none | Map access log field names to top-level JWT claim names; each request with a validated JWT logs the mapped claims |
+
+```yaml
+accessLog:
+  includeUpstreamUsage: true
+  claimFields:
+    user_id: sub
+    tenant: tid
+```
+
+`claimFields` is checked at startup, and the router fails to start with the
+reason when it is invalid:
+
+- At most 8 fields.
+- Field names must match `^[a-z][a-z0-9_]*$`, are at most 64 bytes, and cannot
+  be a name the access log already writes, such as `model_name`, `tokens`,
+  `timings`, `upstream_input_tokens` or `cached_input_tokens`.
+- Claim names must be non-empty, at most 64 bytes, and without leading or
+  trailing whitespace. They name top-level claims exactly; nested paths are not
+  supported.
+
+Claims are read only from a JWT validated by the `auth` section, so the mapping
+has no effect while JWT authentication or access logging is disabled; the
+router logs this at startup. See
+[JWT claim fields](./router-observability.md#jwt-claim-fields) for the value rules.
+
+When installing with Helm, set `networking.kthenaRouter.accessLog.includeUpstreamUsage`
+and `networking.kthenaRouter.accessLog.claimFields` instead of editing the
+ConfigMap by hand.
+
+### Watch Scope Configuration
+
+The `watchScope` section limits the ModelRoutes, ModelServers and
+ExternalModelProviders the router watches to one namespace, optionally filtered
+by labels. Omit `watchScope` to watch the entire cluster. A non-empty
+`matchLabels` requires a namespace.
+
+```yaml
+watchScope:
+  namespace: team-a
+  labelSelector:
+    matchLabels:
+      kthena.io/router: team-a
+```
+
+When installing with Helm, set `networking.kthenaRouter.watchScope` instead.
+See [Router Watch Scope](./router-watch-scope.md) for the semantics and
+limitations.
 
 <!-- Add routing rules here -->
 

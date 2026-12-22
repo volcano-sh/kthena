@@ -3,6 +3,7 @@ import type { Config } from '@docusaurus/types';
 import type * as Preset from '@docusaurus/preset-classic';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
+import remarkLocalizedDocLinks from './plugins/remark-localized-doc-links';
 
 // This runs in Node.js - Don't use client-side code here (browser APIs, JSX...)
 
@@ -41,16 +42,21 @@ const config: Config = {
   onBrokenAnchors: 'warn',
   trailingSlash: false,
 
-  // Even if you don't use internationalization, you can use this field to set
-  // useful metadata like html lang. For example, if your site is Chinese, you
-  // may want to replace "en" with "zh-Hans".
   i18n: {
     defaultLocale: 'en',
-    locales: ['en'],
+    locales: ['en', 'zh-Hans'],
+    localeConfigs: {
+      en: { label: 'English' },
+      'zh-Hans': { label: '中文', htmlLang: 'zh-Hans' },
+    },
   },
 
   markdown: {
     format: 'mdx',
+    mdx1Compat: {
+      comments: true,
+      headingIds: true,
+    },
     mermaid: true,
     hooks: {
       onBrokenMarkdownLinks: 'warn',
@@ -59,10 +65,12 @@ const config: Config = {
 
   stylesheets: [
     {
-      href: 'https://cdn.jsdelivr.net/npm/katex@0.13.24/dist/katex.min.css',
+      // Must match the katex version in package-lock.json: katex 0.18 renamed
+      // its CSS classes, so an older stylesheet breaks math layout.
+      href: 'https://cdn.jsdelivr.net/npm/katex@0.18.10/dist/katex.min.css',
       type: 'text/css',
       integrity:
-        'sha384-odtC+0UGzzFL/6PNoE8rX/SPcQDXBJ+uRepguP4QkPCm2LBxH3FA3y+fKSiJ+AmM',
+        'sha384-rdqqrpVNEfmY6hsVFS50HU5L84tWeMdr4XpF+TJPvLR6e8YxPgRyDzzpawPHMQE6',
       crossorigin: 'anonymous',
     },
   ],
@@ -75,6 +83,8 @@ const config: Config = {
       {
         docs: {
           sidebarPath: './sidebars.ts',
+          editLocalizedFiles: true,
+          beforeDefaultRemarkPlugins: [remarkLocalizedDocLinks],
           // Please change this to your repo.
           // Remove this to remove the "edit this page" links.
           editUrl:
@@ -85,6 +95,7 @@ const config: Config = {
         blog: {
           blogSidebarCount: 'ALL',
           showReadingTime: true,
+          editLocalizedFiles: true,
           feedOptions: {
             type: ['rss', 'atom'],
             xslt: true,
@@ -121,7 +132,7 @@ const config: Config = {
           type: 'docSidebar',
           sidebarId: 'tutorialSidebar',
           position: 'left',
-          label: 'Tutorial',
+          label: 'Documentation',
         },
         { to: '/blog', label: 'Blog', position: 'left' },
         {
@@ -130,6 +141,10 @@ const config: Config = {
         {
           href: 'https://github.com/volcano-sh/kthena',
           label: 'GitHub',
+          position: 'right',
+        },
+        {
+          type: 'localeDropdown',
           position: 'right',
         },
       ],
@@ -141,7 +156,7 @@ const config: Config = {
           title: 'Docs',
           items: [
             {
-              label: 'Tutorial',
+              label: 'Documentation',
               to: '/docs/intro',
             },
           ],

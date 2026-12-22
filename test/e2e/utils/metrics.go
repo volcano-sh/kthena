@@ -77,3 +77,40 @@ func GetHistogramCount(metrics map[string]*dto.MetricFamily, metricName string, 
 	}
 	return count
 }
+
+// GetHistogramSum returns the sum of histogram observations matching the named metric and labels.
+func GetHistogramSum(metrics map[string]*dto.MetricFamily, metricName string, labels map[string]string) float64 {
+	mf, ok := metrics[metricName]
+	if !ok {
+		return 0
+	}
+	var sum float64
+	for _, m := range mf.GetMetric() {
+		if MatchMetricLabels(m.GetLabel(), labels) {
+			sum += m.GetHistogram().GetSampleSum()
+		}
+	}
+	return sum
+}
+
+// GetHistogramBucketCount returns the cumulative count of observations at or
+// below upperBound for the named metric and labels.
+func GetHistogramBucketCount(metrics map[string]*dto.MetricFamily, metricName string, labels map[string]string, upperBound float64) uint64 {
+	mf, ok := metrics[metricName]
+	if !ok {
+		return 0
+	}
+	var count uint64
+	for _, m := range mf.GetMetric() {
+		if !MatchMetricLabels(m.GetLabel(), labels) {
+			continue
+		}
+		for _, bucket := range m.GetHistogram().GetBucket() {
+			if bucket.GetUpperBound() == upperBound {
+				count += bucket.GetCumulativeCount()
+				break
+			}
+		}
+	}
+	return count
+}

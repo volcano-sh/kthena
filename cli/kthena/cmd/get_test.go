@@ -22,8 +22,11 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
+	networking "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 )
 
@@ -235,4 +238,38 @@ users:
 	_, contextNamespace, err := getKthenaClient()
 	assert.NoError(t, err)
 	assert.Equal(t, "kubeconfig-env-namespace", contextNamespace)
+}
+
+func TestGetListOnlyCommandsRejectPositionalArguments(t *testing.T) {
+	for _, name := range []string{"templates", "model-servings", "autoscaling-policies", "model-routes", "model-servers"} {
+		t.Run(name, func(t *testing.T) {
+			cmd, args, err := GetRootCmd().Find([]string{"get", name, "my-resource"})
+			require.NoError(t, err)
+			require.Equal(t, name, cmd.Name())
+			require.ErrorContains(t, cmd.ValidateArgs(args), "my-resource")
+			require.NoError(t, cmd.ValidateArgs(nil))
+		})
+	}
+}
+
+func TestModelServerPorts(t *testing.T) {
+	tests := []struct {
+		name        string
+		defaultPort int32
+		endpoints   []networking.Endpoint
+		want        string
+	}{
+		{name: "pod selector", defaultPort: 8000, want: "8000"},
+		{name: "explicit endpoint ports", endpoints: []networking.Endpoint{{Port: ptr.To(int32(8002))}, {Port: ptr.To(int32(8001))}, {Port: ptr.To(int32(8002))}}, want: "8001,8002"},
+		{name: "endpoint fallback and override", defaultPort: 8000, endpoints: []networking.Endpoint{{}, {Port: ptr.To(int32(8001))}}, want: "8000,8001"},
+		{name: "default unused when endpoint overrides it", defaultPort: 8000, endpoints: []networking.Endpoint{{Port: ptr.To(int32(8001))}}, want: "8001"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			spec := networking.ModelServerSpec{WorkloadPort: networking.WorkloadPort{Port: tt.defaultPort}, Endpoints: tt.endpoints}
+			if got := modelServerPorts(spec); got != tt.want {
+				t.Errorf("modelServerPorts() = %q, want %q", got, tt.want)
+			}
+		})
+	}
 }

@@ -58,24 +58,28 @@ func upstreamRoundTripper(c *gin.Context) http.RoundTripper {
 }
 
 func roundTrip(req *http.Request, timeout time.Duration, rt http.RoundTripper) (*http.Response, error) {
-	// Stop the timeout after response headers so long-running streams can finish.
-	cancel := context.CancelFunc(func() {})
-	if timeout > 0 {
-		var ctx context.Context
-		ctx, cancel = context.WithCancel(req.Context())
-		timer := time.AfterFunc(timeout, cancel)
-		defer timer.Stop()
-		req = req.WithContext(ctx)
+	if timeout <= 0 {
+		return rt.RoundTrip(req)
 	}
 
-	resp, err := rt.RoundTrip(req)
-	if err != nil {
+	ctx, cancel := context.WithCancel(req.Context())
+	timer := time.AfterFunc(timeout, cancel)
+	release := func() {
+		timer.Stop()
 		cancel()
+	}
+
+	resp, err := rt.RoundTrip(req.WithContext(ctx))
+	if err != nil {
+		release()
 		return nil, err
 	}
-	if timeout > 0 {
-		resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
+	// Stop the timeout after successful response headers so long-running streams can
+	// finish. Error bodies are read in full before retrying, so they stay bounded.
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		timer.Stop()
 	}
+	resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: release}
 	return resp, nil
 }
 
@@ -100,7 +104,6 @@ func prefillerProxy(req *http.Request, timeout time.Duration, rt http.RoundTripp
 // c.Writer immediately would make c.Writer.Written() true and stop the retry loop on the very
 // first failed attempt. The caller decides when to call WriteTo — only once retries are
 // exhausted (or not retryable) and this is the response that will actually reach the client.
-// Currently only constructed for the OpenAI Responses API path; see decoderProxy.
 type DecodeUpstreamError struct {
 	StatusCode int
 	Header     http.Header
@@ -126,21 +129,16 @@ func decoderProxy(c *gin.Context, req *http.Request, timeout time.Duration, rt h
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if isResponsesRequest(c, req) {
-			// Chat Completions falls through without forwarding anything here
-			// (unchanged, pre-existing behavior). For Responses, capture the
-			// upstream status/headers/body instead of writing them now: the PD
-			// retry loop (proxyToPDDisaggregated) still needs the chance to try
-			// another prefill/decode pair, which it can only do while c.Writer
-			// stays unwritten. The caller forwards this via WriteTo once it
-			// decides no further retry will happen.
-			body, readErr := io.ReadAll(resp.Body)
-			if readErr != nil {
-				return 0, fmt.Errorf("failed to read decode error response with status %d: %w", resp.StatusCode, readErr)
-			}
-			return 0, &DecodeUpstreamError{StatusCode: resp.StatusCode, Header: resp.Header.Clone(), Body: body}
+		// Capture the upstream status/headers/body instead of writing them now:
+		// the PD retry loop (proxyToPDDisaggregated) still needs the chance to try
+		// another prefill/decode pair, which it can only do while c.Writer stays
+		// unwritten. The caller forwards this via WriteTo once it decides no
+		// further retry will happen.
+		body, readErr := io.ReadAll(resp.Body)
+		if readErr != nil {
+			return 0, fmt.Errorf("failed to read decode error response with status %d: %w", resp.StatusCode, readErr)
 		}
-		return 0, fmt.Errorf("decode request failed with status %d", resp.StatusCode)
+		return 0, &DecodeUpstreamError{StatusCode: resp.StatusCode, Header: resp.Header.Clone(), Body: body}
 	}
 
 	copyResponseHeaders(c, resp.Header)
@@ -340,12 +338,11 @@ func AddTokenUsage(c *gin.Context, reqBody map[string]interface{}) map[string]in
 			// add stream token usage to context
 			c.Set(common.TokenUsageKey, true)
 		}
-	} else {
-		// For non-streaming requests, ensure we request usage information
-		// Most OpenAI-compatible APIs return usage by default for non-streaming,
-		// but we can be explicit about it
-		reqBody["include_usage"] = true
 	}
+	// Non-streaming chat/completions typically include usage already (OpenAI
+	// and most compatible servers). Do not inject a top-level include_usage
+	// field: it is not part of the Chat Completions schema and strict
+	// backends (e.g. TensorRT-LLM trtllm-serve) reject it as an unknown field.
 	return reqBody
 }
 
@@ -394,9 +391,17 @@ func handleStreamingResponse(c *gin.Context, resp *http.Response) (int, error) {
 			parsed := handlers.ParseStreamRespForUsage(string(line))
 			if parsed.Usage.CompletionTokens > 0 {
 				klog.V(4).Infof("Parsed usage: %+v", parsed.Usage)
-				// Accumulate output tokens
-				totalOutputTokens += parsed.Usage.CompletionTokens
-				// Check if token usage should be filtered
+				// Usage is cumulative and may be attached to every chunk, so
+				// keep the latest copy instead of summing them.
+				totalOutputTokens = parsed.Usage.CompletionTokens
+			}
+			// When the router injected include_usage, withhold only the
+			// usage-only chunk. Content chunks may carry usage too (e.g. vLLM
+			// --enable-force-include-usage) and must still reach the client.
+			// A backend may omit total_tokens, so any non-zero count marks
+			// the chunk as carrying usage, as on the non-PD path.
+			hasUsage := parsed.Usage.TotalTokens > 0 || parsed.Usage.PromptTokens > 0 || parsed.Usage.CompletionTokens > 0
+			if hasUsage && len(parsed.Choices) == 0 {
 				if v, ok := c.Get(common.TokenUsageKey); ok && v.(bool) {
 					return true
 				}

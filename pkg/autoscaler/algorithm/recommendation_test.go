@@ -496,3 +496,28 @@ func sameUnready(count int32, names ...string) map[string]int32 {
 	}
 	return out
 }
+
+func TestGetRecommendedInstancesWithUnavailableMetric(t *testing.T) {
+	tests := []struct {
+		name string
+		load float64
+		want int32
+	}{
+		{name: "hold on a downscale signal", load: 10, want: 4},
+		{name: "allow an upscale signal", load: 60, want: 6},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			alg := RecommendedInstancesAlgorithm{
+				MinInstances:          1,
+				MaxInstances:          10,
+				CurrentInstancesCount: 4,
+				MetricTargets:         Metrics{"queue": 10, "cache": 0.8},
+				ExternalMetrics:       Metrics{"queue": tt.load},
+			}
+			recommended, skip := alg.GetRecommendedInstances()
+			assert.False(t, skip)
+			assert.Equal(t, tt.want, recommended)
+		})
+	}
+}

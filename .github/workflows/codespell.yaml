@@ -17,9 +17,9 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: Codespell
         uses: codespell-project/actions-codespell@v2
         with:
-          skip: "*.yaml,*.svg,*.css,*.ai,package-lock.json"
+          skip: "*.yaml,*.svg,*.css,*.ai,package-lock.json,go.sum"
           ignore_words_list: "Aray,ded,specField,TE"

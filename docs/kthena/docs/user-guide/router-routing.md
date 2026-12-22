@@ -74,7 +74,7 @@ curl http://$ROUTER_IP/v1/completions \
         \"prompt\": \"San Francisco is a\",
         \"temperature\": 0
     }"
-{"choices":[{"finish_reason":"length","index":0,"logprobs":null,"text":"This is simulated message from deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B!"}],"created":1756366365,"id":"cmpl-uqkvlQyYK7bGYrRHQ0eXlWi7","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B","object":"text_completion","system_fingerprint":"fp_44709d6fcb","usage":{"completion_tokens":218,"prompt_tokens":1,"time":0.0,"total_tokens":219}}
+{"id":"cmpl-99fa2e32-dd55-5e85-b25f-c0f471b232fe-0","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B","object":"text_completion","created":1796243905,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
 ```
 
 
@@ -106,6 +106,20 @@ spec:
 3. Routes to `deepseek-r1-1-5b` ModelServer configured for LoRA workloads
 4. ModelServer efficiently handles LoRA adapter loading and inference
 
+**Load the adapter first**: the mock starts without any LoRA adapters, so requests for `lora-A` fail until it is loaded. `/v1/load_lora_adapter` is a management endpoint, so call it on each pod of the `deepseek-r1-1-5b` ModelServer directly, not through the router:
+
+```bash
+for p in $(kubectl get pods -l app=deepseek-r1-1-5b -o name); do
+  kubectl port-forward $p 18000:8000 >/dev/null & PF=$!
+  sleep 2
+  curl -X POST localhost:18000/v1/load_lora_adapter \
+    -H "Content-Type: application/json" \
+    -d '{"lora_name": "lora-A", "lora_path": "/models/lora-A"}'
+  kill $PF
+  wait $PF 2>/dev/null || true
+done
+```
+
 **Try it out**:
 ```bash
 export MODEL="lora-A"
@@ -117,7 +131,7 @@ curl http://$ROUTER_IP/v1/completions \
         \"prompt\": \"San Francisco is a\",
         \"temperature\": 0
     }"
-{"choices":[{"finish_reason":"length","index":0,"logprobs":null,"text":"This is simulated message from lora-A!"}],"created":1756366636,"id":"cmpl-uqkvlQyYK7bGYrRHQ0eXlWi7","model":"lora-A","object":"text_completion","system_fingerprint":"fp_44709d6fcb","usage":{"completion_tokens":120,"prompt_tokens":1,"time":0.0,"total_tokens":121}}
+{"id":"cmpl-98b26fed-6433-5865-9353-ccb405fadf16-0","model":"lora-A","object":"text_completion","created":1796244314,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
 ```
 
 
@@ -167,16 +181,15 @@ do
             \"temperature\": 0
         }";
 done
-{"choices":[{"finish_reason":"length","index":0,"logprobs":null,"text":"This is simulated message from deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v2!"}],"created":1756371124,"id":"cmpl-uqkvlQyYK7bGYrRHQ0eXlWi7","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v2","object":"text_completion","system_fingerprint":"fp_44709d6fcb","usage":{"completion_tokens":313,"prompt_tokens":1,"time":0.0,"total_tokens":314}}
-{"choices":[{"finish_reason":"length","index":0,"logprobs":null,"text":"This is simulated message from deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v2!"}],"created":1756371124,"id":"cmpl-uqkvlQyYK7bGYrRHQ0eXlWi7","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v2","object":"text_completion","system_fingerprint":"fp_44709d6fcb","usage":{"completion_tokens":313,"prompt_tokens":1,"time":0.0,"total_tokens":314}}
-{"choices":[{"finish_reason":"length","index":0,"logprobs":null,"text":"This is simulated message from deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v1!"}],"created":1756371124,"id":"cmpl-uqkvlQyYK7bGYrRHQ0eXlWi7","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v1","object":"text_completion","system_fingerprint":"fp_44709d6fcb","usage":{"completion_tokens":47,"prompt_tokens":1,"time":0.0,"total_tokens":48}}
-{"choices":[{"finish_reason":"length","index":0,"logprobs":null,"text":"This is simulated message from deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v1!"}],"created":1756371124,"id":"cmpl-uqkvlQyYK7bGYrRHQ0eXlWi7","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v1","object":"text_completion","system_fingerprint":"fp_44709d6fcb","usage":{"completion_tokens":118,"prompt_tokens":1,"time":0.0,"total_tokens":119}}
-{"choices":[{"finish_reason":"length","index":0,"logprobs":null,"text":"This is simulated message from deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v2!"}],"created":1756371124,"id":"cmpl-uqkvlQyYK7bGYrRHQ0eXlWi7","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v2","object":"text_completion","system_fingerprint":"fp_44709d6fcb","usage":{"completion_tokens":285,"prompt_tokens":1,"time":0.0,"total_tokens":286}}
-{"choices":[{"finish_reason":"length","index":0,"logprobs":null,"text":"This is simulated message from deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v2!"}],"created":1756371124,"id":"cmpl-uqkvlQyYK7bGYrRHQ0eXlWi7","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v2","object":"text_completion","system_fingerprint":"fp_44709d6fcb","usage":{"completion_tokens":409,"prompt_tokens":1,"time":0.0,"total_tokens":410}}
-{"choices":[{"finish_reason":"length","index":0,"logprobs":null,"text":"This is simulated message from deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v1!"}],"created":1756371124,"id":"cmpl-uqkvlQyYK7bGYrRHQ0eXlWi7","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v1","object":"text_completion","system_fingerprint":"fp_44709d6fcb","usage":{"completion_tokens":343,"prompt_tokens":1,"time":0.0,"total_tokens":344}}
-...
+{"id":"cmpl-3bb7b27c-59c4-58c8-bdd4-3ed173145e1d-0","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v1","object":"text_completion","created":1796652936,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
+{"id":"cmpl-6d5f7c51-2f7e-5247-b6ad-e9fd4c70314c-0","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v2","object":"text_completion","created":1796652936,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
+{"id":"cmpl-06a81c03-1604-530e-a996-307d11b3d635-0","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v2","object":"text_completion","created":1796652936,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
+{"id":"cmpl-9596ea1b-2bfc-5927-a00b-d71c523fafa3-0","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v1","object":"text_completion","created":1796652936,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
+{"id":"cmpl-6a2e4dcd-c5a5-55f9-92f3-9d76f2cdc254-0","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v1","object":"text_completion","created":1796652936,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
+{"id":"cmpl-f3962653-bc98-5777-b4dd-fab97e03fde2-0","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B-v1","object":"text_completion","created":1796652936,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
 ```
 
+Each response shows which version answered. In our test, 68 of the 100 requests went to `deepseek-r1-1-5b-v1` and 32 to `deepseek-r1-1-5b-v2`, close to the 70 / 30 weights.
 
 ### 4. Header-Based Multi-Model Routing
 
@@ -224,7 +237,7 @@ curl http://$ROUTER_IP/v1/completions \
         \"prompt\": \"San Francisco is a\",
         \"temperature\": 0
     }"
-{"choices":[{"finish_reason":"length","index":0,"logprobs":null,"text":"This is simulated message from deepseek-ai/DeepSeek-R1-Distill-Qwen-7B!"}],"created":1756367891,"id":"cmpl-uqkvlQyYK7bGYrRHQ0eXlWi7","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-7B","object":"text_completion","system_fingerprint":"fp_44709d6fcb","usage":{"completion_tokens":71,"prompt_tokens":1,"time":0.0,"total_tokens":72}}
+{"id":"cmpl-a10c0c37-5ba8-5950-90d1-af13c6300d57-0","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-7B","object":"text_completion","created":1796244156,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
 ```
 
 ### 5. PD-Disaggregated Routing
@@ -295,6 +308,20 @@ spec:
 5. Response returned to client
 
 **NOTE**: Deploy [ModelServing](https://github.com/volcano-sh/kthena/blob/main/examples/kthena-router/ModelServing-ds1.5b-pd-disaggregation.yaml) with PD roles first, then apply [ModelServer](https://github.com/volcano-sh/kthena/blob/main/examples/kthena-router/ModelServer-ds1.5b-pd-disaggregation.yaml) and [ModelRoute](https://github.com/volcano-sh/kthena/blob/main/examples/kthena-router/ModelRoute-ds1.5b-pd-disaggregation.yaml).
+
+**Try it out**:
+```bash
+export MODEL="deepseek-r1-1-5b-pd-disaggregation"
+
+curl http://$ROUTER_IP/v1/completions \
+    -H "Content-Type: application/json" \
+    -d "{
+        \"model\": \"$MODEL\",
+        \"prompt\": \"San Francisco is a\",
+        \"temperature\": 0
+    }"
+{"id":"cmpl-67817a89-00ea-5aec-8d1a-6fd45f1407ce-0","model":"deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B","object":"text_completion","created":1796324422,"usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8,"prompt_tokens_details":{"cached_tokens":0}},"choices":[{"index":0,"finish_reason":"stop","text":"San Francisco is a"}]}
+```
 
 ## OpenAI Responses API
 

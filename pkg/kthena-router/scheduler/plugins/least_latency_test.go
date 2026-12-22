@@ -17,6 +17,7 @@ limitations under the License.
 package plugins
 
 import (
+	"math"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -33,7 +34,7 @@ func schedulerTestPod(name string) *datastore.PodInfo {
 }
 
 func TestLeastLatencyName(t *testing.T) {
-	plugin := NewLeastLatency(runtime.RawExtension{Raw: []byte(`{}`)})
+	plugin := NewLeastLatency(BuildContext{Args: runtime.RawExtension{Raw: []byte(`{}`)}})
 	if plugin.Name() != LeastLatencyPluginName {
 		t.Fatalf("expected plugin name %q, got %q", LeastLatencyPluginName, plugin.Name())
 	}
@@ -67,6 +68,17 @@ func TestLeastLatencyScore(t *testing.T) {
 				{Pod: schedulerTestPod("pod-2").Pod, TTFT: 10, TPOT: 20},
 			},
 			expectedScores: map[string]int{"pod-1": 100, "pod-2": 100},
+		},
+		{
+			name:         "non-finite latency leaves valid pods ranked",
+			weightFactor: 0.5,
+			pods: []*datastore.PodInfo{
+				{Pod: schedulerTestPod("fast").Pod, TTFT: 10, TPOT: 20},
+				{Pod: schedulerTestPod("slow").Pod, TTFT: 30, TPOT: 40},
+				{Pod: schedulerTestPod("infinite-ttft").Pod, TTFT: math.Inf(1), TPOT: 50},
+				{Pod: schedulerTestPod("nan-tpot").Pod, TTFT: 1, TPOT: math.NaN()},
+			},
+			expectedScores: map[string]int{"fast": 100, "slow": 0, "infinite-ttft": 100, "nan-tpot": 100},
 		},
 		{
 			name:         "only tpot matters",
@@ -111,21 +123,21 @@ func TestLeastLatencyScore(t *testing.T) {
 }
 
 func TestNewLeastLatencyNilRawUsesDefaultWeight(t *testing.T) {
-	plugin := NewLeastLatency(runtime.RawExtension{})
+	plugin := NewLeastLatency(BuildContext{Args: runtime.RawExtension{}})
 	if plugin.TTFTTPOTWeightFactor != defaultTTFTTPOTWeightFactor {
 		t.Fatalf("expected default weight factor %v, got %v", defaultTTFTTPOTWeightFactor, plugin.TTFTTPOTWeightFactor)
 	}
 }
 
 func TestNewLeastLatencyRawWithoutWeightUsesDefault(t *testing.T) {
-	plugin := NewLeastLatency(runtime.RawExtension{Raw: []byte(`{}`)})
+	plugin := NewLeastLatency(BuildContext{Args: runtime.RawExtension{Raw: []byte(`{}`)}})
 	if plugin.TTFTTPOTWeightFactor != defaultTTFTTPOTWeightFactor {
 		t.Fatalf("expected default weight factor %v, got %v", defaultTTFTTPOTWeightFactor, plugin.TTFTTPOTWeightFactor)
 	}
 }
 
 func TestNewLeastLatencyInvalidArgsUsesDefaultWeight(t *testing.T) {
-	plugin := NewLeastLatency(runtime.RawExtension{Raw: []byte(`TTFTTPOTWeightFactor: [`)})
+	plugin := NewLeastLatency(BuildContext{Args: runtime.RawExtension{Raw: []byte(`TTFTTPOTWeightFactor: [`)}})
 	if plugin.TTFTTPOTWeightFactor != defaultTTFTTPOTWeightFactor {
 		t.Fatalf("expected default weight factor %v, got %v", defaultTTFTTPOTWeightFactor, plugin.TTFTTPOTWeightFactor)
 	}
@@ -145,7 +157,7 @@ func TestNewLeastLatencyInvalidWeightUsesDefault(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			plugin := NewLeastLatency(runtime.RawExtension{Raw: []byte(tt.raw)})
+			plugin := NewLeastLatency(BuildContext{Args: runtime.RawExtension{Raw: []byte(tt.raw)}})
 			if plugin.TTFTTPOTWeightFactor != defaultTTFTTPOTWeightFactor {
 				t.Fatalf("expected default weight factor %v, got %v", defaultTTFTTPOTWeightFactor, plugin.TTFTTPOTWeightFactor)
 			}
@@ -166,7 +178,7 @@ func TestNewLeastLatencyAcceptsWeightBounds(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			plugin := NewLeastLatency(runtime.RawExtension{Raw: []byte("TTFTTPOTWeightFactor: " + tt.raw)})
+			plugin := NewLeastLatency(BuildContext{Args: runtime.RawExtension{Raw: []byte("TTFTTPOTWeightFactor: " + tt.raw)}})
 			if plugin.TTFTTPOTWeightFactor != tt.expect {
 				t.Fatalf("expected weight %v, got %v", tt.expect, plugin.TTFTTPOTWeightFactor)
 			}

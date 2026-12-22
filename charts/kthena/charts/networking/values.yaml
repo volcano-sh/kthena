@@ -1,6 +1,8 @@
 kthenaRouter:
   # replicas is the number of kthena-router instances to run.
   replicas: 1
+  # strategy is the Deployment update strategy for the router pods; empty keeps the Kubernetes default (RollingUpdate)
+  strategy: {}
   enabled: true
   # metrics configures the dedicated internal Prometheus listener.
   metrics:
@@ -49,6 +51,21 @@ kthenaRouter:
   # -- Drain timeout for kthena-router graceful shutdown.
   # -- This should be less than terminationGracePeriodSeconds.
   drainTimeout: 5m
+  # batch configures the OpenAI-compatible batch API (batches not yet in Gateway API mode)
+  batch:
+    # enabled turns the batch API on; it needs redis-config (<release>-redis-config for scoped routers)
+    enabled: false
+    # storage is the volume that every router replica shares
+    storage:
+      # claimName is an existing PersistentVolumeClaim; it must be ReadWriteMany when replicas is more than one, and one replica on a ReadWriteOnce claim needs strategy.type Recreate
+      claimName: ""
+      # mountPath is where the claim is mounted in the router container
+      mountPath: /var/lib/kthena/batch
+      # fsGroup lets the router user write to the volume; it matches the user of the router image
+      fsGroup: 65532
+    limits:
+      # maxFileBytes caps one uploaded file (default: 200 MB)
+      maxFileBytes: 209715200
   # fairness configuration for request scheduling
   fairness:
     # enabled controls whether fairness scheduling is active
@@ -93,6 +110,45 @@ kthenaRouter:
     format: "text"
     # output specifies where to write logs: "stdout", "stderr", or file path (default: stdout)
     output: "stdout"
+    # includeUpstreamUsage records the input and cached-input token counts reported
+    # in the upstream usage as upstream_input_tokens and cached_input_tokens.
+    # Rendered into the router ConfigMap as accessLog.includeUpstreamUsage.
+    includeUpstreamUsage: false
+    # claimFields maps access log field names to top-level JWT claim names. Each
+    # request with a JWT validated by the router's auth section logs the mapped
+    # claims under these names; it has no effect while JWT authentication or
+    # access logging is disabled. Field names must match ^[a-z][a-z0-9_]*$ and
+    # cannot reuse a built-in field; at most 8 fields are allowed.
+    # Rendered into the router ConfigMap as accessLog.claimFields.
+    # Example mappings for common issuers; check the claims your tokens carry:
+    #   Keycloak:
+    #     claimFields:
+    #       user_id: sub
+    #       client_id: azp
+    #       tenant: <custom realm claim, added with a protocol mapper>
+    #   Microsoft Entra ID:
+    #     claimFields:
+    #       user_id: oid
+    #       tenant: tid
+    #   Auth0 (namespaced custom claims are top-level claim names):
+    #     claimFields:
+    #       user_id: sub
+    #       tenant: https://example.com/tenant
+    claimFields: {}
+  # watchScope limits the objects kthena-router watches, so that it serves only
+  # a subset of models. It is rendered into the router ConfigMap as watchScope
+  # and is not supported together with gatewayAPI.enabled. It is also passed to
+  # kthena-tokenizer as WATCH_NAMESPACE and WATCH_LABEL_SELECTOR.
+  watchScope:
+    # namespace limits ModelRoutes, ModelServers, ExternalModelProviders,
+    # credential Secrets and Pods to this namespace. Omitted or empty watches all
+    # namespaces and requires empty matchLabels. Scoped routers use release-specific names.
+    namespace: ""
+    labelSelector:
+      # matchLabels limits ModelRoutes, ModelServers and ExternalModelProviders to
+      # those carrying all of these labels within the namespace. Quote values.
+      # Non-empty labels require a namespace. Pods are not filtered by these labels.
+      matchLabels: {}
   # gatewayAPI configuration
   gatewayAPI:
     # enabled controls whether Gateway API related features are enabled

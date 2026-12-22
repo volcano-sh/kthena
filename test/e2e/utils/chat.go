@@ -82,21 +82,21 @@ func CheckChatCompletionsWithHeaders(t *testing.T, modelName string, messages []
 // SendChatRequestWithRetry sends a chat completions request with retry logic but without assertions.
 // It returns the final response regardless of status code.
 func SendChatRequestWithRetry(t *testing.T, url string, modelName string, messages []ChatMessage, headers map[string]string) *ChatCompletionsResponse {
-	return sendChatRequestWithRetry(t, url, modelName, messages, headers, false)
+	return sendChatRequestWithRetry(t, url, modelName, messages, headers, DefaultChatMaxTokens, false)
 }
 
 // SendChatRequestWithRetryQuiet is like SendChatRequestWithRetry but does not log response status/body on success.
 // Use it in loops or high-volume checks to avoid log flood (e.g. TestModelRouteSubsetShared weighted distribution).
 func SendChatRequestWithRetryQuiet(t *testing.T, url string, modelName string, messages []ChatMessage, headers map[string]string) *ChatCompletionsResponse {
-	return sendChatRequestWithRetry(t, url, modelName, messages, headers, true)
+	return sendChatRequestWithRetry(t, url, modelName, messages, headers, DefaultChatMaxTokens, true)
 }
 
-func sendChatRequestWithRetry(t *testing.T, url string, modelName string, messages []ChatMessage, headers map[string]string, quiet bool) *ChatCompletionsResponse {
+func sendChatRequestWithRetry(t *testing.T, url string, modelName string, messages []ChatMessage, headers map[string]string, maxTokens int, quiet bool) *ChatCompletionsResponse {
 	requestBody := ChatCompletionsRequest{
 		Model:     modelName,
 		Messages:  messages,
 		Stream:    false,
-		MaxTokens: DefaultChatMaxTokens,
+		MaxTokens: maxTokens,
 	}
 
 	jsonData, err := json.Marshal(requestBody)
@@ -183,7 +183,11 @@ func sendChatRequestWithRetry(t *testing.T, url string, modelName string, messag
 }
 
 func CheckChatCompletionsWithURLAndHeaders(t *testing.T, url string, modelName string, messages []ChatMessage, headers map[string]string) *ChatCompletionsResponse {
-	resp := SendChatRequestWithRetry(t, url, modelName, messages, headers)
+	return checkChatCompletions(t, url, modelName, messages, headers, DefaultChatMaxTokens)
+}
+
+func checkChatCompletions(t *testing.T, url string, modelName string, messages []ChatMessage, headers map[string]string, maxTokens int) *ChatCompletionsResponse {
+	resp := sendChatRequestWithRetry(t, url, modelName, messages, headers, maxTokens, false)
 
 	// Assert successful response
 	assert.Equal(t, http.StatusOK, resp.StatusCode, "Expected HTTP 200 status code")

@@ -23,6 +23,7 @@ class EngineType(Enum):
     VLLM = "vllm"
     SGLANG = "sglang"
     VLLM_DISAGGREGATED = "vllmdisaggregated"
+    TENSORRTLLM = "tensorrtllm"
 
 
 class StandardMetricNames:
@@ -46,8 +47,17 @@ STANDARD_RULES: Dict[str, List[MetricOperator]] = {
             "vllm:time_to_first_token_seconds",
             StandardMetricNames.TIME_TO_FIRST_TOKEN_SECONDS,
         ),
+        # vLLM 0.10.2 added vllm:inter_token_latency_seconds as the new name of
+        # this histogram, 0.12 hid the old name by default and 0.15 removed it.
+        # Both rules stay, so every vLLM version maps to the same standard
+        # name. A version that exposes both names still yields one standard
+        # family (see MetricAdapter).
         RenameMetric(
             "vllm:time_per_output_token_seconds",
+            StandardMetricNames.TIME_PER_OUTPUT_TOKEN_SECONDS,
+        ),
+        RenameMetric(
+            "vllm:inter_token_latency_seconds",
             StandardMetricNames.TIME_PER_OUTPUT_TOKEN_SECONDS,
         ),
         RenameMetric(
@@ -60,7 +70,12 @@ STANDARD_RULES: Dict[str, List[MetricOperator]] = {
             "sglang:generation_tokens",
             StandardMetricNames.GENERATION_TOKENS,
         ),
-        RenameMetric("sglang:num_queue_reqs", StandardMetricNames.NUM_REQUESTS_WAITING),
+        # SGLang publishes priority breakdowns beside each scheduler's total.
+        RenameMetric(
+            "sglang:num_queue_reqs",
+            StandardMetricNames.NUM_REQUESTS_WAITING,
+            sample_filter=lambda sample: not sample.labels.get("priority"),
+        ),
         RenameMetric(
             "sglang:time_to_first_token_seconds",
             StandardMetricNames.TIME_TO_FIRST_TOKEN_SECONDS,
@@ -74,6 +89,7 @@ STANDARD_RULES: Dict[str, List[MetricOperator]] = {
             StandardMetricNames.E2E_REQUEST_LATENCY_SECONDS,
         ),
     ],
+    EngineType.TENSORRTLLM.value: [],
 }
 
 
@@ -95,6 +111,8 @@ class MetricStandard:
             return EngineType.VLLM
         if engine.lower() == EngineType.SGLANG.value:
             return EngineType.SGLANG
+        if engine.lower() == EngineType.TENSORRTLLM.value:
+            return EngineType.TENSORRTLLM
         supported_engines = list(STANDARD_RULES.keys())
         raise UnsupportedEngineError(
             f"Unsupported engine: {engine}. "

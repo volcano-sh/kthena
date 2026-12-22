@@ -24,6 +24,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/watch"
+	clienttesting "k8s.io/client-go/testing"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 	gatewayfake "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned/fake"
 	gatewayinformers "sigs.k8s.io/gateway-api/pkg/client/informers/externalversions"
@@ -55,7 +57,7 @@ func TestGatewayController_Lifecycle(t *testing.T) {
 	gatewayInformerFactory := gatewayinformers.NewSharedInformerFactory(gatewayClient, 0)
 	store := datastore.New()
 
-	controller, err := NewGatewayController(gatewayInformerFactory, store)
+	controller, err := NewGatewayController(gatewayInformerFactory, store, gatewayClient)
 	require.NoError(t, err)
 
 	stop := make(chan struct{})
@@ -143,7 +145,7 @@ func TestGatewayController_GatewayClassFilter(t *testing.T) {
 	gatewayInformerFactory := gatewayinformers.NewSharedInformerFactory(gatewayClient, 0)
 	store := datastore.New()
 
-	controller, err := NewGatewayController(gatewayInformerFactory, store)
+	controller, err := NewGatewayController(gatewayInformerFactory, store, gatewayClient)
 	require.NoError(t, err)
 
 	stop := make(chan struct{})
@@ -183,12 +185,56 @@ func TestGatewayController_GatewayClassFilter(t *testing.T) {
 	})
 }
 
+func TestGatewayController_DeletedWhileWatchIsDown(t *testing.T) {
+	ctx := context.Background()
+	gatewayClient := gatewayfake.NewSimpleClientset() //nolint:staticcheck
+	_, err := gatewayClient.GatewayV1().Gateways("default").Create(
+		ctx, newTestGateway("gateway", "default", DefaultGatewayClassName), metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	// The first watch never delivers the deletion, so the informer only learns of it from the relist.
+	watches := make(chan *watch.FakeWatcher, 1)
+	gatewayClient.PrependWatchReactor("gateways", func(clienttesting.Action) (bool, watch.Interface, error) {
+		w := watch.NewFake()
+		select {
+		case watches <- w:
+			return true, w, nil
+		default:
+			return false, nil, nil
+		}
+	})
+
+	gatewayInformerFactory := gatewayinformers.NewSharedInformerFactory(gatewayClient, 0)
+	store := datastore.New()
+	controller, err := NewGatewayController(gatewayInformerFactory, store, gatewayClient)
+	require.NoError(t, err)
+
+	stop := make(chan struct{})
+	defer close(stop)
+	gatewayInformerFactory.Start(stop)
+	go func() { _ = controller.Run(stop) }()
+
+	require.Eventually(t, func() bool {
+		return store.GetGateway("default/gateway") != nil && len(watches) == 1
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, gatewayClient.GatewayV1().Gateways("default").Delete(ctx, "gateway", metav1.DeleteOptions{}))
+	(<-watches).Stop()
+
+	require.Eventually(t, func() bool {
+		_, err := controller.gatewayLister.Gateways("default").Get("gateway")
+		return err != nil
+	}, 20*time.Second, 50*time.Millisecond, "informer should drop the Gateway after the relist")
+	assert.Eventually(t, func() bool { return store.GetGateway("default/gateway") == nil },
+		2*time.Second, 10*time.Millisecond, "deleted Gateway is still in the store")
+}
+
 func TestGatewayController_ErrorHandling(t *testing.T) {
 	gatewayClient := gatewayfake.NewSimpleClientset() //nolint:staticcheck
 	gatewayInformerFactory := gatewayinformers.NewSharedInformerFactory(gatewayClient, 0)
 	store := datastore.New()
 
-	controller, err := NewGatewayController(gatewayInformerFactory, store)
+	controller, err := NewGatewayController(gatewayInformerFactory, store, gatewayClient)
 	require.NoError(t, err)
 
 	stop := make(chan struct{})
@@ -213,7 +259,7 @@ func TestGatewayController_WorkQueueProcessing(t *testing.T) {
 	gatewayInformerFactory := gatewayinformers.NewSharedInformerFactory(gatewayClient, 0)
 	store := datastore.New()
 
-	controller, err := NewGatewayController(gatewayInformerFactory, store)
+	controller, err := NewGatewayController(gatewayInformerFactory, store, gatewayClient)
 	require.NoError(t, err)
 
 	stop := make(chan struct{})

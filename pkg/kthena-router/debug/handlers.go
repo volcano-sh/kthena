@@ -57,12 +57,13 @@ type RouteInfo struct {
 }
 
 type ModelServerResponse struct {
-	Name           string                     `json:"name"`
-	Namespace      string                     `json:"namespace"`
-	Spec           aiv1alpha1.ModelServerSpec `json:"spec"`
-	AssociatedPods []string                   `json:"associatedPods,omitempty"`
-	DecodePods     []string                   `json:"decodePods,omitempty"`
-	PrefillPods    []string                   `json:"prefillPods,omitempty"`
+	Name           string                       `json:"name"`
+	Namespace      string                       `json:"namespace"`
+	Spec           aiv1alpha1.ModelServerSpec   `json:"spec"`
+	Status         aiv1alpha1.ModelServerStatus `json:"status"`
+	AssociatedPods []string                     `json:"associatedPods,omitempty"`
+	DecodePods     []string                     `json:"decodePods,omitempty"`
+	PrefillPods    []string                     `json:"prefillPods,omitempty"`
 }
 
 type PodResponse struct {
@@ -118,7 +119,7 @@ type InferencePoolResponse struct {
 func (h *DebugHandler) ListModelRoutes(c *gin.Context) {
 	modelRoutes := h.store.GetAllModelRoutes()
 
-	var responses []ModelRouteResponse
+	responses := make([]ModelRouteResponse, 0, len(modelRoutes))
 	for namespacedName, mr := range modelRoutes {
 		parts := strings.Split(namespacedName, "/")
 		if len(parts) != 2 {
@@ -141,12 +142,13 @@ func (h *DebugHandler) ListModelRoutes(c *gin.Context) {
 func (h *DebugHandler) ListModelServers(c *gin.Context) {
 	modelServers := h.store.GetAllModelServers()
 
-	var responses []ModelServerResponse
+	responses := make([]ModelServerResponse, 0, len(modelServers))
 	for namespacedName, ms := range modelServers {
 		response := ModelServerResponse{
 			Name:      namespacedName.Name,
 			Namespace: namespacedName.Namespace,
 			Spec:      ms.Spec,
+			Status:    ms.Status,
 		}
 
 		// Get associated pods
@@ -192,7 +194,7 @@ func (h *DebugHandler) ListModelServers(c *gin.Context) {
 func (h *DebugHandler) ListPods(c *gin.Context) {
 	pods := h.store.GetAllPods()
 
-	var responses []PodResponse
+	responses := make([]PodResponse, 0, len(pods))
 	for namespacedName, podInfo := range pods {
 		response := h.convertPodInfoToResponse(namespacedName, podInfo, false)
 		responses = append(responses, response)
@@ -205,7 +207,7 @@ func (h *DebugHandler) ListPods(c *gin.Context) {
 func (h *DebugHandler) ListGateways(c *gin.Context) {
 	gateways := h.store.GetAllGateways()
 
-	var responses []GatewayResponse
+	responses := make([]GatewayResponse, 0, len(gateways))
 	for _, gw := range gateways {
 		response := GatewayResponse{
 			Name:      gw.Name,
@@ -223,7 +225,7 @@ func (h *DebugHandler) ListGateways(c *gin.Context) {
 func (h *DebugHandler) ListHTTPRoutes(c *gin.Context) {
 	httpRoutes := h.store.GetAllHTTPRoutes()
 
-	var responses []HTTPRouteResponse
+	responses := make([]HTTPRouteResponse, 0, len(httpRoutes))
 	for _, hr := range httpRoutes {
 		if hr == nil {
 			continue
@@ -244,7 +246,7 @@ func (h *DebugHandler) ListHTTPRoutes(c *gin.Context) {
 func (h *DebugHandler) ListInferencePools(c *gin.Context) {
 	inferencePools := h.store.GetAllInferencePools()
 
-	var responses []InferencePoolResponse
+	responses := make([]InferencePoolResponse, 0, len(inferencePools))
 	for _, ip := range inferencePools {
 		if ip == nil {
 			continue
@@ -315,6 +317,7 @@ func (h *DebugHandler) GetModelServer(c *gin.Context) {
 		Name:      name,
 		Namespace: namespace,
 		Spec:      ms.Spec,
+		Status:    ms.Status,
 	}
 
 	// Get associated pods
@@ -504,4 +507,49 @@ func (h *DebugHandler) convertPodInfoToResponse(namespacedName types.NamespacedN
 	}
 
 	return response
+}
+
+// SchedulerProfileResponse is the API representation of a SchedulerProfile.
+type SchedulerProfileResponse struct {
+	Name      string                          `json:"name"`
+	Namespace string                          `json:"namespace"`
+	Spec      aiv1alpha1.SchedulerProfileSpec `json:"spec"`
+}
+
+// ListSchedulerProfiles handles GET /debug/schedulerprofiles
+func (h *DebugHandler) ListSchedulerProfiles(c *gin.Context) {
+	profiles := h.store.GetAllSchedulerProfiles()
+
+	responses := make([]SchedulerProfileResponse, 0, len(profiles))
+	for namespacedName, profile := range profiles {
+		responses = append(responses, SchedulerProfileResponse{
+			Name:      namespacedName.Name,
+			Namespace: namespacedName.Namespace,
+			Spec:      profile.Spec,
+		})
+	}
+
+	c.JSON(http.StatusOK, gin.H{"schedulerprofiles": responses})
+}
+
+// GetSchedulerProfile handles GET /debug/namespaces/{namespace}/schedulerprofiles/{name}
+func (h *DebugHandler) GetSchedulerProfile(c *gin.Context) {
+	namespace := c.Param("namespace")
+	name := c.Param("name")
+	if namespace == "" || name == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "namespace and name parameters are required"})
+		return
+	}
+
+	profile := h.store.GetSchedulerProfile(types.NamespacedName{Namespace: namespace, Name: name})
+	if profile == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "SchedulerProfile not found"})
+		return
+	}
+
+	c.JSON(http.StatusOK, SchedulerProfileResponse{
+		Name:      name,
+		Namespace: namespace,
+		Spec:      profile.Spec,
+	})
 }

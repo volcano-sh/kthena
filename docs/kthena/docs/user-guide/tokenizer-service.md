@@ -16,7 +16,7 @@ The tokenizer service moves this work to a cheap CPU-only component that can sca
 ## How it works
 
 1. The service watches ModelServer objects (all namespaces by default) and reads their `spec.model` field.
-2. For each served model with a configured tokenizer source, it launches a `vllm launch render` subprocess — vLLM's tokenizer/renderer frontend that loads no model weights and needs no GPU — and proxies the vLLM-compatible `/tokenize` API to it. The renderer is a Python CLI with an HTTP interface, so a local subprocess per model is the inherent cost of reusing the engine's exact tokenization behavior; the supervising control plane and frontend are a single static Go binary.
+2. For each served model with a configured tokenizer source, it launches a `vllm launch render` subprocess — vLLM's tokenizer/renderer frontend that loads no model weights and needs no GPU — and proxies the vLLM-compatible `/tokenize` API and the `/v1/chat/completions/render`, `/v1/responses/render` and `/v1/messages/render` APIs to it. The router uses the render API for prompts with media (see [Multimodal Requests](./multimodal#kv-cache-aware)). Only prompts whose media is inline (data URLs or `input_audio`) are sent to the service; media passed by URL is rendered on a vLLM pod instead, so the service never fetches client-provided URLs. The renderer is a Python CLI with an HTTP interface, so a local subprocess per model is the inherent cost of reusing the engine's exact tokenization behavior; the supervising control plane and frontend are a single static Go binary.
 3. Because `spec.model` is an engine-side alias (`served-model-name`) and not necessarily a loadable model identifier, the tokenizer source must be configured explicitly per served name via the `models` map (a Hugging Face repository id or a mounted local path). The alias is passed to the renderer via `--served-model-name`.
 4. If no renderer is ready for the requested model (unmapped, still loading, or failed), the frontend returns `503` and the router falls back to engine tokenization (unless fallback is disabled).
 
@@ -62,7 +62,9 @@ helm upgrade --install kthena charts/kthena -n kthena-system \
 
 ## Router configuration
 
-Enable the tokenizer service in the `kvcache-aware` plugin args of the router ConfigMap (`kthena-router-config`):
+Enable the tokenizer service in the `kvcache-aware` plugin args of the router ConfigMap (`kthena-router-config`).
+For a [scoped release](./router-watch-scope.md#running-several-scoped-routers) named `blue`, use
+`kthena-blue-router-config` and, in standalone mode, the `kthena-blue-tokenizer` Service.
 
 ```yaml
 scheduler:
@@ -120,40 +122,51 @@ Service environment variables (advanced, set via `extraEnv`):
 | ---------------------------------- | ---------- | ------------------------------------------------------------------------------ |
 | `MODEL_TOKENIZERS`                 | `{}`       | JSON object mapping served model names to tokenizer sources (set via `models`) |
 | `MAX_TOKENIZERS`                   | `8`        | Cap on concurrently running renderers                                          |
-| `WATCH_NAMESPACE`                  | `""` (all) | Restrict the ModelServer watch to one namespace                                |
+| `WATCH_NAMESPACE`                  | `""` (all) | Restrict the ModelServer watch to one namespace. Set from the router [watch scope](./router-watch-scope.md) |
+| `WATCH_LABEL_SELECTOR`             | `""` (all) | Restrict the ModelServer watch within `WATCH_NAMESPACE` to a selector such as `team=a`. Requires `WATCH_NAMESPACE` when set. Both come from the router [watch scope](./router-watch-scope.md). |
 | `VLLM_RENDER_EXTRA_ARGS`           | —          | Extra arguments appended to every renderer command, e.g. `--trust-remote-code` |
 | `RENDERER_STARTUP_TIMEOUT_SECONDS` | `600`      | Max time for a renderer to become healthy (includes tokenizer download)        |
-| `RENDERER_MAX_RESTARTS`            | `3`        | Restart budget for a crashed renderer                                          |
+| `RENDERER_MAX_RESTARTS`            | `3`        | Consecutive restarts allowed for a crashed renderer                            |
+| `RENDERER_STABLE_WINDOW_SECONDS`   | `600`      | How long a renderer must run while ready before its budget is restored         |
+| `MAX_REQUEST_BODY_BYTES`           | `10485760` | Max proxied request body; raise it for larger inline media. Larger requests get `413` and the router falls back to engine rendering (unless fallback is disabled) |
 | `HF_TOKEN`                         | —          | Hugging Face token for gated models                                            |
 | `HF_ENDPOINT`                      | —          | Alternative Hugging Face endpoint, e.g. a private mirror                       |
 
 ## Verification
 
-1. Check that the tokenizer discovered your models:
+1. Run the port-forward command for your deployment mode and leave it running. If you changed the Helm `port` value, replace the second `8100` with that value:
 
    ```bash
+   # Sidecar mode (default)
+   kubectl -n kthena-system port-forward deployment/kthena-router 8100:8100
+
    # Standalone mode
-   kubectl -n kthena-system port-forward svc/kthena-tokenizer 8100:8100 &
-   curl -s localhost:8100/models | jq
+   kubectl -n kthena-system port-forward svc/kthena-tokenizer 8100:8100
    ```
 
-   Expected output once the renderer is ready:
+2. In a second terminal, check that the tokenizer discovered your models:
+
+   ```bash
+   curl -fsS http://localhost:8100/models | jq
+   ```
+
+   Look for `"status": "ready"` for the model you want to test. For the `qwen3` mapping above, the response looks like this:
 
    ```json
-   {"models": [{"model": "qwen3", "source": "Qwen/Qwen3-0.6B", "status": "ready", "port": 8200, "restarts": 0, "lastError": ""}]}
+   {"models": [{"model": "qwen3", "source": "/models/qwen3", "status": "ready", "port": 8200, "restarts": 0, "lastError": ""}]}
    ```
 
-2. Tokenize directly against the service:
+3. Tokenize directly against the service. Substitute a model name listed as ready in the previous step:
 
    ```bash
-   curl -s localhost:8100/tokenize \
+   curl -fsS http://localhost:8100/tokenize \
      -H 'Content-Type: application/json' \
      -d '{"model": "qwen3", "prompt": "Hello, world!"}' | jq
    ```
 
-3. Send an inference request through the router and confirm in the router logs (`-v=4`) that tokenization no longer targets engine pod IPs, and that `KVCacheAware.Score` reports tokens.
+4. Send an inference request through the router and confirm in the router logs (`-v=4`) that tokenization no longer targets engine pod IPs, and that `KVCacheAware.Score` reports tokens.
 
-4. Test the fallback: scale the tokenizer to zero (or request a model it has not loaded) and confirm requests still route successfully with a router log line like `tokenizer service failed for model ..., falling back to engine`.
+5. With fallback enabled, send a text-only request through the router for a model that has a healthy inference backend but no tokenizer mapping. Confirm that the request succeeds and the router logs `tokenizer service failed for model ..., falling back to engine`.
 
 ## Troubleshooting
 

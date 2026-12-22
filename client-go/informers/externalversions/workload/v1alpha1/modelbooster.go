@@ -28,16 +28,45 @@ import (
 	apisworkloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
+	schema "k8s.io/apimachinery/pkg/runtime/schema"
 	watch "k8s.io/apimachinery/pkg/watch"
 	cache "k8s.io/client-go/tools/cache"
 )
 
 // ModelBoosterInformer provides access to a shared informer and lister for
-// ModelBoosters.
+// ModelBoosters. Prefer using the type-safe variant (see [TypedModelBoosterInformer]).
 type ModelBoosterInformer interface {
 	Informer() cache.SharedIndexInformer
 	Lister() workloadv1alpha1.ModelBoosterLister
 }
+
+// TypedModelBoosterInformer provides access to a shared informer and lister for
+// ModelBoosters, including the type-safe TypedInformer variant.
+// It is a superset of ModelBoosterInformer.
+type TypedModelBoosterInformer interface {
+	Informer() cache.SharedIndexInformer
+	TypedInformer() ModelBoosterIndexInformer
+	Lister() workloadv1alpha1.ModelBoosterLister
+}
+
+// ModelBoosterIndexInformer is a wrapper around the underlying [cache.SharedIndexInformer]
+// with type-safe variants of several methods.
+type ModelBoosterIndexInformer cache.TypedSharedIndexInformer[*apisworkloadv1alpha1.ModelBooster]
+
+// ModelBoosterHandlerFuncs is a specialization of [cache.TypedResourceEventHandlerFuncs] for ModelBooster.
+type ModelBoosterHandlerFuncs = cache.TypedResourceEventHandlerFuncs[*apisworkloadv1alpha1.ModelBooster]
+
+// ModelBoosterDetailedHandlerFuncs is a specialization of [cache.TypedResourceEventHandlerDetailedFuncs] for ModelBooster.
+type ModelBoosterDetailedHandlerFuncs = cache.TypedResourceEventHandlerDetailedFuncs[*apisworkloadv1alpha1.ModelBooster]
+
+// ModelBoosterFilteringHandler is a specialization of [cache.TypedFilteringResourceEventHandler] for ModelBooster.
+type ModelBoosterFilteringHandler = cache.TypedFilteringResourceEventHandler[*apisworkloadv1alpha1.ModelBooster]
+
+// ModelBoosterIndexers is a specialization of [cache.TypedIndexers] for ModelBooster.
+type ModelBoosterIndexers = cache.TypedIndexers[*apisworkloadv1alpha1.ModelBooster]
+
+// DeletedModelBooster is a specialization of [cache.DeletedObject] for ModelBooster.
+type DeletedModelBooster = cache.DeletedObject[*apisworkloadv1alpha1.ModelBooster]
 
 type modelBoosterInformer struct {
 	factory          internalinterfaces.SharedInformerFactory
@@ -48,55 +77,132 @@ type modelBoosterInformer struct {
 // NewModelBoosterInformer constructs a new informer for ModelBooster type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedModelBoosterInformer]).
 func NewModelBoosterInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers) cache.SharedIndexInformer {
-	return NewFilteredModelBoosterInformer(client, namespace, resyncPeriod, indexers, nil)
+	return NewModelBoosterInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers})
+}
+
+// NewTypedModelBoosterInformer constructs a new informer for ModelBooster type.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedModelBoosterInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers ModelBoosterIndexers) ModelBoosterIndexInformer {
+	return NewTypedModelBoosterInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.TypedIndexersToIndexers(indexers)})
 }
 
 // NewFilteredModelBoosterInformer constructs a new informer for ModelBooster type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedFilteredModelBoosterInformer]).
 func NewFilteredModelBoosterInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) cache.SharedIndexInformer {
-	return cache.NewSharedIndexInformer(
+	return NewTypedModelBoosterInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers, TweakListOptions: tweakListOptions})
+}
+
+// NewTypedFilteredModelBoosterInformer constructs a new informer for ModelBooster type.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedFilteredModelBoosterInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers ModelBoosterIndexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) ModelBoosterIndexInformer {
+	return NewTypedModelBoosterInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.TypedIndexersToIndexers(indexers), TweakListOptions: tweakListOptions})
+}
+
+// NewModelBoosterInformerWithOptions constructs a new informer for ModelBooster type with additional options.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedModelBoosterInformerWithOptions]).
+func NewModelBoosterInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) cache.SharedIndexInformer {
+	return NewTypedModelBoosterInformerWithOptions(client, namespace, options)
+}
+
+// NewTypedModelBoosterInformerWithOptions constructs a new informer for ModelBooster type with additional options.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedModelBoosterInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) ModelBoosterIndexInformer {
+	gvr := schema.GroupVersionResource{Group: "workload.serving.volcano.sh", Version: "v1alpha1", Resource: "modelboosters"}
+	identifier := options.InformerName.WithResource(gvr)
+	tweakListOptions := options.TweakListOptions
+	return cache.NewTypedSharedIndexInformer[*apisworkloadv1alpha1.ModelBooster](cache.NewSharedIndexInformerWithOptions(
 		cache.ToListWatcherWithWatchListSemantics(&cache.ListWatch{
-			ListFunc: func(options v1.ListOptions) (runtime.Object, error) {
+			ListFunc: func(opts v1.ListOptions) (runtime.Object, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.WorkloadV1alpha1().ModelBoosters(namespace).List(context.Background(), options)
+				return client.WorkloadV1alpha1().ModelBoosters(namespace).List(context.Background(), opts)
 			},
-			WatchFunc: func(options v1.ListOptions) (watch.Interface, error) {
+			WatchFunc: func(opts v1.ListOptions) (watch.Interface, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.WorkloadV1alpha1().ModelBoosters(namespace).Watch(context.Background(), options)
+				return client.WorkloadV1alpha1().ModelBoosters(namespace).Watch(context.Background(), opts)
 			},
-			ListWithContextFunc: func(ctx context.Context, options v1.ListOptions) (runtime.Object, error) {
+			ListWithContextFunc: func(ctx context.Context, opts v1.ListOptions) (runtime.Object, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.WorkloadV1alpha1().ModelBoosters(namespace).List(ctx, options)
+				return client.WorkloadV1alpha1().ModelBoosters(namespace).List(ctx, opts)
 			},
-			WatchFuncWithContext: func(ctx context.Context, options v1.ListOptions) (watch.Interface, error) {
+			WatchFuncWithContext: func(ctx context.Context, opts v1.ListOptions) (watch.Interface, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.WorkloadV1alpha1().ModelBoosters(namespace).Watch(ctx, options)
+				return client.WorkloadV1alpha1().ModelBoosters(namespace).Watch(ctx, opts)
 			},
 		}, client),
 		&apisworkloadv1alpha1.ModelBooster{},
-		resyncPeriod,
-		indexers,
-	)
+		cache.SharedIndexInformerOptions{
+			ResyncPeriod: options.ResyncPeriod,
+			Indexers:     options.Indexers,
+			Identifier:   identifier,
+		},
+	))
 }
 
 func (f *modelBoosterInformer) defaultInformer(client versioned.Interface, resyncPeriod time.Duration) cache.SharedIndexInformer {
-	return NewFilteredModelBoosterInformer(client, f.namespace, resyncPeriod, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, f.tweakListOptions)
+	return NewTypedModelBoosterInformerWithOptions(client, f.namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, InformerName: f.factory.InformerName(), TweakListOptions: f.tweakListOptions})
 }
 
 func (f *modelBoosterInformer) Informer() cache.SharedIndexInformer {
-	return f.factory.InformerFor(&apisworkloadv1alpha1.ModelBooster{}, f.defaultInformer)
+	return f.TypedInformer()
+}
+
+func (f *modelBoosterInformer) TypedInformer() ModelBoosterIndexInformer {
+	return cache.NewTypedSharedIndexInformer[*apisworkloadv1alpha1.ModelBooster](f.factory.InformerFor(&apisworkloadv1alpha1.ModelBooster{}, f.defaultInformer))
 }
 
 func (f *modelBoosterInformer) Lister() workloadv1alpha1.ModelBoosterLister {
 	return workloadv1alpha1.NewModelBoosterLister(f.Informer().GetIndexer())
+}
+
+// ToTypedModelBoosterInformer converts an untyped informer into a TypedModelBoosterInformer.
+//
+// WARNING: this conversion is only safe if the informer handles objects of type
+// *ModelBooster. If that is not the case, calling type-safe methods of the returned
+// TypedModelBoosterInformer leads to runtime panics. A safer alternative is to pass
+// around a TypedModelBoosterInformer instances that was obtained from a
+// SharedInformerFactory.
+func ToTypedModelBoosterInformer(informer ModelBoosterInformer) TypedModelBoosterInformer {
+	if informer, ok := informer.(TypedModelBoosterInformer); ok {
+		return informer
+	}
+	return &modelBoosterTypedInformerAdapter{informer}
+}
+
+type modelBoosterTypedInformerAdapter struct {
+	ModelBoosterInformer
+}
+
+func (a *modelBoosterTypedInformerAdapter) TypedInformer() ModelBoosterIndexInformer {
+	return cache.NewTypedSharedIndexInformer[*apisworkloadv1alpha1.ModelBooster](a.Informer())
+}
+
+// ToModelBoosterIndexInformer converts an untyped informer into a ModelBoosterIndexInformer.
+//
+// WARNING: this conversion is only safe if the informer handles objects of type
+// *ModelBooster. If that is not the case, calling type-safe methods of the returned
+// ModelBoosterIndexInformer leads to runtime panics. A safer alternative is to pass
+// around a ModelBoosterIndexInformer instances that was obtained from a
+// SharedInformerFactory.
+func ToModelBoosterIndexInformer(informer cache.SharedIndexInformer) ModelBoosterIndexInformer {
+	if informer, ok := informer.(ModelBoosterIndexInformer); ok {
+		return informer
+	}
+	return cache.NewTypedSharedIndexInformer[*apisworkloadv1alpha1.ModelBooster](informer)
 }

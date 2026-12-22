@@ -10,6 +10,8 @@ As inference requests change in real-time, the required hardware resources also 
 
 Kthena Autoscaler periodically collects runtime metrics from the Pods of managed serving instances. Based on user-specified monitoring metrics and their target values, it calculates the required number of serving instances and performs scaling operations according to configured scaling policies.
 
+When a target has several scaling metrics, Kthena uses the largest replica recommendation. If a configured metric yields no recommendation for that cycle, Kthena holds the current replica count when the available metrics suggest scaling down. The available metrics can still trigger scale-up, and configured replica bounds still apply.
+
 <div style={{ textAlign: 'center' }}>
   <LightboxImage src={architectureAutoscaler} alt="architecture-autoscaler"></LightboxImage>
 </div>

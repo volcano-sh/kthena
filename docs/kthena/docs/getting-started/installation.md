@@ -27,11 +27,17 @@ Before installing Kthena, ensure you have the following:
 
 Kthena Helm charts are published to the GitHub Container Registry (GHCR).
 
-1. **Install Kthena directly from GHCR:**
+1. **Install Kthena:**
 
    ```bash
-   helm install kthena oci://ghcr.io/volcano-sh/charts/kthena --version v1.0.0 --namespace kthena-system --create-namespace
+   helm install kthena oci://ghcr.io/volcano-sh/charts/kthena --version v1.1.0 --namespace kthena-system --create-namespace
    ```
+
+   Chart versions on GHCR have a `v` prefix (for example, `--version v1.1.0`), and `--version` is required.
+
+:::note
+Starting with v1.2.0, charts will be published to the [volcano-sh Helm repository](https://github.com/volcano-sh/helm-charts) in addition to GHCR.
+:::
 
 ### Method 2: Manual Installation with GitHub Release Manifests
 
@@ -85,7 +91,7 @@ Kthena is modular: the **workload** controllers and the **networking** router ar
 **Workload controllers only** — manage model workloads with Kthena while keeping your existing gateway for traffic:
 
 ```bash
-helm install kthena oci://ghcr.io/volcano-sh/charts/kthena \
+helm install kthena oci://ghcr.io/volcano-sh/charts/kthena --version v1.1.0 \
   --namespace kthena-system --create-namespace \
   --set networking.enabled=false
 ```
@@ -93,7 +99,7 @@ helm install kthena oci://ghcr.io/volcano-sh/charts/kthena \
 **Router only** — use Kthena Router as a standalone, model-aware LLM gateway in front of pods managed by Deployments, StatefulSets, another operator, or external providers:
 
 ```bash
-helm install kthena oci://ghcr.io/volcano-sh/charts/kthena \
+helm install kthena oci://ghcr.io/volcano-sh/charts/kthena --version v1.1.0 \
   --namespace kthena-system --create-namespace \
   --set workload.enabled=false
 ```
@@ -115,7 +121,7 @@ kubectl apply --server-side -f kthena/charts/<subchart>/crds/
 
 # 3. Enable the subchart. This example turns on the router; use
 #    `--set workload.enabled=true` to turn on the controllers instead.
-helm upgrade kthena oci://ghcr.io/volcano-sh/charts/kthena \
+helm upgrade kthena oci://ghcr.io/volcano-sh/charts/kthena --version v1.1.0 \
   --namespace kthena-system --reuse-values \
   --set networking.enabled=true
 ```
@@ -125,7 +131,7 @@ helm upgrade kthena oci://ghcr.io/volcano-sh/charts/kthena \
 You can customize the installation by providing values:
 
 ```bash
-helm install kthena oci://ghcr.io/volcano-sh/charts/kthena \
+helm install kthena oci://ghcr.io/volcano-sh/charts/kthena --version v1.1.0 \
   --namespace kthena-system \
   --create-namespace \
   --set workload.controllerManager.replicas=2 \

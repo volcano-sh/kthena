@@ -54,6 +54,9 @@ type Config struct {
 	// WatchNamespace restricts the ModelServer watch; empty means all
 	// namespaces.
 	WatchNamespace string
+	// WatchLabelSelector restricts the ModelServer watch to ModelServers
+	// matching this label selector, e.g. "team=a"; empty means all.
+	WatchLabelSelector string
 	// ResyncPeriod is the informer resync period.
 	ResyncPeriod time.Duration
 	// RendererBasePort is the first local port assigned to a renderer; each
@@ -68,10 +71,19 @@ type Config struct {
 	// RendererStartupTimeout is how long a renderer may take to become
 	// healthy before it is marked failed.
 	RendererStartupTimeout time.Duration
-	// RendererMaxRestarts is the restart budget for a crashed renderer.
+	// RendererMaxRestarts is how many consecutive restarts a crashed renderer
+	// gets; the count resets after it stays ready for RendererStableWindow.
 	RendererMaxRestarts int
+	// RendererStableWindow is how long a renderer must run while ready before
+	// its restart budget is restored.
+	RendererStableWindow time.Duration
 	// ProxyTimeout bounds a proxied /tokenize request.
 	ProxyTimeout time.Duration
+	// MaxRequestBodyBytes bounds proxied request bodies. Render requests
+	// carry inline (base64) media, so it must fit the largest inline media
+	// clients send; larger requests are rejected and the router falls back
+	// to engine-side rendering. Non-positive means the default.
+	MaxRequestBodyBytes int64
 }
 
 // ConfigFromEnv builds the service configuration from environment variables,
@@ -79,17 +91,20 @@ type Config struct {
 func ConfigFromEnv() Config {
 	return Config{
 		Host:                   envString("TOKENIZER_HOST", "0.0.0.0"),
-		Port:                   envInt("TOKENIZER_PORT", 8100),
+		Port:                   envPositiveInt("TOKENIZER_PORT", 8100),
 		ModelTokenizers:        envModelTokenizers(),
-		MaxTokenizers:          envInt("MAX_TOKENIZERS", 8),
+		MaxTokenizers:          envPositiveInt("MAX_TOKENIZERS", 8),
 		WatchNamespace:         envString("WATCH_NAMESPACE", ""),
+		WatchLabelSelector:     envString("WATCH_LABEL_SELECTOR", ""),
 		ResyncPeriod:           time.Duration(envInt("RESYNC_PERIOD_SECONDS", 300)) * time.Second,
-		RendererBasePort:       envInt("RENDERER_BASE_PORT", 8200),
+		RendererBasePort:       envPositiveInt("RENDERER_BASE_PORT", 8200),
 		RendererCommand:        envFields("VLLM_RENDER_COMMAND", "vllm launch render"),
 		RendererExtraArgs:      envFields("VLLM_RENDER_EXTRA_ARGS", ""),
-		RendererStartupTimeout: time.Duration(envInt("RENDERER_STARTUP_TIMEOUT_SECONDS", 600)) * time.Second,
+		RendererStartupTimeout: time.Duration(envPositiveInt("RENDERER_STARTUP_TIMEOUT_SECONDS", 600)) * time.Second,
 		RendererMaxRestarts:    envInt("RENDERER_MAX_RESTARTS", 3),
-		ProxyTimeout:           time.Duration(envInt("PROXY_TIMEOUT_SECONDS", 5)) * time.Second,
+		RendererStableWindow:   time.Duration(envInt("RENDERER_STABLE_WINDOW_SECONDS", 600)) * time.Second,
+		ProxyTimeout:           time.Duration(envPositiveInt("PROXY_TIMEOUT_SECONDS", 5)) * time.Second,
+		MaxRequestBodyBytes:    int64(envInt("MAX_REQUEST_BODY_BYTES", defaultMaxRequestBody)),
 	}
 }
 
@@ -108,6 +123,18 @@ func envInt(name string, def int) int {
 	n, err := strconv.Atoi(v)
 	if err != nil {
 		klog.Warningf("Invalid %s value %q, using default %d", name, v, def)
+		return def
+	}
+	return n
+}
+
+// envPositiveInt is envInt for settings where zero or a negative value is
+// never meaningful (ports, the renderer cap, timeouts): such values would
+// silently disable the service, so they fall back to the default.
+func envPositiveInt(name string, def int) int {
+	n := envInt(name, def)
+	if n <= 0 {
+		klog.Warningf("Invalid %s value %d (must be positive), using default %d", name, n, def)
 		return def
 	}
 	return n

@@ -69,17 +69,17 @@ class LockManager:
             except Exception:
                 os.close(fd)
                 raise
-            fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self._cleanup()
+                return False
             self._is_locked = True
             logger.info(f"Lock acquired: {self.lock_path}")
             return True
-        except BlockingIOError:
+        except Exception:
             self._cleanup()
-            return False
-        except Exception as e:
-            logger.error(f"Error acquiring lock: {e}")
-            self._cleanup()
-            return False
+            raise
 
     def release(self) -> None:
         if not self._is_locked:

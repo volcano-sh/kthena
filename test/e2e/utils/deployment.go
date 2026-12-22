@@ -23,24 +23,38 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 )
 
 // RolloutRestartDeployment triggers a rolling restart by patching restartedAt on the pod template.
 // It waits until all replicas of the new generation are updated, ready, and available.
 func RolloutRestartDeployment(ctx context.Context, kubeClient kubernetes.Interface, namespace, name string, timeout time.Duration) error {
-	deploy, err := kubeClient.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("get deployment %s/%s: %w", namespace, name, err)
-	}
-	if deploy.Spec.Template.Annotations == nil {
-		deploy.Spec.Template.Annotations = make(map[string]string)
-	}
-	deploy.Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"] = time.Now().Format(time.RFC3339)
-	updated, err := kubeClient.AppsV1().Deployments(namespace).Update(ctx, deploy, metav1.UpdateOptions{})
+	return UpdateDeploymentAndWaitForRollout(ctx, kubeClient, namespace, name, func(deploy *appsv1.Deployment) {
+		if deploy.Spec.Template.Annotations == nil {
+			deploy.Spec.Template.Annotations = make(map[string]string)
+		}
+		deploy.Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"] = time.Now().Format(time.RFC3339)
+	}, timeout)
+}
+
+// UpdateDeploymentAndWaitForRollout applies mutate to the latest Deployment and waits until all
+// replicas of the resulting generation are updated, ready, and available.
+func UpdateDeploymentAndWaitForRollout(ctx context.Context, kubeClient kubernetes.Interface, namespace, name string, mutate func(*appsv1.Deployment), timeout time.Duration) error {
+	var updated *appsv1.Deployment
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		deploy, err := kubeClient.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		mutate(deploy)
+		updated, err = kubeClient.AppsV1().Deployments(namespace).Update(ctx, deploy, metav1.UpdateOptions{})
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("update deployment %s/%s: %w", namespace, name, err)
 	}

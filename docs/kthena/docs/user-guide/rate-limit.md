@@ -135,7 +135,7 @@ The test process is similar to local rate limiting. Even if your requests are ha
 
 ```bash
 # 1. Deploy Redis service
-kubectl apply -f https://raw.githubusercontent.com/volcano-sh/kthena/main/examples/redis/redis-standalone.yaml
+kubectl apply -n kthena-system -f https://raw.githubusercontent.com/volcano-sh/kthena/main/examples/redis/redis-standalone.yaml
 
 # 2. Apply the ModelRoute yaml above
 kubectl apply -f https://raw.githubusercontent.com/volcano-sh/kthena/main/examples/kthena-router/ModelRouteWithGlobalRateLimit.yaml

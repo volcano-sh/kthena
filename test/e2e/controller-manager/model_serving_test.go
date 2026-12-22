@@ -40,6 +40,7 @@ import (
 
 	clientset "github.com/volcano-sh/kthena/client-go/clientset/versioned"
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
+	plugins "github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins"
 	controllerutils "github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 	"github.com/volcano-sh/kthena/test/e2e/utils"
 )
@@ -382,6 +383,10 @@ func TestModelServingHeadlessServiceDeleteOnServingGroupDelete(t *testing.T) {
 	// so that headless services are actually created by the controller.
 	workerRole := createRole("prefill", 1, 1)
 	modelServing := createBasicModelServing("test-svc-sg-delete", 3, 0, workerRole)
+	modelServing.Spec.Plugins = append(modelServing.Spec.Plugins, workload.PluginSpec{
+		Name: plugins.HeadlessServicePluginName,
+		Type: workload.PluginTypeBuiltIn,
+	})
 
 	t.Log("Creating ModelServing with 3 servingGroup replicas and WorkerTemplate")
 	createAndWaitForModelServing(t, ctx, kthenaClient, modelServing)
@@ -390,27 +395,56 @@ func TestModelServingHeadlessServiceDeleteOnServingGroupDelete(t *testing.T) {
 	ms, err := kthenaClient.WorkloadV1alpha1().ModelServings(testNamespace).Get(ctx, modelServing.Name, metav1.GetOptions{})
 	require.NoError(t, err, "Failed to get ModelServing")
 
-	// Wait for initial headless services to be created (one per servingGroup)
+	// Require both exact Services per surviving Role, including sparse group identities.
 	labelSelector := modelServingLabelSelector(modelServing.Name)
-	require.Eventually(t, func() bool {
-		serviceList, err := kubeClient.CoreV1().Services(testNamespace).List(ctx, metav1.ListOptions{
-			LabelSelector: labelSelector,
-		})
+	servicesMatchLiveGroups := func(wantGroups int) bool {
+		pods, err := kubeClient.CoreV1().Pods(testNamespace).List(ctx, metav1.ListOptions{LabelSelector: labelSelector})
 		if err != nil {
 			return false
 		}
-		headlessCount := 0
-		for _, svc := range serviceList.Items {
-			for _, ref := range svc.OwnerReferences {
-				if ref.UID == ms.UID && svc.Spec.ClusterIP == corev1.ClusterIPNone {
-					headlessCount++
-					break
-				}
+		groups := map[string]bool{}
+		for i := range pods.Items {
+			pod := &pods.Items[i]
+			if metav1.IsControlledBy(pod, ms) && pod.DeletionTimestamp == nil && pod.Labels[workload.GroupNameLabelKey] != "" {
+				groups[pod.Labels[workload.GroupNameLabelKey]] = true
 			}
 		}
-		t.Logf("Initial headless service count: %d (expecting 3)", headlessCount)
-		return headlessCount == 3
-	}, 30*time.Second, 1*time.Second, "Expected 3 headless services (one per servingGroup)")
+		if len(groups) != wantGroups {
+			return false
+		}
+		expected := map[string]bool{}
+		serviceGroups := map[string]string{}
+		for group := range groups {
+			entry := controllerutils.GeneratePodName(group, "prefill-0", 0)
+			expected[entry] = true
+			expected[plugins.DiscoveryServiceName(entry)] = false
+			serviceGroups[entry] = group
+			serviceGroups[plugins.DiscoveryServiceName(entry)] = group
+		}
+		services, err := kubeClient.CoreV1().Services(testNamespace).List(ctx, metav1.ListOptions{LabelSelector: labelSelector})
+		if err != nil {
+			return false
+		}
+		seen := 0
+		for i := range services.Items {
+			svc := &services.Items[i]
+			if !metav1.IsControlledBy(svc, ms) {
+				continue
+			}
+			entryOnly, ok := expected[svc.Name]
+			if !ok || svc.Spec.ClusterIP != corev1.ClusterIPNone || !svc.Spec.PublishNotReadyAddresses || svc.DeletionTimestamp != nil {
+				return false
+			}
+			entryValue, hasEntrySelector := svc.Spec.Selector[workload.EntryLabelKey]
+			if (entryOnly && entryValue != "true") || (!entryOnly && hasEntrySelector) || svc.Spec.Selector[workload.GroupNameLabelKey] != serviceGroups[svc.Name] || svc.Spec.Selector[workload.RoleLabelKey] != "prefill" || svc.Spec.Selector[workload.RoleIDKey] != "prefill-0" {
+				return false
+			}
+			seen++
+		}
+		return seen == 2*wantGroups
+	}
+	require.Eventually(t, func() bool { return servicesMatchLiveGroups(3) }, 30*time.Second, time.Second,
+		"Expected exactly three owned entry/discovery pairs")
 
 	// Scale down to 1 replica (removing 2 servingGroups)
 	scaleDownMS := ms.DeepCopy()
@@ -424,30 +458,9 @@ func TestModelServingHeadlessServiceDeleteOnServingGroupDelete(t *testing.T) {
 	// Wait for the ModelServing to be ready
 	utils.WaitForModelServingReady(t, ctx, kthenaClient, testNamespace, modelServing.Name)
 
-	// Verify headless services were cleaned up: should go from 3 to exactly 1
-	require.Eventually(t, func() bool {
-		currentMS, err := kthenaClient.WorkloadV1alpha1().ModelServings(testNamespace).Get(ctx, modelServing.Name, metav1.GetOptions{})
-		if err != nil {
-			return false
-		}
-		services, err := kubeClient.CoreV1().Services(testNamespace).List(ctx, metav1.ListOptions{
-			LabelSelector: labelSelector,
-		})
-		if err != nil {
-			return false
-		}
-		headlessCount := 0
-		for _, svc := range services.Items {
-			for _, ref := range svc.OwnerReferences {
-				if ref.UID == currentMS.UID && svc.Spec.ClusterIP == corev1.ClusterIPNone {
-					headlessCount++
-					break
-				}
-			}
-		}
-		t.Logf("Current headless service count: %d (expecting 1)", headlessCount)
-		return headlessCount == 1
-	}, 2*time.Minute, 5*time.Second, "Headless services were not cleaned up after servingGroup deletion")
+	// Both Services for deleted Roles must disappear, leaving the survivor's pair.
+	require.Eventually(t, func() bool { return servicesMatchLiveGroups(1) }, 2*time.Minute, 5*time.Second,
+		"Expected only the surviving Role's owned entry/discovery pair")
 
 	t.Log("ModelServing headless service cleanup on servingGroup delete test passed successfully")
 }
@@ -508,7 +521,7 @@ func TestModelServingPodRecovery(t *testing.T) {
 			return false
 		}
 		for _, pod := range pods.Items {
-			if pod.UID == originalPodUID || pod.DeletionTimestamp != nil || !utils.IsPodReady(pod) {
+			if pod.UID == originalPodUID || !utils.IsPodReady(pod) {
 				continue
 			}
 			if pod.Labels[workload.GroupNameLabelKey] == originalGroupName &&
@@ -531,6 +544,10 @@ func TestModelServingServiceRecovery(t *testing.T) {
 	// Create a ModelServing with a WorkerTemplate so that headless services are created
 	workerRole := createRole("prefill", 1, 1)
 	modelServing := createBasicModelServing("test-service-recovery", 1, 0, workerRole)
+	modelServing.Spec.Plugins = append(modelServing.Spec.Plugins, workload.PluginSpec{
+		Name: plugins.HeadlessServicePluginName,
+		Type: workload.PluginTypeBuiltIn,
+	})
 
 	t.Log("Creating ModelServing for service recovery test")
 	createAndWaitForModelServing(t, ctx, kthenaClient, modelServing)
@@ -566,13 +583,13 @@ func TestModelServingServiceRecovery(t *testing.T) {
 		}
 	}
 
-	// If no headless Service owned by the ModelServing exists, gracefully skip the test
-	if originalService == nil {
-		t.Log("No headless Service owned by ModelServing found, skipping service recovery test")
-		t.Skip()
-	}
+	require.NotNil(t, originalService, "Expected an opted-in Headless Service owned by the ModelServing")
 
 	t.Logf("Deleting headless Service %s (UID: %s)", originalService.Name, originalServiceUID)
+
+	beforePods, err := kubeClient.CoreV1().Pods(testNamespace).List(ctx, metav1.ListOptions{LabelSelector: labelSelector})
+	require.NoError(t, err)
+	require.NotEmpty(t, beforePods.Items)
 
 	// Delete the Service
 	err = kubeClient.CoreV1().Services(testNamespace).Delete(ctx, originalService.Name, metav1.DeleteOptions{})
@@ -596,7 +613,7 @@ func TestModelServingServiceRecovery(t *testing.T) {
 				}
 			}
 			// Return true if it's a new service (different UID) owned by the ModelServing and is headless
-			if ownedByMS && string(svc.UID) != originalServiceUID && svc.Spec.ClusterIP == corev1.ClusterIPNone {
+			if ownedByMS && svc.Name == originalService.Name && string(svc.UID) != originalServiceUID && svc.Spec.ClusterIP == corev1.ClusterIPNone {
 				t.Logf("New Service created: %s (UID: %s)", svc.Name, svc.UID)
 				return true
 			}
@@ -606,6 +623,12 @@ func TestModelServingServiceRecovery(t *testing.T) {
 
 	// Verify ModelServing is still ready
 	utils.WaitForModelServingReady(t, ctx, kthenaClient, testNamespace, modelServing.Name)
+
+	for _, originalPod := range beforePods.Items {
+		actualPod, err := kubeClient.CoreV1().Pods(testNamespace).Get(ctx, originalPod.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.Equal(t, originalPod.UID, actualPod.UID, "Service recovery must preserve every existing Pod UID")
+	}
 
 	t.Log("ModelServing service recovery test passed")
 }
@@ -907,9 +930,7 @@ func createBasicModelServing(name string, servingGroupReplicas, workloadRoleRepl
 			RolloutStrategy: &workload.RolloutStrategy{
 				Type: workload.ServingGroupRollingUpdate,
 				RollingUpdateConfiguration: &workload.RollingUpdateConfiguration{
-					MaxUnavailable: &intstr.IntOrString{
-						IntVal: 2, // maxUnavailable = 2
-					},
+					MaxUnavailable: ptr.To(intstr.FromInt(1)),
 				},
 			},
 			Template: workload.ServingGroup{
@@ -1060,13 +1081,20 @@ func TestLWSAPIBasic(t *testing.T) {
 
 	// Verify LWS standard labels are injected by kthena plugin
 	expectedGroupIndex := "0"
-	expectedGroupKey := lwsutils.Sha1Hash(lwsName + "-0")
+	// Native LWS derives the group key from namespace/leaderPodName.
+	expectedGroupKey := lwsutils.Sha1Hash(fmt.Sprintf("%s/%s-0", testNamespace, lwsName))
 	expectedWorkerIndexSet := map[string]bool{"0": true, "1": true}
 	for _, pod := range podList.Items {
 		assert.Equal(t, lwsName, pod.Labels[lwsv1.SetNameLabelKey], "pod %s should have LWS name label", pod.Name)
 		assert.Equal(t, expectedGroupIndex, pod.Labels[lwsv1.GroupIndexLabelKey], "pod %s should have LWS group-index label", pod.Name)
 
 		workerIndex := pod.Labels[lwsv1.WorkerIndexLabelKey]
+		hostname := lwsName + "-0"
+		if workerIndex != "0" {
+			hostname += "-" + workerIndex
+		}
+		assert.Equal(t, hostname, pod.Spec.Hostname)
+		assert.Equal(t, lwsName, pod.Spec.Subdomain)
 		assert.True(t, expectedWorkerIndexSet[workerIndex], "pod %s should have LWS worker-index label in {0,1}, got %q", pod.Name, workerIndex)
 
 		assert.Equal(t, expectedGroupKey, pod.Labels[lwsv1.GroupUniqueHashLabelKey], "pod %s should have correct LWS group-key label", pod.Name)
@@ -1542,27 +1570,59 @@ func TestModelServingStatusAwarePriorityScaleDownRole(t *testing.T) {
 	}
 
 	ms, err := kthenaClient.WorkloadV1alpha1().ModelServings(testNamespace).Get(ctx, modelServing.Name, metav1.GetOptions{})
-	require.NoError(t, err, "Failed to get ModelServing for event watch")
+	require.NoError(t, err, "Failed to get ModelServing before readiness reconciliation")
+	originalUIDs := make(map[string]types.UID, len(podList.Items))
+	for _, pod := range podList.Items {
+		originalUIDs[pod.Name] = pod.UID
+	}
 
 	t.Log("Waiting for controller to observe the patched Ready pods")
-	// AvailableReplicas stays 0 while one role is NotReady, so it cannot signal that the
-	// controller processed the patches. Wait for RoleRunning events instead.
+	// One NotReady Role keeps AvailableReplicas at zero, and readiness may be
+	// observed without emitting a RoleRunning Event. Verify two successive
+	// non-template generations so an already running sync cannot acknowledge
+	// the readiness change without a following complete reconciliation.
+	var readyGeneration int64
+	observedGenerations := 0
 	require.Eventually(t, func() bool {
-		eventList, listErr := kubeClient.CoreV1().Events(testNamespace).List(ctx, metav1.ListOptions{})
-		if listErr != nil {
+		pods, listErr := kubeClient.CoreV1().Pods(testNamespace).List(ctx, metav1.ListOptions{LabelSelector: labelSelector})
+		if listErr != nil || len(pods.Items) != int(initialRoleReplicas) {
 			return false
 		}
-		runningRoleEvents := 0
-		for _, ev := range eventList.Items {
-			if ev.InvolvedObject.Kind != "ModelServing" || ev.InvolvedObject.UID != ms.UID {
-				continue
+		unhealthy := 0
+		for _, pod := range pods.Items {
+			if !metav1.IsControlledBy(&pod, ms) || pod.DeletionTimestamp != nil || originalUIDs[pod.Name] != pod.UID {
+				return false
 			}
-			if ev.Reason == "RoleRunning" {
-				runningRoleEvents++
+			if pod.Labels[workload.RoleIDKey] == unhealthyRoleID {
+				if utils.IsPodReady(pod) {
+					return false
+				}
+				unhealthy++
+			} else if !utils.IsPodReady(pod) {
+				return false
 			}
 		}
-		return runningRoleEvents >= 3
-	}, 30*time.Second, 2*time.Second, "Expected 3 roles to transition to Running state")
+		if unhealthy != 1 {
+			return false
+		}
+		if readyGeneration == 0 {
+			updateModelServingWithRetry(t, ctx, kthenaClient, modelServing.Name, func(current *workload.ModelServing) {
+				current.Spec.RevisionHistoryLimit = ptr.To(ptr.Deref(current.Spec.RevisionHistoryLimit, 10) + 1)
+				readyGeneration = current.Generation + 1
+			})
+			return false
+		}
+		current, getErr := kthenaClient.WorkloadV1alpha1().ModelServings(testNamespace).Get(ctx, modelServing.Name, metav1.GetOptions{})
+		if getErr != nil || current.Status.ObservedGeneration != readyGeneration {
+			return false
+		}
+		observedGenerations++
+		if observedGenerations < 2 {
+			readyGeneration = 0
+			return false
+		}
+		return true
+	}, 30*time.Second, 2*time.Second, "Expected reconciliation of three Ready Roles and the original NotReady Role")
 
 	initialMS, err := kthenaClient.WorkloadV1alpha1().ModelServings(testNamespace).Get(ctx, modelServing.Name, metav1.GetOptions{})
 	require.NoError(t, err, "Failed to get ModelServing before scale down")
@@ -1582,7 +1642,11 @@ func TestModelServingStatusAwarePriorityScaleDownRole(t *testing.T) {
 	require.NoError(t, err, "Failed to list pods after scale down")
 
 	unhealthyCount := 0
+	require.Len(t, finalPods.Items, 3)
 	for _, pod := range finalPods.Items {
+		require.Equal(t, originalUIDs[pod.Name], pod.UID, "scale-down must preserve surviving Pod identities")
+		require.Nil(t, pod.DeletionTimestamp)
+		require.True(t, utils.IsPodReady(pod), "surviving Role must remain Ready")
 		if pod.Labels[workload.RoleIDKey] == unhealthyRoleID {
 			unhealthyCount++
 		}

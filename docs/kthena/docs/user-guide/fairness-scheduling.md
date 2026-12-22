@@ -66,7 +66,7 @@ The queue also supports the following runtime protections:
 
 - A Kubernetes cluster with Kthena installed.
 - A deployed `ModelRoute` and backend `ModelServer` for the model you want to protect.
-- A user identity available to the router for each request. Fairness scheduling depends on a resolved `userId`; requests without it cannot be fairly scheduled.
+- JWT authentication enabled on the router, see [Authentication Configuration](./config-router#authentication-configuration). Fairness scheduling uses the `sub` claim of the request's token as the user ID, and requests without a valid token are rejected with `401`. If authentication is not enabled, requests have no user ID. They are still served, but all of them get the lowest priority, so they are not scheduled fairly.
 
 ## Enable Fairness Scheduling
 
@@ -222,9 +222,9 @@ Generate concurrent traffic from at least two users against the same model. Unde
 
 ## Troubleshooting
 
-### Requests return `missing userId in request body`
+### Router logs `user ID not found in request <request-id>`
 
-The router could not resolve a user identity for the request. Verify your auth and request-processing path so `userId` is consistently available before fairness scheduling runs.
+The request has no user ID because JWT authentication is not enabled on the router. The request is still served, but with the lowest priority, behind every request that has a user ID. Enable authentication as described in [Authentication Configuration](./config-router#authentication-configuration) so that each request carries a token whose `sub` claim identifies the user.
 
 ### Fairness is enabled but throughput is lower than expected
 

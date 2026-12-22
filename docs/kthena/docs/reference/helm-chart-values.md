@@ -18,9 +18,16 @@ A Helm chart for deploying Kthena
 | global.certManagementMode | string | `"auto"` | Certificate Management Mode.<br/>  Three mutually exclusive options for managing TLS certificates:<br/>  - `auto`: Webhook servers generate self-signed certificates automatically.<br/>  - `cert-manager`: Use cert-manager to generate and manage certificates (requires cert-manager installation).<br/>  - `manual`: Provide your own certificates via caBundle. |
 | global.webhook.caBundle | string | `""` | CA bundle for webhook server certificates (base64-encoded).<br/> This is ONLY required when `certManagementMode` is set to "manual".<br/> You can generate it with: `cat /path/to/your/ca.crt | base64 | tr -d '\n'`<br/> |
 | networking.enabled | bool | `true` | Enable the networking subchart. |
+| networking.kthenaRouter.accessLog.claimFields | object | `{}` | Map access-log field names to top-level JWT claim names, for example `user_id: sub`. Logged only for requests with a validated JWT. |
 | networking.kthenaRouter.accessLog.enabled | bool | `true` | Enable router access logging. |
 | networking.kthenaRouter.accessLog.format | string | `"text"` | Access-log format. Supported values are `text` and `json`. |
+| networking.kthenaRouter.accessLog.includeUpstreamUsage | bool | `false` | Record the upstream-reported input and cached-input token counts as `upstream_input_tokens` and `cached_input_tokens`. |
 | networking.kthenaRouter.accessLog.output | string | `"stdout"` | Access-log destination: `stdout`, `stderr`, or a file path. |
+| networking.kthenaRouter.batch.enabled | bool | `false` | Enable the batch API. It needs the `redis-config` ConfigMap (`<release>-redis-config` for scoped routers). |
+| networking.kthenaRouter.batch.limits.maxFileBytes | int | `209715200` | Largest file one upload may have, in bytes. |
+| networking.kthenaRouter.batch.storage.claimName | string | `""` | Existing PersistentVolumeClaim shared by every router replica. Required when batch is enabled; ReadWriteMany when `replicas` is more than one. With one replica on a ReadWriteOnce claim, set `strategy.type` to `Recreate`, or a rollout can wait for the volume forever. |
+| networking.kthenaRouter.batch.storage.fsGroup | int | `65532` | fsGroup that lets the router user write to the volume; `0` leaves it unset. |
+| networking.kthenaRouter.batch.storage.mountPath | string | `"/var/lib/kthena/batch"` | Path where the claim is mounted in the router container. |
 | networking.kthenaRouter.debugPort | int | `15000` | Debug server port for Kthena Router (localhost only). |
 | networking.kthenaRouter.drainTimeout | string | `"5m"` | This should be less than terminationGracePeriodSeconds. |
 | networking.kthenaRouter.enabled | bool | `true` | Enable Kthena Router. |
@@ -45,6 +52,7 @@ A Helm chart for deploying Kthena
 | networking.kthenaRouter.sessionBoost.inflightPerPod | int | `16` | Maximum inflight requests admitted per backend pod.<br/> Total inflight limit is this value times the number of backend pods.<br/> `0` or unset uses the router default (16). |
 | networking.kthenaRouter.sessionBoost.maxSessions | int | `4096` | Maximum number of recently-completed sessions kept warm for boosting.<br/> Bounds an LRU cache; the least-recently-used session is evicted automatically.<br/> Size it by the number of concurrent conversations to keep boosted. |
 | networking.kthenaRouter.sessionBoost.timeout | string | `"30s"` | Maximum time a request may wait in the session-boost queue before it is<br/> rejected with HTTP 504. Defaults to `30s`; set a non-positive duration<br/> (e.g. `0s`) to disable it (bounded only by client disconnect). |
+| networking.kthenaRouter.strategy | object | `{}` | Deployment update strategy for the router pods; empty keeps the Kubernetes default (RollingUpdate). |
 | networking.kthenaRouter.terminationGracePeriodSeconds | int | `330` | The router will drain all in-flight requests before forcefully closing connections. |
 | networking.kthenaRouter.tls.dnsName | string | `"your-domain.com"` | DNS name to use for the certificate. |
 | networking.kthenaRouter.tls.enabled | bool | `false` | Enable TLS for Kthena Router server. |
@@ -61,6 +69,8 @@ A Helm chart for deploying Kthena
 | networking.kthenaRouter.tokenizerService.resources | object | `{"limits":{"cpu":"2","memory":"4Gi"},"requests":{"cpu":"500m","memory":"1Gi"}}` | Resources for the tokenizer container. |
 | networking.kthenaRouter.tokenizerService.standalone.replicas | int | `1` | Number of tokenizer service replicas in standalone mode. |
 | networking.kthenaRouter.tolerations | list | `[]` | Tolerations for Kthena Router pods. |
+| networking.kthenaRouter.watchScope.labelSelector.matchLabels | object | `{}` | Labels a ModelRoute, ModelServer or ExternalModelProvider must carry to be watched by the router.<br/> Non-empty labels require a namespace. Quote label values. Omitted or empty labels do not filter objects. Pods are not filtered by these labels. |
+| networking.kthenaRouter.watchScope.namespace | string | `""` | Namespace whose ModelRoutes, ModelServers, ExternalModelProviders, credential Secrets and Pods the router watches.<br/> Omitted or empty watches all namespaces and requires empty matchLabels. Scoped routers use release-specific names, a Role in the target namespace and a scoped webhook when enabled. |
 | networking.kthenaRouter.webhook.enabled | bool | `true` | Enable webhook for Kthena Router. |
 | networking.kthenaRouter.webhook.port | int | `8443` | Container port for Kthena Router webhook. |
 | networking.kthenaRouter.webhook.servicePort | int | `443` | Service port for Kthena Router webhook. |
@@ -78,6 +88,7 @@ A Helm chart for deploying Kthena
 | workload.controllerManager.image.pullPolicy | string | `"IfNotPresent"` | Image pull policy for the Controller Manager. |
 | workload.controllerManager.image.repository | string | `"ghcr.io/volcano-sh/kthena-controller-manager"` | Image repository for the Controller Manager. |
 | workload.controllerManager.image.tag | string | `"latest"` | Image tag for the Controller Manager. |
+| workload.controllerManager.modelExpressServerAddress | string | `""` | host:port of the ModelExpress server injected as MX_SERVER_ADDRESS into engine containers of ModelServings using spec.bootstrapAccelerateStrategy. Empty leaves it unset. |
 | workload.controllerManager.replicas | int | `1` | Number of Controller Manager instances to run. |
 | workload.controllerManager.runtimeImage.repository | string | `"ghcr.io/volcano-sh/runtime"` | Image repository for the Runtime. |
 | workload.controllerManager.runtimeImage.tag | string | `"latest"` | Image tag for the Runtime. |

@@ -1,0 +1,37 @@
+# Single-replica mock backend for the session boost backpressure e2e tests.
+# In echo mode the response repeats the prompt, so with a non-zero inter-token latency
+# a request takes roughly (prompt words - 1) x inter-token-latency. Tests use this to
+# hold an inflight slot for a controlled amount of time.
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: session-boost-mock
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: session-boost-mock
+  template:
+    metadata:
+      labels:
+        app: session-boost-mock
+    spec:
+      containers:
+        - name: llm-engine
+          image: ghcr.io/llm-d/llm-d-inference-sim:v0.10.2
+          imagePullPolicy: IfNotPresent
+          args:
+            - --model=kthena-mock-session-boost
+            - --port=8000
+            - --mode=echo
+            - --time-to-first-token=0
+            - --inter-token-latency=100ms
+          ports:
+            - containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 2
+            periodSeconds: 2

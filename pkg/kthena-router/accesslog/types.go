@@ -39,6 +39,10 @@ type AccessLogEntry struct {
 	SelectedPod string `json:"selected_pod,omitempty"`
 	RequestID   string `json:"request_id,omitempty"`
 
+	// SelectedPrefillPod is the prefill pod of the PD-disaggregated pair that
+	// handled the request; empty for aggregated backends.
+	SelectedPrefillPod string `json:"selected_prefill_pod,omitempty"`
+
 	// Destination-neutral upstream information.
 	BackendType        string `json:"backend_type,omitempty"`
 	BackendName        string `json:"backend_name,omitempty"`
@@ -53,14 +57,23 @@ type AccessLogEntry struct {
 	InferencePool string `json:"inference_pool,omitempty"`
 
 	// Token information
-	InputTokens  int `json:"input_tokens,omitempty"`
-	OutputTokens int `json:"output_tokens,omitempty"`
+	InputTokens int `json:"input_tokens,omitempty"`
+	// UpstreamInputTokens and CachedInputTokens are the counts the upstream
+	// reported in its usage. nil means the upstream did not report the count
+	// and omits the field; an explicit 0 is written as 0.
+	UpstreamInputTokens *int `json:"upstream_input_tokens,omitempty"`
+	CachedInputTokens   *int `json:"cached_input_tokens,omitempty"`
+	OutputTokens        int  `json:"output_tokens,omitempty"`
 
 	// Timing breakdown (in milliseconds) - flattened fields
 	DurationTotal              int64 `json:"duration_total"`
 	DurationRequestProcessing  int64 `json:"duration_request_processing"`
 	DurationUpstreamProcessing int64 `json:"duration_upstream_processing"`
 	DurationResponseProcessing int64 `json:"duration_response_processing"`
+
+	// ClaimFields are the configured JWT claim fields, in field name order.
+	// JSON writes them after every other field and text just before timings.
+	ClaimFields []ClaimField `json:"-"`
 }
 
 // ErrorInfo contains error details for failed requests
@@ -85,6 +98,10 @@ type AccessLogContext struct {
 	HTTPRoute     string
 	InferencePool string
 
+	// SelectedPrefillPod is the prefill pod of the latest PD-disaggregated
+	// attempt; SelectedPod then holds its decode pod.
+	SelectedPrefillPod string
+
 	BackendType        string
 	BackendName        string
 	UpstreamModel      string
@@ -95,6 +112,13 @@ type AccessLogContext struct {
 	// Token counts
 	InputTokens  int
 	OutputTokens int
+
+	// Upstream-reported token counts; nil when not reported.
+	UpstreamInputTokens *int
+	CachedInputTokens   *int
+
+	// Claim fields read from the validated JWT.
+	ClaimFields []ClaimField
 
 	// Timing checkpoints
 	RequestProcessingStart  time.Time
@@ -130,6 +154,17 @@ func (ctx *AccessLogContext) SetModelRouting(modelRoute string, modelServer stri
 	ctx.ModelRoute = modelRoute
 	ctx.ModelServer = modelServer
 	ctx.SelectedPod = selectedPod
+}
+
+// StartUpstreamAttempt records the 1-based number and the pod(s) of a new
+// upstream attempt. prefillPod is empty for aggregated backends. The upstream
+// status of a previous attempt is cleared, so it is never attributed to these
+// pods.
+func (ctx *AccessLogContext) StartUpstreamAttempt(attempt int, pod, prefillPod string) {
+	ctx.UpstreamAttempts = attempt
+	ctx.UpstreamStatusCode = 0
+	ctx.SelectedPod = pod
+	ctx.SelectedPrefillPod = prefillPod
 }
 
 // SetBackendInfo sets destination-neutral backend information.
@@ -171,6 +206,14 @@ func (ctx *AccessLogContext) SetGatewayAPIInfo(gateway, httpRoute, inferencePool
 func (ctx *AccessLogContext) SetTokenCounts(inputTokens, outputTokens int) {
 	ctx.InputTokens = inputTokens
 	ctx.OutputTokens = outputTokens
+}
+
+// SetUpstreamUsage records the input and cached-input token counts from one
+// upstream usage report. Both are replaced together, so the logged pair always
+// comes from the same report; nil means the report did not include that count.
+func (ctx *AccessLogContext) SetUpstreamUsage(inputTokens, cachedInputTokens *int) {
+	ctx.UpstreamInputTokens = inputTokens
+	ctx.CachedInputTokens = cachedInputTokens
 }
 
 // SetError sets error information
@@ -244,6 +287,7 @@ func (ctx *AccessLogContext) ToAccessLogEntry(statusCode int) *AccessLogEntry {
 		ModelRoute:                 ctx.ModelRoute,
 		ModelServer:                modelServerName,
 		SelectedPod:                ctx.SelectedPod,
+		SelectedPrefillPod:         ctx.SelectedPrefillPod,
 		RequestID:                  ctx.RequestID,
 		BackendType:                ctx.BackendType,
 		BackendName:                ctx.BackendName,
@@ -255,11 +299,14 @@ func (ctx *AccessLogContext) ToAccessLogEntry(statusCode int) *AccessLogEntry {
 		HTTPRoute:                  ctx.HTTPRoute,
 		InferencePool:              ctx.InferencePool,
 		InputTokens:                ctx.InputTokens,
+		UpstreamInputTokens:        ctx.UpstreamInputTokens,
+		CachedInputTokens:          ctx.CachedInputTokens,
 		OutputTokens:               ctx.OutputTokens,
 		DurationTotal:              total,
 		DurationRequestProcessing:  requestProcessing,
 		DurationUpstreamProcessing: upstreamProcessing,
 		DurationResponseProcessing: responseProcessing,
+		ClaimFields:                ctx.ClaimFields,
 	}
 
 	return entry

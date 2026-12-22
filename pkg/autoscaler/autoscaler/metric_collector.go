@@ -87,7 +87,10 @@ type Scope struct {
 	OwnedPolicyId types.UID
 }
 
+// Generations identifies the policy a scaler was built from. A policy that is
+// recreated restarts at generation 1 with a new UID.
 type Generations struct {
+	AutoscalePolicyUID        types.UID
 	AutoscalePolicyGeneration int64
 }
 
@@ -348,7 +351,11 @@ func (collector *MetricCollector) collectPodMetrics(
 				return extractErr
 			}
 			if gotValue {
-				values[policyKey] += v
+				if math.IsNaN(v) || math.IsInf(v, 0) {
+					klog.V(4).Infof("Ignoring non-finite value %v for pod metric %s from %s", v, scrapeName, metricPodKey(pod))
+				} else {
+					values[policyKey] += v
+				}
 			}
 			if snapshot != nil {
 				currentHistogramMap[policyKey] = snapshot
@@ -505,12 +512,15 @@ func (collector *MetricCollector) fetchPrometheusMetric(ctx context.Context, src
 	queryCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	result, warnings, err := api.Query(queryCtx, src.Query, time.Now())
+	result, warnings, infos, err := api.Query(queryCtx, src.Query, time.Now())
 	if err != nil {
 		return 0, err
 	}
 	for _, warning := range warnings {
 		klog.Warningf("prometheus query warning for %s: %s", collector.Target.TargetRef.Name, warning)
+	}
+	for _, info := range infos {
+		klog.V(4).Infof("prometheus query info for %s: %s", collector.Target.TargetRef.Name, info)
 	}
 
 	switch v := result.(type) {

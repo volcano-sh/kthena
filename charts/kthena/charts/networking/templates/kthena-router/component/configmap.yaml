@@ -1,7 +1,49 @@
+{{- $watchScope := .Values.kthenaRouter.watchScope }}
+{{- if not (or (kindIs "invalid" $watchScope) (kindIs "map" $watchScope)) }}
+{{- fail "kthenaRouter.watchScope must be a mapping" }}
+{{- end }}
+{{- $watchScope = $watchScope | default dict }}
+{{- range $key, $_ := $watchScope }}
+{{- if not (has $key (list "namespace" "labelSelector")) }}
+{{- fail (printf "kthenaRouter.watchScope.%s is not supported, supported fields are: namespace, labelSelector" $key) }}
+{{- end }}
+{{- end }}
+{{- $watchSelector := $watchScope.labelSelector }}
+{{- if not (or (kindIs "invalid" $watchSelector) (kindIs "map" $watchSelector)) }}
+{{- fail "kthenaRouter.watchScope.labelSelector must be a mapping" }}
+{{- end }}
+{{- $watchSelector = $watchSelector | default dict }}
+{{- range $key, $_ := $watchSelector }}
+{{- if ne $key "matchLabels" }}
+{{- fail (printf "kthenaRouter.watchScope.labelSelector.%s is not supported, only matchLabels is supported" $key) }}
+{{- end }}
+{{- end }}
+{{- $watchLabels := $watchSelector.matchLabels }}
+{{- if not (or (kindIs "invalid" $watchLabels) (kindIs "map" $watchLabels)) }}
+{{- fail "kthenaRouter.watchScope.labelSelector.matchLabels must be a mapping" }}
+{{- end }}
+{{- if and (hasKey $watchScope "namespace") (not (kindIs "string" $watchScope.namespace)) }}
+{{- fail "kthenaRouter.watchScope.namespace must be a string; quote the value or use --set-string" }}
+{{- end }}
+{{- if and $watchLabels (not $watchScope.namespace) }}
+{{- fail "kthenaRouter.watchScope.namespace is required when labelSelector.matchLabels is non-empty" }}
+{{- end }}
+{{- if and $watchScope.namespace (not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" $watchScope.namespace)) }}
+{{- fail "kthenaRouter.watchScope.namespace must be a valid Kubernetes namespace name" }}
+{{- end }}
+{{- range $key, $value := $watchLabels }}
+{{- if not (kindIs "string" $value) }}
+{{- fail (printf "kthenaRouter.watchScope.labelSelector.matchLabels.%s must be a string; quote the value" $key) }}
+{{- end }}
+{{- end }}
+{{- $watchScoped := $watchScope.namespace }}
+{{- if and $watchScoped .Values.kthenaRouter.gatewayAPI.enabled }}
+{{- fail "kthenaRouter.watchScope is not supported together with kthenaRouter.gatewayAPI.enabled" }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: kthena-router-config
+  name: {{ include "kthena.router.prefix" . }}router-config
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/component: kthena-router
@@ -38,8 +80,32 @@ data:
             - name: prefix-cache
               weight: 1
     sessionSticky:
-      backend: {{ .Values.kthenaRouter.sessionSticky.backend | default "memory" | quote }}
-      {{- if eq (.Values.kthenaRouter.sessionSticky.backend | default "memory") "redis" }}
+      {{- $sessionSticky := .Values.kthenaRouter.sessionSticky | default dict }}
+      {{- $backend := $sessionSticky.backend | default "memory" }}
+      backend: {{ $backend | quote }}
+      {{- if eq $backend "redis" }}
+      {{- $redis := $sessionSticky.redis | default dict }}
       redis:
-        address: {{ required "kthenaRouter.sessionSticky.redis.address is required when sessionSticky.backend is redis" .Values.kthenaRouter.sessionSticky.redis.address | quote }}
+        address: {{ required "kthenaRouter.sessionSticky.redis.address is required when sessionSticky.backend is redis" $redis.address | quote }}
       {{- end }}
+    {{- if or .Values.kthenaRouter.accessLog.includeUpstreamUsage .Values.kthenaRouter.accessLog.claimFields }}
+    accessLog:
+      {{- if .Values.kthenaRouter.accessLog.includeUpstreamUsage }}
+      includeUpstreamUsage: true
+      {{- end }}
+      {{- with .Values.kthenaRouter.accessLog.claimFields }}
+      claimFields:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- if $watchScoped }}
+    watchScope:
+      {{- with $watchScope.namespace }}
+      namespace: {{ . | quote }}
+      {{- end }}
+      {{- with $watchLabels }}
+      labelSelector:
+        matchLabels:
+          {{- toYaml . | nindent 10 }}
+      {{- end }}
+    {{- end }}

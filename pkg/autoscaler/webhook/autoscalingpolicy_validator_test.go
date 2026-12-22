@@ -442,3 +442,50 @@ func TestAutoscalingPolicyValidator_Handle_ValidPolicy(t *testing.T) {
 		assert.Empty(t, responseReview.Response.Result.Message)
 	}
 }
+
+func TestAutoscalingPolicyValidator_Handle_MetricSourceKeys(t *testing.T) {
+	for _, tt := range []struct {
+		name, sourceKey, wantError string
+		heterogeneous              bool
+	}{
+		{name: "homogeneous unmatched source", sourceKey: "backlog", wantError: "spec.homogeneousTarget.target.metricSources[backlog]"},
+		{name: "heterogeneous unmatched source", sourceKey: "backlog", wantError: "spec.heterogeneousTarget.params[0].target.metricSources[backlog]", heterogeneous: true},
+		{name: "matching source", sourceKey: "queue"},
+		{name: "omitted source"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			target := registryv1.Target{TargetRef: corev1.ObjectReference{Name: "model"}}
+			if tt.sourceKey != "" {
+				target.MetricSources = map[string]registryv1.MetricSource{
+					tt.sourceKey: {Pod: &registryv1.PodMetricSource{Name: "pending_requests"}},
+				}
+			}
+			policy := registryv1.AutoscalingPolicy{Spec: registryv1.AutoscalingPolicySpec{
+				Metrics: []registryv1.AutoscalingPolicyMetric{{Name: "queue", TargetValue: resource.MustParse("10")}},
+			}}
+			if tt.heterogeneous {
+				policy.Spec.HeterogeneousTarget = &registryv1.HeterogeneousTarget{
+					Params: []registryv1.HeterogeneousTargetParam{{Target: target, MaxReplicas: 5}},
+				}
+			} else {
+				policy.Spec.HomogeneousTarget = &registryv1.HomogeneousTarget{Target: target, MaxReplicas: 5}
+			}
+			raw, err := json.Marshal(policy)
+			require.NoError(t, err)
+			body, err := json.Marshal(admissionv1.AdmissionReview{Request: &admissionv1.AdmissionRequest{Object: runtime.RawExtension{Raw: raw}}})
+			require.NoError(t, err)
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/validate", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			NewAutoscalingPolicyValidator().Handle(w, req)
+			assert.Equal(t, http.StatusOK, w.Code)
+			var review admissionv1.AdmissionReview
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &review))
+			require.NotNil(t, review.Response)
+			assert.Equal(t, tt.wantError == "", review.Response.Allowed)
+			if tt.wantError != "" && assert.NotNil(t, review.Response.Result) {
+				assert.Contains(t, review.Response.Result.Message, tt.wantError)
+			}
+		})
+	}
+}

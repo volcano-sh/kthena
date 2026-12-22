@@ -93,6 +93,55 @@ func TestRecordModelServingRevisionLifecycle(t *testing.T) {
 	}
 }
 
+func TestRecordModelServingRevisionReusesSemanticallyEqualEncoding(t *testing.T) {
+	ctx := context.Background()
+	client := kubefake.NewSimpleClientset()
+	ms := lifecycleTestModelServing()
+	encodedA := []byte(`{"spec":{"schedulerName":"volcano","plugins":[],"template":{"roles":[{"name":"role","entryTemplate":{"spec":{"containers":[{"name":"main","image":"image"}]}},"workerReplicas":0}]}}}`)
+	encodedB := []byte(`{
+  "spec": {
+    "template": {"roles": [{"workerReplicas": 0, "entryTemplate": {"spec": {"containers": [{"image": "image", "name": "main"}]}}, "name": "role"}]},
+    "plugins": [],
+    "schedulerName": "volcano"
+  }
+}`)
+
+	first, _, err := RecordModelServingRevision(ctx, client, ms, encodedA)
+	if err != nil {
+		t.Fatalf("RecordModelServingRevision(encodedA) error = %v", err)
+	}
+	alias := first.DeepCopy()
+	alias.Name += "-baseline"
+	alias.Revision = 100
+	if _, err := client.AppsV1().ControllerRevisions(ms.Namespace).Create(ctx, alias, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := RecordModelServingRevision(ctx, client, ms, encodedB)
+	if err != nil {
+		t.Fatalf("RecordModelServingRevision(encodedB) error = %v", err)
+	}
+	if second.Name != first.Name || second.Revision != first.Revision {
+		t.Fatalf("semantically equal encoding created another revision: first=%s/%d second=%s/%d", first.Name, first.Revision, second.Name, second.Revision)
+	}
+	list, err := client.AppsV1().ControllerRevisions(ms.Namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list ControllerRevisions error = %v", err)
+	}
+	if len(list.Items) != 2 {
+		t.Fatalf("ControllerRevision count = %d, want only the source and pre-existing suffix object", len(list.Items))
+	}
+	if err := client.AppsV1().ControllerRevisions(ms.Namespace).Delete(ctx, first.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	replacement, _, err := RecordModelServingRevision(ctx, client, ms, encodedB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replacement.Name == alias.Name || replacement.Name != GenerateControllerRevisionName(ms.Name, replacement.Labels[ControllerRevisionRevisionLabelKey]) {
+		t.Fatalf("missing source selected suffix object instead of recording ordinary history: %s", replacement.Name)
+	}
+}
+
 func TestRecordModelServingRevisionRejectsInvalidDataBeforeAPIAccess(t *testing.T) {
 	tests := []struct {
 		name string
@@ -247,8 +296,12 @@ func TestRecordModelServingRevisionBreaksRevisionTiesByCreationTime(t *testing.T
 	ms := lifecycleTestModelServing()
 	desiredData := lifecycleRevisionData("desired")
 	older := revisionForLifecycleTest(ms, "z-older", lifecycleRevisionData("old"), 5)
+	older.Name = GenerateControllerRevisionName(ms.Name, "z-older")
+	older.Labels[ControllerRevisionRevisionLabelKey] = "z-older"
 	older.CreationTimestamp = metav1.NewTime(time.Unix(100, 0))
 	newer := revisionForLifecycleTest(ms, "a-newer", desiredData, 5)
+	newer.Name = GenerateControllerRevisionName(ms.Name, "a-newer")
+	newer.Labels[ControllerRevisionRevisionLabelKey] = "a-newer"
 	newer.CreationTimestamp = metav1.NewTime(time.Unix(200, 0))
 	client := kubefake.NewSimpleClientset(older, newer)
 

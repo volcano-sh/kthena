@@ -50,6 +50,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &networkingv1alpha1.GlobalRateLimitApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("KVConnectorSpec"):
 		return &networkingv1alpha1.KVConnectorSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("LoadBalancer"):
+		return &networkingv1alpha1.LoadBalancerApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("ModelMatch"):
 		return &networkingv1alpha1.ModelMatchApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("ModelRoute"):
@@ -60,8 +62,16 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &networkingv1alpha1.ModelServerApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("ModelServerSpec"):
 		return &networkingv1alpha1.ModelServerSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ModelServerStatus"):
+		return &networkingv1alpha1.ModelServerStatusApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("PDGroup"):
 		return &networkingv1alpha1.PDGroupApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("PluginConfig"):
+		return &networkingv1alpha1.PluginConfigApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("Plugins"):
+		return &networkingv1alpha1.PluginsApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("PluginWithWeight"):
+		return &networkingv1alpha1.PluginWithWeightApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("ProviderAuth"):
 		return &networkingv1alpha1.ProviderAuthApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("RateLimit"):
@@ -72,6 +82,10 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &networkingv1alpha1.RetryApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("Rule"):
 		return &networkingv1alpha1.RuleApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SchedulerProfile"):
+		return &networkingv1alpha1.SchedulerProfileApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SchedulerProfileSpec"):
+		return &networkingv1alpha1.SchedulerProfileSpecApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("SessionKeySource"):
 		return &networkingv1alpha1.SessionKeySourceApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("SessionSticky"):
@@ -104,6 +118,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &applyconfigurationworkloadv1alpha1.AutoscalingPolicyStablePolicyApplyConfiguration{}
 	case workloadv1alpha1.SchemeGroupVersion.WithKind("AutoscalingPolicyStatus"):
 		return &applyconfigurationworkloadv1alpha1.AutoscalingPolicyStatusApplyConfiguration{}
+	case workloadv1alpha1.SchemeGroupVersion.WithKind("BootstrapAccelerateStrategy"):
+		return &applyconfigurationworkloadv1alpha1.BootstrapAccelerateStrategyApplyConfiguration{}
 	case workloadv1alpha1.SchemeGroupVersion.WithKind("DisaggregatedScalingStatus"):
 		return &applyconfigurationworkloadv1alpha1.DisaggregatedScalingStatusApplyConfiguration{}
 	case workloadv1alpha1.SchemeGroupVersion.WithKind("DisaggregatedTarget"):
@@ -128,6 +144,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &applyconfigurationworkloadv1alpha1.ModelBoosterApplyConfiguration{}
 	case workloadv1alpha1.SchemeGroupVersion.WithKind("ModelBoosterSpec"):
 		return &applyconfigurationworkloadv1alpha1.ModelBoosterSpecApplyConfiguration{}
+	case workloadv1alpha1.SchemeGroupVersion.WithKind("ModelExpressConfig"):
+		return &applyconfigurationworkloadv1alpha1.ModelExpressConfigApplyConfiguration{}
 	case workloadv1alpha1.SchemeGroupVersion.WithKind("ModelServing"):
 		return &applyconfigurationworkloadv1alpha1.ModelServingApplyConfiguration{}
 	case workloadv1alpha1.SchemeGroupVersion.WithKind("ModelServingSpec"):
@@ -152,10 +170,14 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &applyconfigurationworkloadv1alpha1.PrometheusMetricSourceApplyConfiguration{}
 	case workloadv1alpha1.SchemeGroupVersion.WithKind("Role"):
 		return &applyconfigurationworkloadv1alpha1.RoleApplyConfiguration{}
+	case workloadv1alpha1.SchemeGroupVersion.WithKind("RoleCoordination"):
+		return &applyconfigurationworkloadv1alpha1.RoleCoordinationApplyConfiguration{}
 	case workloadv1alpha1.SchemeGroupVersion.WithKind("RoleRatioConstraint"):
 		return &applyconfigurationworkloadv1alpha1.RoleRatioConstraintApplyConfiguration{}
 	case workloadv1alpha1.SchemeGroupVersion.WithKind("RoleRatioStatus"):
 		return &applyconfigurationworkloadv1alpha1.RoleRatioStatusApplyConfiguration{}
+	case workloadv1alpha1.SchemeGroupVersion.WithKind("RoleRolloutDependency"):
+		return &applyconfigurationworkloadv1alpha1.RoleRolloutDependencyApplyConfiguration{}
 	case workloadv1alpha1.SchemeGroupVersion.WithKind("RoleScalingParam"):
 		return &applyconfigurationworkloadv1alpha1.RoleScalingParamApplyConfiguration{}
 	case workloadv1alpha1.SchemeGroupVersion.WithKind("RollingUpdateConfiguration"):

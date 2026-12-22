@@ -28,16 +28,45 @@ import (
 	apisworkloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
+	schema "k8s.io/apimachinery/pkg/runtime/schema"
 	watch "k8s.io/apimachinery/pkg/watch"
 	cache "k8s.io/client-go/tools/cache"
 )
 
 // AutoscalingPolicyInformer provides access to a shared informer and lister for
-// AutoscalingPolicies.
+// AutoscalingPolicies. Prefer using the type-safe variant (see [TypedAutoscalingPolicyInformer]).
 type AutoscalingPolicyInformer interface {
 	Informer() cache.SharedIndexInformer
 	Lister() workloadv1alpha1.AutoscalingPolicyLister
 }
+
+// TypedAutoscalingPolicyInformer provides access to a shared informer and lister for
+// AutoscalingPolicies, including the type-safe TypedInformer variant.
+// It is a superset of AutoscalingPolicyInformer.
+type TypedAutoscalingPolicyInformer interface {
+	Informer() cache.SharedIndexInformer
+	TypedInformer() AutoscalingPolicyIndexInformer
+	Lister() workloadv1alpha1.AutoscalingPolicyLister
+}
+
+// AutoscalingPolicyIndexInformer is a wrapper around the underlying [cache.SharedIndexInformer]
+// with type-safe variants of several methods.
+type AutoscalingPolicyIndexInformer cache.TypedSharedIndexInformer[*apisworkloadv1alpha1.AutoscalingPolicy]
+
+// AutoscalingPolicyHandlerFuncs is a specialization of [cache.TypedResourceEventHandlerFuncs] for AutoscalingPolicy.
+type AutoscalingPolicyHandlerFuncs = cache.TypedResourceEventHandlerFuncs[*apisworkloadv1alpha1.AutoscalingPolicy]
+
+// AutoscalingPolicyDetailedHandlerFuncs is a specialization of [cache.TypedResourceEventHandlerDetailedFuncs] for AutoscalingPolicy.
+type AutoscalingPolicyDetailedHandlerFuncs = cache.TypedResourceEventHandlerDetailedFuncs[*apisworkloadv1alpha1.AutoscalingPolicy]
+
+// AutoscalingPolicyFilteringHandler is a specialization of [cache.TypedFilteringResourceEventHandler] for AutoscalingPolicy.
+type AutoscalingPolicyFilteringHandler = cache.TypedFilteringResourceEventHandler[*apisworkloadv1alpha1.AutoscalingPolicy]
+
+// AutoscalingPolicyIndexers is a specialization of [cache.TypedIndexers] for AutoscalingPolicy.
+type AutoscalingPolicyIndexers = cache.TypedIndexers[*apisworkloadv1alpha1.AutoscalingPolicy]
+
+// DeletedAutoscalingPolicy is a specialization of [cache.DeletedObject] for AutoscalingPolicy.
+type DeletedAutoscalingPolicy = cache.DeletedObject[*apisworkloadv1alpha1.AutoscalingPolicy]
 
 type autoscalingPolicyInformer struct {
 	factory          internalinterfaces.SharedInformerFactory
@@ -48,55 +77,132 @@ type autoscalingPolicyInformer struct {
 // NewAutoscalingPolicyInformer constructs a new informer for AutoscalingPolicy type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedAutoscalingPolicyInformer]).
 func NewAutoscalingPolicyInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers) cache.SharedIndexInformer {
-	return NewFilteredAutoscalingPolicyInformer(client, namespace, resyncPeriod, indexers, nil)
+	return NewAutoscalingPolicyInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers})
+}
+
+// NewTypedAutoscalingPolicyInformer constructs a new informer for AutoscalingPolicy type.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedAutoscalingPolicyInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers AutoscalingPolicyIndexers) AutoscalingPolicyIndexInformer {
+	return NewTypedAutoscalingPolicyInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.TypedIndexersToIndexers(indexers)})
 }
 
 // NewFilteredAutoscalingPolicyInformer constructs a new informer for AutoscalingPolicy type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedFilteredAutoscalingPolicyInformer]).
 func NewFilteredAutoscalingPolicyInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) cache.SharedIndexInformer {
-	return cache.NewSharedIndexInformer(
+	return NewTypedAutoscalingPolicyInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: indexers, TweakListOptions: tweakListOptions})
+}
+
+// NewTypedFilteredAutoscalingPolicyInformer constructs a new informer for AutoscalingPolicy type.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedFilteredAutoscalingPolicyInformer(client versioned.Interface, namespace string, resyncPeriod time.Duration, indexers AutoscalingPolicyIndexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) AutoscalingPolicyIndexInformer {
+	return NewTypedAutoscalingPolicyInformerWithOptions(client, namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.TypedIndexersToIndexers(indexers), TweakListOptions: tweakListOptions})
+}
+
+// NewAutoscalingPolicyInformerWithOptions constructs a new informer for AutoscalingPolicy type with additional options.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+// If you really need an independent one, prefer using the type-safe variant (see [NewTypedAutoscalingPolicyInformerWithOptions]).
+func NewAutoscalingPolicyInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) cache.SharedIndexInformer {
+	return NewTypedAutoscalingPolicyInformerWithOptions(client, namespace, options)
+}
+
+// NewTypedAutoscalingPolicyInformerWithOptions constructs a new informer for AutoscalingPolicy type with additional options.
+// Always prefer using an informer factory to get a shared informer instead of getting an independent
+// one. This reduces memory footprint and number of connections to the server.
+func NewTypedAutoscalingPolicyInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) AutoscalingPolicyIndexInformer {
+	gvr := schema.GroupVersionResource{Group: "workload.serving.volcano.sh", Version: "v1alpha1", Resource: "autoscalingpolicys"}
+	identifier := options.InformerName.WithResource(gvr)
+	tweakListOptions := options.TweakListOptions
+	return cache.NewTypedSharedIndexInformer[*apisworkloadv1alpha1.AutoscalingPolicy](cache.NewSharedIndexInformerWithOptions(
 		cache.ToListWatcherWithWatchListSemantics(&cache.ListWatch{
-			ListFunc: func(options v1.ListOptions) (runtime.Object, error) {
+			ListFunc: func(opts v1.ListOptions) (runtime.Object, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.WorkloadV1alpha1().AutoscalingPolicies(namespace).List(context.Background(), options)
+				return client.WorkloadV1alpha1().AutoscalingPolicies(namespace).List(context.Background(), opts)
 			},
-			WatchFunc: func(options v1.ListOptions) (watch.Interface, error) {
+			WatchFunc: func(opts v1.ListOptions) (watch.Interface, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.WorkloadV1alpha1().AutoscalingPolicies(namespace).Watch(context.Background(), options)
+				return client.WorkloadV1alpha1().AutoscalingPolicies(namespace).Watch(context.Background(), opts)
 			},
-			ListWithContextFunc: func(ctx context.Context, options v1.ListOptions) (runtime.Object, error) {
+			ListWithContextFunc: func(ctx context.Context, opts v1.ListOptions) (runtime.Object, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.WorkloadV1alpha1().AutoscalingPolicies(namespace).List(ctx, options)
+				return client.WorkloadV1alpha1().AutoscalingPolicies(namespace).List(ctx, opts)
 			},
-			WatchFuncWithContext: func(ctx context.Context, options v1.ListOptions) (watch.Interface, error) {
+			WatchFuncWithContext: func(ctx context.Context, opts v1.ListOptions) (watch.Interface, error) {
 				if tweakListOptions != nil {
-					tweakListOptions(&options)
+					tweakListOptions(&opts)
 				}
-				return client.WorkloadV1alpha1().AutoscalingPolicies(namespace).Watch(ctx, options)
+				return client.WorkloadV1alpha1().AutoscalingPolicies(namespace).Watch(ctx, opts)
 			},
 		}, client),
 		&apisworkloadv1alpha1.AutoscalingPolicy{},
-		resyncPeriod,
-		indexers,
-	)
+		cache.SharedIndexInformerOptions{
+			ResyncPeriod: options.ResyncPeriod,
+			Indexers:     options.Indexers,
+			Identifier:   identifier,
+		},
+	))
 }
 
 func (f *autoscalingPolicyInformer) defaultInformer(client versioned.Interface, resyncPeriod time.Duration) cache.SharedIndexInformer {
-	return NewFilteredAutoscalingPolicyInformer(client, f.namespace, resyncPeriod, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, f.tweakListOptions)
+	return NewTypedAutoscalingPolicyInformerWithOptions(client, f.namespace, internalinterfaces.InformerOptions{ResyncPeriod: resyncPeriod, Indexers: cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, InformerName: f.factory.InformerName(), TweakListOptions: f.tweakListOptions})
 }
 
 func (f *autoscalingPolicyInformer) Informer() cache.SharedIndexInformer {
-	return f.factory.InformerFor(&apisworkloadv1alpha1.AutoscalingPolicy{}, f.defaultInformer)
+	return f.TypedInformer()
+}
+
+func (f *autoscalingPolicyInformer) TypedInformer() AutoscalingPolicyIndexInformer {
+	return cache.NewTypedSharedIndexInformer[*apisworkloadv1alpha1.AutoscalingPolicy](f.factory.InformerFor(&apisworkloadv1alpha1.AutoscalingPolicy{}, f.defaultInformer))
 }
 
 func (f *autoscalingPolicyInformer) Lister() workloadv1alpha1.AutoscalingPolicyLister {
 	return workloadv1alpha1.NewAutoscalingPolicyLister(f.Informer().GetIndexer())
+}
+
+// ToTypedAutoscalingPolicyInformer converts an untyped informer into a TypedAutoscalingPolicyInformer.
+//
+// WARNING: this conversion is only safe if the informer handles objects of type
+// *AutoscalingPolicy. If that is not the case, calling type-safe methods of the returned
+// TypedAutoscalingPolicyInformer leads to runtime panics. A safer alternative is to pass
+// around a TypedAutoscalingPolicyInformer instances that was obtained from a
+// SharedInformerFactory.
+func ToTypedAutoscalingPolicyInformer(informer AutoscalingPolicyInformer) TypedAutoscalingPolicyInformer {
+	if informer, ok := informer.(TypedAutoscalingPolicyInformer); ok {
+		return informer
+	}
+	return &autoscalingPolicyTypedInformerAdapter{informer}
+}
+
+type autoscalingPolicyTypedInformerAdapter struct {
+	AutoscalingPolicyInformer
+}
+
+func (a *autoscalingPolicyTypedInformerAdapter) TypedInformer() AutoscalingPolicyIndexInformer {
+	return cache.NewTypedSharedIndexInformer[*apisworkloadv1alpha1.AutoscalingPolicy](a.Informer())
+}
+
+// ToAutoscalingPolicyIndexInformer converts an untyped informer into a AutoscalingPolicyIndexInformer.
+//
+// WARNING: this conversion is only safe if the informer handles objects of type
+// *AutoscalingPolicy. If that is not the case, calling type-safe methods of the returned
+// AutoscalingPolicyIndexInformer leads to runtime panics. A safer alternative is to pass
+// around a AutoscalingPolicyIndexInformer instances that was obtained from a
+// SharedInformerFactory.
+func ToAutoscalingPolicyIndexInformer(informer cache.SharedIndexInformer) AutoscalingPolicyIndexInformer {
+	if informer, ok := informer.(AutoscalingPolicyIndexInformer); ok {
+		return informer
+	}
+	return cache.NewTypedSharedIndexInformer[*apisworkloadv1alpha1.AutoscalingPolicy](informer)
 }

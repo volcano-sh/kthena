@@ -24,16 +24,29 @@ import (
 	"k8s.io/klog/v2"
 )
 
-func TryGetRedisClient() *redis.Client {
+// NewRedisClient builds a client from REDIS_HOST, REDIS_PORT and REDIS_PASSWORD without connecting.
+func NewRedisClient() *redis.Client {
+	return redis.NewClient(redisOptions())
+}
+
+func redisOptions() *redis.Options {
 	redisHost := LoadEnv("REDIS_HOST", "redis-server")
 	redisPort := LoadEnv("REDIS_PORT", "6379")
 	redisPassword := LoadEnv("REDIS_PASSWORD", "")
 
-	client := redis.NewClient(&redis.Options{
+	return &redis.Options{
 		Addr:     redisHost + ":" + redisPort,
 		Password: redisPassword,
 		DB:       0,
-	})
+	}
+}
+
+// TryGetRedisClient returns a client if Redis answers a ping, or nil. Its calls
+// end at the context deadline rather than go-redis's 3s read timeout.
+func TryGetRedisClient() *redis.Client {
+	opts := redisOptions()
+	opts.ContextTimeoutEnabled = true
+	client := redis.NewClient(opts)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

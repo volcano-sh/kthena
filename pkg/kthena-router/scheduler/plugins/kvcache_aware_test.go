@@ -19,17 +19,21 @@ package plugins
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/common"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/datastore"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/metrics"
@@ -38,6 +42,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/yaml"
 )
 
@@ -276,6 +281,84 @@ func TestTokenBlockProcessor_TokensToBlockHashes_Core(t *testing.T) {
 	}
 }
 
+func TestTokenBlockProcessor_ChainedHashGolden(t *testing.T) {
+	processor := &TokenBlockProcessor{blockSize: 16}
+	tokens := make([]uint32, 64)
+	for i := range tokens {
+		tokens[i] = uint32(i)
+	}
+	// Shared with the Python runtime tests. The first value is the legacy block-0 hash.
+	want := []uint64{6473494984593326032, 8529154092578337085, 7004526854457690277, 6210590132355917408}
+	if got := processor.TokensToBlockHashes(tokens, 4); !reflect.DeepEqual(got, want) {
+		t.Fatalf("block hashes = %v, want %v", got, want)
+	}
+}
+
+func TestTokenBlockProcessor_HashesIncludePrefix(t *testing.T) {
+	processor := &TokenBlockProcessor{blockSize: 1}
+	prefix := processor.TokensToBlockHashes([]uint32{1, 2, 3}, 3)
+	extended := processor.TokensToBlockHashes([]uint32{1, 2, 3, 4}, 4)
+	if !reflect.DeepEqual(prefix, extended[:3]) {
+		t.Fatalf("same prefix has different hashes: %v, %v", prefix, extended)
+	}
+	other := processor.TokensToBlockHashes([]uint32{9, 2, 3}, 3)
+	if prefix[1] == other[1] || prefix[2] == other[2] {
+		t.Fatalf("shared suffix after different prefixes has a matching hash: %v, %v", prefix, other)
+	}
+}
+
+func TestTokenBlockProcessor_ShortTailNeverMatchesFullBlock(t *testing.T) {
+	processor := &TokenBlockProcessor{blockSize: 4}
+	// The first block's hash is 64614<<32 | 88387, so chaining the two-token
+	// tail would hash the same bytes as the full block {64614, 88387, 2944, 2945}.
+	query := processor.TokensToBlockHashes([]uint32{0, 0, 1685, 7937, 2944, 2945}, 2)
+	full := processor.TokensToBlockHashes([]uint32{64614, 88387, 2944, 2945}, 1)
+	if query[1] == full[0] {
+		t.Fatalf("short tail hash %d matches a full block", query[1])
+	}
+}
+
+func TestKVCacheAware_ScorePrefersReusablePrefix(t *testing.T) {
+	// One token per block. The tokenizer returns A+Y for the scoring request.
+	tokenizer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"count":4,"tokens":[1,2,7,8]}`)
+	}))
+	defer tokenizer.Close()
+	plugin := &KVCacheAware{
+		indexMode:        kvCacheIndexModeMemory,
+		memoryIndex:      NewKVBlockMemoryIndex(0),
+		processor:        &TokenBlockProcessor{blockSize: 1},
+		maxBlocksToMatch: 4,
+		tokenizerManager: tokenization.NewTokenizerManager(tokenization.TokenizerManagerConfig{
+			Service: tokenization.TokenizerServiceConfig{Enabled: true, Endpoint: tokenizer.URL},
+		}),
+	}
+	const model = "test-model"
+	pods := createTestPods("pod-0", "pod-1")
+	for _, cached := range []struct {
+		pod    *datastore.PodInfo
+		tokens []uint32
+	}{
+		{pods[0], []uint32{1, 2, 3, 4}}, // A+X
+		{pods[0], []uint32{5, 6, 7, 8}}, // B+Y
+		{pods[1], []uint32{1, 2, 7}},    // A and the first block of Y
+	} {
+		hashes := plugin.processor.TokensToBlockHashes(cached.tokens, plugin.maxBlocksToMatch)
+		err := plugin.memoryIndex.Apply(podCacheOwnerIdentifier(cached.pod), &KVEventPayload{
+			ModelName: model,
+			Events:    []KVEvent{{Type: kvEventStored, BlockHashes: hashes}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	scores := plugin.Score(&framework.Context{UpstreamModel: model, Prompt: &common.ChatMessage{Text: "A+Y"}}, pods)
+	if scores[pods[0]] != 50 || scores[pods[1]] != 75 {
+		t.Fatalf("scores for pod-0, pod-1 = %d, %d; want 50, 75", scores[pods[0]], scores[pods[1]])
+	}
+}
+
 func TestKVCacheAware_CalculatePodScores_Core(t *testing.T) {
 	plugin := &KVCacheAware{}
 
@@ -464,35 +547,36 @@ func TestKVCacheAware_GCStaleFields(t *testing.T) {
 	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	defer client.Close()
 
-	plugin := &KVCacheAware{
-		keyPrefix:   kvCacheKeyPrefix,
-		redisClient: client,
-	}
+	now := time.Now()
+	liveSince := now.Add(-72 * time.Hour)
+	store := newTestPodLister(t,
+		startedPod("pod-live", "default", &liveSince),
+		startedPod("pod-restarted", "default", ptrTime(now.Add(-24*time.Hour))),
+		startedPod("pod-recent-restart", "default", ptrTime(now.Add(-time.Hour))),
+		startedPod("pod-static", "default"), // static endpoint: no container status
+	)
+	gc := &redisGC{client: client, store: store}
 
 	ctx := context.Background()
 	hash := uint64(444)
 	key := KVCacheAwareBlock{ModelName: "qwen", ChunkHash: hash}.String(kvCacheKeyPrefix)
-	now := fmt.Sprintf("%d", time.Now().Unix())
-	stale := fmt.Sprintf("%d", time.Now().Add(-25*time.Hour).Unix())
+	stale := fmt.Sprintf("%d", now.Add(-48*time.Hour).Unix())
+	recent := fmt.Sprintf("%d", now.Add(-2*time.Hour).Unix())
 	if err := client.HSet(ctx, key,
-		"pod-1", now,
-		"pod-1.default", now,
-		"pod-2.default", now,
-		"pod-3.default", stale,
+		"pod-live.default", stale, // live pod, hot block: must stay
+		"pod-static.default", stale, // static endpoint: must stay
+		"pod-restarted.default", stale, // restarted after the write: must go
+		"pod-recent-restart.default", recent, // restarted after a recent write: must go
+		"pod-deleted.default", stale, // pod is gone: must go
+		"pod-recent-deleted.default", recent, // gone but inside the grace window: must stay
+		"pod-unparsable.default", "not-a-number",
 	).Err(); err != nil {
 		t.Fatalf("failed to seed redis: %v", err)
 	}
 
-	plugin.gcStaleFields()
+	gc.gcStaleFields(context.Background())
 
-	exists, err := client.HExists(ctx, key, "pod-3.default").Result()
-	if err != nil {
-		t.Fatalf("failed to check pod-3.default: %v", err)
-	}
-	if exists {
-		t.Errorf("expected pod-3.default to be removed")
-	}
-	for _, pod := range []string{"pod-1", "pod-1.default", "pod-2.default"} {
+	for _, pod := range []string{"pod-live.default", "pod-static.default", "pod-recent-deleted.default", "pod-unparsable.default"} {
 		exists, err := client.HExists(ctx, key, pod).Result()
 		if err != nil {
 			t.Fatalf("failed to check %s: %v", pod, err)
@@ -501,6 +585,31 @@ func TestKVCacheAware_GCStaleFields(t *testing.T) {
 			t.Errorf("expected %s to remain", pod)
 		}
 	}
+	for _, pod := range []string{"pod-restarted.default", "pod-recent-restart.default", "pod-deleted.default"} {
+		exists, err := client.HExists(ctx, key, pod).Result()
+		if err != nil {
+			t.Fatalf("failed to check %s: %v", pod, err)
+		}
+		if exists {
+			t.Errorf("expected %s to be removed", pod)
+		}
+	}
+}
+
+func ptrTime(t time.Time) *time.Time {
+	return &t
+}
+
+func newTestPodLister(t *testing.T, pods ...*datastore.PodInfo) *fakeSubscriberStore {
+	t.Helper()
+	lister := newFakeSubscriberStore()
+	lister.mu.Lock()
+	defer lister.mu.Unlock()
+	for _, pod := range pods {
+		obj := pod.GetPod()
+		lister.pods[types.NamespacedName{Namespace: obj.Namespace, Name: obj.Name}] = pod
+	}
+	return lister
 }
 
 // Helper function to create test pods
@@ -716,8 +825,8 @@ func TestKVCacheAware_Score_Core(t *testing.T) {
 		{
 			name: "Empty prompt returns zero scores",
 			context: &framework.Context{
-				Model:  "test-model",
-				Prompt: nil,
+				UpstreamModel: "test-model",
+				Prompt:        nil,
 			},
 			pods:           pods,
 			expectedScores: map[string]int{},
@@ -725,7 +834,7 @@ func TestKVCacheAware_Score_Core(t *testing.T) {
 		{
 			name: "Empty model returns zero scores",
 			context: &framework.Context{
-				Model: "",
+				UpstreamModel: "",
 				Prompt: &common.ChatMessage{
 					Text: "Hello world",
 				},
@@ -736,7 +845,7 @@ func TestKVCacheAware_Score_Core(t *testing.T) {
 		{
 			name: "No tokenizer available returns zero scores",
 			context: &framework.Context{
-				Model: "test-model",
+				UpstreamModel: "test-model",
 				Prompt: &common.ChatMessage{
 					Text: "Hello world",
 				},
@@ -824,8 +933,8 @@ func TestKVCacheAware_ScoreMatchesOnlyNamespacedRedisOwner(t *testing.T) {
 	}
 
 	scores := plugin.Score(&framework.Context{
-		Model:  model,
-		Prompt: &common.ChatMessage{Text: "hello"},
+		UpstreamModel: model,
+		Prompt:        &common.ChatMessage{Text: "hello"},
 	}, []*datastore.PodInfo{pod})
 
 	if score := scores[pod]; score != 100 {
@@ -840,12 +949,79 @@ func TestKVCacheAware_ScoreMatchesOnlyNamespacedRedisOwner(t *testing.T) {
 	}
 
 	scores = plugin.Score(&framework.Context{
-		Model:  model,
-		Prompt: &common.ChatMessage{Text: "hello"},
+		UpstreamModel: model,
+		Prompt:        &common.ChatMessage{Text: "hello"},
 	}, []*datastore.PodInfo{pod})
 
 	if score, exists := scores[pod]; exists {
 		t.Fatalf("bare Redis owner matched namespaced pod with score %d; all scores: %v", score, scores)
+	}
+}
+
+// A client's model name can differ from the name the engine serves. vLLM's
+// /tokenize rejects a name it does not serve, and the runtime stores blocks under
+// the served name, so both calls must use UpstreamModel.
+func TestKVCacheAware_ScoreUsesUpstreamModel(t *testing.T) {
+	const (
+		clientModel   = "deepseek-simple"
+		upstreamModel = "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"
+		podName       = "pod-1"
+		namespace     = "test-namespace"
+	)
+
+	tokenizerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string `json:"model"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Model != upstreamModel {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"count":1,"max_model_len":2048,"tokens":[1]}`)
+	}))
+	defer tokenizerServer.Close()
+
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatalf("failed to start miniredis: %v", err)
+	}
+	defer mr.Close()
+
+	redisClient := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer redisClient.Close()
+
+	pod := datastore.NewPodInfo(&v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: namespace},
+		Status:     v1.PodStatus{PodIP: "127.0.0.1"},
+	}, tokenization.EngineVLLM)
+
+	processor := &TokenBlockProcessor{blockSize: 1}
+	blockHashes := processor.TokensToBlockHashes([]uint32{1}, 1)
+	key := KVCacheAwareBlock{ModelName: upstreamModel, ChunkHash: blockHashes[0]}.String(kvCacheKeyPrefix)
+	if err := redisClient.HSet(context.Background(), key, podName+"."+namespace, time.Now().Unix()).Err(); err != nil {
+		t.Fatalf("failed to seed redis: %v", err)
+	}
+
+	plugin := &KVCacheAware{
+		name:             KVCacheAwarePluginName,
+		maxBlocksToMatch: 1,
+		keyPrefix:        kvCacheKeyPrefix,
+		redisClient:      redisClient,
+		processor:        processor,
+		tokenizerManager: tokenization.NewTokenizerManager(tokenization.TokenizerManagerConfig{
+			EndpointPorts: map[string]int{tokenization.EngineVLLM: tokenizerServer.Listener.Addr().(*net.TCPAddr).Port},
+		}),
+	}
+
+	scores := plugin.Score(&framework.Context{
+		Model:         clientModel,
+		UpstreamModel: upstreamModel,
+		Prompt:        &common.ChatMessage{Text: "hello"},
+	}, []*datastore.PodInfo{pod})
+
+	if score := scores[pod]; score != 100 {
+		t.Fatalf("score = %d, want 100; all scores: %v", score, scores)
 	}
 }
 
@@ -1102,7 +1278,7 @@ func TestKVCacheAware_NormalizeAndTokenizePrompt_Core(t *testing.T) {
 			testFunc: func(t *testing.T) {
 				plugin := &KVCacheAware{}
 				ctx := &framework.Context{
-					Model: "test-model",
+					UpstreamModel: "test-model",
 					Prompt: &common.ChatMessage{
 						Text:     "",
 						Messages: []common.Message{},
@@ -1607,7 +1783,7 @@ func TestKVCacheAware_NormalizeAndTokenizePrompt_Advanced_Core(t *testing.T) {
 		{
 			name: "Text prompt with nil tokenizer",
 			context: &framework.Context{
-				Model: "test-model",
+				UpstreamModel: "test-model",
 				Prompt: &common.ChatMessage{
 					Text: "Hello world",
 				},
@@ -1623,7 +1799,7 @@ func TestKVCacheAware_NormalizeAndTokenizePrompt_Advanced_Core(t *testing.T) {
 		{
 			name: "Chat messages with nil tokenizer",
 			context: &framework.Context{
-				Model: "test-model",
+				UpstreamModel: "test-model",
 				Prompt: &common.ChatMessage{
 					Messages: []common.Message{
 						{Role: "user", Content: "Hello"},
@@ -1641,7 +1817,7 @@ func TestKVCacheAware_NormalizeAndTokenizePrompt_Advanced_Core(t *testing.T) {
 		{
 			name: "Empty text and empty messages",
 			context: &framework.Context{
-				Model: "test-model",
+				UpstreamModel: "test-model",
 				Prompt: &common.ChatMessage{
 					Text:     "",
 					Messages: []common.Message{},
@@ -1692,7 +1868,7 @@ func TestKVCacheAware_Score_Advanced_Core(t *testing.T) {
 		{
 			name: "Score with processor nil",
 			context: &framework.Context{
-				Model: "test-model",
+				UpstreamModel: "test-model",
 				Prompt: &common.ChatMessage{
 					Text: "Hello world",
 				},
@@ -1711,7 +1887,7 @@ func TestKVCacheAware_Score_Advanced_Core(t *testing.T) {
 		{
 			name: "Score with maxBlocksToMatch limit",
 			context: &framework.Context{
-				Model: "test-model",
+				UpstreamModel: "test-model",
 				Prompt: &common.ChatMessage{
 					Text: "Hello world",
 				},
@@ -1936,7 +2112,7 @@ func TestKVCacheAware_Score_ErrorHandling_Core(t *testing.T) {
 		{
 			name: "Nil context",
 			context: &framework.Context{
-				Model: "test-model",
+				UpstreamModel: "test-model",
 				Prompt: &common.ChatMessage{
 					Text: "Hello",
 				},
@@ -1954,7 +2130,7 @@ func TestKVCacheAware_Score_ErrorHandling_Core(t *testing.T) {
 		{
 			name: "Very small maxBlocksToMatch",
 			context: &framework.Context{
-				Model: "test-model",
+				UpstreamModel: "test-model",
 				Prompt: &common.ChatMessage{
 					Text: "Hello world this is a longer text",
 				},
@@ -2145,7 +2321,7 @@ func TestKVCacheAware_Concurrency_Core(t *testing.T) {
 
 	pods := createTestPods("pod1", "pod2")
 	ctx := &framework.Context{
-		Model: "",
+		UpstreamModel: "",
 		Prompt: &common.ChatMessage{
 			Text: "",
 		},
@@ -2299,7 +2475,7 @@ func TestKVCacheAware_ScoreMetrics_TokenizeError(t *testing.T) {
 	const model = "kvmetrics-tokenize-error"
 	recorder := metrics.NewRequestMetricsRecorder(metrics.DefaultMetrics, model, "/v1/chat/completions")
 	ctx := &framework.Context{
-		Model:           model,
+		UpstreamModel:   model,
 		Prompt:          &common.ChatMessage{Text: "hello world"},
 		MetricsRecorder: recorder,
 	}
@@ -2309,6 +2485,158 @@ func TestKVCacheAware_ScoreMetrics_TokenizeError(t *testing.T) {
 	if got := counterValue(t, &metrics.DefaultMetrics.KVCacheErrorsTotal, model, metrics.StageTokenize) - before; got != 1 {
 		t.Errorf("kvcache tokenize errors delta = %v, want 1", got)
 	}
+}
+
+// TestComputeStandardizedHashMultiModal pins the hashes of blocks holding
+// media. The runtime sidecar asserts the same values for the blocks the engine
+// reports, so the router and the sidecar agree on them.
+func TestComputeStandardizedHashMultiModal(t *testing.T) {
+	assert.Equal(t, uint64(619686922261892976), computeStandardizedHash([]uint32{1, 2, 9, 9}, multiModalBlockKey{identifier: "content:abc", offset: 2}))
+	assert.Equal(t, uint64(8783969653476926990), computeStandardizedHash([]uint32{9, 9, 3, 4}, multiModalBlockKey{identifier: "content:abc", offset: -2}))
+	assert.Equal(t, uint64(4363586767729316969), computeStandardizedHash([]uint32{9, 9, 8, 8},
+		multiModalBlockKey{identifier: "content:abc", offset: -2},
+		multiModalBlockKey{identifier: "uuid:x", offset: 2}))
+	parent := uint64(619686922261892976)
+	assert.Equal(t, uint64(5160667819634252354), computeStandardizedHashWithParent([]uint32{9, 9, 3, 4}, &parent,
+		multiModalBlockKey{identifier: "content:abc", offset: -2}))
+}
+
+func TestTokenBlockProcessor_MultiModalTokensToBlockHashes(t *testing.T) {
+	processor := &TokenBlockProcessor{blockSize: 4}
+	// An image spans tokens [2, 6) and an audio clip [8, 10).
+	tokens := []uint32{1, 2, 9, 9, 9, 9, 3, 4, 7, 7, 5}
+	media := []tokenization.MultiModalPlaceholder{
+		{Identifier: "image", Offset: 2, Length: 4},
+		{Identifier: "audio", Offset: 8, Length: 2},
+	}
+	first := computeStandardizedHash(tokens[0:4], multiModalBlockKey{identifier: "image", offset: 2})
+	want := []uint64{
+		first,
+		computeStandardizedHashWithParent(tokens[4:8], &first, multiModalBlockKey{identifier: "image", offset: -2}),
+		// The short last block is hashed without its parent, as in TokensToBlockHashes.
+		computeStandardizedHash(tokens[8:11], multiModalBlockKey{identifier: "audio", offset: 0}),
+	}
+	assert.Equal(t, want, processor.MultiModalTokensToBlockHashes(tokens, media, 100))
+	assert.Equal(t, want[:2], processor.MultiModalTokensToBlockHashes(tokens, media, 2))
+	assert.Equal(t, processor.TokensToBlockHashes(tokens, 100), processor.MultiModalTokensToBlockHashes(tokens, nil, 100))
+}
+
+func TestKVCacheAware_ScoreMultiModal(t *testing.T) {
+	// The fake engine renders every prompt into an image of 4 placeholder
+	// tokens after 2 text tokens, identified by the image URL.
+	var renderBody map[string]interface{}
+	var renderStatus int
+	var renders atomic.Int32
+	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		renders.Add(1)
+		if r.URL.Path != "/v1/chat/completions/render" || renderStatus != http.StatusOK {
+			http.Error(w, "render disabled", http.StatusForbidden)
+			return
+		}
+		renderBody = nil
+		_ = json.NewDecoder(r.Body).Decode(&renderBody)
+		messages, _ := renderBody["messages"].([]interface{})
+		content, _ := messages[0].(map[string]interface{})["content"].([]interface{})
+		url := content[0].(map[string]interface{})["image_url"].(map[string]interface{})["url"]
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"token_ids":[1,2,9,9,9,9,3,4],"features":{"mm_hashes":{"image":["content:%s"]},`+
+			`"mm_placeholders":{"image":[{"offset":2,"length":4}]}}}`, url)
+	}))
+	defer engine.Close()
+
+	mr, err := miniredis.Run()
+	require.NoError(t, err)
+	defer mr.Close()
+	redisClient := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer redisClient.Close()
+
+	const model = "kvcache-multimodal"
+	newPod := func(name, engineType string) *datastore.PodInfo {
+		return datastore.NewPodInfo(&v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns"},
+			Status:     v1.PodStatus{PodIP: "127.0.0.1"},
+		}, engineType)
+	}
+	vllmPod := newPod("vllm-pod", tokenization.EngineVLLM)
+	// The blocks the runtime reports for the cat image, hashed independently
+	// of MultiModalTokensToBlockHashes.
+	firstBlock := computeStandardizedHash([]uint32{1, 2, 9, 9}, multiModalBlockKey{identifier: "content:cat", offset: 2})
+	for _, hash := range []uint64{
+		firstBlock,
+		computeStandardizedHashWithParent([]uint32{9, 9, 3, 4}, &firstBlock, multiModalBlockKey{identifier: "content:cat", offset: -2}),
+	} {
+		key := KVCacheAwareBlock{ModelName: model, ChunkHash: hash}.String(kvCacheKeyPrefix)
+		require.NoError(t, redisClient.HSet(context.Background(), key, "vllm-pod.ns", time.Now().Unix()).Err())
+	}
+
+	plugin := &KVCacheAware{
+		name:             KVCacheAwarePluginName,
+		maxBlocksToMatch: 128,
+		keyPrefix:        kvCacheKeyPrefix,
+		redisClient:      redisClient,
+		processor:        &TokenBlockProcessor{blockSize: 4},
+		tokenizerManager: tokenization.NewTokenizerManager(tokenization.TokenizerManagerConfig{
+			EndpointPorts: map[string]int{tokenization.EngineVLLM: engine.Listener.Addr().(*net.TCPAddr).Port},
+		}),
+	}
+	recorder := metrics.NewRequestMetricsRecorder(metrics.DefaultMetrics, model, "/v1/chat/completions")
+	newContext := func(image string) *framework.Context {
+		return &framework.Context{
+			UpstreamModel: model,
+			Prompt: &common.ChatMessage{Messages: []common.Message{{
+				Role:       "user",
+				Content:    "What is in this image?",
+				MultiModal: []common.MultiModalItem{{Modality: common.ModalityImage, Hash: 1}},
+				ContentParts: []map[string]interface{}{
+					{"type": "image_url", "image_url": map[string]interface{}{"url": image}},
+					{"type": "text", "text": "What is in this image?"},
+				},
+			}}},
+			MetricsRecorder: recorder,
+		}
+	}
+	score := func(image string, pods ...*datastore.PodInfo) map[*datastore.PodInfo]int {
+		return plugin.Score(newContext(image), pods)
+	}
+
+	t.Run("same media matches", func(t *testing.T) {
+		renderStatus = http.StatusOK
+		assert.Equal(t, map[*datastore.PodInfo]int{vllmPod: 100}, score("cat", vllmPod))
+		assert.Equal(t, "none", renderBody["mm_payload"])
+		assert.Equal(t, model, renderBody["model"])
+	})
+
+	t.Run("same tokens with other media do not match", func(t *testing.T) {
+		renderStatus = http.StatusOK
+		assert.Empty(t, score("dog", vllmPod))
+	})
+
+	t.Run("no vLLM pod to render on is a tokenize error", func(t *testing.T) {
+		renderStatus = http.StatusOK
+		before := counterValue(t, &metrics.DefaultMetrics.KVCacheErrorsTotal, model, metrics.StageTokenize)
+		assert.Nil(t, score("cat", newPod("sglang-pod", tokenization.EngineSGLang)))
+		assert.Equal(t, 1.0, counterValue(t, &metrics.DefaultMetrics.KVCacheErrorsTotal, model, metrics.StageTokenize)-before)
+	})
+
+	t.Run("render failure is a tokenize error", func(t *testing.T) {
+		renderStatus = http.StatusForbidden
+		before := counterValue(t, &metrics.DefaultMetrics.KVCacheErrorsTotal, model, metrics.StageTokenize)
+		assert.Nil(t, score("cat", vllmPod))
+		assert.Equal(t, 1.0, counterValue(t, &metrics.DefaultMetrics.KVCacheErrorsTotal, model, metrics.StageTokenize)-before)
+	})
+
+	t.Run("the prompt is rendered once per request", func(t *testing.T) {
+		// PD scheduling scores decode pods, then the prefill pods of several
+		// decode candidates, with one context.
+		for _, status := range []int{http.StatusOK, http.StatusForbidden} {
+			renderStatus = status
+			ctx := newContext("cat")
+			before := renders.Load()
+			first := plugin.Score(ctx, []*datastore.PodInfo{vllmPod})
+			assert.Equal(t, first, plugin.Score(ctx, []*datastore.PodInfo{vllmPod}))
+			assert.Equal(t, int32(1), renders.Load()-before, "status %d", status)
+		}
+	})
 }
 
 func TestKVCacheAware_CalculatePodScoresAndMatch_LongestMatch(t *testing.T) {
@@ -2645,4 +2973,57 @@ func BenchmarkCalculatePodScores(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestKVCacheAware_Close(t *testing.T) {
+	t.Run("memory mode stops workers and unregisters", func(t *testing.T) {
+		store := datastore.New()
+		meta, ok := GetPlugin(KVCacheAwarePluginName)
+		if !ok {
+			t.Fatalf("plugin %s not registered", KVCacheAwarePluginName)
+		}
+		plugin, err := meta.NewScore(BuildContext{Store: store, Args: runtime.RawExtension{
+			Raw: []byte(`{"indexMode": "memory"}`),
+		}})
+		if err != nil {
+			t.Fatalf("failed to create kvcache-aware plugin: %v", err)
+		}
+		kv := plugin.(*KVCacheAware)
+		if kv.modeStop == nil {
+			t.Fatal("memory mode must have started its workers")
+		}
+
+		if err := kv.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+		if kv.modeStop != nil {
+			t.Error("Close must clear the stop hook")
+		}
+		if err := kv.Close(); err != nil {
+			t.Errorf("Close must be idempotent, got error %v", err)
+		}
+	})
+
+	t.Run("redis mode closes its client", func(t *testing.T) {
+		mr, err := miniredis.Run()
+		if err != nil {
+			t.Fatalf("failed to start miniredis: %v", err)
+		}
+		defer mr.Close()
+
+		client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		kv := &KVCacheAware{keyPrefix: kvCacheKeyPrefix, redisClient: client}
+
+		if err := kv.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+		// Each chain owns its client; Close must release it.
+		if err := client.Ping(context.Background()).Err(); err == nil {
+			t.Fatal("Close must close the chain's redis client")
+		}
+		// Idempotent: closing an already-closed client is tolerated.
+		if err := kv.Close(); err != nil {
+			t.Errorf("Close must be idempotent, got error %v", err)
+		}
+	})
 }

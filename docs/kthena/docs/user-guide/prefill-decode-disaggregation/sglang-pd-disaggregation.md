@@ -6,7 +6,7 @@ This page describes how to deploy prefill-decode disaggregated inference using [
 
 - Kubernetes cluster with Kthena installed
 - NVIDIA GPU-enabled nodes with the appropriate device plugin configured
-- Access to the SGLang container image (`docker.io/lmsysorg/sglang:latest`)
+- Access to the SGLang container image (`docker.io/lmsysorg/sglang:v0.5.19`)
 - A Hugging Face token with access to the target model (e.g. `Qwen/Qwen3-0.6B`)
 
 ## Deployment
@@ -43,7 +43,7 @@ spec:
           spec:
             containers:
               - name: sglang-prefill
-                image: docker.io/lmsysorg/sglang:latest
+                image: docker.io/lmsysorg/sglang:v0.5.19
                 imagePullPolicy: IfNotPresent
                 command: ["python3", "-m", "sglang.launch_server"]
                 args:
@@ -106,7 +106,7 @@ spec:
           spec:
             containers:
               - name: sglang-decode
-                image: docker.io/lmsysorg/sglang:latest
+                image: docker.io/lmsysorg/sglang:v0.5.19
                 imagePullPolicy: IfNotPresent
                 command: ["python3", "-m", "sglang.launch_server"]
                 args:

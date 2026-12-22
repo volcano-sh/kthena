@@ -27,8 +27,7 @@ Examples:
 ### Options
 
 ```
-  -h, --help     help for kthena
-  -t, --toggle   Help message for toggle
+  -h, --help   help for kthena
 ```
 
 ### SEE ALSO

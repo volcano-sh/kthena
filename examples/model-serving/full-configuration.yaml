@@ -6,6 +6,7 @@ metadata:
 spec:
   replicas: 2
   schedulerName: volcano
+  # RoleRecreate (default), ServingGroupRecreate or None.
   recoveryPolicy: RoleRecreate
   revisionHistoryLimit: 10
   # Optional plugin chain that mutates serving pods, executed in list order.
@@ -22,31 +23,65 @@ spec:
       scope:
         roles: ["prefill", "decode"]
         target: All
+  # Optional source-aware creation of role replicas for peer-to-peer model weight loading.
+  # bootstrapAccelerateStrategy:
+  #   provider: ModelExpress
+  #   roles:
+  #     - name: prefill
+  #       initialSeedReplicas: 1
+  #     - name: decode
+  #       initialSeedReplicas: "50%"
+  #   # Optional environment injection for the engine containers. If unset, configure the engine environment yourself.
+  #   modelExpress:
+  #     engineContainers: ["leader", "worker"]
+  #     readyURL: http://localhost:8000/health
   rolloutStrategy:
     type: ServingGroupRollingUpdate
+    # Recreate (default) or InPlace.
+    updateMethod: Recreate
+    # Used only when updateMethod is InPlace.
+    progressDeadlineSeconds: 1800
+    # With RoleRollingUpdate, remove this block and set the same fields inline on each Role instead.
     rollingUpdateConfiguration:
       maxUnavailable: 1
       maxSurge: 0
       partition: 0
+    # Cross-role coordination, used only with RoleRollingUpdate. Its presence and policy are immutable after creation.
+    # roleCoordination:
+    #   roles: ["prefill", "decode"]
+    #   maxSkew: "10%"
+    #   dependencies:
+    #     - role: decode
+    #       dependsOn: ["prefill"]
     evictionStrategy:
       protectionLevel: ServingGroup
+      # minAvailable and maxUnavailable are mutually exclusive.
       minAvailable: 1
+      # maxUnavailable: 1
+      # roleMinAvailable:
+      #   prefill: 1
+      #   decode: "50%"
   template:
     restartGracePeriodSeconds: 60
     gangPolicy:
       minRoleReplicas:
         prefill: 1
         decode: 1
+    # The prerequisite for using networkTopology is that the HyperNode resource object must exist on the Volcano side.    
     networkTopology:
       groupPolicy:
-        mode: soft
+        mode: hard
         highestTierAllowed: 2
       rolePolicy:
-        mode: soft
+        mode: hard
         highestTierAllowed: 1
     roles:
       - name: prefill
         replicas: 1
+        # Role-level rolling update settings, used only when rolloutStrategy.type is RoleRollingUpdate.
+        # maxUnavailable: 1
+        # maxSurge: 0
+        # partition: 0
         entryTemplate:
           metadata:
             labels:
@@ -82,6 +117,10 @@ spec:
                     cpu: "0.1"
       - name: decode
         replicas: 1
+        # Role-level rolling update settings, used only when rolloutStrategy.type is RoleRollingUpdate.
+        # maxUnavailable: 1
+        # maxSurge: 0
+        # partition: 0
         entryTemplate:
           metadata:
             labels:

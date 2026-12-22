@@ -63,11 +63,12 @@ type resources struct {
 	// modelRoutes is keyed by "namespace/name" of the ModelRoute, matching the
 	// key format of the datastore ModelRoute APIs.
 	modelRoutes map[string]*aiv1alpha1.ModelRoute
-	// modelServers, providers and secrets are keyed by the namespaced name of
-	// the resource; the value is the parsed and validated manifest.
+	// modelServers, providers, secrets and profiles are keyed by the namespaced
+	// name of the resource; the value is the parsed and validated manifest.
 	modelServers map[types.NamespacedName]*aiv1alpha1.ModelServer
 	providers    map[types.NamespacedName]*aiv1alpha1.ExternalModelProvider
 	secrets      map[types.NamespacedName]*corev1.Secret
+	profiles     map[types.NamespacedName]*aiv1alpha1.SchedulerProfile
 }
 
 func newResources() *resources {
@@ -76,6 +77,7 @@ func newResources() *resources {
 		modelServers: make(map[types.NamespacedName]*aiv1alpha1.ModelServer),
 		providers:    make(map[types.NamespacedName]*aiv1alpha1.ExternalModelProvider),
 		secrets:      make(map[types.NamespacedName]*corev1.Secret),
+		profiles:     make(map[types.NamespacedName]*aiv1alpha1.SchedulerProfile),
 	}
 }
 
@@ -165,7 +167,6 @@ func (s *Source) sync() error {
 			return err
 		}
 	}
-
 	s.apply(next)
 	s.digest = digest
 	s.applied = next
@@ -270,7 +271,7 @@ func decodeObject(raw json.RawMessage, typeMeta metav1.TypeMeta, res *resources)
 		if ok, reason := webhook.ValidateModelRoute(obj); !ok {
 			return fmt.Errorf("invalid ModelRoute %s/%s: %s", obj.Namespace, obj.Name, reason)
 		}
-		res.modelRoutes[obj.Namespace+"/"+obj.Name] = obj
+		return insertResource(res.modelRoutes, obj.Namespace+"/"+obj.Name, obj, typeMeta.Kind)
 	case typeMeta.APIVersion == aiv1alpha1.SchemeGroupVersion.String() && typeMeta.Kind == aiv1alpha1.ModelServerKind:
 		obj := &aiv1alpha1.ModelServer{}
 		if err := unmarshal(raw, obj, &obj.ObjectMeta); err != nil {
@@ -280,7 +281,7 @@ func decodeObject(raw json.RawMessage, typeMeta metav1.TypeMeta, res *resources)
 		if ok, reason := webhook.ValidateModelServer(obj); !ok {
 			return fmt.Errorf("invalid ModelServer %s/%s: %s", obj.Namespace, obj.Name, reason)
 		}
-		res.modelServers[utils.GetNamespaceName(obj)] = obj
+		return insertResource(res.modelServers, utils.GetNamespaceName(obj), obj, typeMeta.Kind)
 	case typeMeta.APIVersion == aiv1alpha1.SchemeGroupVersion.String() && typeMeta.Kind == aiv1alpha1.ExternalModelProviderKind:
 		obj := &aiv1alpha1.ExternalModelProvider{}
 		if err := unmarshal(raw, obj, &obj.ObjectMeta); err != nil {
@@ -290,7 +291,28 @@ func decodeObject(raw json.RawMessage, typeMeta metav1.TypeMeta, res *resources)
 		if ok, reason := webhook.ValidateExternalModelProvider(obj); !ok {
 			return fmt.Errorf("invalid ExternalModelProvider %s/%s: %s", obj.Namespace, obj.Name, reason)
 		}
-		res.providers[utils.GetNamespaceName(obj)] = obj
+		return insertResource(res.providers, utils.GetNamespaceName(obj), obj, typeMeta.Kind)
+	case typeMeta.APIVersion == aiv1alpha1.SchemeGroupVersion.String() && typeMeta.Kind == aiv1alpha1.SchedulerProfileKind:
+		obj := &aiv1alpha1.SchedulerProfile{}
+		if err := unmarshal(raw, obj, &obj.ObjectMeta); err != nil {
+			return err
+		}
+		// The CRD marks spec as required; a truncated manifest or `spec: null`
+		// otherwise decodes into a zero value that validation would accept.
+		var probe struct {
+			Spec *aiv1alpha1.SchedulerProfileSpec `json:"spec"`
+		}
+		if err := json.Unmarshal(raw, &probe); err != nil {
+			return fmt.Errorf("invalid SchedulerProfile %s/%s: %v", obj.Namespace, obj.Name, err)
+		}
+		if probe.Spec == nil {
+			return fmt.Errorf("invalid SchedulerProfile %s/%s: spec is required", obj.Namespace, obj.Name)
+		}
+		if ok, reason := webhook.ValidateSchedulerProfile(obj); !ok {
+			return fmt.Errorf("invalid SchedulerProfile %s/%s: %s", obj.Namespace, obj.Name, reason)
+		}
+		return insertResource(res.profiles, utils.GetNamespaceName(obj), obj, typeMeta.Kind)
+
 	case typeMeta.APIVersion == "v1" && typeMeta.Kind == "Secret":
 		obj := &corev1.Secret{}
 		if err := unmarshal(raw, obj, &obj.ObjectMeta); err != nil {
@@ -308,10 +330,19 @@ func decodeObject(raw json.RawMessage, typeMeta metav1.TypeMeta, res *resources)
 			}
 			obj.StringData = nil
 		}
-		res.secrets[utils.GetNamespaceName(obj)] = obj
+		return insertResource(res.secrets, utils.GetNamespaceName(obj), obj, typeMeta.Kind)
 	default:
 		klog.Warningf("ignoring unsupported resource %s/%s", typeMeta.APIVersion, typeMeta.Kind)
 	}
+	return nil
+}
+
+// insertResource rejects duplicate identities within one resource kind and snapshot.
+func insertResource[K comparable, V any](objects map[K]V, key K, obj V, kind string) error {
+	if _, exists := objects[key]; exists {
+		return fmt.Errorf("duplicate %s %v", kind, key)
+	}
+	objects[key] = obj
 	return nil
 }
 
@@ -373,6 +404,11 @@ func (s *Source) apply(next *resources) {
 		}
 	}
 
+	// Profiles first: a ModelServer in the same batch may reference one.
+	for _, profile := range next.profiles {
+		s.store.AddOrUpdateSchedulerProfile(profile)
+	}
+
 	for name, ms := range next.modelServers {
 		if len(ms.Spec.Endpoints) == 0 {
 			klog.Warningf("model server %s declares no endpoints; serving instances cannot be "+
@@ -401,5 +437,12 @@ func (s *Source) apply(next *resources) {
 		if s.transports != nil {
 			s.transports.Delete(name)
 		}
+	}
+
+	for name := range s.applied.profiles {
+		if _, ok := next.profiles[name]; ok {
+			continue
+		}
+		s.store.DeleteSchedulerProfile(name)
 	}
 }

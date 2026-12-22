@@ -77,38 +77,40 @@ A successful deployment has all of the following properties:
 - The corresponding `ModelServing` reports the expected replica, available, and updated counts.
 - Its Volcano `PodGroup` is `Running` and all leader and worker Pods are ready.
 
-Inspect the LWS runtime environment in a leader and worker Pod:
+Inspect the actual runtime environment in a leader and worker Pod before
+depending on native LWS address conventions:
 
 ```bash
-kubectl exec -n dynamo-demo <leader-pod> -- env | grep '^LWS_'
-kubectl exec -n dynamo-demo <worker-pod> -- env | grep '^LWS_'
+kubectl exec -n dynamo-demo <leader-pod> -- env | grep -E '^(ENTRY_ADDRESS|LWS_)'
+kubectl exec -n dynamo-demo <worker-pod> -- env | grep -E '^(ENTRY_ADDRESS|LWS_)'
 ```
 
-For a two-node group, both Pods receive the same `LWS_LEADER_ADDRESS` and `LWS_GROUP_SIZE=2`; the leader receives `LWS_WORKER_INDEX=0` and the worker receives `LWS_WORKER_INDEX=1`.
+The leader and workers receive `LWS_LEADER_ADDRESS`, `LWS_GROUP_SIZE`, and
+`LWS_WORKER_INDEX`, including in init containers. The per-Role Entry Service
+continues to supply `ENTRY_ADDRESS`.
 
-Check the shared headless Service and Pod network identities:
+Check the generated Services and actual Pod network identities:
 
 ```bash
 kubectl get service -n dynamo-demo <lws-name> -o yaml
+kubectl get services -n dynamo-demo \
+  -l modelserving.volcano.sh/name=<lws-name> -o yaml
 kubectl get pods -n dynamo-demo \
   -l leaderworkerset.sigs.k8s.io/name=<lws-name> \
   -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.hostname}{"."}{.spec.subdomain}{"\n"}{end}'
 ```
 
-The Service has `clusterIP: None` and `publishNotReadyAddresses: true`. Leader and worker DNS identities use the shared-subdomain form:
-
-```text
-<lws-name>-0.<lws-name>.<namespace>
-<lws-name>-0-1.<lws-name>.<namespace>
-```
-
-This identity supports Dynamo TRT-LLM's worker-host derivation from the leader address. Deleting the Service should cause Kthena to recreate it during reconciliation.
+The shared headless Service has the same name as the LWS and publishes member
+addresses before readiness. For group 0, the leader address is
+`<lws-name>-0.<lws-name>.<namespace>` and the first worker address is
+`<lws-name>-0-1.<lws-name>.<namespace>`.
 
 ## Compatibility scope
 
-- The integration implements LWS's default shared-subdomain network identity. `networkConfig.subdomainPolicy: UniquePerReplica` is not supported.
+- Kthena supports the default shared LWS subdomain. `networkConfig.subdomainPolicy: UniquePerReplica` is not supported.
 - Do not run the native LWS controller or webhook alongside Kthena.
 - The Kthena workload webhook must remain enabled for Dynamo-generated LWS resources.
-- This integration covers the current Dynamo LWS workload contract; it does not change Dynamo or provide a general replacement for every LWS feature.
+- New generated ModelServings declare the headless plugin at creation, including LWS size 1. Existing children without it require migration because their plugin chain is immutable; see [plugin migration](../user-guide/modelserving-plugin-framework.md#upgrade-and-migration).
+- This guide does not establish full Dynamo backend compatibility or provide a general replacement for every LWS feature. Verify the actual generated environment, DNS records, and application startup for the selected backend.
 
 For an overview of Kthena's LeaderWorkerSet integration, see [LeaderWorkerSet integration](../user-guide/lws-integration.md).

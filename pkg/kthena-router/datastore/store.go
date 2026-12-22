@@ -19,12 +19,14 @@ package datastore
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"net/http"
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -98,10 +100,6 @@ const (
 	metricsScrapeIntervalEnv     = "METRICS_SCRAPE_INTERVAL"
 	// maxConcurrentPodScrapes caps goroutines spawned per metrics scrape cycle.
 	maxConcurrentPodScrapes = 100
-	// onFlightSyncInterval caps Redis read traffic from SyncOnFlightCounts.
-	// At most one HMGET is issued per interval regardless of request rate;
-	// all other callers use the local atomic values maintained by Incr/Decr.
-	onFlightSyncInterval = 50 * time.Millisecond
 )
 
 // createTokenTracker creates a token tracker with configuration from environment variables
@@ -158,16 +156,34 @@ const (
 
 // EventData contains information about the event that triggered the callback
 type EventData struct {
-	EventType EventType
-	Pod       types.NamespacedName
-	Gateway   types.NamespacedName
+	EventType   EventType
+	Pod         types.NamespacedName
+	ModelServer types.NamespacedName
+	Gateway     types.NamespacedName
 
 	ModelName  string
 	ModelRoute *aiv1alpha1.ModelRoute
+
+	SchedulerProfileKey types.NamespacedName
+}
+
+// schedulerProfileInfo stores a profile and the ModelServers that reference it.
+// Keep references even when the profile is absent so a later profile add can
+// build the chain for existing ModelServers.
+type schedulerProfileInfo struct {
+	profile      *aiv1alpha1.SchedulerProfile
+	modelServers sets.Set[types.NamespacedName]
 }
 
 // CallbackFunc is the type of function that can be registered as a callback
 type CallbackFunc func(data EventData)
+
+// callbackEntry pairs a registered callback with an id, so it can be
+// unregistered (Go function values are not comparable).
+type callbackEntry struct {
+	id uint64
+	fn CallbackFunc
+}
 
 // PodRuntimeInspector fetches runtime metrics and loaded models for a pod.
 type PodRuntimeInspector interface {
@@ -195,9 +211,9 @@ func WithPodRuntimeInspector(inspector PodRuntimeInspector) Option {
 	}
 }
 
-// WithRedisOnFlightCounter configures the store to maintain globally visible
-// in-flight request counts via Redis, enabling accurate scheduling across
-// multiple router replicas.
+// WithRedisOnFlightCounter configures the store to share its in-flight request
+// counts with the other router replicas through Redis, and to add theirs to its
+// own when scheduling.
 func WithRedisOnFlightCounter(counter OnFlightCounter) Option {
 	return func(s *store) {
 		s.onFlightCounter = counter
@@ -212,7 +228,24 @@ type Store interface {
 	DeleteModelServer(name types.NamespacedName) error
 	// Get modelServer
 	GetModelServer(name types.NamespacedName) *aiv1alpha1.ModelServer
+	// Add or update a SchedulerProfile and trigger SchedulerProfile callbacks.
+	AddOrUpdateSchedulerProfile(profile *aiv1alpha1.SchedulerProfile)
+	// Delete a SchedulerProfile and trigger SchedulerProfile callbacks.
+	DeleteSchedulerProfile(name types.NamespacedName)
+	// Get a SchedulerProfile, or nil when absent.
+	GetSchedulerProfile(name types.NamespacedName) *aiv1alpha1.SchedulerProfile
+	// GetAllSchedulerProfiles returns all SchedulerProfiles.
+	GetAllSchedulerProfiles() map[types.NamespacedName]*aiv1alpha1.SchedulerProfile
+	// GetModelServerCountForSchedulerProfile returns the number of ModelServers
+	// that currently reference the SchedulerProfile.
+	GetModelServerCountForSchedulerProfile(name types.NamespacedName) int
+	// GetModelServersForSchedulerProfile returns the ModelServers that
+	// currently reference the SchedulerProfile. Callers must not mutate the
+	// returned slice.
+	GetModelServersForSchedulerProfile(name types.NamespacedName) []types.NamespacedName
 	GetPodsByModelServer(name types.NamespacedName) ([]*PodInfo, error)
+	// GetSchedulablePodsByModelServer returns pods eligible for traffic routing (excludes draining).
+	GetSchedulablePodsByModelServer(name types.NamespacedName) ([]*PodInfo, error)
 
 	// Refresh Store and ModelServer when add a new pod or update a pod
 	AddOrUpdatePod(pod *corev1.Pod, modelServer []*aiv1alpha1.ModelServer) error
@@ -245,7 +278,7 @@ type Store interface {
 	GetPrefillPodsForDecodeGroup(modelServerName types.NamespacedName, decodePodName types.NamespacedName) ([]*PodInfo, error)
 
 	// New methods for callback management
-	RegisterCallback(kind string, callback CallbackFunc)
+	RegisterCallback(kind string, callback CallbackFunc) (unregister func())
 	// Run to update pod info periodically
 	Run(context.Context)
 
@@ -255,20 +288,15 @@ type Store interface {
 	// GetPodInfo returns the pod info for a given pod name (for testing)
 	GetPodInfo(podName types.NamespacedName) *PodInfo
 
-	// SyncOnFlightCounts fetches the current on-flight counts for all tracked
-	// pods from Redis in a single round-trip and updates their local counters.
-	// Call this immediately before scheduling so scores reflect cross-router
-	// traffic. Reads are rate-limited to at most one Redis HMGET per
-	// onFlightSyncInterval; all other callers use the local atomic values that
-	// Incr/Decr keep up to date. No-op when no Redis counter is configured.
-	SyncOnFlightCounts()
-
-	// IncrPodOnFlightRequests atomically increments the in-flight request counter for
-	// the given pod. Must be called just before dispatching a request to the pod.
-	IncrPodOnFlightRequests(podName types.NamespacedName)
-	// DecrPodOnFlightRequests atomically decrements the in-flight request counter for
-	// the given pod. Must be called once the response is received (or the request fails).
-	DecrPodOnFlightRequests(podName types.NamespacedName)
+	// IncrPodOnFlightRequests counts one more request of this router in flight to
+	// the given pod. It updates only this router's in-memory count, without
+	// calling Redis; the other routers see it with the next publish. Must be
+	// called just before dispatching a request to the pod.
+	IncrPodOnFlightRequests(pod OnFlightPod)
+	// DecrPodOnFlightRequests counts one request of this router to the given pod
+	// as finished. Like IncrPodOnFlightRequests, it does not call Redis. Must be
+	// called once the response is received (or the request fails).
+	DecrPodOnFlightRequests(pod OnFlightPod)
 
 	// GetTokenCount returns the token count for a user and model
 	GetTokenCount(userId, modelName string) (float64, error)
@@ -343,11 +371,14 @@ type PodInfo struct {
 	TimePerOutputToken *dto.Histogram
 	TPOT               float64
 	TTFT               float64
+	// histogramSeries keeps the per-series histograms of the last query, keyed by the engine's series key.
+	histogramSeries map[string]*dto.Histogram
 
-	// onFlightRequestNum tracks requests actively in-flight from the router to this pod.
-	// Updated atomically with zero delay — not subject to the ~1 s engine-metrics poll lag.
-	// When a Redis-backed OnFlightCounter is configured on the store this field is also
-	// kept in sync with the global Redis counter so it reflects cross-router traffic.
+	// onFlightRequestNum is the number of requests in flight to this pod, as
+	// the store last computed it: the requests this router sent, updated with
+	// zero delay (not subject to the ~1 s engine-metrics poll lag), plus, when a
+	// Redis-backed OnFlightCounter is configured, the requests the other router
+	// replicas sent, as last read from Redis.
 	onFlightRequestNum atomic.Int64
 
 	mutex sync.RWMutex // Protects concurrent access to Pod, engine, metrics, models and modelServer fields
@@ -389,20 +420,38 @@ type ModelTarget struct {
 }
 
 type store struct {
-	modelServer            sync.Map // map[types.NamespacedName]*modelServer
+	modelServer sync.Map // map[types.NamespacedName]*modelServer
+
+	// schedulerProfilesMu guards profiles and their reverse ModelServer index.
+	// Lock order: modelServerObj.mutex → schedulerProfilesMu, never the
+	// reverse.
+	schedulerProfilesMu sync.RWMutex
+	schedulerProfiles   map[types.NamespacedName]*schedulerProfileInfo
+
 	externalModelProviders sync.Map // map[types.NamespacedName]*aiv1alpha1.ExternalModelProvider
 	pods                   sync.Map // map[types.NamespacedName]*PodInfo
 	secrets                sync.Map // map[types.NamespacedName]*corev1.Secret
 
-	// onFlightCounter is optional. When non-nil (Redis-backed), in-flight request
-	// counts are shared across all router replicas via Redis. When nil, only the
-	// local per-PodInfo atomic counter is used (suitable for single-router setups).
+	// onFlightCounter is optional. When non-nil (Redis-backed), this router
+	// publishes its in-flight request counts for the other router replicas and
+	// adds theirs to its own. When nil, only this router's counts are used
+	// (suitable for single-router setups).
 	onFlightCounter OnFlightCounter
-	// lastOnFlightSync is the Unix nanosecond timestamp of the last sync attempt.
-	// Updated before the Redis call (not after) to prevent concurrent goroutines
-	// from all hitting Redis within the same window. Gates SyncOnFlightCounts to
-	// at most one Redis HMGET per onFlightSyncInterval.
-	lastOnFlightSync atomic.Int64
+	// onFlightMu guards the fields below. Every write of a PodInfo's
+	// onFlightRequestNum holds it, so the last write always holds the current sum.
+	onFlightMu sync.Mutex
+	// localOnFlight holds, per pod, the requests this router sent that have not
+	// finished. Only pods with such requests have an entry. It is kept apart
+	// from PodInfo, so that the count survives the pod leaving and re-entering
+	// the store, for example while it is NotReady for a moment.
+	localOnFlight map[OnFlightPod]int64
+	// remoteOnFlight holds, per pod, the requests the other routers sent that
+	// have not finished, as last read from Redis.
+	remoteOnFlight map[OnFlightPod]int64
+	// remoteOnFlightAt is when remoteOnFlight was last read from Redis.
+	remoteOnFlightAt time.Time
+	// remoteOnFlightExpiry clears remoteOnFlight onFlightTTL after the last read.
+	remoteOnFlightExpiry *time.Timer
 
 	routeMutex sync.RWMutex
 	// Model routing fields
@@ -425,8 +474,9 @@ type store struct {
 	httpRoutes     map[string]*gatewayv1.HTTPRoute // key: namespace/name, value: *gatewayv1.HTTPRoute
 	gatewayRoutes  map[string]sets.Set[string]     // key: gateway key (namespace/name), value: set of HTTPRoute keys
 	// New fields for callback management
-	callbacksMu sync.RWMutex
-	callbacks   map[string][]CallbackFunc
+	callbacksMu    sync.RWMutex
+	callbacks      map[string][]callbackEntry
+	nextCallbackID atomic.Uint64
 
 	// initialSynced is used to indicate whether all the resources has been processed and storred into this store.
 	initialSynced *atomic.Bool
@@ -442,6 +492,7 @@ type store struct {
 func New(opts ...Option) Store {
 	s := &store{
 		modelServer:         sync.Map{},
+		schedulerProfiles:   make(map[types.NamespacedName]*schedulerProfileInfo),
 		pods:                sync.Map{},
 		routeInfo:           make(map[string]*modelRouteInfo),
 		routes:              make(map[string][]*aiv1alpha1.ModelRoute),
@@ -451,7 +502,7 @@ func New(opts ...Option) Store {
 		inferencePools:      make(map[string]*inferencev1.InferencePool),
 		httpRoutes:          make(map[string]*gatewayv1.HTTPRoute),
 		gatewayRoutes:       make(map[string]sets.Set[string]),
-		callbacks:           make(map[string][]CallbackFunc),
+		callbacks:           make(map[string][]callbackEntry),
 		initialSynced:       &atomic.Bool{},
 		requestWaitingQueue: sync.Map{},
 		// Create token tracker with environment-based configuration
@@ -614,6 +665,10 @@ func parseMetricsScrapeInterval() time.Duration {
 
 func (s *store) Run(ctx context.Context) {
 	s.rootCtx = ctx
+	if s.onFlightCounter != nil {
+		go s.publishOnFlightCounts(ctx)
+		go s.refreshOnFlightCounts(ctx)
+	}
 	go func() {
 		ticker := time.NewTicker(s.metricsScrapeInterval)
 		defer ticker.Stop()
@@ -652,53 +707,123 @@ func (s *store) Run(ctx context.Context) {
 	}()
 }
 
-// SyncOnFlightCounts fetches current on-flight counts for all tracked pods from
-// Redis in one HMGET and updates their local atomic counters. Reads are
-// rate-limited by onFlightSyncInterval: at most one goroutine per interval
-// actually hits Redis (via a CAS on lastOnFlightSync); all other callers return
-// immediately and use the local values maintained by IncrPodOnFlightRequests /
-// DecrPodOnFlightRequests.
-func (s *store) SyncOnFlightCounts() {
-	if s.onFlightCounter == nil {
-		return
-	}
-
-	// Rate-gate: skip Redis if we synced recently.
-	now := time.Now().UnixNano()
-	lastSync := s.lastOnFlightSync.Load()
-	if now-lastSync < int64(onFlightSyncInterval) {
-		return
-	}
-	// CAS ensures exactly one goroutine wins the sync slot per interval.
-	// Using the previously loaded lastSync as the expected value prevents multiple
-	// goroutines from all winning the CAS when they observe the same stale timestamp.
-	if !s.lastOnFlightSync.CompareAndSwap(lastSync, now) {
-		return
-	}
-
-	var podNames []types.NamespacedName
-	s.pods.Range(func(k, v any) bool {
-		if nn, ok := k.(types.NamespacedName); ok {
-			podNames = append(podNames, nn)
+// publishOnFlightCounts publishes this router's on-flight counts to Redis every
+// onFlightPublishInterval until ctx is done. A failed publish is corrected by
+// the next one.
+func (s *store) publishOnFlightCounts(ctx context.Context) {
+	ticker := time.NewTicker(onFlightPublishInterval)
+	defer ticker.Stop()
+	failing := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
 		}
-		return true
-	})
-	if len(podNames) == 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	counts, err := s.onFlightCounter.BatchGet(ctx, podNames)
-	if err != nil {
-		klog.V(4).Infof("SyncOnFlightCounts: Redis batch get failed: %v", err)
-		return
-	}
-	for podName, count := range counts {
-		if value, ok := s.pods.Load(podName); ok {
-			value.(*PodInfo).SetOnFlightRequestNum(count)
+		err := s.publishOnFlightCountsOnce(ctx)
+		switch {
+		case err != nil && !failing:
+			failing = true
+			klog.Warningf("Failed to publish on-flight counts to Redis, other routers stop counting them once they expire: %v", err)
+		case err == nil && failing:
+			failing = false
+			klog.Infof("Publishing on-flight counts to Redis again")
 		}
 	}
 }
+
+func (s *store) publishOnFlightCountsOnce(ctx context.Context) error {
+	s.onFlightMu.Lock()
+	counts := maps.Clone(s.localOnFlight)
+	s.onFlightMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(ctx, onFlightRedisTimeout)
+	defer cancel()
+	return s.onFlightCounter.Publish(ctx, counts)
+}
+
+// refreshOnFlightCounts reads the other routers' on-flight counts every
+// onFlightPublishInterval until ctx is done, so that scheduling always has
+// recent counts without waiting for Redis, even after this router was idle.
+func (s *store) refreshOnFlightCounts(ctx context.Context) {
+	ticker := time.NewTicker(onFlightPublishInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		s.refreshOnFlightCountsOnce(ctx)
+	}
+}
+
+// refreshOnFlightCountsOnce reads, for the pods in the store, the on-flight
+// counts that the other routers published to Redis, and sets each pod's count
+// to the sum of theirs and this router's.
+func (s *store) refreshOnFlightCountsOnce(ctx context.Context) {
+	var pods []OnFlightPod
+	s.pods.Range(func(_, v any) bool {
+		if podInfo, ok := v.(*PodInfo); ok {
+			pods = append(pods, OnFlightPodOf(podInfo.GetPod()))
+		}
+		return true
+	})
+	ctx, cancel := context.WithTimeout(ctx, onFlightRedisTimeout)
+	defer cancel()
+	remote, err := s.onFlightCounter.FetchOthers(ctx, pods)
+
+	s.onFlightMu.Lock()
+	defer s.onFlightMu.Unlock()
+	if err != nil {
+		klog.V(4).Infof("Failed to read the other routers' on-flight counts from Redis: %v", err)
+		return
+	}
+	s.remoteOnFlightAt = time.Now()
+	s.remoteOnFlight = remote
+	s.setPodOnFlightCountsLocked()
+	if s.remoteOnFlightExpiry == nil {
+		s.remoteOnFlightExpiry = time.AfterFunc(onFlightTTL, s.expireRemoteOnFlight)
+	} else {
+		s.remoteOnFlightExpiry.Reset(onFlightTTL)
+	}
+}
+
+// expireRemoteOnFlight drops the other routers' counts once older than onFlightTTL.
+func (s *store) expireRemoteOnFlight() {
+	s.onFlightMu.Lock()
+	defer s.onFlightMu.Unlock()
+	// A read may have succeeded while this waited for the lock.
+	if time.Since(s.remoteOnFlightAt) < onFlightTTL {
+		return
+	}
+	s.remoteOnFlight = nil
+	s.setPodOnFlightCountsLocked()
+}
+
+// setPodOnFlightCountsLocked requires onFlightMu.
+func (s *store) setPodOnFlightCountsLocked() {
+	s.pods.Range(func(_, v any) bool {
+		if podInfo, ok := v.(*PodInfo); ok {
+			s.setOnFlightCountLocked(podInfo)
+		}
+		return true
+	})
+}
+
+// refreshPodOnFlightRequests sets the on-flight count of a PodInfo that has
+// just been added to the store, which may already have requests in flight.
+func (s *store) refreshPodOnFlightRequests(podInfo *PodInfo) {
+	s.onFlightMu.Lock()
+	defer s.onFlightMu.Unlock()
+	s.setOnFlightCountLocked(podInfo)
+}
+
+func (s *store) setOnFlightCountLocked(podInfo *PodInfo) {
+	pod := OnFlightPodOf(podInfo.GetPod())
+	podInfo.SetOnFlightRequestNum(s.localOnFlight[pod] + s.remoteOnFlight[pod])
+}
+
 func (s *store) GetTokenCount(userID, model string) (float64, error) {
 	return s.tokenTracker.GetTokenCount(userID, model)
 }
@@ -748,60 +873,104 @@ func (s *store) Enqueue(req *Request) error {
 	return nil
 }
 
+// sessionBoostBackendPods returns the pods the session-boost queue of modelName
+// can dispatch to: the pods of the ModelServers targeted by the ModelRoutes
+// registered for modelName. The queue is keyed by the requested model name,
+// which is the ModelRoute's model name (or one of its LoRA adapters) and may
+// differ from the model name the backend engine serves, so the backends are
+// resolved through the routes rather than by the models each pod reports.
+//
+// The queue is shared by all requests for modelName, so rules whose match
+// depends on the request (headers, URI) are all included. Targets that routing
+// never selects for modelName are excluded: rules whose body model match names
+// another model, rules with invalid target weights and zero-weight targets.
+// For LoRA adapters, only pods that have loaded the adapter are returned, as
+// the lora-affinity filter does for scheduling.
+func (s *store) sessionBoostBackendPods(modelName string) []*PodInfo {
+	servers := sets.New[types.NamespacedName]()
+	s.routeMutex.RLock()
+	// Same lookup order as matchModelRoute: model name first, then LoRA adapter.
+	routes, ok := s.routes[modelName]
+	isLora := !ok
+	if isLora {
+		routes = s.loraRoutes[modelName]
+	}
+	for _, mr := range routes {
+		for _, rule := range mr.Spec.Rules {
+			if rule == nil {
+				continue
+			}
+			if match := rule.ModelMatch; match != nil && match.Body != nil && match.Body.Model != nil && *match.Body.Model != modelName {
+				continue
+			}
+			weights, err := toWeightedSlice(rule.TargetModels)
+			if err != nil {
+				continue
+			}
+			for i, target := range rule.TargetModels {
+				if weights[i] > 0 && target.ModelServerName != "" {
+					servers.Insert(types.NamespacedName{Namespace: mr.Namespace, Name: target.ModelServerName})
+				}
+			}
+		}
+	}
+	s.routeMutex.RUnlock()
+
+	podNames := sets.New[types.NamespacedName]()
+	for name := range servers {
+		if value, ok := s.modelServer.Load(name); ok {
+			podNames.Insert(value.(*modelServer).getPods()...)
+		}
+	}
+	pods := make([]*PodInfo, 0, podNames.Len())
+	for name := range podNames {
+		value, ok := s.pods.Load(name)
+		if !ok {
+			continue
+		}
+		podInfo := value.(*PodInfo)
+		if isLora && !podInfo.Contains(modelName) {
+			continue
+		}
+		pods = append(pods, podInfo)
+	}
+	return pods
+}
+
 // makeBackendWaitingChecker returns a BackendWaitingChecker function that checks
-// whether any backend pod serving the given model has an empty waiting queue
+// whether any backend pod of the given model has an empty waiting queue
 // (RequestWaitingNum == 0). Returns true when at least one such pod has capacity,
 // allowing the session boost queue to dequeue a request.
 func (s *store) makeBackendWaitingChecker(modelName string) BackendWaitingChecker {
 	return func() bool {
+		pods := s.sessionBoostBackendPods(modelName)
+		// If no pods are registered yet, allow dequeue to avoid deadlock
+		if len(pods) == 0 {
+			return true
+		}
 		hasCapacity := false
-		podCount := 0
 		var totalWaiting float64
-		s.pods.Range(func(key, value any) bool {
-			podInfo, ok := value.(*PodInfo)
-			if !ok || podInfo == nil {
-				return true
-			}
-			if !podInfo.Contains(modelName) {
-				return true
-			}
-			podCount++
+		for _, podInfo := range pods {
 			waitingNum := podInfo.GetRequestWaitingNum()
 			totalWaiting += waitingNum
 			if waitingNum == 0 {
 				hasCapacity = true
-				return false // stop iterating, found a pod with capacity
+				break
 			}
-			return true
-		})
-		// If no pods are registered yet, allow dequeue to avoid deadlock
-		if podCount == 0 {
-			return true
 		}
 		if !hasCapacity {
-			klog.Infof("[BackendWaitingChecker] model %s: all %d pods busy, totalWaiting=%.0f", modelName, podCount, totalWaiting)
+			klog.Infof("[BackendWaitingChecker] model %s: all %d pods busy, totalWaiting=%.0f", modelName, len(pods), totalWaiting)
 		}
 		return hasCapacity
 	}
 }
 
 // makeBackendPodCounter returns a PodCounter that counts how many backend pods
-// serve the given model. Session-boost mode uses it to scale the total inflight
-// limit (InflightPerPod * podCount).
+// the given model is routed to. Session-boost mode uses it to scale the total
+// inflight limit (InflightPerPod * podCount).
 func (s *store) makeBackendPodCounter(modelName string) PodCounter {
 	return func() int {
-		podCount := 0
-		s.pods.Range(func(key, value any) bool {
-			podInfo, ok := value.(*PodInfo)
-			if !ok || podInfo == nil {
-				return true
-			}
-			if podInfo.Contains(modelName) {
-				podCount++
-			}
-			return true
-		})
-		return podCount
+		return len(s.sessionBoostBackendPods(modelName))
 	}
 }
 
@@ -871,55 +1040,47 @@ func (s *store) GetPodInfo(podName types.NamespacedName) *PodInfo {
 	return nil
 }
 
-// IncrPodOnFlightRequests increments the in-flight counter for the given pod.
-// When a Redis counter is configured the increment is performed atomically in
-// Redis and the returned global value is stored locally; otherwise the local
-// atomic counter is incremented directly.
-func (s *store) IncrPodOnFlightRequests(podName types.NamespacedName) {
-	value, ok := s.pods.Load(podName)
-	if !ok {
-		klog.V(4).Infof("IncrPodOnFlightRequests: pod %s not found in store", podName)
-		return
-	}
-	podInfo := value.(*PodInfo)
-	if s.onFlightCounter != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		defer cancel()
-		if count, err := s.onFlightCounter.Incr(ctx, podName); err == nil {
-			podInfo.SetOnFlightRequestNum(count)
-			return
-		} else {
-			klog.V(4).Infof("Redis on-flight incr failed for pod %s: %v, falling back to local counter", podName, err)
-		}
-	}
-	podInfo.IncrOnFlightRequests()
+// IncrPodOnFlightRequests counts one more request of this router in flight to
+// the given pod. It does not call Redis; the count reaches the other routers
+// with the next publish.
+func (s *store) IncrPodOnFlightRequests(pod OnFlightPod) {
+	s.addPodOnFlightRequests(pod, 1)
 }
 
-// DecrPodOnFlightRequests decrements the in-flight counter for the given pod.
-func (s *store) DecrPodOnFlightRequests(podName types.NamespacedName) {
-	value, ok := s.pods.Load(podName)
-	if !ok {
-		klog.V(4).Infof("DecrPodOnFlightRequests: pod %s not found in store", podName)
-		return
-	}
-	podInfo := value.(*PodInfo)
-	if s.onFlightCounter != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		defer cancel()
-		if count, err := s.onFlightCounter.Decr(ctx, podName); err == nil {
-			podInfo.SetOnFlightRequestNum(count)
-			return
-		} else {
-			klog.V(4).Infof("Redis on-flight decr failed for pod %s: %v, falling back to local counter", podName, err)
+// DecrPodOnFlightRequests counts one request of this router to the given pod
+// as finished. It also counts requests to a pod that has left the store since
+// they started, so that the pod's count is right if it comes back.
+func (s *store) DecrPodOnFlightRequests(pod OnFlightPod) {
+	s.addPodOnFlightRequests(pod, -1)
+}
+
+func (s *store) addPodOnFlightRequests(pod OnFlightPod, delta int64) {
+	s.onFlightMu.Lock()
+	defer s.onFlightMu.Unlock()
+	count := s.localOnFlight[pod] + delta
+	switch {
+	case count > 0:
+		if s.localOnFlight == nil {
+			s.localOnFlight = make(map[OnFlightPod]int64)
 		}
+		s.localOnFlight[pod] = count
+	case count == 0:
+		delete(s.localOnFlight, pod)
+	default:
+		klog.Warningf("On-flight count of pod %s dropped below zero, resetting it to zero", pod.Name)
+		delete(s.localOnFlight, pod)
 	}
-	podInfo.DecrOnFlightRequests()
+	if value, ok := s.pods.Load(pod.Name); ok {
+		s.setOnFlightCountLocked(value.(*PodInfo))
+	}
 }
 
 func (s *store) AddOrUpdateModelServer(ms *aiv1alpha1.ModelServer, pods sets.Set[types.NamespacedName]) error {
 	name := utils.GetNamespaceName(ms)
 	var modelServerObj *modelServer
+	created := false
 	if value, ok := s.modelServer.Load(name); !ok {
+		created = true
 		modelServerObj = newModelServer(ms)
 		// New object — no concurrent access yet, safe to write without lock
 		if pods != nil {
@@ -940,6 +1101,7 @@ func (s *store) AddOrUpdateModelServer(ms *aiv1alpha1.ModelServer, pods sets.Set
 		// Existing object — concurrent readers may access modelServer and pods,
 		// so we must hold the lock to prevent data races.
 		modelServerObj.mutex.Lock()
+		oldProfileRef, hasOldProfileRef := schedulerProfileReference(modelServerObj.modelServer)
 		selectorChanged := !reflect.DeepEqual(modelServerObj.modelServer.Spec.WorkloadSelector, ms.Spec.WorkloadSelector)
 		modelServerObj.modelServer = ms
 		if pods != nil {
@@ -960,9 +1122,28 @@ func (s *store) AddOrUpdateModelServer(ms *aiv1alpha1.ModelServer, pods sets.Set
 				}
 			}
 		}
+
+		newProfileRef, hasNewProfileRef := schedulerProfileReference(ms)
+		s.updateSchedulerProfileReferences(name,
+			optionalProfileRef(oldProfileRef, hasOldProfileRef),
+			optionalProfileRef(newProfileRef, hasNewProfileRef))
 		modelServerObj.mutex.Unlock()
 	}
+	if created {
+		newProfileRef, hasNewProfileRef := schedulerProfileReference(ms)
+		s.updateSchedulerProfileReferences(name, nil,
+			optionalProfileRef(newProfileRef, hasNewProfileRef))
+	}
 	s.modelServer.Store(name, modelServerObj)
+
+	eventType := EventUpdate
+	if created {
+		eventType = EventAdd
+	}
+	s.triggerCallbacks("ModelServer", EventData{
+		EventType:   eventType,
+		ModelServer: name,
+	})
 	return nil
 }
 
@@ -972,6 +1153,11 @@ func (s *store) DeleteModelServer(ms types.NamespacedName) error {
 		return nil
 	}
 	modelServerObj := value.(*modelServer)
+	modelServerObj.mutex.Lock()
+	if key, hasRef := schedulerProfileReference(modelServerObj.modelServer); hasRef {
+		s.updateSchedulerProfileReferences(ms, &key, nil)
+	}
+	modelServerObj.mutex.Unlock()
 	podNames := modelServerObj.getPods()
 	podRemoved := false
 	// then delete the model server from all pod info
@@ -998,7 +1184,89 @@ func (s *store) DeleteModelServer(ms types.NamespacedName) error {
 		s.recheckSessionBoostQueues()
 	}
 
+	s.triggerCallbacks("ModelServer", EventData{
+		EventType:   EventDelete,
+		ModelServer: ms,
+	})
+
 	return nil
+}
+
+// schedulerProfileReference extracts a ModelServer's optional profile key.
+func schedulerProfileReference(ms *aiv1alpha1.ModelServer) (types.NamespacedName, bool) {
+	if ms == nil || ms.Spec.TrafficPolicy == nil ||
+		ms.Spec.TrafficPolicy.LoadBalancer == nil ||
+		ms.Spec.TrafficPolicy.LoadBalancer.SchedulerProfile == nil {
+		return types.NamespacedName{}, false
+	}
+	return types.NamespacedName{
+		Namespace: ms.Namespace,
+		Name:      *ms.Spec.TrafficPolicy.LoadBalancer.SchedulerProfile,
+	}, true
+}
+
+func optionalProfileRef(key types.NamespacedName, ok bool) *types.NamespacedName {
+	if !ok {
+		return nil
+	}
+	return &key
+}
+
+func sameProfileRef(a, b *types.NamespacedName) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+// updateSchedulerProfileReferences changes only the reverse Profile-to-MS
+// index. The caller supplies the old and new references from the ModelServer
+// values it is reconciling.
+func (s *store) updateSchedulerProfileReferences(
+	modelServerName types.NamespacedName,
+	oldProfile, newProfile *types.NamespacedName,
+) {
+	if sameProfileRef(oldProfile, newProfile) {
+		return
+	}
+	affectedProfiles := make([]types.NamespacedName, 0, 2)
+	if oldProfile != nil {
+		affectedProfiles = append(affectedProfiles, *oldProfile)
+	}
+	if newProfile != nil && (oldProfile == nil || *newProfile != *oldProfile) {
+		affectedProfiles = append(affectedProfiles, *newProfile)
+	}
+	s.schedulerProfilesMu.Lock()
+	if s.schedulerProfiles == nil {
+		s.schedulerProfiles = make(map[types.NamespacedName]*schedulerProfileInfo)
+	}
+	if oldProfile != nil {
+		if info := s.schedulerProfiles[*oldProfile]; info != nil {
+			info.modelServers.Delete(modelServerName)
+			if info.profile == nil && info.modelServers.Len() == 0 {
+				delete(s.schedulerProfiles, *oldProfile)
+			}
+		}
+	}
+	if newProfile != nil {
+		info := s.schedulerProfiles[*newProfile]
+		if info == nil {
+			info = &schedulerProfileInfo{modelServers: sets.New[types.NamespacedName]()}
+			s.schedulerProfiles[*newProfile] = info
+		}
+		info.modelServers.Insert(modelServerName)
+	}
+	s.schedulerProfilesMu.Unlock()
+
+	// Notify for each affected profile key. The payload is a bare key on
+	// purpose: by the time the async callback runs, the store already holds
+	// the current object, so carrying one would only invite stale reads.
+	for _, key := range affectedProfiles {
+		s.triggerCallbacks("SchedulerProfileReference", EventData{
+			EventType:           EventUpdate,
+			SchedulerProfileKey: key,
+		})
+	}
 }
 
 func (s *store) GetModelServer(name types.NamespacedName) *aiv1alpha1.ModelServer {
@@ -1008,6 +1276,104 @@ func (s *store) GetModelServer(name types.NamespacedName) *aiv1alpha1.ModelServe
 	return nil
 }
 
+// AddOrUpdateSchedulerProfile stores the given SchedulerProfile and triggers
+// "SchedulerProfile" callbacks with the profile object.
+func (s *store) AddOrUpdateSchedulerProfile(profile *aiv1alpha1.SchedulerProfile) {
+	if profile == nil {
+		return
+	}
+	key := types.NamespacedName{Namespace: profile.Namespace, Name: profile.Name}
+	s.schedulerProfilesMu.Lock()
+	if s.schedulerProfiles == nil {
+		s.schedulerProfiles = make(map[types.NamespacedName]*schedulerProfileInfo)
+	}
+	info := s.schedulerProfiles[key]
+	eventType := EventAdd
+	if info == nil {
+		info = &schedulerProfileInfo{modelServers: sets.New[types.NamespacedName]()}
+		s.schedulerProfiles[key] = info
+	} else if info.profile != nil {
+		if reflect.DeepEqual(info.profile.Spec, profile.Spec) {
+			info.profile = profile
+			s.schedulerProfilesMu.Unlock()
+			return
+		}
+		eventType = EventUpdate
+	}
+	info.profile = profile
+	s.schedulerProfilesMu.Unlock()
+	s.triggerCallbacks("SchedulerProfile", EventData{
+		EventType:           eventType,
+		SchedulerProfileKey: key,
+	})
+}
+
+// DeleteSchedulerProfile removes the SchedulerProfile and triggers
+// "SchedulerProfile" callbacks for its key.
+func (s *store) DeleteSchedulerProfile(name types.NamespacedName) {
+	s.schedulerProfilesMu.Lock()
+	info := s.schedulerProfiles[name]
+	if info == nil || info.profile == nil {
+		s.schedulerProfilesMu.Unlock()
+		return
+	}
+	info.profile = nil
+	if info.modelServers.Len() == 0 {
+		delete(s.schedulerProfiles, name)
+	}
+	s.schedulerProfilesMu.Unlock()
+	s.triggerCallbacks("SchedulerProfile", EventData{
+		EventType:           EventDelete,
+		SchedulerProfileKey: name,
+	})
+}
+
+// GetSchedulerProfile returns the stored SchedulerProfile, or nil when absent.
+func (s *store) GetSchedulerProfile(name types.NamespacedName) *aiv1alpha1.SchedulerProfile {
+	s.schedulerProfilesMu.RLock()
+	defer s.schedulerProfilesMu.RUnlock()
+	if info := s.schedulerProfiles[name]; info != nil {
+		return info.profile
+	}
+	return nil
+}
+
+// GetAllSchedulerProfiles returns all SchedulerProfiles in the store
+func (s *store) GetAllSchedulerProfiles() map[types.NamespacedName]*aiv1alpha1.SchedulerProfile {
+	s.schedulerProfilesMu.RLock()
+	defer s.schedulerProfilesMu.RUnlock()
+	result := make(map[types.NamespacedName]*aiv1alpha1.SchedulerProfile)
+	for key, info := range s.schedulerProfiles {
+		if info.profile != nil {
+			result[key] = info.profile
+		}
+	}
+	return result
+}
+
+// GetModelServerCountForSchedulerProfile returns the number of ModelServers
+// that currently reference the given SchedulerProfile.
+func (s *store) GetModelServerCountForSchedulerProfile(name types.NamespacedName) int {
+	s.schedulerProfilesMu.RLock()
+	defer s.schedulerProfilesMu.RUnlock()
+	if info := s.schedulerProfiles[name]; info != nil {
+		return info.modelServers.Len()
+	}
+	return 0
+}
+
+// GetModelServersForSchedulerProfile returns the ModelServers that currently
+// reference the given SchedulerProfile.
+func (s *store) GetModelServersForSchedulerProfile(name types.NamespacedName) []types.NamespacedName {
+	s.schedulerProfilesMu.RLock()
+	defer s.schedulerProfilesMu.RUnlock()
+	if info := s.schedulerProfiles[name]; info != nil {
+		return info.modelServers.UnsortedList()
+	}
+	return nil
+}
+
+// GetPodsByModelServer returns all pods, including draining ones.
 func (s *store) GetPodsByModelServer(name types.NamespacedName) ([]*PodInfo, error) {
 	value, ok := s.modelServer.Load(name)
 	if !ok {
@@ -1025,6 +1391,22 @@ func (s *store) GetPodsByModelServer(name types.NamespacedName) ([]*PodInfo, err
 	}
 
 	return pods, nil
+}
+
+// GetSchedulablePodsByModelServer returns pods eligible for traffic routing (excludes draining).
+func (s *store) GetSchedulablePodsByModelServer(name types.NamespacedName) ([]*PodInfo, error) {
+	pods, err := s.GetPodsByModelServer(name)
+	if err != nil {
+		return nil, err
+	}
+	schedulable := make([]*PodInfo, 0, len(pods))
+	for _, pi := range pods {
+		if pi.IsDraining() {
+			continue
+		}
+		schedulable = append(schedulable, pi)
+	}
+	return schedulable, nil
 }
 
 func (s *store) AddOrUpdateExternalModelProvider(provider *aiv1alpha1.ExternalModelProvider) error {
@@ -1085,7 +1467,11 @@ func (s *store) GetDecodePods(modelServerName types.NamespacedName) ([]*PodInfo,
 
 	for _, podName := range decodePodNames {
 		if value, ok := s.pods.Load(podName); ok {
-			decodePods = append(decodePods, value.(*PodInfo))
+			pi := value.(*PodInfo)
+			if pi.IsDraining() {
+				continue
+			}
+			decodePods = append(decodePods, pi)
 		}
 	}
 
@@ -1105,7 +1491,11 @@ func (s *store) GetPrefillPods(modelServerName types.NamespacedName) ([]*PodInfo
 
 	for _, podName := range prefillPodNames {
 		if value, ok := s.pods.Load(podName); ok {
-			prefillPods = append(prefillPods, value.(*PodInfo))
+			pi := value.(*PodInfo)
+			if pi.IsDraining() {
+				continue
+			}
+			prefillPods = append(prefillPods, pi)
 		}
 	}
 
@@ -1130,7 +1520,11 @@ func (s *store) GetPrefillPodsForDecodeGroup(modelServerName types.NamespacedNam
 	prefillPods := make([]*PodInfo, 0, len(prefillPodNames))
 	for _, podName := range prefillPodNames {
 		if value, ok := s.pods.Load(podName); ok {
-			prefillPods = append(prefillPods, value.(*PodInfo))
+			pi := value.(*PodInfo)
+			if pi.IsDraining() {
+				continue
+			}
+			prefillPods = append(prefillPods, pi)
 		}
 	}
 
@@ -1170,7 +1564,13 @@ func (s *store) AddOrUpdatePod(pod *corev1.Pod, modelServers []*aiv1alpha1.Model
 			}
 		}
 
+		oldUID := oldPodInfo.GetPod().UID
 		oldPodInfo.UpdatePod(pod, engine, newModelServers)
+		if pod.UID != oldUID {
+			// The pod was recreated under the same name without leaving the
+			// store; its count must not include the old pod's requests.
+			s.refreshPodOnFlightRequests(oldPodInfo)
+		}
 		s.triggerCallbacks("Pod", EventData{
 			EventType: EventUpdate,
 			Pod:       podName,
@@ -1186,6 +1586,9 @@ func (s *store) AddOrUpdatePod(pod *corev1.Pod, modelServers []*aiv1alpha1.Model
 		models:      sets.New[string](),
 	}
 	s.pods.Store(podName, newPodInfo)
+	// Requests sent before the pod left the store, for example while it was
+	// NotReady for a moment, may still be in flight.
+	s.refreshPodOnFlightRequests(newPodInfo)
 	s.triggerCallbacks("Pod", EventData{
 		EventType: EventAdd,
 		Pod:       podName,
@@ -1231,6 +1634,10 @@ func (s *store) AppendModelServerToPod(pod *corev1.Pod, modelServers []*aiv1alph
 				// Categorize the pod for PDGroup scheduling
 				klog.V(4).Infof("Categorizing pod %s for PDGroup scheduling, model server %s", podName, modelServerName)
 				msObj.categorizePodForPDGroup(podName, pod.Labels)
+				s.triggerCallbacks("ModelServer", EventData{
+					EventType:   EventUpdate,
+					ModelServer: modelServerName,
+				})
 			}
 		}
 	}
@@ -1256,14 +1663,8 @@ func (s *store) DeletePod(podName types.NamespacedName) error {
 		// Removing the last pod serving a model changes the checker's answer
 		// (no pods -> allow), and no later scrape will signal it.
 		s.recheckSessionBoostQueues()
-		// Remove the pod's Redis counter so stale keys do not accumulate.
-		if s.onFlightCounter != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-			defer cancel()
-			if err := s.onFlightCounter.Delete(ctx, podName); err != nil {
-				klog.V(4).Infof("failed to delete Redis on-flight counter for pod %s: %v", podName, err)
-			}
-		}
+		// The pod's on-flight count stays until its requests finish, so that it
+		// is right if the pod comes back while they are in flight.
 	}
 
 	s.triggerCallbacks("Pod", EventData{
@@ -1899,6 +2300,7 @@ func getPreviousHistogram(podinfo *PodInfo) map[string]*dto.Histogram {
 	if podinfo.TimeToFirstToken != nil {
 		previousHistogram[utils.TTFT] = podinfo.TimeToFirstToken
 	}
+	maps.Copy(previousHistogram, podinfo.histogramSeries)
 	return previousHistogram
 }
 
@@ -1926,19 +2328,42 @@ func updateHistogramMetrics(podinfo *PodInfo, histogramMetrics map[string]*dto.H
 			klog.V(4).Infof("Unknown histogram metric: %s", name)
 		}
 	}
+
+	podinfo.histogramSeries = make(map[string]*dto.Histogram)
+	for name, histogram := range histogramMetrics {
+		if _, known := histogramUpdateFuncs[name]; !known {
+			podinfo.histogramSeries[name] = histogram
+		}
+	}
 }
 
-// RegisterCallback registers a callback function for a specific resource
-func (s *store) RegisterCallback(kind string, callback CallbackFunc) {
+// RegisterCallback registers a callback function for a specific resource and
+// returns a function that unregisters it.
+func (s *store) RegisterCallback(kind string, callback CallbackFunc) (unregister func()) {
+	id := s.nextCallbackID.Add(1)
 	s.callbacksMu.Lock()
-	defer s.callbacksMu.Unlock()
-	s.callbacks[kind] = append(s.callbacks[kind], callback)
+	s.callbacks[kind] = append(s.callbacks[kind], callbackEntry{id: id, fn: callback})
+	s.callbacksMu.Unlock()
+
+	return func() {
+		s.callbacksMu.Lock()
+		defer s.callbacksMu.Unlock()
+		for i, entry := range s.callbacks[kind] {
+			if entry.id == id {
+				s.callbacks[kind] = slices.Delete(s.callbacks[kind], i, i+1)
+				return
+			}
+		}
+	}
 }
 
 // triggerCallbacks executes all registered callbacks for a specific event type
 func (s *store) triggerCallbacks(kind string, data EventData) {
 	s.callbacksMu.RLock()
-	callbacks := s.callbacks[kind]
+	callbacks := make([]CallbackFunc, 0, len(s.callbacks[kind]))
+	for _, entry := range s.callbacks[kind] {
+		callbacks = append(callbacks, entry.fn)
+	}
 	s.callbacksMu.RUnlock()
 	for _, callback := range callbacks {
 		go callback(data)
@@ -2128,26 +2553,22 @@ func (p *PodInfo) GetRequestRunningNum() float64 {
 	return p.RequestRunningNum
 }
 
-// IncrOnFlightRequests atomically increments the local in-flight counter and
-// returns the new value.
-func (p *PodInfo) IncrOnFlightRequests() int64 {
-	return p.onFlightRequestNum.Add(1)
+// IsDraining reports whether the Pod is terminating; draining Pods stay
+// tracked but are excluded from scheduling candidates.
+func (p *PodInfo) IsDraining() bool {
+	pod := p.GetPod()
+	return pod != nil && pod.DeletionTimestamp != nil
 }
 
-// DecrOnFlightRequests atomically decrements the local in-flight counter and
-// returns the new value.
-func (p *PodInfo) DecrOnFlightRequests() int64 {
-	return p.onFlightRequestNum.Add(-1)
-}
-
-// SetOnFlightRequestNum atomically stores a new value for the in-flight counter
-// (used to sync the global Redis value into the local field).
+// SetOnFlightRequestNum atomically stores a new value for the in-flight counter.
+// The store computes it from this router's count and the other routers' counts.
 func (p *PodInfo) SetOnFlightRequestNum(v int64) {
 	p.onFlightRequestNum.Store(v)
 }
 
-// GetOnFlightRequestNum returns the current in-flight request count as tracked
-// by this router instance (or globally, if a Redis counter is configured).
+// GetOnFlightRequestNum returns the number of requests in flight to this pod:
+// those of this router, plus those of the other routers if a Redis counter is
+// configured.
 func (p *PodInfo) GetOnFlightRequestNum() int64 {
 	return p.onFlightRequestNum.Load()
 }
@@ -2229,7 +2650,7 @@ func (s *store) GetModelNames() []string {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	return names
+	return slices.Compact(names)
 }
 
 // HasModel reports whether a base model or LoRA adapter is registered.
@@ -2455,7 +2876,7 @@ func (s *store) GetPodsByInferencePool(name types.NamespacedName) ([]*PodInfo, e
 	s.pods.Range(func(key, value interface{}) bool {
 		podInfo := value.(*PodInfo)
 		pod := podInfo.GetPod()
-		if pod != nil && pod.Namespace == name.Namespace && selector.Matches(labels.Set(podInfo.GetPodLabels())) {
+		if pod != nil && pod.Namespace == name.Namespace && !podInfo.IsDraining() && selector.Matches(labels.Set(podInfo.GetPodLabels())) {
 			pods = append(pods, podInfo)
 		}
 		return true

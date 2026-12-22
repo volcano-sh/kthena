@@ -79,21 +79,51 @@ func TestGenerateWorkerPod_WithAnnotations(t *testing.T) {
 		},
 	}
 
-	entryPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-entry",
-			Namespace: "default",
-		},
-	}
 	roleID := "test-role-0"
 	var pod *corev1.Pod
 	assert.NotPanics(t, func() {
-		pod = GenerateWorkerPod(role, ms, entryPod, "test-group", roleID, 1, "test-revision", "role-revision")
+		pod = GenerateWorkerPod(role, ms, "test-group", roleID, 1, "test-revision", "role-revision")
 	})
 	assert.NotNil(t, pod)
 	assert.Equal(t, "test-group-test-role-0-1", pod.Name)
 	assert.Equal(t, roleID, pod.Labels[workloadv1alpha1.RoleIDKey])
 	assert.Equal(t, annotations, pod.Annotations)
+}
+
+func TestGeneratePodsDoNotInjectHeadlessServiceSettings(t *testing.T) {
+	ms := &workloadv1alpha1.ModelServing{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-ms", Namespace: "default"},
+	}
+	role := workloadv1alpha1.Role{
+		Name:           "test-role",
+		WorkerReplicas: 1,
+		EntryTemplate: workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "entry"}},
+		}},
+		WorkerTemplate: &workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "worker"}},
+		}},
+	}
+
+	entryPod := GenerateEntryPod(role, ms, "test-ms-0", "test-role-0", "revision", "role-revision")
+	workerPod := GenerateWorkerPod(role, ms, "test-ms-0", "test-role-0", 1, "revision", "role-revision")
+
+	for _, pod := range []*corev1.Pod{entryPod, workerPod} {
+		assert.NotContains(t, envMap(pod.Spec.Containers[0].Env), workloadv1alpha1.EntryAddressEnv)
+		assert.Equal(t, "2", envMap(pod.Spec.Containers[0].Env)[workloadv1alpha1.GroupSizeEnv])
+		assert.Empty(t, pod.Spec.Hostname)
+		assert.Empty(t, pod.Spec.Subdomain)
+	}
+	assert.Equal(t, "0", envMap(entryPod.Spec.Containers[0].Env)[workloadv1alpha1.WorkerIndexEnv])
+	assert.Equal(t, "1", envMap(workerPod.Spec.Containers[0].Env)[workloadv1alpha1.WorkerIndexEnv])
+}
+
+func envMap(envVars []corev1.EnvVar) map[string]string {
+	env := make(map[string]string, len(envVars))
+	for _, item := range envVars {
+		env[item.Name] = item.Value
+	}
+	return env
 }
 
 func TestSetCondition(t *testing.T) {
@@ -542,6 +572,94 @@ func TestGetMaxSurgeForRole(t *testing.T) {
 			}
 			assert.NoError(t, err)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestPodUnschedulableSince(t *testing.T) {
+	since := metav1.NewTime(time.Date(2026, 11, 20, 6, 40, 0, 0, time.UTC))
+	createdAt := metav1.NewTime(time.Date(2026, 11, 20, 6, 39, 0, 0, time.UTC))
+	podScheduled := func(status corev1.ConditionStatus, reason string) corev1.PodCondition {
+		return corev1.PodCondition{Type: corev1.PodScheduled, Status: status, Reason: reason, LastTransitionTime: since}
+	}
+	tests := []struct {
+		name              string
+		pod               *corev1.Pod
+		conditions        []corev1.PodCondition
+		want              *metav1.Time
+		wantUnschedulable bool
+	}{
+		{name: "no pod"},
+		{name: "pod the scheduler has not seen yet", pod: &corev1.Pod{}},
+		{
+			name:              "unschedulable pod",
+			pod:               &corev1.Pod{},
+			conditions:        []corev1.PodCondition{podScheduled(corev1.ConditionFalse, corev1.PodReasonUnschedulable)},
+			want:              &since,
+			wantUnschedulable: true,
+		},
+		{
+			name: "unschedulable pod with other conditions",
+			pod:  &corev1.Pod{},
+			conditions: []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable},
+				podScheduled(corev1.ConditionFalse, corev1.PodReasonUnschedulable),
+			},
+			want:              &since,
+			wantUnschedulable: true,
+		},
+		{
+			name: "unschedulable pod with zero LastTransitionTime falls back to CreationTimestamp",
+			pod:  &corev1.Pod{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: createdAt}},
+			conditions: []corev1.PodCondition{{
+				Type:   corev1.PodScheduled,
+				Status: corev1.ConditionFalse,
+				Reason: corev1.PodReasonUnschedulable,
+			}},
+			want:              &createdAt,
+			wantUnschedulable: true,
+		},
+		{
+			name: "unschedulable pod with zero LastTransitionTime and zero CreationTimestamp returns nil time",
+			pod:  &corev1.Pod{},
+			conditions: []corev1.PodCondition{{
+				Type:   corev1.PodScheduled,
+				Status: corev1.ConditionFalse,
+				Reason: corev1.PodReasonUnschedulable,
+			}},
+			want:              nil,
+			wantUnschedulable: true,
+		},
+		{
+			name:       "gang member that fits and waits for the others",
+			pod:        &corev1.Pod{},
+			conditions: []corev1.PodCondition{podScheduled(corev1.ConditionFalse, "Schedulable")},
+		},
+		{
+			name:       "pod held by a scheduling gate",
+			pod:        &corev1.Pod{},
+			conditions: []corev1.PodCondition{podScheduled(corev1.ConditionFalse, corev1.PodReasonSchedulingGated)},
+		},
+		{
+			name:       "scheduler error",
+			pod:        &corev1.Pod{},
+			conditions: []corev1.PodCondition{podScheduled(corev1.ConditionFalse, corev1.PodReasonSchedulerError)},
+		},
+		{
+			name:       "scheduled pod",
+			pod:        &corev1.Pod{},
+			conditions: []corev1.PodCondition{podScheduled(corev1.ConditionTrue, "")},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.pod != nil {
+				tt.pod.Status.Conditions = tt.conditions
+			}
+			got, ok := PodUnschedulableSince(tt.pod)
+			assert.Equal(t, tt.wantUnschedulable, ok)
+			assert.True(t, tt.want.Equal(got), "want %v, got %v", tt.want, got)
 		})
 	}
 }

@@ -552,8 +552,9 @@ func TestBuildDecodeRequest(t *testing.T) {
 					assert.Equal(t, true, value)
 				}
 			} else if !isStreamingRequest(tt.modelRequest) {
-				// Non-streaming should have include_usage
-				assert.Equal(t, true, parsedRequest["include_usage"])
+				// Non-streaming must not inject top-level include_usage
+				// (strict OpenAI-compatible servers reject it).
+				assert.NotContains(t, parsedRequest, "include_usage")
 			}
 
 			// URL scheme should be http
@@ -775,16 +776,75 @@ func TestHandleStreamingResponse(t *testing.T) {
 		name         string
 		responseBody string
 		tokenUsage   bool
+		wantTokens   int
+		// wantBody is what the client receives; empty means the response
+		// body is forwarded unchanged.
+		wantBody string
 	}{
 		{
 			name:         "streaming response with usage",
 			responseBody: "data: {\"id\":\"test\",\"object\":\"text_completion\",\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20,\"total_tokens\":30}}\n\ndata: [DONE]\n\n",
 			tokenUsage:   false,
+			wantTokens:   20,
 		},
 		{
 			name:         "streaming response with token usage filtering",
 			responseBody: "data: {\"id\":\"test\",\"object\":\"text_completion\",\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20,\"total_tokens\":30}}\n\ndata: [DONE]\n\n",
 			tokenUsage:   true,
+			wantTokens:   20,
+			wantBody:     "\ndata: [DONE]\n\n",
+		},
+		{
+			// Each chunk carries the cumulative total so far, so the last
+			// copy is the request's output, not their sum.
+			name: "streaming response with cumulative usage on every chunk",
+			responseBody: "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n\n" +
+				"data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n" +
+				"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n" +
+				"data: [DONE]\n\n",
+			wantTokens: 2,
+		},
+		{
+			// vLLM --enable-force-include-usage attaches cumulative usage to
+			// every content chunk. With router-injected usage only the
+			// usage-only chunk is withheld; the content still reaches the client.
+			name: "router-injected usage with usage on every content chunk",
+			responseBody: "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":0,\"total_tokens\":10}}\n\n" +
+				"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n\n" +
+				"data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n" +
+				"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n" +
+				"data: [DONE]\n\n",
+			tokenUsage: true,
+			wantTokens: 2,
+			wantBody: "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":0,\"total_tokens\":10}}\n\n" +
+				"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n\n" +
+				"data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n" +
+				"\ndata: [DONE]\n\n",
+		},
+		{
+			// total_tokens is optional; a usage-only chunk without it is
+			// still withheld when the router injected include_usage.
+			name: "router-injected usage-only chunk without total_tokens",
+			responseBody: "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n" +
+				"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\n" +
+				"data: [DONE]\n\n",
+			tokenUsage: true,
+			wantTokens: 1,
+			wantBody: "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n" +
+				"\ndata: [DONE]\n\n",
+		},
+		{
+			// A usage-only chunk with no completion tokens (the model produced
+			// no output) still carries usage and is withheld when the router
+			// injected include_usage.
+			name: "router-injected usage-only chunk with zero completion tokens",
+			responseBody: "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n" +
+				"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":0,\"total_tokens\":10}}\n\n" +
+				"data: [DONE]\n\n",
+			tokenUsage: true,
+			wantTokens: 0,
+			wantBody: "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n" +
+				"\ndata: [DONE]\n\n",
 		},
 		{
 			name:         "streaming response without usage",
@@ -813,10 +873,16 @@ func TestHandleStreamingResponse(t *testing.T) {
 			}
 			resp.Header.Set("Content-Type", "text/event-stream")
 
-			_, err := handleStreamingResponse(c, resp)
+			tokens, err := handleStreamingResponse(c, resp)
 
 			// Should not return error
 			assert.NoError(t, err)
+			assert.Equal(t, tt.wantTokens, tokens)
+			wantBody := tt.wantBody
+			if wantBody == "" {
+				wantBody = tt.responseBody
+			}
+			assert.Equal(t, wantBody, w.Body.String())
 		})
 	}
 }
@@ -988,8 +1054,11 @@ func TestDecoderProxy(t *testing.T) {
 				if tt.errorContains != "" {
 					assert.Contains(t, err.Error(), tt.errorContains)
 				}
-				// Unchanged pre-existing behavior for non-Responses paths: nothing
-				// is forwarded to the client on a non-2xx decode response.
+				// decoderProxy must not write; it returns *DecodeUpstreamError so
+				// the caller can forward the real upstream status/body.
+				var respErr *DecodeUpstreamError
+				require.ErrorAs(t, err, &respErr)
+				assert.Equal(t, tt.statusCode, respErr.StatusCode)
 				assert.Equal(t, http.StatusOK, w.Code)
 				assert.Empty(t, w.Body.String())
 			} else {
@@ -1259,6 +1328,33 @@ func TestDecoderProxyTimeoutDoesNotTruncateStream(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.Contains(t, w.Body.String(), "data: [DONE]")
+}
+
+// TestDecoderProxyTimeoutIncludesErrorBody checks that a decode pod that sends
+// error headers and then stalls does not block the retry loop until the client
+// gives up.
+func TestDecoderProxyTimeoutIncludesErrorBody(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer server.Close()
+	defer close(release)
+
+	// Stands in for the client giving up, so the test fails instead of hanging.
+	clientCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, _ := gin.CreateTestContext(CreateTestResponseRecorder())
+	req, err := http.NewRequestWithContext(clientCtx, http.MethodPost, server.URL, nil)
+	require.NoError(t, err)
+
+	_, err = decoderProxy(c, req, 50*time.Millisecond, upstreamTransport)
+
+	require.Error(t, err)
+	assert.NoError(t, clientCtx.Err(), "decoderProxy only returned once the client gave up")
+	assert.False(t, c.Writer.Written(), "the response must be left to the retry loop")
 }
 
 type marshalFailer struct{}

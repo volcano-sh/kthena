@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -38,6 +39,7 @@ import (
 	resource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	listerv1 "k8s.io/client-go/listers/core/v1"
 	k8stesting "k8s.io/client-go/testing"
@@ -186,6 +188,60 @@ func TestHighLoad_then_DoScale_expect_Replicas10(t *testing.T) {
 	}
 	if updated.Spec.Replicas == nil || *updated.Spec.Replicas != 10 {
 		t.Fatalf("expected replicas updated to 10, got %v", updated.Spec.Replicas)
+	}
+}
+
+func TestReconcileUsesRecreatedPolicySpec(t *testing.T) {
+	ns := "ns"
+	ms := &workload.ModelServing{ObjectMeta: metav1.ObjectMeta{Name: "ms", Namespace: ns}, Spec: workload.ModelServingSpec{Replicas: ptrInt32(1)}}
+	client := clientfake.NewSimpleClientset(ms)
+	msIndexer := newModelServingIndexer(ms)
+	policyIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+
+	srv := httptest.NewServer(httpHandlerWithBody("# TYPE load gauge\nload 10\n"))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	host, portStr, _ := net.SplitHostPort(u.Host)
+
+	newPolicy := func(uid types.UID, maxReplicas int32) *workload.AutoscalingPolicy {
+		target := workload.Target{TargetRef: corev1.ObjectReference{Kind: workload.ModelServingKind.Kind, Name: "ms"}, MetricSources: map[string]workload.MetricSource{"load": {Pod: &workload.PodMetricSource{Uri: u.Path, Port: toInt32(portStr)}}}}
+		return &workload.AutoscalingPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "ap", Namespace: ns, UID: uid, Generation: 1},
+			Spec:       workload.AutoscalingPolicySpec{Metrics: []workload.AutoscalingPolicyMetric{{Name: "load", TargetValue: resource.MustParse("1")}}, HomogeneousTarget: &workload.HomogeneousTarget{Target: target, MinReplicas: 1, MaxReplicas: maxReplicas}},
+		}
+	}
+
+	ac := &AutoscaleController{
+		client:                    client,
+		autoscalingPoliciesLister: workloadLister.NewAutoscalingPolicyLister(policyIndexer),
+		modelServingLister:        workloadLister.NewModelServingLister(msIndexer),
+		podsLister:                fakePodLister{podsByNs: map[string][]*corev1.Pod{ns: {readyPod(ns, "pod", host, map[string]string{})}}},
+		scalerMap:                 map[string]*autoscalerAutoscaler{},
+		optimizerMap:              map[string]*autoscalerOptimizer{},
+		disaggregatedScalerMap:    map[string]*autoscaler.DisaggregatedAutoscaler{},
+	}
+	reconcile := func(policy *workload.AutoscalingPolicy) int32 {
+		t.Helper()
+		if err := policyIndexer.Update(policy); err != nil {
+			t.Fatalf("update policy indexer: %v", err)
+		}
+		ac.Reconcile(context.Background())
+		updated, err := client.WorkloadV1alpha1().ModelServings(ns).Get(context.Background(), "ms", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get modelserving: %v", err)
+		}
+		if err := msIndexer.Update(updated); err != nil {
+			t.Fatalf("update modelserving indexer: %v", err)
+		}
+		return *updated.Spec.Replicas
+	}
+
+	if got := reconcile(newPolicy("uid-1", 2)); got != 2 {
+		t.Fatalf("expected replicas 2 with maxReplicas 2, got %d", got)
+	}
+	// Deleting and creating the policy again gives it a new UID and resets its generation to 1.
+	if got := reconcile(newPolicy("uid-2", 10)); got != 10 {
+		t.Fatalf("expected replicas 10 after the policy was recreated with maxReplicas 10, got %d", got)
 	}
 }
 
@@ -720,6 +776,45 @@ func TestFormatAutoscalerMapKey_TargetNamespaceDifferentiation(t *testing.T) {
 	if keyExplicit != keyImplicit {
 		t.Fatalf("expected same key when explicit target namespace matches binding namespace, got %q vs %q", keyExplicit, keyImplicit)
 	}
+}
+
+// TestRunGoroutineStopsOnContextCancel verifies that the reconcile goroutine
+// spawned by Run terminates when the context is cancelled. Previously the goroutine
+// was started with a nil stop channel (wait.Until(..., nil)) which caused a leak.
+func TestRunGoroutineStopsOnContextCancel(t *testing.T) {
+	kubeClient := k8sfake.NewSimpleClientset()
+	client := clientfake.NewSimpleClientset()
+	// Use a 1-second period so reconcile rarely fires during the test.
+	ac := NewAutoscaleController(kubeClient, client, 1)
+
+	// Measure goroutines before Run starts to establish a baseline.
+	baseline := runtime.NumGoroutine()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		ac.Run(ctx)
+	}()
+
+	// Run starts the reconcile goroutine before it blocks on ctx.Done(), so it
+	// exists by the time runDone closes; no extra wait is needed.
+	cancel()
+	<-runDone // Run itself exits on ctx.Done()
+
+	// After Run returns, every goroutine it spawned (informers and the
+	// reconcile loop) must stop. The leak is exactly one goroutine, so any
+	// slack above the baseline would hide it.
+	deadline := time.Now().Add(2 * time.Second)
+	var final int
+	for time.Now().Before(deadline) {
+		final = runtime.NumGoroutine()
+		if final <= baseline {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Errorf("goroutine leak after context cancel: baseline=%d, final=%d", baseline, final)
 }
 
 func TestFormatAutoscalerMapKey_OptimizerIncludesNamespace(t *testing.T) {

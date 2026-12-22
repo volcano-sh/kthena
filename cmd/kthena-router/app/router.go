@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/pprof"
 	"strconv"
@@ -103,6 +104,8 @@ func (s *Server) startRouter(ctx context.Context, router *router.Router, store d
 			exposeMetrics:    s.ExposeMetricsOnRouterPort,
 			activeRequests:   router.ActiveRequestCount,
 			drainTimeout:     s.drainTimeout,
+			listeners:        &s.listeners,
+			requests:         &s.requests,
 			startLog:         fmt.Sprintf("Starting default server on port %s", s.Port),
 			shutdownStartLog: "Shutting down default HTTP server ...",
 			shutdownDoneLog:  "Default HTTP server exited",
@@ -157,6 +160,7 @@ func newDebugServer(port int, store datastore.Store) *http.Server {
 		debugGroup.GET("/gateways", debugHandler.ListGateways)
 		debugGroup.GET("/httproutes", debugHandler.ListHTTPRoutes)
 		debugGroup.GET("/inferencepools", debugHandler.ListInferencePools)
+		debugGroup.GET("/schedulerprofiles", debugHandler.ListSchedulerProfiles)
 
 		// Get specific resources
 		debugGroup.GET("/namespaces/:namespace/modelroutes/:name", debugHandler.GetModelRoute)
@@ -165,6 +169,7 @@ func newDebugServer(port int, store datastore.Store) *http.Server {
 		debugGroup.GET("/namespaces/:namespace/gateways/:name", debugHandler.GetGateway)
 		debugGroup.GET("/namespaces/:namespace/httproutes/:name", debugHandler.GetHTTPRoute)
 		debugGroup.GET("/namespaces/:namespace/inferencepools/:name", debugHandler.GetInferencePool)
+		debugGroup.GET("/namespaces/:namespace/schedulerprofiles/:name", debugHandler.GetSchedulerProfile)
 	}
 
 	// Pprof endpoints for performance profiling
@@ -222,6 +227,11 @@ type listenerConfig struct {
 	exposeMetrics  bool
 	activeRequests func() int64
 	drainTimeout   time.Duration
+	// listeners tracks the listener until it has drained.
+	listeners *drainGroup
+	// requests tracks each request the listener serves until its handler has
+	// returned.
+	requests *drainGroup
 	// Gateway mode (non-nil => use gateway branch).
 	gateway          *listenerGatewayConfig
 	startLog         string
@@ -229,6 +239,8 @@ type listenerConfig struct {
 	shutdownDoneLog  string
 	logShutdownErr   func(err error)
 	logListenErr     func(err error)
+	// listenerClosed, when set, is closed once the server has stopped listening.
+	listenerClosed chan struct{}
 }
 
 func newListenerHandler(cfg listenerConfig) http.Handler {
@@ -301,13 +313,36 @@ func newListenerHandler(cfg listenerConfig) http.Handler {
 }
 
 // startListener builds the HTTP handler, listens, and gracefully shuts down on ctx.
+// It returns nil without listening once the router is shutting down.
 func startListener(ctx context.Context, cfg listenerConfig) *http.Server {
+	return startListenerWithHandler(ctx, cfg, newListenerHandler(cfg))
+}
+
+func startListenerWithHandler(
+	ctx context.Context,
+	cfg listenerConfig,
+	handler http.Handler,
+) *http.Server {
+	if !cfg.listeners.add() {
+		klog.Infof("Not starting listener on %s: the router is shutting down", cfg.addr)
+		return nil
+	}
+
+	// Closing a connection does not always cancel its request's context: once
+	// a client has pipelined another request, net/http stops watching the
+	// connection. Requests therefore use a context that the drain cancels.
+	requestCtx, cancelRequests := context.WithCancelCause(context.Background())
 	srv := &http.Server{
-		Addr:    cfg.addr,
-		Handler: newListenerHandler(cfg),
+		Addr:        cfg.addr,
+		Handler:     cfg.requests.track(handler),
+		BaseContext: func(net.Listener) context.Context { return requestCtx },
 	}
 
 	go func() {
+		if cfg.listenerClosed != nil {
+			// ListenAndServe returns only once its listener is closed.
+			defer close(cfg.listenerClosed)
+		}
 		klog.Info(cfg.startLog)
 		if cfg.enableTLS {
 			if cfg.tlsCertFile == "" || cfg.tlsKeyFile == "" {
@@ -328,6 +363,8 @@ func startListener(ctx context.Context, cfg listenerConfig) *http.Server {
 	}()
 
 	go func() {
+		defer cfg.listeners.done()
+		defer cancelRequests(context.Canceled)
 		<-ctx.Done()
 		klog.Info(cfg.shutdownStartLog)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.drainTimeout)
@@ -341,6 +378,8 @@ func startListener(ctx context.Context, cfg listenerConfig) *http.Server {
 				}
 				klog.Warningf("Drain timeout exceeded after %vs: %d requests still inflight, force-closing",
 					cfg.drainTimeout.Seconds(), remaining)
+
+				cancelRequests(router.ErrForcedDrain)
 				srv.Close()
 			} else {
 				cfg.logShutdownErr(err)
@@ -354,6 +393,56 @@ func startListener(ctx context.Context, cfg listenerConfig) *http.Server {
 	return srv
 }
 
+// drainGroup is a sync.WaitGroup that can be closed. Shutdown uses one to wait
+// for the inference listeners to drain and one to wait for request handlers to
+// return. Members can join at any time: Gateway events start listeners and
+// connections deliver requests, also while the router shuts down. Once
+// closeAndWait has been called, add refuses new members, so no Add can race
+// with the Wait.
+type drainGroup struct {
+	mu     sync.Mutex
+	closed bool
+	wg     sync.WaitGroup
+}
+
+// add registers a member. It returns false once the group is closed.
+func (g *drainGroup) add() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return false
+	}
+	g.wg.Add(1)
+	return true
+}
+
+// done marks a registered member as finished.
+func (g *drainGroup) done() {
+	g.wg.Done()
+}
+
+// closeAndWait stops further registrations and waits until every registered
+// member has finished.
+func (g *drainGroup) closeAndWait() {
+	g.mu.Lock()
+	g.closed = true
+	g.mu.Unlock()
+	g.wg.Wait()
+}
+
+// track returns a handler that serves each request as a member of g. A
+// request that arrives once g is closed gets 503 Service Unavailable.
+func (g *drainGroup) track(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !g.add() {
+			http.Error(w, "the router is shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		defer g.done()
+		next.ServeHTTP(w, r)
+	})
+}
+
 // ListenerConfig represents a single listener configuration
 type ListenerConfig struct {
 	GatewayKey   string
@@ -363,12 +452,19 @@ type ListenerConfig struct {
 	Protocol     string
 }
 
+// listenerCloseTimeout bounds the wait for a closed port's server to stop
+// listening. After it, the port is reused on a best-effort basis.
+var listenerCloseTimeout = 5 * time.Second
+
 // PortListenerInfo contains all listeners for a specific port
 type PortListenerInfo struct {
 	mu           sync.RWMutex
 	Server       *http.Server
 	ShutdownFunc context.CancelFunc
 	Listeners    []ListenerConfig
+	// listenerClosed is closed once Server has stopped listening, so the port
+	// can be bound again.
+	listenerClosed chan struct{}
 }
 
 // ListenerManager manages Gateway listeners dynamically
@@ -540,6 +636,7 @@ func (lm *ListenerManager) addListenerToPort(port int32, config ListenerConfig, 
 	if !exists {
 		// New port: middleware order matches default server (access log wraps handler).
 		listenerCtx, cancel := context.WithCancel(lm.ctx)
+		listenerClosed := make(chan struct{})
 
 		server := startListener(listenerCtx, listenerConfig{
 			addr:             ":" + strconv.Itoa(int(port)),
@@ -551,6 +648,8 @@ func (lm *ListenerManager) addListenerToPort(port int32, config ListenerConfig, 
 			exposeMetrics:    lm.server.ExposeMetricsOnRouterPort,
 			activeRequests:   lm.router.ActiveRequestCount,
 			drainTimeout:     lm.server.drainTimeout,
+			listeners:        &lm.server.listeners,
+			requests:         &lm.server.requests,
 			startLog:         fmt.Sprintf("Starting Gateway listener server on port %d", port),
 			shutdownStartLog: fmt.Sprintf("Shutting down Gateway listener server on port %d ...", port),
 			shutdownDoneLog:  "",
@@ -560,11 +659,18 @@ func (lm *ListenerManager) addListenerToPort(port int32, config ListenerConfig, 
 			logListenErr: func(err error) {
 				klog.Errorf("listen failed for port %d: %v", port, err)
 			},
+			listenerClosed: listenerClosed,
 		})
+		if server == nil {
+			// The router is shutting down, so no new port is opened.
+			cancel()
+			return
+		}
 
 		portInfo = &PortListenerInfo{
-			Server:    server,
-			Listeners: []ListenerConfig{config},
+			Server:         server,
+			Listeners:      []ListenerConfig{config},
+			listenerClosed: listenerClosed,
 		}
 		lm.portListeners[port] = portInfo
 		portInfo.ShutdownFunc = cancel
@@ -692,6 +798,16 @@ func (lm *ListenerManager) checkAndClosePortIfEmpty(port int32) {
 		delete(lm.portListeners, port)
 		klog.Infof("No listeners remaining on port %d, shutting down server", port)
 		portInfo.ShutdownFunc()
+		// The server stops listening asynchronously. Wait until it has, so that
+		// a listener added to this port next can bind it. Do not wait forever:
+		// the caller holds lm.mu.
+		if portInfo.listenerClosed != nil {
+			select {
+			case <-portInfo.listenerClosed:
+			case <-time.After(listenerCloseTimeout):
+				klog.Warningf("Server on port %d did not stop listening within %v, continuing", port, listenerCloseTimeout)
+			}
+		}
 	}
 }
 
@@ -708,20 +824,9 @@ func AccessLogMiddleware(gwRouter *router.Router) gin.HandlerFunc {
 	}
 }
 
+// AuthMiddleware authenticates every request that reaches it. In Gateway API
+// mode the router serves any path (HTTPRoute rewrites, /models, ...), so
+// exempting paths here would let requests bypass authentication.
 func AuthMiddleware(gwRouter *router.Router) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		// Auth for "/v1/" only
-		if !strings.HasPrefix(c.Request.URL.Path, "/v1/") {
-			c.Next()
-			return
-		}
-
-		// Calling Middleware
-		gwRouter.Auth()(c)
-		if c.IsAborted() {
-			return
-		}
-
-		c.Next()
-	}
+	return gwRouter.Auth()
 }

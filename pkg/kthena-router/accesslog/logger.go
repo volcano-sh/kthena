@@ -141,7 +141,30 @@ func (l *accessLoggerImpl) formatJSON(entry *AccessLogEntry) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return string(data), nil
+	if len(entry.ClaimFields) == 0 {
+		return string(data), nil
+	}
+
+	// Append the claim fields inside the closing brace. Their names are
+	// validated not to collide with the fields marshaled above.
+	var line strings.Builder
+	line.Write(data[:len(data)-1])
+	for _, field := range entry.ClaimFields {
+		name, err := json.Marshal(field.Name)
+		if err != nil {
+			return "", err
+		}
+		value, err := json.Marshal(field.Value)
+		if err != nil {
+			return "", err
+		}
+		line.WriteByte(',')
+		line.Write(name)
+		line.WriteByte(':')
+		line.Write(value)
+	}
+	line.WriteByte('}')
+	return line.String(), nil
 }
 
 // writeTextField appends " key=value" to line, skipping empty values. A value
@@ -166,7 +189,7 @@ func needsQuoting(value string) bool {
 // formatText formats the entry as structured text
 func (l *accessLoggerImpl) formatText(entry *AccessLogEntry) (string, error) {
 	// Format: [timestamp] "METHOD /path PROTOCOL" status_code [error=type:message]
-	// model_name=name model_route=route model_server=server selected_pod=pod request_id=id tokens=input/output
+	// model_name=name model_route=route model_server=server selected_pod=pod selected_prefill_pod=pod request_id=id tokens=input/output
 	// timings=total(req+upstream+resp)ms
 
 	timestamp := entry.Timestamp.Format(time.RFC3339Nano)
@@ -188,6 +211,7 @@ func (l *accessLoggerImpl) formatText(entry *AccessLogEntry) (string, error) {
 	writeTextField(&line, "model_route", entry.ModelRoute)
 	writeTextField(&line, "model_server", entry.ModelServer)
 	writeTextField(&line, "selected_pod", entry.SelectedPod)
+	writeTextField(&line, "selected_prefill_pod", entry.SelectedPrefillPod)
 	writeTextField(&line, "request_id", entry.RequestID)
 	writeTextField(&line, "backend_type", entry.BackendType)
 	writeTextField(&line, "backend_name", entry.BackendName)
@@ -208,6 +232,18 @@ func (l *accessLoggerImpl) formatText(entry *AccessLogEntry) (string, error) {
 	// Add token information
 	if entry.InputTokens > 0 || entry.OutputTokens > 0 {
 		fmt.Fprintf(&line, " tokens=%d/%d", entry.InputTokens, entry.OutputTokens)
+	}
+	if entry.UpstreamInputTokens != nil {
+		fmt.Fprintf(&line, " upstream_input_tokens=%d", *entry.UpstreamInputTokens)
+	}
+	if entry.CachedInputTokens != nil {
+		fmt.Fprintf(&line, " cached_input_tokens=%d", *entry.CachedInputTokens)
+	}
+
+	// Claim values come from the client's token, so they go through
+	// writeTextField like every other string value.
+	for _, field := range entry.ClaimFields {
+		writeTextField(&line, field.Name, field.Value)
 	}
 
 	// Add complete timing breakdown with total and breakdown

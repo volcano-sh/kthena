@@ -45,7 +45,7 @@ func TestHTTPRouteController_EnqueueHTTPRoutesForGateway(t *testing.T) {
 	gatewayInformerFactory := gatewayinformers.NewSharedInformerFactory(gatewayClient, 0)
 	store := datastore.New()
 
-	ctrl, err := NewHTTPRouteController(gatewayInformerFactory, kubeInformerFactory, store)
+	ctrl, err := NewHTTPRouteController(gatewayInformerFactory, kubeInformerFactory, store, gatewayClient)
 	require.NoError(t, err)
 	stop := make(chan struct{})
 	defer close(stop)
@@ -135,7 +135,7 @@ func TestHTTPRouteController_EnqueueHTTPRoutesForGateway_NoMatchingRoutes(t *tes
 	gatewayInformerFactory := gatewayinformers.NewSharedInformerFactory(gatewayClient, 0)
 	store := datastore.New()
 
-	ctrl, err := NewHTTPRouteController(gatewayInformerFactory, kubeInformerFactory, store)
+	ctrl, err := NewHTTPRouteController(gatewayInformerFactory, kubeInformerFactory, store, gatewayClient)
 	require.NoError(t, err)
 	stop := make(chan struct{})
 	defer close(stop)
@@ -310,7 +310,8 @@ func TestHTTPRouteController_AllowedRoutesNamespaces(t *testing.T) {
 					Listeners:        listeners,
 				},
 			}
-			assert.NoError(t, store.AddOrUpdateGateway(gw))
+			_, err := gatewayClient.GatewayV1().Gateways("default").Create(context.Background(), gw, metav1.CreateOptions{})
+			assert.NoError(t, err)
 
 			parentRef := gatewayv1.ParentReference{
 				Namespace: ptr(gatewayv1.Namespace("default")),
@@ -327,10 +328,10 @@ func TestHTTPRouteController_AllowedRoutesNamespaces(t *testing.T) {
 					},
 				},
 			}
-			_, err := gatewayClient.GatewayV1().HTTPRoutes(tt.routeNS).Create(context.Background(), httpRoute, metav1.CreateOptions{})
+			_, err = gatewayClient.GatewayV1().HTTPRoutes(tt.routeNS).Create(context.Background(), httpRoute, metav1.CreateOptions{})
 			assert.NoError(t, err)
 
-			ctrl, err := NewHTTPRouteController(gatewayInformerFactory, kubeInformerFactory, store)
+			ctrl, err := NewHTTPRouteController(gatewayInformerFactory, kubeInformerFactory, store, gatewayClient)
 			require.NoError(t, err)
 			stop := make(chan struct{})
 			defer close(stop)
@@ -340,6 +341,7 @@ func TestHTTPRouteController_AllowedRoutesNamespaces(t *testing.T) {
 			if !cache.WaitForCacheSync(stop,
 				kubeInformerFactory.Core().V1().Namespaces().Informer().HasSynced,
 				gatewayInformerFactory.Gateway().V1().HTTPRoutes().Informer().HasSynced,
+				gatewayInformerFactory.Gateway().V1().Gateways().Informer().HasSynced,
 			) {
 				t.Fatal("cache sync timeout")
 			}
@@ -386,7 +388,6 @@ func TestHTTPRouteController_MultipleParentRefs_FirstPending(t *testing.T) {
 	}
 	_, err := gatewayClient.GatewayV1().Gateways(ns).Create(ctx, gw2, metav1.CreateOptions{})
 	assert.NoError(t, err)
-	assert.NoError(t, store.AddOrUpdateGateway(gw2))
 
 	httpRoute := &gatewayv1.HTTPRoute{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "route-multi"},
@@ -402,13 +403,13 @@ func TestHTTPRouteController_MultipleParentRefs_FirstPending(t *testing.T) {
 	_, err = gatewayClient.GatewayV1().HTTPRoutes(ns).Create(ctx, httpRoute, metav1.CreateOptions{})
 	assert.NoError(t, err)
 
-	ctrl, err := NewHTTPRouteController(gatewayInformerFactory, kubeInformerFactory, store)
+	ctrl, err := NewHTTPRouteController(gatewayInformerFactory, kubeInformerFactory, store, gatewayClient)
 	require.NoError(t, err)
 	stop := make(chan struct{})
 	defer close(stop)
 	gatewayInformerFactory.Start(stop)
 
-	if !cache.WaitForCacheSync(stop, gatewayInformerFactory.Gateway().V1().HTTPRoutes().Informer().HasSynced) {
+	if !cache.WaitForCacheSync(stop, gatewayInformerFactory.Gateway().V1().HTTPRoutes().Informer().HasSynced, gatewayInformerFactory.Gateway().V1().Gateways().Informer().HasSynced) {
 		t.Fatal("cache sync timeout")
 	}
 
@@ -462,7 +463,7 @@ func TestHTTPRouteController_SyncHandler_MovesRouteWithGatewayOnlyInInformer(t *
 	_, err = gatewayClient.GatewayV1().HTTPRoutes(ns).Create(ctx, httpRoute, metav1.CreateOptions{})
 	assert.NoError(t, err)
 
-	ctrl, err := NewHTTPRouteController(gatewayInformerFactory, kubeInformerFactory, store)
+	ctrl, err := NewHTTPRouteController(gatewayInformerFactory, kubeInformerFactory, store, gatewayClient)
 	require.NoError(t, err)
 	stop := make(chan struct{})
 	defer close(stop)
@@ -476,6 +477,69 @@ func TestHTTPRouteController_SyncHandler_MovesRouteWithGatewayOnlyInInformer(t *
 	assert.NoError(t, err)
 	assert.Empty(t, store.GetHTTPRoutesByGateway(ns+"/gateway-a"))
 	assert.Len(t, store.GetHTTPRoutesByGateway(ns+"/gateway-b"), 1)
+}
+
+func TestHTTPRouteController_SyncHandler_RemovesRouteMovedToMissingGateway(t *testing.T) {
+	kubeClient := kubefake.NewSimpleClientset()
+	kubeInformerFactory := kubeinformers.NewSharedInformerFactory(kubeClient, 0)
+	gatewayClient := gatewayfake.NewSimpleClientset() //nolint:staticcheck
+	gatewayInformerFactory := gatewayinformers.NewSharedInformerFactory(gatewayClient, 0)
+	store := datastore.New()
+
+	ctx := context.Background()
+	ns := "default"
+
+	oldRoute := &gatewayv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "route"},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{
+				ParentRefs: []gatewayv1.ParentReference{
+					{Kind: ptr(gatewayv1.Kind("Gateway")), Name: gatewayv1.ObjectName("gateway-a")},
+				},
+			},
+		},
+	}
+	assert.NoError(t, store.AddOrUpdateHTTPRoute(oldRoute))
+	require.Len(t, store.GetHTTPRoutesByGateway(ns+"/gateway-a"), 1)
+
+	// gateway-b does not exist yet. The status still reports the route as
+	// accepted by gateway-a.
+	httpRoute := oldRoute.DeepCopy()
+	httpRoute.Spec.ParentRefs = []gatewayv1.ParentReference{
+		{Kind: ptr(gatewayv1.Kind("Gateway")), Name: gatewayv1.ObjectName("gateway-b")},
+	}
+	httpRoute.Status.Parents = []gatewayv1.RouteParentStatus{{
+		ParentRef:      oldRoute.Spec.ParentRefs[0],
+		ControllerName: gatewayv1.GatewayController(ControllerName),
+		Conditions: []metav1.Condition{{
+			Type:   string(gatewayv1.RouteConditionAccepted),
+			Status: metav1.ConditionTrue,
+			Reason: string(gatewayv1.RouteReasonAccepted),
+		}},
+	}}
+	_, err := gatewayClient.GatewayV1().HTTPRoutes(ns).Create(ctx, httpRoute, metav1.CreateOptions{})
+	assert.NoError(t, err)
+
+	ctrl, err := NewHTTPRouteController(gatewayInformerFactory, kubeInformerFactory, store, gatewayClient)
+	require.NoError(t, err)
+	stop := make(chan struct{})
+	defer close(stop)
+	gatewayInformerFactory.Start(stop)
+
+	if !cache.WaitForCacheSync(stop, gatewayInformerFactory.Gateway().V1().HTTPRoutes().Informer().HasSynced, gatewayInformerFactory.Gateway().V1().Gateways().Informer().HasSynced) {
+		t.Fatal("cache sync timeout")
+	}
+
+	err = ctrl.syncHandler(ns + "/route")
+	assert.NoError(t, err)
+	assert.Empty(t, store.GetHTTPRoutesByGateway(ns+"/gateway-a"))
+	assert.Nil(t, store.GetHTTPRoute(ns+"/route"))
+
+	updated, err := gatewayClient.GatewayV1().HTTPRoutes(ns).Get(ctx, "route", metav1.GetOptions{})
+	require.NoError(t, err)
+	// The CRD rejects a null status.parents, which the fake client does not check.
+	assert.NotNil(t, updated.Status.Parents)
+	assert.Empty(t, updated.Status.Parents)
 }
 
 func TestHTTPRouteController_SyncHandler_WaitsForGatewayCreatedLater(t *testing.T) {
@@ -500,7 +564,7 @@ func TestHTTPRouteController_SyncHandler_WaitsForGatewayCreatedLater(t *testing.
 	_, err := gatewayClient.GatewayV1().HTTPRoutes(ns).Create(ctx, httpRoute, metav1.CreateOptions{})
 	assert.NoError(t, err)
 
-	ctrl, err := NewHTTPRouteController(gatewayInformerFactory, kubeInformerFactory, store)
+	ctrl, err := NewHTTPRouteController(gatewayInformerFactory, kubeInformerFactory, store, gatewayClient)
 	require.NoError(t, err)
 	stop := make(chan struct{})
 	defer close(stop)
@@ -511,7 +575,7 @@ func TestHTTPRouteController_SyncHandler_WaitsForGatewayCreatedLater(t *testing.
 	}
 
 	err = ctrl.syncHandler(ns + "/route")
-	assert.Error(t, err)
+	assert.NoError(t, err)
 	assert.Nil(t, store.GetHTTPRoute(ns+"/route"))
 
 	gw := &gatewayv1.Gateway{
@@ -539,4 +603,62 @@ func TestHTTPRouteController_SyncHandler_WaitsForGatewayCreatedLater(t *testing.
 	err = ctrl.syncHandler(ns + "/route")
 	assert.NoError(t, err)
 	assert.Len(t, store.GetHTTPRoutesByGateway(ns+"/gateway"), 1)
+}
+
+func TestHTTPRouteController_SyncHandler_IgnoresStaleGatewayInStore(t *testing.T) {
+	ctx := context.Background()
+	fromSame := gatewayv1.NamespacesFromSame
+	fromAll := gatewayv1.NamespacesFromAll
+	gatewayAllowing := func(from *gatewayv1.FromNamespaces) *gatewayv1.Gateway {
+		gw := newTestGateway("gateway", "default", DefaultGatewayClassName)
+		gw.Spec.Listeners[0].AllowedRoutes = &gatewayv1.AllowedRoutes{
+			Namespaces: &gatewayv1.RouteNamespaces{From: from},
+		}
+		return gw
+	}
+
+	tests := []struct {
+		name    string
+		current *gatewayv1.Gateway
+	}{
+		{name: "Gateway was deleted"},
+		{name: "Gateway no longer allows the namespace of the route", current: gatewayAllowing(&fromSame)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			kubeInformerFactory := kubeinformers.NewSharedInformerFactory(kubefake.NewSimpleClientset(), 0)
+			gatewayClient := gatewayfake.NewSimpleClientset() //nolint:staticcheck
+			gatewayInformerFactory := gatewayinformers.NewSharedInformerFactory(gatewayClient, 0)
+			store := datastore.New()
+
+			httpRoute := &gatewayv1.HTTPRoute{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "route"},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{
+						ParentRefs: []gatewayv1.ParentReference{
+							{Namespace: ptr(gatewayv1.Namespace("default")), Name: "gateway"},
+						},
+					},
+				},
+			}
+			_, err := gatewayClient.GatewayV1().HTTPRoutes("team-a").Create(ctx, httpRoute, metav1.CreateOptions{})
+			require.NoError(t, err)
+			require.NoError(t, store.AddOrUpdateHTTPRoute(httpRoute))
+			require.NoError(t, store.AddOrUpdateGateway(gatewayAllowing(&fromAll)))
+			if tt.current != nil {
+				_, err = gatewayClient.GatewayV1().Gateways("default").Create(ctx, tt.current, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+
+			ctrl, err := NewHTTPRouteController(gatewayInformerFactory, kubeInformerFactory, store, gatewayClient)
+			require.NoError(t, err)
+			stop := make(chan struct{})
+			defer close(stop)
+			gatewayInformerFactory.Start(stop)
+			require.True(t, cache.WaitForCacheSync(stop, ctrl.httpRouteSynced, ctrl.gatewaySynced))
+
+			require.NoError(t, ctrl.syncHandler("team-a/route"))
+			assert.Nil(t, store.GetHTTPRoute("team-a/route"))
+		})
+	}
 }

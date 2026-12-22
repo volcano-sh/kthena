@@ -88,6 +88,7 @@ test: generate ## Run tests. Exclude e2e, client-go.
 test-docs: ## Run documentation tests (type check and build)
 	cd docs/kthena && npm run typecheck
 	cd docs/kthena && npm run build
+	cd docs/kthena && npm run test:i18n
 
 .PHONY: test-e2e
 test-e2e: ## Run all e2e tests sequentially (legacy).
@@ -105,7 +106,7 @@ test-e2e: ## Run all e2e tests sequentially (legacy).
 test-e2e-controller-manager: ## Run controller-manager e2e tests.
 	@command -v kind >/dev/null 2>&1 || { echo "Kind is not installed."; exit 1; }
 	@TEST_CATEGORY=controller-manager ./test/e2e/setup.sh
-	@KUBECONFIG=/tmp/kubeconfig-e2e go test -v -timeout=20m ./test/e2e/controller-manager/...
+	@KUBECONFIG=/tmp/kubeconfig-e2e bash ./test/e2e/controller-manager/run-tests.sh
 
 .PHONY: test-e2e-router
 test-e2e-router: ## Run router e2e tests.
@@ -113,6 +114,12 @@ test-e2e-router: ## Run router e2e tests.
 	@E2E_EXTERNAL_PROVIDER_MOCK_IMAGE=${IMG_E2E_EXTERNAL_PROVIDER_MOCK} TEST_CATEGORY=router ./test/e2e/setup.sh
 	@go test -v ./test/e2e/external-provider-mock
 	@E2E_EXTERNAL_PROVIDER_MOCK_IMAGE=${IMG_E2E_EXTERNAL_PROVIDER_MOCK} KUBECONFIG=/tmp/kubeconfig-e2e go test -v -timeout=18m ./test/e2e/router
+
+.PHONY: test-e2e-router-kvcache-aware
+test-e2e-router-kvcache-aware: ## Run KV-cache-aware router e2e tests.
+	@command -v kind >/dev/null 2>&1 || { echo "Kind is not installed."; exit 1; }
+	@E2E_EXTERNAL_PROVIDER_MOCK_IMAGE=${IMG_E2E_EXTERNAL_PROVIDER_MOCK} TEST_CATEGORY=router ./test/e2e/setup.sh
+	@E2E_EXTERNAL_PROVIDER_MOCK_IMAGE=${IMG_E2E_EXTERNAL_PROVIDER_MOCK} KUBECONFIG=/tmp/kubeconfig-e2e go test -v -count=1 -timeout=18m -run '^TestSchedulerPlugin(KVCacheAware|MixedWeights)' ./test/e2e/router
 
 .PHONY: test-e2e-gateway-api
 test-e2e-gateway-api: ## Run gateway-api e2e tests.
@@ -220,6 +227,10 @@ docker-buildx: ## Build and push docker image for cross-platform support
 		-f docker/Dockerfile.kthena-controller-manager \
 		--push .
 
+.PHONY: generate-charts
+generate-charts: ## Package the Helm chart for the volcano-sh Helm repository into _output/release/chart (requires TAG=vX.Y.Z).
+	TAG=$(TAG) hack/generate-charts.sh
+
 
 ##@ Dependencies
 
@@ -236,7 +247,7 @@ HELM_DOCS ?= $(LOCALBIN)/helm-docs
 
 ## Tool Versions
 CONTROLLER_TOOLS_VERSION ?= v0.17.2
-GOLANGCI_LINT_VERSION ?= v1.64.8
+GOLANGCI_LINT_VERSION ?= v2.15.0
 CRD_REF_DOCS_VERSION ?= v0.2.0
 HELM_DOCS_VERSION ?= v1.14.2
 
@@ -245,7 +256,7 @@ HELM_DOCS_VERSION ?= v1.14.2
 .PHONY: golangci-lint
 golangci-lint: $(GOLANGCI_LINT) ## Download golangci-lint locally if necessary.
 $(GOLANGCI_LINT): $(LOCALBIN)
-	$(call go-install-tool,$(GOLANGCI_LINT),github.com/golangci/golangci-lint/cmd/golangci-lint,$(GOLANGCI_LINT_VERSION))
+	$(call go-install-tool,$(GOLANGCI_LINT),github.com/golangci/golangci-lint/v2/cmd/golangci-lint,$(GOLANGCI_LINT_VERSION))
 
 .PHONY: controller-gen
 controller-gen: $(CONTROLLER_GEN) ## Download controller-gen locally if necessary.

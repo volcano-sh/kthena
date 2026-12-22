@@ -227,6 +227,10 @@ kubectl apply -f examples/redis/redis-standalone.yaml
 
 After deploying Redis, Kthena components automatically read Redis connection information from the `redis-config` ConfigMap in the `kthena-system` namespace.
 
+Routers with `networking.kthenaRouter.watchScope.namespace` set use
+`<release>-redis-config` and `<release>-redis-secret` in their installation namespace.
+Use a separate Redis instance for each watch scope.
+
 ### Custom Redis Deployment
 
 If you have an existing Redis deployment, create the required configuration:

@@ -17,11 +17,13 @@ limitations under the License.
 package utils
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -42,10 +44,13 @@ const (
 	ControllerRevisionDataVersionAnnotation = "modelserving.volcano.sh/revision-data-version"
 	// ControllerRevisionDataVersionV1 is the current revision data format.
 	ControllerRevisionDataVersionV1 = "v1"
+	// CoordinatedRoleReplicaBaselineAnnotation records the coordinator's old
+	// replica counts separately from immutable template data.
+	CoordinatedRoleReplicaBaselineAnnotation = "modelserving.volcano.sh/coordinated-role-replica-baseline"
 )
 
 // CreateControllerRevision maintains the legacy wrapped Role revision format
-// used by the current controller integration. New v1 revision paths must use
+// used by older controllers. New v1 revision paths must use
 // BuildRevisionData and RecordModelServingRevision so revision data remains
 // immutable.
 func CreateControllerRevision(ctx context.Context, client kubernetes.Interface, ms *workloadv1alpha1.ModelServing, revision string, templateData interface{}) (*appsv1.ControllerRevision, error) {
@@ -58,18 +63,32 @@ func CreateControllerRevision(ctx context.Context, client kubernetes.Interface, 
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal template data: %v", err)
 	}
+	validateExisting := func(existing *appsv1.ControllerRevision) (*appsv1.ControllerRevision, error) {
+		if !controlledByModelServing(existing, ms) {
+			return nil, fmt.Errorf("ControllerRevision %s/%s is not controlled by the current ModelServing UID", ms.Namespace, existing.Name)
+		}
+		if bytes.Equal(existing.Data.Raw, data) {
+			return existing, nil
+		}
+		desiredRoles, desiredOK := templateData.([]workloadv1alpha1.Role)
+		existingRoles, decodeErr := GetRolesFromControllerRevision(existing)
+		if desiredOK && decodeErr == nil && EqualRoleTemplatesForRevision(existingRoles, desiredRoles) {
+			return existing, nil
+		}
+		return nil, fmt.Errorf("ControllerRevision %s/%s already exists with different template data", ms.Namespace, existing.Name)
+	}
 
 	// Check if ControllerRevision already exists
 	controllerRevisionName := GenerateControllerRevisionName(ms.Name, revision)
 	existing, err := client.AppsV1().ControllerRevisions(ms.Namespace).Get(ctx, controllerRevisionName, metav1.GetOptions{})
 	if err == nil {
-		// A revision name identifies immutable historical template data. Never
-		// overwrite it: doing so would make stable ordinal recovery use a
-		// template different from the one referenced by live resources.
-		if string(existing.Data.Raw) != string(data) {
-			return nil, fmt.Errorf("ControllerRevision %s/%s already exists with different template data", ms.Namespace, controllerRevisionName)
+		if !controlledByModelServing(existing, ms) {
+			return nil, fmt.Errorf("ControllerRevision %s/%s is not controlled by this ModelServing", ms.Namespace, controllerRevisionName)
 		}
-		return existing, nil
+		// A revision name identifies immutable historical template data. Never
+		// overwrite it: semantic equality may reuse it, but different data is a
+		// collision and must remain unchanged.
+		return validateExisting(existing)
 	} else if !apierrors.IsNotFound(err) {
 		return nil, fmt.Errorf("failed to get ControllerRevision: %v", err)
 	}
@@ -95,6 +114,13 @@ func CreateControllerRevision(ctx context.Context, client kubernetes.Interface, 
 
 	// Create ControllerRevision
 	created, err := client.AppsV1().ControllerRevisions(ms.Namespace).Create(ctx, cr, metav1.CreateOptions{})
+	if apierrors.IsAlreadyExists(err) {
+		existing, getErr := client.AppsV1().ControllerRevisions(ms.Namespace).Get(ctx, controllerRevisionName, metav1.GetOptions{})
+		if getErr != nil {
+			return nil, fmt.Errorf("failed to get concurrently created ControllerRevision: %v", getErr)
+		}
+		return validateExisting(existing)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to create ControllerRevision: %v", err)
 	}
@@ -127,10 +153,24 @@ func GetRolesFromControllerRevision(cr *appsv1.ControllerRevision) ([]workloadv1
 	if cr == nil || cr.Data.Raw == nil {
 		return nil, fmt.Errorf("ControllerRevision or its data is nil")
 	}
+	if cr.Annotations[ControllerRevisionDataVersionAnnotation] == ControllerRevisionDataVersionV1 {
+		patch, err := decodeRevisionPatch(cr.Data.Raw)
+		if err != nil {
+			return nil, err
+		}
+		roles := make([]workloadv1alpha1.Role, 0, len(patch.Spec.Template.Roles))
+		for _, role := range patch.Spec.Template.Roles {
+			roles = append(roles, revisionRole(role))
+		}
+		return roles, nil
+	}
+	return decodeLegacyRevisionRoles(cr.Data.Raw)
+}
 
+func decodeLegacyRevisionRoles(data []byte) ([]workloadv1alpha1.Role, error) {
 	// Try to unmarshal as wrapped data first.
 	var wrapper map[string]json.RawMessage
-	if err := json.Unmarshal(cr.Data.Raw, &wrapper); err == nil {
+	if err := json.Unmarshal(data, &wrapper); err == nil {
 		if rawData, ok := wrapper["data"]; ok {
 			var roles []workloadv1alpha1.Role
 			if err := json.Unmarshal(rawData, &roles); err != nil {
@@ -142,7 +182,7 @@ func GetRolesFromControllerRevision(cr *appsv1.ControllerRevision) ([]workloadv1
 
 	// Fallback: try to unmarshal directly (for backward compatibility or if not wrapped)
 	var roles []workloadv1alpha1.Role
-	if err := json.Unmarshal(cr.Data.Raw, &roles); err != nil {
+	if err := json.Unmarshal(data, &roles); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal roles from ControllerRevision: %v", err)
 	}
 
@@ -165,8 +205,8 @@ func ModelServingAtRevision(ms *workloadv1alpha1.ModelServing, cr *appsv1.Contro
 }
 
 // CleanupOldControllerRevisions deletes old ControllerRevisions that are no longer in use.
-// In ModelServing, we typically have at most two revisions (CurrentRevision and UpdateRevision),
-// so this cleanup removes all revisions except CurrentRevision and UpdateRevision.
+// Status names current/update revisions; active mixed units may reference additional snapshots.
+// Preserve status, store and live Pod references, including mixed Role revisions.
 func CleanupOldControllerRevisions(
 	ctx context.Context,
 	client kubernetes.Interface,
@@ -206,16 +246,36 @@ func CleanupOldControllerRevisions(
 		}
 	}
 
-	// Delete all revisions except CurrentRevision and UpdateRevision
+	// API Pods fence cache gaps and unfinished/terminating units. Their historical
+	// snapshot remains necessary until the last actual reference disappears.
+	pods, err := client.CoreV1().Pods(ms.Namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("list Pod revision references: %w", err)
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if controlledByModelServing(pod, ms) {
+			if revision := ObjectRevision(pod); revision != "" {
+				preservedRevisionNames[GenerateControllerRevisionName(ms.Name, revision)] = struct{}{}
+			}
+			if revision := unfinishedInPlaceRevision(pod); revision != "" {
+				preservedRevisionNames[GenerateControllerRevisionName(ms.Name, revision)] = struct{}{}
+			}
+		}
+	}
+
+	// Delete only unreferenced history controlled by this exact ModelServing.
 	deletedCount := 0
 	for i := range list.Items {
 		revision := &list.Items[i]
+		if !controlledByModelServing(revision, ms) {
+			continue
+		}
 		// Skip if this revision must be preserved
 		if _, preserved := preservedRevisionNames[revision.Name]; preserved {
 			continue
 		}
-
-		err := client.AppsV1().ControllerRevisions(ms.Namespace).Delete(ctx, revision.Name, metav1.DeleteOptions{})
+		err := client.AppsV1().ControllerRevisions(ms.Namespace).Delete(ctx, revision.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &revision.UID}})
 		if err != nil && !apierrors.IsNotFound(err) {
 			klog.Warningf("Failed to delete old ControllerRevision %s/%s: %v", ms.Namespace, revision.Name, err)
 		} else {
@@ -230,4 +290,35 @@ func CleanupOldControllerRevisions(
 	}
 
 	return nil
+}
+
+// An unfinished patch can still target B after the desired revision advances to
+// C while the Pod label remains A. Decode only its history reference here: the
+// inplace package depends on utils. Keep current and legacy completion semantics
+// aligned with inplace.StateOf; completed patch records do not pin old history.
+func unfinishedInPlaceRevision(pod *corev1.Pod) string {
+	var state struct {
+		Revision       string `json:"revision"`
+		TargetRevision string `json:"targetRevision"`
+		Version        int    `json:"version"`
+		Phase          string `json:"phase"`
+		Done           bool   `json:"done"`
+	}
+	if err := json.Unmarshal([]byte(pod.Annotations[workloadv1alpha1.InPlaceUpdateStateAnnotationKey]), &state); err != nil {
+		return ""
+	}
+	if state.Version != 0 || state.Phase != "" {
+		if state.Phase != "Done" {
+			return state.TargetRevision
+		}
+	} else if !state.Done {
+		return state.Revision
+	}
+	return ""
+}
+
+// controlledByModelServing requires the complete controller identity, not just labels.
+func controlledByModelServing(object metav1.Object, ms *workloadv1alpha1.ModelServing) bool {
+	owner := metav1.GetControllerOf(object)
+	return object.GetNamespace() == ms.Namespace && owner != nil && owner.APIVersion == workloadv1alpha1.SchemeGroupVersion.String() && owner.Kind == workloadv1alpha1.ModelServingKind.Kind && owner.Name == ms.Name && owner.UID == ms.UID
 }

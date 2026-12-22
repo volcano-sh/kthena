@@ -22,8 +22,11 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"path/filepath"
+	"slices"
+	"sort"
 	"testing"
 	"time"
 
@@ -49,8 +52,8 @@ const (
 	gpuCacheUsageLoadWaitTimeout   = 90 * time.Second
 	gpuCacheUsageLoadConcurrency   = 2
 	gpuCacheUsageLoadMaxTokens     = 256
-	kvCacheFixtureDeploymentName   = "router-plugin-kvcache-mock"
-	kvCacheFixtureAppLabel         = kvCacheFixtureDeploymentName
+	kvCacheFixtureName             = "router-plugin-kvcache-mock"
+	kvCacheFixtureAppLabel         = kvCacheFixtureName
 	kvCacheOwnershipWaitTimeout    = 90 * time.Second
 	kvCacheMappingPrefix           = "vllm:kv:block"
 	kvCacheOwnershipPrefix         = "matrix:kv:block"
@@ -58,6 +61,12 @@ const (
 	kvCacheRoutingRequestCount     = 200
 	mixedPluginDominantWeight      = 101 // one more than either plugin's maximum score
 )
+
+type kvCacheOwnership struct {
+	mappingKey   string
+	ownershipKey string
+	owner        string
+}
 
 func listReadyMockPods(t *testing.T, kube kubernetes.Interface, namespace string) []corev1.Pod {
 	t.Helper()
@@ -69,11 +78,11 @@ func listReadyMockPods(t *testing.T, kube kubernetes.Interface, namespace string
 func setupKVCacheFixture(t *testing.T, kube kubernetes.Interface, namespace, redisNamespace string) []corev1.Pod {
 	t.Helper()
 	ctx := context.Background()
-	deployment := utils.LoadYAMLFromFile[appsv1.Deployment](filepath.Join(plugincontext.TestDataDir, "LLM-Mock-plugins-kvcache.yaml"))
-	deployment.Namespace = namespace
+	statefulSet := utils.LoadYAMLFromFile[appsv1.StatefulSet](filepath.Join(plugincontext.TestDataDir, "LLM-Mock-plugins-kvcache.yaml"))
+	statefulSet.Namespace = namespace
 	redisHostSet := false
-	for i := range deployment.Spec.Template.Spec.Containers {
-		container := &deployment.Spec.Template.Spec.Containers[i]
+	for i := range statefulSet.Spec.Template.Spec.Containers {
+		container := &statefulSet.Spec.Template.Spec.Containers[i]
 		if container.Name != "kthena-runtime" {
 			continue
 		}
@@ -86,24 +95,54 @@ func setupKVCacheFixture(t *testing.T, kube kubernetes.Interface, namespace, red
 	}
 	require.True(t, redisHostSet, "KV-cache fixture Runtime needs REDIS_HOST")
 
-	_, err := kube.AppsV1().Deployments(namespace).Create(ctx, deployment, metav1.CreateOptions{})
+	_, err := kube.AppsV1().StatefulSets(namespace).Create(ctx, statefulSet, metav1.CreateOptions{})
 	require.NoError(t, err, "create KV-cache fixture")
 	t.Cleanup(func() {
-		utils.DeleteDeploymentAndWait(t, kube, namespace, kvCacheFixtureDeploymentName, 2*time.Minute)
+		foreground := metav1.DeletePropagationForeground
+		_ = kube.AppsV1().StatefulSets(namespace).Delete(context.Background(), kvCacheFixtureName, metav1.DeleteOptions{PropagationPolicy: &foreground})
+		require.Eventually(t, func() bool {
+			pods, err := kube.CoreV1().Pods(namespace).List(context.Background(), metav1.ListOptions{LabelSelector: "app=" + kvCacheFixtureAppLabel})
+			return err == nil && len(pods.Items) == 0
+		}, 2*time.Minute, time.Second, "KV-cache fixture pods should be deleted")
 	})
 
-	utils.WaitForDeploymentReady(t, ctx, kube, namespace, kvCacheFixtureDeploymentName, pluginMockReplicaCount, 5*time.Minute)
+	require.Eventually(t, func() bool {
+		current, err := kube.AppsV1().StatefulSets(namespace).Get(ctx, kvCacheFixtureName, metav1.GetOptions{})
+		return err == nil && current.Status.ReadyReplicas == pluginMockReplicaCount
+	}, 5*time.Minute, time.Second, "KV-cache fixture should have %d ready pods", pluginMockReplicaCount)
 	pods := utils.ListReadyPodsByLabel(t, kube, namespace, "app="+kvCacheFixtureAppLabel)
 	require.Len(t, pods, pluginMockReplicaCount, "KV-cache fixture needs %d mock pods", pluginMockReplicaCount)
 	return pods
 }
 
-func waitForKVCacheOwnership(t *testing.T, pod corev1.Pod, redisNamespace, model, prompt string) {
+func setupKVCacheRedisClient(t *testing.T, redisNamespace string) *redis.Client {
+	t.Helper()
+	localPort := utils.AllocateLocalPort(t)
+	pf, err := utils.SetupPortForward(redisNamespace, "redis-server", localPort, "6379")
+	require.NoError(t, err, "port-forward to Redis")
+
+	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:" + localPort})
+	t.Cleanup(func() {
+		_ = client.Close()
+		pf.Close()
+	})
+	return client
+}
+
+func kvCachePromptHashes(t *testing.T, pod corev1.Pod, model, prompt string) []string {
+	t.Helper()
+	tokenize := newKVCacheTokenizer(t, pod, model)
+	return kvCacheBlockHashes(tokenize(prompt), true)
+}
+
+// newKVCacheTokenizer returns a function that tokenizes a chat prompt the way
+// the router does, through one port-forward to pod.
+func newKVCacheTokenizer(t *testing.T, pod corev1.Pod, model string) func(prompt string) []uint32 {
 	t.Helper()
 	tokenizerPort := utils.AllocateLocalPort(t)
 	tokenizerPF, err := utils.SetupPortForwardToPod(pod.Namespace, pod.Name, tokenizerPort, "8000")
 	require.NoError(t, err, "port-forward to tokenizer")
-	defer tokenizerPF.Close()
+	t.Cleanup(tokenizerPF.Close)
 
 	tokenizer, err := tokenization.NewRemoteTokenizer(tokenization.RemoteTokenizerConfig{
 		Engine:   tokenization.EngineVLLM,
@@ -114,31 +153,55 @@ func waitForKVCacheOwnership(t *testing.T, pod corev1.Pod, redisNamespace, model
 	extendedTokenizer, ok := tokenizer.(tokenization.ExtendedTokenizer)
 	require.True(t, ok, "vLLM tokenizer must support chat templates")
 
-	tokenizeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	result, err := extendedTokenizer.TokenizeWithOptions(tokenizeCtx, tokenization.TokenizeInput{
-		Type:                tokenization.ChatInput,
-		Messages:            []common.Message{{Role: "user", Content: prompt}},
-		AddGenerationPrompt: true,
-	})
-	cancel()
-	require.NoError(t, err, "tokenize KV-cache prompt")
-	require.GreaterOrEqual(t, len(result.Tokens), kvCacheBlockSize, "KV-cache prompt must contain a complete block")
-
-	tokenBytes := make([]byte, kvCacheBlockSize*4)
-	for i, tokenID := range result.Tokens[:kvCacheBlockSize] {
-		binary.BigEndian.PutUint32(tokenBytes[i*4:], uint32(tokenID))
+	return func(prompt string) []uint32 {
+		t.Helper()
+		tokenizeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		result, err := extendedTokenizer.TokenizeWithOptions(tokenizeCtx, tokenization.TokenizeInput{
+			Type:                tokenization.ChatInput,
+			Messages:            []common.Message{{Role: "user", Content: prompt}},
+			AddGenerationPrompt: true,
+		})
+		require.NoError(t, err, "tokenize KV-cache prompt")
+		require.GreaterOrEqual(t, len(result.Tokens), kvCacheBlockSize, "KV-cache prompt must contain a complete block")
+		tokens := make([]uint32, len(result.Tokens))
+		for i, tokenID := range result.Tokens {
+			tokens[i] = uint32(tokenID)
+		}
+		return tokens
 	}
-	sum := sha256.Sum256(tokenBytes)
-	expectedHash := fmt.Sprintf("%d", binary.BigEndian.Uint64(sum[:8])&0x7FFFFFFFFFFFFFFF)
+}
 
-	localPort := utils.AllocateLocalPort(t)
-	pf, err := utils.SetupPortForward(redisNamespace, "redis-server", localPort, "6379")
-	require.NoError(t, err, "port-forward to Redis")
-	defer pf.Close()
+// kvCacheBlockHashes returns the standardized hashes of the complete blocks of
+// tokens. chained includes the previous block's hash, as Kthena does now;
+// without it each block is hashed by its tokens alone, as earlier versions did.
+func kvCacheBlockHashes(tokens []uint32, chained bool) []string {
+	hashes := make([]string, 0, len(tokens)/kvCacheBlockSize)
+	var parentHash uint64
+	tokenBytes := make([]byte, 0, 8+kvCacheBlockSize*4)
+	for start := 0; start+kvCacheBlockSize <= len(tokens); start += kvCacheBlockSize {
+		tokenBytes = tokenBytes[:0]
+		if chained && start > 0 {
+			tokenBytes = binary.BigEndian.AppendUint64(tokenBytes, parentHash)
+		}
+		for _, tokenID := range tokens[start : start+kvCacheBlockSize] {
+			tokenBytes = binary.BigEndian.AppendUint32(tokenBytes, tokenID)
+		}
+		sum := sha256.Sum256(tokenBytes)
+		parentHash = binary.BigEndian.Uint64(sum[:8]) & 0x7FFFFFFFFFFFFFFF
+		hashes = append(hashes, fmt.Sprintf("%d", parentHash))
+	}
+	return hashes
+}
 
-	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:" + localPort})
-	defer client.Close()
+func waitForKVCacheOwnership(t *testing.T, pod corev1.Pod, client *redis.Client, model, prompt string) kvCacheOwnership {
+	t.Helper()
+	return waitForKVCacheHashOwnership(t, pod, client, model, prompt, kvCachePromptHashes(t, pod, model, prompt)[0])
+}
 
+// waitForKVCacheHashOwnership waits until pod owns one of expectedHashes.
+func waitForKVCacheHashOwnership(t *testing.T, pod corev1.Pod, client *redis.Client, model, prompt string, expectedHashes ...string) kvCacheOwnership {
+	t.Helper()
 	owner := pod.Name + "." + pod.Namespace
 	mappingPattern := fmt.Sprintf("%s:%s@*", kvCacheMappingPrefix, owner)
 	var observedMappings map[string]string
@@ -151,15 +214,14 @@ func waitForKVCacheOwnership(t *testing.T, pod corev1.Pod, redisNamespace, model
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		observedMappings = make(map[string]string)
 		iter := client.Scan(ctx, 0, mappingPattern, 0).Iterator()
-		for iter.Next(ctx) {
-			mappingKey := iter.Val()
+		for mappingKey := range iter.Vals(ctx) {
 			standardHash, err := client.Get(ctx, mappingKey).Result()
 			if err != nil {
 				lastRedisErr = err
 				continue
 			}
 			observedMappings[mappingKey] = standardHash
-			if standardHash != expectedHash {
+			if !slices.Contains(expectedHashes, standardHash) {
 				continue
 			}
 
@@ -167,7 +229,7 @@ func waitForKVCacheOwnership(t *testing.T, pod corev1.Pod, redisNamespace, model
 			exists, err := client.HExists(ctx, ownershipKey, owner).Result()
 			if err == nil && exists {
 				cancel()
-				return
+				return kvCacheOwnership{mappingKey: mappingKey, ownershipKey: ownershipKey, owner: owner}
 			} else if err != nil {
 				lastRedisErr = err
 			}
@@ -179,8 +241,155 @@ func waitForKVCacheOwnership(t *testing.T, pod corev1.Pod, redisNamespace, model
 		time.Sleep(time.Second)
 	}
 	require.FailNowf(t, "KV-cache ownership not found",
-		"owner=%s expected standardized hash=%s observed engine mappings=%v last Redis error=%v",
-		owner, expectedHash, observedMappings, lastRedisErr)
+		"owner=%s expected standardized hashes=%v observed engine mappings=%v last Redis error=%v",
+		owner, expectedHashes, observedMappings, lastRedisErr)
+	return kvCacheOwnership{}
+}
+
+func waitForKVCacheOwnershipRemoved(t *testing.T, client *redis.Client, ownership kvCacheOwnership) {
+	t.Helper()
+	var mappingExists int64
+	var ownerExists bool
+	var lastRedisErr error
+	require.Eventually(t, func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		mappingExists, lastRedisErr = client.Exists(ctx, ownership.mappingKey).Result()
+		if lastRedisErr != nil {
+			return false
+		}
+		ownerExists, lastRedisErr = client.HExists(ctx, ownership.ownershipKey, ownership.owner).Result()
+		return lastRedisErr == nil && mappingExists == 0 && !ownerExists
+	}, kvCacheOwnershipWaitTimeout, time.Second,
+		"KV-cache ownership was not removed: mapping=%s exists=%d ownership=%s owner=%s exists=%t last Redis error=%v",
+		ownership.mappingKey, mappingExists, ownership.ownershipKey, ownership.owner, ownerExists, lastRedisErr)
+}
+
+func scanKVCacheKeys(ctx context.Context, client *redis.Client, pattern string) ([]string, error) {
+	iter := client.Scan(ctx, 0, pattern, 0).Iterator()
+	keys := slices.Collect(iter.Vals(ctx))
+	return keys, iter.Err()
+}
+
+func logKVCacheDiagnostics(t *testing.T, kube kubernetes.Interface, client *redis.Client, testNamespace, kthenaNamespace, model string) {
+	t.Helper()
+	if !t.Failed() {
+		return
+	}
+
+	if client != nil {
+		redisCtx, redisCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer redisCancel()
+		mappingKeys, mappingErr := scanKVCacheKeys(redisCtx, client, kvCacheMappingPrefix+":*")
+		ownershipKeys, ownershipErr := scanKVCacheKeys(redisCtx, client, fmt.Sprintf("%s:%s@*", kvCacheOwnershipPrefix, model))
+		sort.Strings(mappingKeys)
+		sort.Strings(ownershipKeys)
+		t.Logf("KV-cache Redis mappings: keys=%v error=%v", mappingKeys, mappingErr)
+		for _, key := range mappingKeys {
+			value, err := client.Get(redisCtx, key).Result()
+			t.Logf("KV-cache Redis mapping: key=%s value=%s error=%v", key, value, err)
+		}
+		t.Logf("KV-cache Redis ownership: keys=%v error=%v", ownershipKeys, ownershipErr)
+		for _, key := range ownershipKeys {
+			owners, err := client.HGetAll(redisCtx, key).Result()
+			t.Logf("KV-cache Redis ownership: key=%s owners=%v error=%v", key, owners, err)
+		}
+	}
+
+	ctx, kubeCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer kubeCancel()
+	podQueries := []struct {
+		namespace string
+		selector  string
+	}{
+		{testNamespace, "app=" + kvCacheFixtureAppLabel},
+		{kthenaNamespace, "app.kubernetes.io/component=kthena-router"},
+		{kthenaNamespace, "app.kubernetes.io/component=redis-server"},
+	}
+	tailLines := int64(200)
+	for _, query := range podQueries {
+		pods, err := kube.CoreV1().Pods(query.namespace).List(ctx, metav1.ListOptions{LabelSelector: query.selector})
+		if err != nil {
+			t.Logf("KV-cache diagnostic pods: namespace=%s selector=%s error=%v", query.namespace, query.selector, err)
+			continue
+		}
+		for _, pod := range pods.Items {
+			t.Logf("KV-cache diagnostic pod: %s/%s phase=%s ready=%t", pod.Namespace, pod.Name, pod.Status.Phase, utils.IsPodReady(pod))
+			for _, status := range pod.Status.ContainerStatuses {
+				t.Logf("KV-cache diagnostic container: %s/%s/%s ready=%t restarts=%d state=%+v",
+					pod.Namespace, pod.Name, status.Name, status.Ready, status.RestartCount, status.State)
+				logs, err := kube.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, &corev1.PodLogOptions{
+					Container: status.Name,
+					TailLines: &tailLines,
+				}).DoRaw(ctx)
+				t.Logf("KV-cache diagnostic logs: %s/%s/%s error=%v\n%s", pod.Namespace, pod.Name, status.Name, err, logs)
+			}
+		}
+	}
+	for _, namespace := range []string{testNamespace, kthenaNamespace} {
+		events, err := kube.CoreV1().Events(namespace).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			t.Logf("KV-cache diagnostic events: namespace=%s error=%v", namespace, err)
+			continue
+		}
+		for _, event := range events.Items {
+			t.Logf("KV-cache diagnostic event: namespace=%s object=%s/%s reason=%s message=%s",
+				namespace, event.InvolvedObject.Kind, event.InvolvedObject.Name, event.Reason, event.Message)
+		}
+	}
+}
+
+func waitForAllKVCacheOwnershipRemoved(t *testing.T, client *redis.Client, pod corev1.Pod, model string) {
+	t.Helper()
+	owner := pod.Name + "." + pod.Namespace
+	mappingPattern := fmt.Sprintf("%s:%s@*", kvCacheMappingPrefix, owner)
+	ownershipPattern := fmt.Sprintf("%s:%s@*", kvCacheOwnershipPrefix, model)
+	var mappingKeys, ownedKeys []string
+	var lastRedisErr error
+	require.Eventually(t, func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		mappingKeys, lastRedisErr = scanKVCacheKeys(ctx, client, mappingPattern)
+		if lastRedisErr != nil {
+			return false
+		}
+		ownedKeys = ownedKeys[:0]
+		keys, err := scanKVCacheKeys(ctx, client, ownershipPattern)
+		if err != nil {
+			lastRedisErr = err
+			return false
+		}
+		for _, key := range keys {
+			exists, err := client.HExists(ctx, key, owner).Result()
+			if err != nil {
+				lastRedisErr = err
+				return false
+			}
+			if exists {
+				ownedKeys = append(ownedKeys, key)
+			}
+		}
+		return len(mappingKeys) == 0 && len(ownedKeys) == 0
+	}, kvCacheOwnershipWaitTimeout, time.Second,
+		"KV-cache state was not cleared: owner=%s mappings=%v ownership=%v last Redis error=%v",
+		owner, mappingKeys, ownedKeys, lastRedisErr)
+}
+
+func postKVCacheLifecycle(t *testing.T, pod corev1.Pod, path string) {
+	t.Helper()
+	localPort := utils.AllocateLocalPort(t)
+	pf, err := utils.SetupPortForwardToPod(pod.Namespace, pod.Name, localPort, "8000")
+	require.NoError(t, err, "port-forward to KV-cache simulator")
+	defer pf.Close()
+
+	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:%s%s", localPort, path), nil)
+	require.NoError(t, err)
+	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "body: %s", body)
 }
 
 func waitForSchedulerPluginInMetrics(t *testing.T, metricsURL, pluginName, pluginType string) {

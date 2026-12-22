@@ -152,13 +152,15 @@ func NewOptimizer(autoscalePolicy *workload.AutoscalingPolicy) *Optimizer {
 		Collectors: collectors,
 		Status:     NewStatus(&autoscalePolicy.Spec.Behavior),
 		Generations: Generations{
+			AutoscalePolicyUID:        autoscalePolicy.UID,
 			AutoscalePolicyGeneration: autoscalePolicy.Generation,
 		},
 	}
 }
 
 func (optimizer *Optimizer) NeedUpdate(policy *workload.AutoscalingPolicy) bool {
-	return optimizer.Generations.AutoscalePolicyGeneration != policy.Generation
+	return optimizer.AutoscalePolicyUID != policy.UID ||
+		optimizer.AutoscalePolicyGeneration != policy.Generation
 }
 
 func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.PodLister, autoscalePolicy *workload.AutoscalingPolicy, currentInstancesCounts map[string]int32) (map[string]int32, error) {
@@ -205,6 +207,7 @@ func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.Pod
 	for name, samples := range externalSamples {
 		externalMetrics[name] = aggregateExternalSamples(name, samples)
 	}
+	optimizer.Status.RecordInitialRecommendation(instancesCountSum)
 	// Get recommended replicas of all model serving instances
 	instancesAlgorithm := algorithm.RecommendedInstancesAlgorithm{
 		MinInstances:                  optimizer.Meta.MinReplicas,

@@ -30,6 +30,9 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 )
 
+// webhookProbeAttemptTimeout bounds one probe so a hung attempt is retried on a new connection.
+const webhookProbeAttemptTimeout = 5 * time.Second
+
 // WaitForRouterValidatingWebhook polls until a DryRun ModelRoute create reaches the
 // kthena-router validating webhook (avoids flaky tests while the pod is still starting).
 func WaitForRouterValidatingWebhook(
@@ -72,7 +75,9 @@ func WaitForRouterValidatingWebhookE(
 				},
 			},
 		}
-		_, err := kthenaClient.NetworkingV1alpha1().ModelRoutes(namespace).Create(ctx, probe, metav1.CreateOptions{DryRun: []string{"All"}})
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, webhookProbeAttemptTimeout)
+		defer cancelAttempt()
+		_, err := kthenaClient.NetworkingV1alpha1().ModelRoutes(namespace).Create(attemptCtx, probe, metav1.CreateOptions{DryRun: []string{"All"}})
 		if err != nil {
 			if isTransientWebhookError(err) {
 				return false, nil
@@ -148,7 +153,9 @@ func WaitForKthenaRouterModelRouteValidatingWebhook(ctx context.Context, kthenaC
 				},
 			},
 		}
-		_, err := kthenaClient.NetworkingV1alpha1().ModelRoutes(namespace).Create(ctx, probe, metav1.CreateOptions{DryRun: []string{"All"}})
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, webhookProbeAttemptTimeout)
+		defer cancelAttempt()
+		_, err := kthenaClient.NetworkingV1alpha1().ModelRoutes(namespace).Create(attemptCtx, probe, metav1.CreateOptions{DryRun: []string{"All"}})
 		if err != nil {
 			lastErr = err
 			if KthenaRouterModelRouteWebhookErrProbablyNotReady(err) {
@@ -189,7 +196,9 @@ func WaitForKthenaRouterModelServerValidatingWebhook(ctx context.Context, kthena
 	err := wait.PollUntilContextCancel(waitCtx, pollInterval, true, func(ctx context.Context) (bool, error) {
 		probe := modelServer.DeepCopy()
 		probe.Name = "ss-webhook-probe-" + RandomString(5)
-		_, err := kthenaClient.NetworkingV1alpha1().ModelServers(probe.Namespace).Create(ctx, probe, metav1.CreateOptions{DryRun: []string{"All"}})
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, webhookProbeAttemptTimeout)
+		defer cancelAttempt()
+		_, err := kthenaClient.NetworkingV1alpha1().ModelServers(probe.Namespace).Create(attemptCtx, probe, metav1.CreateOptions{DryRun: []string{"All"}})
 		if err != nil {
 			lastErr = err
 			if isTransientWebhookError(err) {

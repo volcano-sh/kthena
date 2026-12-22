@@ -18,8 +18,8 @@ package podgroupmanager
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +28,7 @@ import (
 	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apiextclient "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	apiextinformers "k8s.io/apiextensions-apiserver/pkg/client/informers/externalversions"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -54,6 +55,8 @@ const (
 	podGroupCRDName = "podgroups.scheduling.volcano.sh"
 	groupNameKey    = "GroupName"
 )
+
+var errPodGroupInformerNotInitialized = errors.New("PodGroup informer is not initialized")
 
 // Manager manages PodGroups for gang scheduling
 type Manager struct {
@@ -247,7 +250,7 @@ func (m *Manager) CreateOrUpdatePodGroup(ctx context.Context, ms *workloadv1alph
 
 	podGroupLister := m.GetPodGroupLister()
 	if podGroupLister == nil {
-		return fmt.Errorf("PodGroup informer is not initialized"), enqueueAfter
+		return errPodGroupInformerNotInitialized, enqueueAfter
 	}
 	podGroup, err := podGroupLister.PodGroups(ms.Namespace).Get(pgName)
 	if err != nil {
@@ -450,7 +453,11 @@ func (m *Manager) getExistingPodGroups(ctx context.Context, ms *workloadv1alpha1
 func (m *Manager) updatePodGroupIfNeeded(ctx context.Context, existing *schedulingv1beta1.PodGroup, ms *workloadv1alpha1.ModelServing) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		// Get latest podgroup from informer store
-		currentPodGroup, getErr := m.PodGroupLister.PodGroups(existing.GetNamespace()).Get(existing.GetName())
+		podGroupLister := m.GetPodGroupLister()
+		if podGroupLister == nil {
+			return errPodGroupInformerNotInitialized
+		}
+		currentPodGroup, getErr := podGroupLister.PodGroups(existing.GetNamespace()).Get(existing.GetName())
 		if getErr != nil {
 			return getErr
 		}
@@ -462,9 +469,10 @@ func (m *Manager) updatePodGroupIfNeeded(ctx context.Context, existing *scheduli
 		updated.Spec.MinMember = int32(minMember)
 		updated.Spec.MinResources = &minResources
 
-		// Sync queue name from ModelServing annotations if configured.
-		// When the queue annotation is removed (or set to empty) queue field is set to empty string.
-		updated.Spec.Queue = extractQueueName(ms)
+		// Preserve the server-assigned queue unless ModelServing explicitly overrides it.
+		if queue := extractQueueName(ms); queue != "" {
+			updated.Spec.Queue = queue
+		}
 
 		syncPodGroupNetworkTopology(ms, &updated.Spec)
 
@@ -623,11 +631,7 @@ func syncPodGroupNetworkTopology(ms *workloadv1alpha1.ModelServing, spec *schedu
 }
 
 func hasPodGroupChanged(current, updated *schedulingv1beta1.PodGroup) bool {
-	return current.Spec.MinMember != updated.Spec.MinMember ||
-		!reflect.DeepEqual(current.Spec.MinResources, updated.Spec.MinResources) ||
-		!reflect.DeepEqual(current.Spec.NetworkTopology, updated.Spec.NetworkTopology) ||
-		!reflect.DeepEqual(current.Spec.SubGroupPolicy, updated.Spec.SubGroupPolicy) ||
-		current.Spec.Queue != updated.Spec.Queue
+	return !apiequality.Semantic.DeepEqual(current.Spec, updated.Spec)
 }
 
 func appendSubGroupPolicy(ms *workloadv1alpha1.ModelServing, podGroup *schedulingv1beta1.PodGroup, minRoleMember map[string]int32) *schedulingv1beta1.PodGroup {

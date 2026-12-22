@@ -17,6 +17,7 @@ limitations under the License.
 package debug
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -47,6 +48,7 @@ func TestDebugServerIntegration(t *testing.T) {
 		debugGroup.GET("/gateways", handler.ListGateways)
 		debugGroup.GET("/httproutes", handler.ListHTTPRoutes)
 		debugGroup.GET("/inferencepools", handler.ListInferencePools)
+		debugGroup.GET("/schedulerprofiles", handler.ListSchedulerProfiles)
 
 		debugGroup.GET("/namespaces/:namespace/modelroutes/:name", handler.GetModelRoute)
 		debugGroup.GET("/namespaces/:namespace/modelservers/:name", handler.GetModelServer)
@@ -60,8 +62,16 @@ func TestDebugServerIntegration(t *testing.T) {
 	defer srv.Close()
 
 	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Get(srv.URL + "/debug/config_dump/modelroutes")
-	require.NoError(t, err)
-	defer resp.Body.Close()
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	for _, resource := range []string{"modelroutes", "modelservers", "pods", "gateways", "httproutes", "inferencepools", "schedulerprofiles"} {
+		t.Run(resource, func(t *testing.T) {
+			resp, err := client.Get(srv.URL + "/debug/config_dump/" + resource)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			assert.JSONEq(t, `{"`+resource+`":[]}`, string(body))
+		})
+	}
 }

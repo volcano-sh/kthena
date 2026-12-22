@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 
 	networkingv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
 )
@@ -754,7 +755,7 @@ func TestValidateModelServer(t *testing.T) {
 				},
 			},
 			expectValid:    false,
-			expectedReason: "validation failed:   - spec.workloadPort.port: Required value: workloadPort.port must be specified when endpoints are not used",
+			expectedReason: "validation failed:\n  - spec.workloadPort.port: Required value: workloadPort.port must be specified when endpoints are not used",
 		},
 		{
 			name: "invalid model server - empty workload selector",
@@ -776,7 +777,7 @@ func TestValidateModelServer(t *testing.T) {
 				},
 			},
 			expectValid:    false,
-			expectedReason: "validation failed:   - spec.workloadSelector.matchLabels: Required value: labels must contain at least one label",
+			expectedReason: "validation failed:\n  - spec.workloadSelector.matchLabels: Required value: labels must contain at least one label",
 		},
 		{
 			name: "invalid model server - invalid match labels",
@@ -802,7 +803,7 @@ func TestValidateModelServer(t *testing.T) {
 				},
 			},
 			expectValid:    false,
-			expectedReason: "validation failed:   - spec.workloadSelector.matchLabels: Invalid value: {\"app@name\":\"test-server\"}: invalid selector: key: Invalid value: \"app@name\": name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')",
+			expectedReason: "validation failed:\n  - spec.workloadSelector.matchLabels: Invalid value: {\"app@name\":\"test-server\"}: invalid selector: key: Invalid value: \"app@name\": name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')",
 		},
 		{
 			name: "invalid model server - empty pd group",
@@ -833,7 +834,7 @@ func TestValidateModelServer(t *testing.T) {
 				},
 			},
 			expectValid:    false,
-			expectedReason: "validation failed:   - spec.workloadSelector.pdGroup.groupKey: Required value: groupKey must be specified  - spec.workloadSelector.pdGroup.prefillLabels: Required value: labels must contain at least one label  - spec.workloadSelector.pdGroup.decodeLabels: Required value: labels must contain at least one label",
+			expectedReason: "validation failed:\n  - spec.workloadSelector.pdGroup.groupKey: Required value: groupKey must be specified\n  - spec.workloadSelector.pdGroup.prefillLabels: Required value: labels must contain at least one label\n  - spec.workloadSelector.pdGroup.decodeLabels: Required value: labels must contain at least one label",
 		},
 		{
 			name: "valid model server with static endpoints",
@@ -897,7 +898,7 @@ func TestValidateModelServer(t *testing.T) {
 				},
 			},
 			expectValid:    false,
-			expectedReason: "validation failed:   - spec.workloadSelector: Required value: one of workloadSelector and endpoints must be specified",
+			expectedReason: "validation failed:\n  - spec.workloadSelector: Required value: one of workloadSelector and endpoints must be specified",
 		},
 		{
 			name: "invalid model server - endpoints combined with match labels",
@@ -920,7 +921,7 @@ func TestValidateModelServer(t *testing.T) {
 				},
 			},
 			expectValid:    false,
-			expectedReason: "validation failed:   - spec.endpoints: Forbidden: endpoints and workloadSelector.matchLabels are mutually exclusive",
+			expectedReason: "validation failed:\n  - spec.endpoints: Forbidden: endpoints and workloadSelector.matchLabels are mutually exclusive",
 		},
 		{
 			name: "invalid model server - duplicated endpoint name and missing address",
@@ -941,7 +942,7 @@ func TestValidateModelServer(t *testing.T) {
 				},
 			},
 			expectValid:    false,
-			expectedReason: "validation failed:   - spec.endpoints[1].name: Duplicate value: \"vllm-0\"  - spec.endpoints[1].address: Required value: address must be specified",
+			expectedReason: "validation failed:\n  - spec.endpoints[1].name: Duplicate value: \"vllm-0\"\n  - spec.endpoints[1].address: Required value: address must be specified",
 		},
 		{
 			name: "invalid model server - endpoint without any port",
@@ -958,7 +959,7 @@ func TestValidateModelServer(t *testing.T) {
 				},
 			},
 			expectValid:    false,
-			expectedReason: "validation failed:   - spec.endpoints[0].port: Required value: port must be specified when spec.workloadPort.port is unset",
+			expectedReason: "validation failed:\n  - spec.endpoints[0].port: Required value: port must be specified when spec.workloadPort.port is unset",
 		},
 		{
 			name: "valid model server with connection pool",
@@ -1000,7 +1001,7 @@ func TestValidateModelServer(t *testing.T) {
 				},
 			},
 			expectValid:    false,
-			expectedReason: "validation failed:   - spec.trafficPolicy.connectionPool.maxIdleConnectionsPerHost: Invalid value: -1: must be non-negative",
+			expectedReason: "validation failed:\n  - spec.trafficPolicy.connectionPool.maxIdleConnectionsPerHost: Invalid value: -1: must be non-negative",
 		},
 		{
 			name: "invalid connection pool - non-positive idle timeout",
@@ -1020,7 +1021,7 @@ func TestValidateModelServer(t *testing.T) {
 				},
 			},
 			expectValid:    false,
-			expectedReason: "validation failed:   - spec.trafficPolicy.connectionPool.idleTimeout: Invalid value: 0: must be a positive duration",
+			expectedReason: "validation failed:\n  - spec.trafficPolicy.connectionPool.idleTimeout: Invalid value: 0: must be a positive duration",
 		},
 		{
 			// SGLang with no explicit kvConnector uses the SGLang connector (concurrent
@@ -1042,7 +1043,7 @@ func TestValidateModelServer(t *testing.T) {
 				},
 			},
 			expectValid:    false,
-			expectedReason: "validation failed:   - spec.trafficPolicy.connectionPool.maxConnectionsPerHost: Invalid value: 1: not supported for SGLang: concurrent prefill-decode requires unlimited per-host connections to avoid deadlock",
+			expectedReason: "validation failed:\n  - spec.trafficPolicy.connectionPool.maxConnectionsPerHost: Invalid value: 1: not supported for SGLang: concurrent prefill-decode requires unlimited per-host connections to avoid deadlock",
 		},
 		{
 			// SGLang with maxConnectionsPerHost unset (0/unlimited) is fine.
@@ -1153,7 +1154,7 @@ func TestValidateModelServer(t *testing.T) {
 				},
 			},
 			expectValid:    false,
-			expectedReason: "validation failed:   - spec.trafficPolicy.sessionSticky.sources: Required value: sources must be non-empty when sessionSticky is set",
+			expectedReason: "validation failed:\n  - spec.trafficPolicy.sessionSticky.sources: Required value: sources must be non-empty when sessionSticky is set",
 		},
 		{
 			name: "invalid session affinity seconds",
@@ -1180,7 +1181,7 @@ func TestValidateModelServer(t *testing.T) {
 				},
 			},
 			expectValid:    false,
-			expectedReason: "validation failed:   - spec.trafficPolicy.sessionSticky.sessionAffinitySeconds: Invalid value: 0: must be >= 1",
+			expectedReason: "validation failed:\n  - spec.trafficPolicy.sessionSticky.sessionAffinitySeconds: Invalid value: 0: must be >= 1",
 		},
 	}
 
@@ -1426,4 +1427,170 @@ func TestValidateExternalModelProvider(t *testing.T) {
 
 func ptrString(value string) *string {
 	return &value
+}
+
+func validSchedulerProfile(name string) *networkingv1alpha1.SchedulerProfile {
+	return &networkingv1alpha1.SchedulerProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Spec: networkingv1alpha1.SchedulerProfileSpec{
+			PluginConfig: []networkingv1alpha1.PluginConfig{
+				{Name: "least-request", Args: runtime.RawExtension{Raw: []byte(`{"maxWaitingRequests": 10}`)}},
+			},
+			Plugins: networkingv1alpha1.Plugins{
+				Filter: []string{"least-request"},
+				Score:  []networkingv1alpha1.PluginWithWeight{{Name: "prefix-cache", Weight: 1}},
+			},
+		},
+	}
+}
+
+func TestValidateSchedulerProfile(t *testing.T) {
+	tests := []struct {
+		name           string
+		profile        *networkingv1alpha1.SchedulerProfile
+		expectValid    bool
+		expectedReason string
+	}{
+		{
+			name:        "valid scheduler profile",
+			profile:     validSchedulerProfile("valid"),
+			expectValid: true,
+		},
+		{
+			name: "valid profile with random as the only score plugin",
+			profile: func() *networkingv1alpha1.SchedulerProfile {
+				p := validSchedulerProfile("random-only")
+				p.Spec.PluginConfig = nil
+				p.Spec.Plugins.Filter = nil
+				p.Spec.Plugins.Score = []networkingv1alpha1.PluginWithWeight{{Name: "random", Weight: 1}}
+				return p
+			}(),
+			expectValid: true,
+		},
+		{
+			name: "unknown plugin in pluginConfig",
+			profile: func() *networkingv1alpha1.SchedulerProfile {
+				p := validSchedulerProfile("unknown-config")
+				p.Spec.PluginConfig[0].Name = "no-such-plugin"
+				return p
+			}(),
+			expectValid:    false,
+			expectedReason: "validation failed:\n  - spec.pluginConfig[0].name: Invalid value: \"no-such-plugin\": unknown plugin name",
+		},
+		{
+			name: "duplicate pluginConfig entries",
+			profile: func() *networkingv1alpha1.SchedulerProfile {
+				p := validSchedulerProfile("duplicate-config")
+				p.Spec.PluginConfig = append(p.Spec.PluginConfig,
+					networkingv1alpha1.PluginConfig{Name: "least-request"})
+				return p
+			}(),
+			expectValid:    false,
+			expectedReason: "validation failed:\n  - spec.pluginConfig[1].name: Duplicate value: \"least-request\"",
+		},
+		{
+			name: "invalid plugin args",
+			profile: func() *networkingv1alpha1.SchedulerProfile {
+				p := validSchedulerProfile("bad-args")
+				p.Spec.PluginConfig[0] = networkingv1alpha1.PluginConfig{
+					Name: "kvcache-aware", Args: runtime.RawExtension{Raw: []byte(`{"indexMode": "bogus"}`)},
+				}
+				return p
+			}(),
+			expectValid:    false,
+			expectedReason: "validation failed:\n  - spec.pluginConfig[0].args: Invalid value: \"{\\\"indexMode\\\": \\\"bogus\\\"}\": indexMode must be \"redis\" or \"memory\", got \"bogus\"",
+		},
+		{
+			name: "unknown filter plugin",
+			profile: func() *networkingv1alpha1.SchedulerProfile {
+				p := validSchedulerProfile("unknown-filter")
+				p.Spec.Plugins.Filter = []string{"no-such-plugin"}
+				return p
+			}(),
+			expectValid:    false,
+			expectedReason: "validation failed:\n  - spec.plugins.filter[0]: Invalid value: \"no-such-plugin\": unknown plugin name",
+		},
+		{
+			name: "score plugin used as filter",
+			profile: func() *networkingv1alpha1.SchedulerProfile {
+				p := validSchedulerProfile("filter-role")
+				p.Spec.Plugins.Filter = []string{"prefix-cache"}
+				return p
+			}(),
+			expectValid:    false,
+			expectedReason: "validation failed:\n  - spec.plugins.filter[0]: Invalid value: \"prefix-cache\": plugin \"prefix-cache\" cannot be used as a filter",
+		},
+		{
+			name: "unknown score plugin",
+			profile: func() *networkingv1alpha1.SchedulerProfile {
+				p := validSchedulerProfile("unknown-score")
+				p.Spec.Plugins.Score = []networkingv1alpha1.PluginWithWeight{{Name: "no-such-plugin", Weight: 1}}
+				return p
+			}(),
+			expectValid:    false,
+			expectedReason: "validation failed:\n  - spec.plugins.score[0].name: Invalid value: \"no-such-plugin\": unknown plugin name",
+		},
+		{
+			name: "duplicate score plugin",
+			profile: func() *networkingv1alpha1.SchedulerProfile {
+				p := validSchedulerProfile("duplicate-score")
+				p.Spec.Plugins.Score = []networkingv1alpha1.PluginWithWeight{
+					{Name: "prefix-cache", Weight: 1},
+					{Name: "prefix-cache", Weight: 2},
+				}
+				return p
+			}(),
+			expectValid:    false,
+			expectedReason: "validation failed:\n  - spec.plugins.score[1].name: Duplicate value: \"prefix-cache\"",
+		},
+		{
+			name: "non-positive score weight",
+			profile: func() *networkingv1alpha1.SchedulerProfile {
+				p := validSchedulerProfile("zero-weight")
+				p.Spec.Plugins.Score = []networkingv1alpha1.PluginWithWeight{{Name: "prefix-cache", Weight: 0}}
+				return p
+			}(),
+			expectValid:    false,
+			expectedReason: "validation failed:\n  - spec.plugins.score[0].weight: Invalid value: 0: must be greater than 0",
+		},
+		{
+			name: "random mixed with other score plugins",
+			profile: func() *networkingv1alpha1.SchedulerProfile {
+				p := validSchedulerProfile("random-mixed")
+				p.Spec.Plugins.Score = []networkingv1alpha1.PluginWithWeight{
+					{Name: "random", Weight: 1},
+					{Name: "prefix-cache", Weight: 1},
+				}
+				return p
+			}(),
+			expectValid:    false,
+			expectedReason: "validation failed:\n  - spec.plugins.score: Invalid value: [\"random\",\"prefix-cache\"]: the random plugin must be the only score plugin",
+		},
+		{
+			name: "multiple errors reported together",
+			profile: func() *networkingv1alpha1.SchedulerProfile {
+				p := validSchedulerProfile("multi-error")
+				p.Spec.PluginConfig[0].Name = "no-such-plugin"
+				p.Spec.Plugins.Score[0].Weight = 0
+				return p
+			}(),
+			expectValid: false,
+			expectedReason: "validation failed:\n" +
+				"  - spec.pluginConfig[0].name: Invalid value: \"no-such-plugin\": unknown plugin name\n" +
+				"  - spec.plugins.score[0].weight: Invalid value: 0: must be greater than 0",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			allowed, reason := ValidateSchedulerProfile(tt.profile)
+
+			assert.Equal(t, tt.expectValid, allowed, "Expected validation result should match")
+			if !tt.expectValid {
+				assert.Equal(t, tt.expectedReason, reason, "Error message should match expected reason")
+			} else {
+				assert.Empty(t, reason, "Reason should be empty for valid profiles")
+			}
+		})
+	}
 }

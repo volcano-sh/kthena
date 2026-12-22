@@ -37,6 +37,7 @@ import (
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/clock"
 
 	clientset "github.com/volcano-sh/kthena/client-go/clientset/versioned"
 	workloadlisters "github.com/volcano-sh/kthena/client-go/listers/workload/v1alpha1"
@@ -79,6 +80,8 @@ type EvictionHandler struct {
 	// disruptionTTL controls how long a recently allowed logical unit remains
 	// in the shared ConfigMap tracker to cover informer cache lag.
 	disruptionTTL time.Duration
+	// clock lets tests control tracker expiry.
+	clock clock.PassiveClock
 }
 
 func NewEvictionHandler(kubeClient kubernetes.Interface, kthenaClient clientset.Interface, podLister corelisters.PodLister, msLister workloadlisters.ModelServingLister, disruptionTTL ...time.Duration) *EvictionHandler {
@@ -92,6 +95,7 @@ func NewEvictionHandler(kubeClient kubernetes.Interface, kthenaClient clientset.
 		podLister:     podLister,
 		msLister:      msLister,
 		disruptionTTL: ttl,
+		clock:         clock.RealClock{},
 	}
 }
 
@@ -239,7 +243,7 @@ func (h *EvictionHandler) checkEvictionWithTracker(ctx context.Context, ms *work
 			return err
 		}
 		entriesBeforeCleanup := len(entries)
-		cleanupDisruptionEntries(entries)
+		h.cleanupDisruptionEntries(entries)
 		allPods = h.cleanupRecoveredDisruptionEntries(ctx, ms, entries, allPods, targetPod)
 		if entriesBeforeCleanup != len(entries) {
 			klog.Infof("Cleaned eviction tracker entries for ModelServing %s/%s tracker=%s entriesBefore=%d entriesAfter=%d",
@@ -264,7 +268,7 @@ func (h *EvictionHandler) checkEvictionWithTracker(ctx context.Context, ms *work
 			return nil
 		}
 
-		expiry := time.Now().Add(h.disruptionTTL)
+		expiry := h.clock.Now().Add(h.disruptionTTL)
 		entries[unitKey] = disruptionEntry{
 			expiresAt:      expiry,
 			triggerPodUID:  string(targetPod.UID),
@@ -307,7 +311,7 @@ func (h *EvictionHandler) checkServingGroupProtection(ms *workloadv1alpha1.Model
 		return true, "", nil
 	}
 	targetUnit := servingGroupUnit(ms, targetGroupName)
-	targetGroupDisrupted := isUnitDisrupted(entries, targetUnit)
+	targetGroupDisrupted := h.isUnitDisrupted(entries, targetUnit)
 
 	groups := make(map[string][]*corev1.Pod)
 	for _, p := range allPods {
@@ -322,7 +326,7 @@ func (h *EvictionHandler) checkServingGroupProtection(ms *workloadv1alpha1.Model
 	targetGroupFound := false
 	groupStates := make([]string, 0, len(groups))
 	for gn, pods := range groups {
-		disrupted := isUnitDisrupted(entries, servingGroupUnit(ms, gn))
+		disrupted := h.isUnitDisrupted(entries, servingGroupUnit(ms, gn))
 		isReady := h.isServingGroupReady(ms, gn, pods, entries)
 		if isReady {
 			readyGroups++
@@ -338,7 +342,7 @@ func (h *EvictionHandler) checkServingGroupProtection(ms *workloadv1alpha1.Model
 	totalReplicas := int(replicasOrDefault(ms.Spec.Replicas))
 	minAvailable := -1
 	if totalReplicas > 0 {
-		minAvailable, _ = intstr.GetScaledValueFromIntOrPercent(minAvailableOrDefault(strategy.MinAvailable), totalReplicas, true)
+		minAvailable = servingGroupMinAvailable(strategy, totalReplicas)
 	}
 	if totalReplicas == 0 {
 		logServingGroupEvictionState(ms, targetPod, targetGroupName, targetGroupFound, targetGroupReady, readyGroups, len(groups), totalReplicas, minAvailable, groupStates, true, "ModelServing replicas is zero")
@@ -389,7 +393,7 @@ func (h *EvictionHandler) checkRoleProtection(ms *workloadv1alpha1.ModelServing,
 		return true, "", nil
 	}
 	targetUnit := roleUnit(ms, targetGroupName, targetRole, targetRoleID)
-	targetInstanceDisrupted := isUnitDisrupted(entries, targetUnit)
+	targetInstanceDisrupted := h.isUnitDisrupted(entries, targetUnit)
 
 	type roleInstancePods struct {
 		groupName string
@@ -418,7 +422,7 @@ func (h *EvictionHandler) checkRoleProtection(ms *workloadv1alpha1.ModelServing,
 	targetInstanceKey := roleInstanceKey(targetGroupName, targetRoleID)
 	roleStates := make([]string, 0, len(roleInstances))
 	for key, instance := range roleInstances {
-		disrupted := isUnitDisrupted(entries, roleUnit(ms, instance.groupName, targetRole, instance.roleID))
+		disrupted := h.isUnitDisrupted(entries, roleUnit(ms, instance.groupName, targetRole, instance.roleID))
 		isReady := h.isRoleInstanceReady(ms, instance.groupName, targetRole, instance.roleID, instance.pods, entries)
 		if isReady {
 			readyInstances++
@@ -434,8 +438,7 @@ func (h *EvictionHandler) checkRoleProtection(ms *workloadv1alpha1.ModelServing,
 	totalInstances := expectedRoleInstancesInServingGroup(ms, targetRole, len(roleInstances))
 	minAvailable := -1
 	if totalInstances > 0 {
-		minAvailableValue := roleMinAvailableOrDefault(strategy, targetRole)
-		minAvailable, _ = intstr.GetScaledValueFromIntOrPercent(minAvailableValue, totalInstances, true)
+		minAvailable = roleMinAvailable(strategy, targetRole, totalInstances)
 	}
 	if totalInstances == 0 {
 		logRoleEvictionState(ms, targetPod, targetRole, targetRoleID, targetInstanceFound, targetInstanceReady, readyInstances, len(roleInstances), totalInstances, minAvailable, roleStates, true, "role instance count is zero")
@@ -489,14 +492,14 @@ func logRoleEvictionState(ms *workloadv1alpha1.ModelServing, targetPod *corev1.P
 }
 
 func (h *EvictionHandler) isServingGroupReady(ms *workloadv1alpha1.ModelServing, groupName string, pods []*corev1.Pod, entries disruptionEntries) bool {
-	if isUnitDisrupted(entries, servingGroupUnit(ms, groupName)) {
+	if h.isUnitDisrupted(entries, servingGroupUnit(ms, groupName)) {
 		return false
 	}
 	return arePodsReady(pods)
 }
 
 func (h *EvictionHandler) isRoleInstanceReady(ms *workloadv1alpha1.ModelServing, groupName, role, roleID string, pods []*corev1.Pod, entries disruptionEntries) bool {
-	if isUnitDisrupted(entries, roleUnit(ms, groupName, role, roleID)) {
+	if h.isUnitDisrupted(entries, roleUnit(ms, groupName, role, roleID)) {
 		return false
 	}
 	return arePodsReady(pods)
@@ -598,13 +601,13 @@ func isPodReady(pod *corev1.Pod) bool {
 	return false
 }
 
-func isUnitDisrupted(entries disruptionEntries, unit disruptionUnit) bool {
+func (h *EvictionHandler) isUnitDisrupted(entries disruptionEntries, unit disruptionUnit) bool {
 	entry, ok := entries[unit.key()]
-	return ok && time.Now().Before(entry.expiresAt)
+	return ok && h.clock.Now().Before(entry.expiresAt)
 }
 
-func cleanupDisruptionEntries(entries disruptionEntries) {
-	now := time.Now()
+func (h *EvictionHandler) cleanupDisruptionEntries(entries disruptionEntries) {
+	now := h.clock.Now()
 	for key, entry := range entries {
 		if now.After(entry.expiresAt) {
 			delete(entries, key)
@@ -962,22 +965,28 @@ func parseDisruptionUnitKey(key string) (disruptionUnit, bool) {
 	return unit, true
 }
 
-func minAvailableOrDefault(value *intstr.IntOrString) *intstr.IntOrString {
-	if value != nil {
-		return value
+func servingGroupMinAvailable(strategy *workloadv1alpha1.EvictionStrategySpec, total int) int {
+	if strategy.MaxUnavailable != nil {
+		maxUnavailable, _ := intstr.GetScaledValueFromIntOrPercent(strategy.MaxUnavailable, total, true)
+		return max(total-maxUnavailable, 0)
 	}
-	defaultValue := intstr.FromInt(1)
-	return &defaultValue
+	if strategy.MinAvailable != nil {
+		minAvailable, _ := intstr.GetScaledValueFromIntOrPercent(strategy.MinAvailable, total, true)
+		return minAvailable
+	}
+	return 1
 }
 
-func roleMinAvailableOrDefault(strategy *workloadv1alpha1.EvictionStrategySpec, role string) *intstr.IntOrString {
-	if strategy.RoleMinAvailable != nil {
-		if value, ok := strategy.RoleMinAvailable[role]; ok {
-			return &value
-		}
+func roleMinAvailable(strategy *workloadv1alpha1.EvictionStrategySpec, role string, total int) int {
+	if value, ok := strategy.RoleMaxUnavailable[role]; ok {
+		maxUnavailable, _ := intstr.GetScaledValueFromIntOrPercent(&value, total, true)
+		return max(total-maxUnavailable, 0)
 	}
-	defaultValue := intstr.FromInt(0)
-	return &defaultValue
+	if value, ok := strategy.RoleMinAvailable[role]; ok {
+		minAvailable, _ := intstr.GetScaledValueFromIntOrPercent(&value, total, true)
+		return minAvailable
+	}
+	return 0
 }
 
 func expectedRoleInstancesInServingGroup(ms *workloadv1alpha1.ModelServing, roleName string, fallback int) int {

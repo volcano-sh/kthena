@@ -113,8 +113,7 @@ spec:
         value: "8200"
       - name: "RUNTIME_URL"   # default http://localhost:8000/metrics
         value: "http://localhost:8100/metrics"
-    minReplicas: 1
-    maxReplicas: 2
+    replicas: 1
     workers:
       - type: server
         image: openeuler/vllm-ascend:latest
@@ -156,8 +155,7 @@ spec:
     type: vLLMDisaggregated
     modelURI: hf://deepseek-ai/DeepSeek-V2-Lite
     cacheURI: hostpath://mnt/cache/
-    minReplicas: 1
-    maxReplicas: 1
+    replicas: 1
     workers:
       - type: prefill
         image: ghcr.io/volcano-sh/kthena-engine:vllm-ascend_v0.10.1rc1_mooncake_v0.3.5
@@ -249,6 +247,33 @@ spec:
 
 Below are examples of ModelServing configurations for different deployment scenarios.
 
+### Headless Service plugin
+
+ModelServing does not create per-Role-replica Headless Services by default. If
+entry and worker Pods rely on the generated `ENTRY_ADDRESS` or per-Pod DNS,
+enable the built-in plugin when creating the ModelServing:
+
+```yaml
+spec:
+  plugins:
+    - name: headless-service
+      type: BuiltIn
+```
+
+The plugin maintains two Services for each matching Role instance with a
+`workerTemplate`. The Entry Service retains its existing name, selects only the
+Entry Pod, and supplies `ENTRY_ADDRESS=<entry-service>.<namespace>`. A separate
+discovery Service selects Entry and Worker Pods. Newly created Pods use their
+generated Pod name as hostname and the discovery Service as subdomain, allowing
+individual member DNS queries before the Pods become Ready. A Pod whose template
+already sets `subdomain` keeps its own hostname and subdomain.
+
+Without the plugin, these Services and DNS settings are not created or recovered.
+The plugin chain is immutable after creation, including adding the first plugin
+to an older object. Existing workloads without the plugin require a new
+ModelServing and traffic migration. See [plugin configuration and migration](modelserving-plugin-framework.md#upgrade-and-migration)
+for the compatibility boundaries and converter behavior.
+
 ### GPU PD Disaggregation
 
 This example demonstrates a disaggregated deployment using NVIDIA GPUs with prefill and decode roles.
@@ -262,7 +287,7 @@ This example demonstrates a disaggregated deployment using NVIDIA GPUs with pref
 apiVersion: workload.serving.volcano.sh/v1alpha1
 kind: ModelServing
 metadata:
-  name: PD-sample
+  name: pd-sample
   namespace: default
 spec:
   schedulerName: volcano
@@ -289,7 +314,7 @@ spec:
                     mountPath: /models
             containers:
               - name: prefill
-                image: kvcache-container-image-hb2-cn-beijing.cr.volces.com/aibrix/vllm-openai:v0.10.0-cu128-nixl-v0.4.1-lmcache-0.3.2
+                image: vllm/vllm-openai:v0.13.0
                 command: [ "sh", "-c" ]
                 args:
                   - |
@@ -378,7 +403,7 @@ spec:
                     mountPath: /models
             containers:
               - name: decode
-                image: kvcache-container-image-hb2-cn-beijing.cr.volces.com/aibrix/vllm-openai:v0.10.0-cu128-nixl-v0.4.1-lmcache-0.3.2
+                image: vllm/vllm-openai:v0.13.0
                 command: [ "sh", "-c" ]
                 args:
                   - |

@@ -1,0 +1,17 @@
+# Slow mock backend for the cross-router on-flight e2e test: its streams last long
+# enough to still be in flight when a router replica is killed.
+apiVersion: networking.serving.volcano.sh/v1alpha1
+kind: ModelServer
+metadata:
+  name: router-plugin-mock-onflight
+  namespace: default
+spec:
+  workloadSelector:
+    matchLabels:
+      app: router-plugin-mock-slow
+  workloadPort:
+    port: 8000
+  model: "router-plugin-model"
+  inferenceEngine: "vLLM"
+  trafficPolicy:
+    timeout: 30s

@@ -1,8 +1,9 @@
+{{- $prefix := include "kthena.router.prefix" . }}
 {{- if and .Values.kthenaRouter.enabled (eq .Values.global.certManagementMode "cert-manager") .Values.kthenaRouter.tls.enabled }}
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:
-  name: kthena-router-issuer
+  name: {{ $prefix }}router-issuer
   namespace: {{ .Release.Namespace }}
 spec:
   selfSigned: {}
@@ -10,24 +11,28 @@ spec:
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: kthena-router-cert
+  name: {{ $prefix }}router-cert
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/component: kthena-router
 spec:
   dnsNames:
-    - {{ .Values.kthenaRouter.tls.dnsName | default (printf "kthena-router.%s.svc" .Release.Namespace) }}
+    {{- $serviceDNS := printf "%srouter.%s.svc" $prefix .Release.Namespace }}
+    - {{ .Values.kthenaRouter.tls.dnsName | default $serviceDNS }}
+    {{- if and (.Values.kthenaRouter.watchScope | default dict).namespace .Values.kthenaRouter.tls.dnsName (ne .Values.kthenaRouter.tls.dnsName $serviceDNS) }}
+    - {{ $serviceDNS }}
+    {{- end }}
   issuerRef:
     kind: Issuer
-    name: kthena-router-issuer
-  secretName: {{ .Values.kthenaRouter.tls.secretName }}
+    name: {{ $prefix }}router-issuer
+  secretName: {{ include "kthena.router.tlsSecret" . }}
 {{- end }}
 {{- if and .Values.kthenaRouter.enabled (eq .Values.global.certManagementMode "cert-manager") .Values.kthenaRouter.webhook.enabled }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:
-  name: kthena-router-webhook-issuer
+  name: {{ $prefix }}router-webhook-issuer
   namespace: {{ .Release.Namespace }}
 spec:
   selfSigned: {}
@@ -35,16 +40,16 @@ spec:
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: kthena-router-webhook-cert
+  name: {{ $prefix }}router-webhook-cert
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/component: kthena-router
 spec:
   dnsNames:
-    - kthena-router-webhook.{{ .Release.Namespace }}.svc
-    - kthena-router-webhook.{{ .Release.Namespace }}.svc.cluster.local
+    - {{ include "kthena.router.webhookService" . }}.{{ .Release.Namespace }}.svc
+    - {{ include "kthena.router.webhookService" . }}.{{ .Release.Namespace }}.svc.cluster.local
   issuerRef:
     kind: Issuer
-    name: kthena-router-webhook-issuer
-  secretName: {{ .Values.kthenaRouter.webhook.tls.secretName }}
+    name: {{ $prefix }}router-webhook-issuer
+  secretName: {{ include "kthena.router.webhookSecret" . }}
 {{- end }}

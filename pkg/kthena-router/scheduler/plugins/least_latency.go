@@ -51,9 +51,8 @@ type LeastLatencyArgs struct {
 	TTFTTPOTWeightFactor float64 `yaml:"TTFTTPOTWeightFactor,omitempty"`
 }
 
-// ValidateLeastLatencyArgs validates least-latency plugin arguments supplied
-// through router configuration.
-func ValidateLeastLatencyArgs(pluginArg runtime.RawExtension) error {
+// ValidateLeastLatencyArgs validates least-latency plugin arguments.
+func ValidateLeastLatencyArgs(pluginArg runtime.RawExtension, strict bool) error {
 	if len(pluginArg.Raw) == 0 {
 		return nil
 	}
@@ -61,7 +60,11 @@ func ValidateLeastLatencyArgs(pluginArg runtime.RawExtension) error {
 	leastLatencyArgs := LeastLatencyArgs{
 		TTFTTPOTWeightFactor: defaultTTFTTPOTWeightFactor,
 	}
-	if err := yaml.Unmarshal(pluginArg.Raw, &leastLatencyArgs); err != nil {
+	decoder := yaml.Unmarshal
+	if strict {
+		decoder = yaml.UnmarshalStrict
+	}
+	if err := decoder(pluginArg.Raw, &leastLatencyArgs); err != nil {
 		return fmt.Errorf("unmarshal least-latency arguments: %w", err)
 	}
 
@@ -74,12 +77,12 @@ func ValidateLeastLatencyArgs(pluginArg runtime.RawExtension) error {
 	return nil
 }
 
-func NewLeastLatency(pluginArg runtime.RawExtension) *LeastLatency {
+func NewLeastLatency(buildCtx BuildContext) *LeastLatency {
 	leastLatencyArgs := LeastLatencyArgs{
 		TTFTTPOTWeightFactor: defaultTTFTTPOTWeightFactor,
 	}
-	if len(pluginArg.Raw) > 0 {
-		if err := yaml.Unmarshal(pluginArg.Raw, &leastLatencyArgs); err != nil {
+	if len(buildCtx.Args.Raw) > 0 {
+		if err := yaml.Unmarshal(buildCtx.Args.Raw, &leastLatencyArgs); err != nil {
 			klog.Errorf("Unmarshal LeastLatencyArgs error, setting default value: %v", err)
 		}
 	}
@@ -121,11 +124,11 @@ func (l *LeastLatency) Score(ctx *framework.Context, pods []*datastore.PodInfo) 
 	for _, info := range pods {
 		ttft := info.GetTTFT()
 		tpot := info.GetTPOT()
-		// Pods with no observed latency yet (zero default) are uninitialized — assign
-		// MaxScore so they share the top rank with the best-performing warm pods.
+		// Pods without usable latency measurements receive MaxScore so they
+		// share the top rank with the best-performing warm pods.
 		// This ensures they receive a fair share of traffic via tie-breaking plugins
 		// (e.g., LeastRequest) instead of being starved by existing warm pods.
-		if ttft <= 0 || tpot <= 0 {
+		if !usableLatency(ttft) || !usableLatency(tpot) {
 			scoreResults[info] = int(MaxScore)
 			continue
 		}
@@ -144,6 +147,10 @@ func (l *LeastLatency) Score(ctx *framework.Context, pods []*datastore.PodInfo) 
 	return scoreResults
 }
 
+func usableLatency(value float64) bool {
+	return value > 0 && !math.IsInf(value, 1)
+}
+
 func calculateMinMaxMetrics(pods []*datastore.PodInfo) (minTTFT, maxTTFT, minTPOT, maxTPOT float64) {
 	minTTFT = math.MaxFloat64
 	maxTTFT = 0.0
@@ -153,8 +160,8 @@ func calculateMinMaxMetrics(pods []*datastore.PodInfo) (minTTFT, maxTTFT, minTPO
 	for _, info := range pods {
 		ttft := info.GetTTFT()
 		tpot := info.GetTPOT()
-		// Skip pods with no observed data (zero is the uninitialized default, not a valid measurement)
-		if ttft <= 0 || tpot <= 0 {
+		// Only pods with two usable measurements participate in normalization.
+		if !usableLatency(ttft) || !usableLatency(tpot) {
 			continue
 		}
 

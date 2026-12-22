@@ -61,8 +61,8 @@ The two connectors reuse KV cache in fundamentally different ways:
 - The target model (e.g. `Qwen/Qwen3-0.6B`) accessible from the cluster (the
   deployments use a downloader init container to pull the model)
 - A vLLM image whose connector Python dependencies are fully installed:
-  - **NIXL:** `ghcr.io/volcano-sh/vllm-openai:v0.10.0-cu128-nixl-v0.4.1-lmcache-0.3.2`
-    already bundles a compatible NIXL (v0.4.1).
+  - **NIXL:** the official `vllm/vllm-openai:v0.13.0` already bundles a
+    compatible NIXL.
   - **LMCache:** use an image where LMCache is fully bundled, e.g. the official
     `lmcache/vllm-openai:latest`. The `ghcr.io/volcano-sh/vllm-openai:...-lmcache-0.3.2`
     image ships the LMCache package but not all of its runtime dependencies
@@ -115,7 +115,7 @@ spec:
                     mountPath: /models
             containers:
               - name: prefill
-                image: ghcr.io/volcano-sh/vllm-openai:v0.10.0-cu128-nixl-v0.4.1-lmcache-0.3.2
+                image: vllm/vllm-openai:v0.13.0
                 command: ["sh", "-c"]
                 args:
                   - |
@@ -125,6 +125,7 @@ spec:
                     --uvicorn-log-level warning \
                     --model /models/Qwen3-0.6B \
                     --served-model-name Qwen/Qwen3-0.6B \
+                    --enable-log-requests \
                     --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'
                 env:
                   - name: PYTHONHASHSEED
@@ -200,7 +201,7 @@ spec:
                     mountPath: /models
             containers:
               - name: decode
-                image: ghcr.io/volcano-sh/vllm-openai:v0.10.0-cu128-nixl-v0.4.1-lmcache-0.3.2
+                image: vllm/vllm-openai:v0.13.0
                 command: ["sh", "-c"]
                 args:
                   - |
@@ -210,6 +211,7 @@ spec:
                     --uvicorn-log-level warning \
                     --model /models/Qwen3-0.6B \
                     --served-model-name Qwen/Qwen3-0.6B \
+                    --enable-log-requests \
                     --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'
                 env:
                   - name: PYTHONHASHSEED

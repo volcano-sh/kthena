@@ -14,6 +14,7 @@
 - [ModelRouteList](#modelroutelist)
 - [ModelServer](#modelserver)
 - [ModelServerList](#modelserverlist)
+- [SchedulerProfile](#schedulerprofile)
 
 
 
@@ -184,7 +185,7 @@ _Underlying type:_ _string_
 InferenceEngine defines the inference framework used by the modelServer to serve LLM requests.
 
 _Validation:_
-- Enum: [vLLM SGLang]
+- Enum: [vLLM SGLang TensorRTLLM]
 
 _Appears in:_
 - [ModelServerSpec](#modelserverspec)
@@ -193,6 +194,7 @@ _Appears in:_
 | --- | --- |
 | `vLLM` | https://github.com/vllm-project/vllm<br /> |
 | `SGLang` | https://github.com/sgl-project/sglang<br /> |
+| `TensorRTLLM` | https://github.com/NVIDIA/TensorRT-LLM<br />Requires trtllm-serve OpenAI server (/v1/*); metrics are JSON /metrics.<br /> |
 
 
 #### KVConnectorSpec
@@ -228,6 +230,22 @@ _Appears in:_
 | `nixl` |  |
 | `lmcache` |  |
 | `mooncake` |  |
+
+
+#### LoadBalancer
+
+
+
+LoadBalancer configures the load-balancing policy of a ModelServer.
+
+
+
+_Appears in:_
+- [TrafficPolicy](#trafficpolicy)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `schedulerProfile` _string_ | SchedulerProfile references a SchedulerProfile CRD by name. The<br />referenced profile carries a whole scheduler plugin combination that<br />replaces the global scheduler configuration for this ModelServer's<br />pods. When unset, the global router scheduler configuration applies.<br />The profile must be in the same namespace as this ModelServer. |  | MaxLength: 253 <br />MinLength: 1 <br /> |
 
 
 #### ModelMatch
@@ -370,7 +388,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `model` _string_ | The real model that the modelServers are running.<br />If the `model` in LLM inference request is different from this field, it should be overwritten by this field.<br />Otherwise, the `model` in LLM inference request will not be mutated. |  | MaxLength: 256 <br /> |
-| `inferenceEngine` _[InferenceEngine](#inferenceengine)_ | The inference engine used to serve the model. |  | Enum: [vLLM SGLang] <br />Required: \{\} <br /> |
+| `inferenceEngine` _[InferenceEngine](#inferenceengine)_ | The inference engine used to serve the model. |  | Enum: [vLLM SGLang TensorRTLLM] <br />Required: \{\} <br /> |
 | `workloadSelector` _[WorkloadSelector](#workloadselector)_ | WorkloadSelector is used to match the model serving instances.<br />Currently, they must be pods within the same namespace as modelServer object.<br />`workloadSelector.matchLabels` and `endpoints` are mutually exclusive ways of<br />declaring the serving instances, so exactly one of them must be used.<br />`workloadSelector.pdGroup` does not select instances; it only assigns them<br />prefill and decode roles, and therefore is the sole `workloadSelector` field<br />that may also be combined with `endpoints`. |  |  |
 | `endpoints` _[Endpoint](#endpoint) array_ | Endpoints is a static list of model serving instances. It is intended for<br />deployments where the serving instances are not discoverable as pods of the<br />cluster the router runs in, for example when the router reads its<br />configuration from local files instead of the Kubernetes API server.<br />`endpoints` and `workloadSelector.matchLabels` are mutually exclusive;<br />exactly one of them must be specified. |  | MaxItems: 1024 <br /> |
 | `workloadPort` _[WorkloadPort](#workloadport)_ | WorkloadPort defines the port and protocol configuration for the model server.<br />It may be omitted only when every entry in `endpoints` declares its own<br />`port`; endpoints without an explicit `port` fall back to `workloadPort.port`. |  |  |
@@ -408,6 +426,59 @@ _Appears in:_
 | `groupKey` _string_ | GroupKey is the key to distinguish different PD groups.<br />Only PD instances with the same group key and value could be paired. |  |  |
 | `prefillLabels` _object (keys:string, values:string)_ | The labels to match the model serving instances for prefill. |  |  |
 | `decodeLabels` _object (keys:string, values:string)_ | The labels to match the model serving instances for decode. |  |  |
+
+
+#### PluginConfig
+
+
+
+PluginConfig associates configuration arguments with a named plugin.
+
+
+
+_Appears in:_
+- [SchedulerProfileSpec](#schedulerprofilespec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | Name is the plugin the arguments apply to, e.g. "least-request". |  | Required: \{\} <br /> |
+| `args` _[RawExtension](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#rawextension-runtime-pkg)_ | Args is the plugin-specific configuration in YAML/JSON form. The<br />accepted shape depends on the plugin (see each plugin's docs). |  |  |
+
+
+#### PluginWithWeight
+
+
+
+PluginWithWeight pairs a score plugin name with its weight.
+
+
+
+_Appears in:_
+- [Plugins](#plugins)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | Name of the score plugin, e.g. "prefix-cache". |  | Required: \{\} <br /> |
+| `weight` _integer_ | Weight multiplies this plugin's score before it is summed with the<br />other plugins' weighted scores. Must be greater than 0. |  | Minimum: 1 <br /> |
+
+
+#### Plugins
+
+
+
+Plugins declares the enabled filter and score plugins of a profile.
+JSON names follow the Kubernetes API convention (lowerCamelCase); the
+router ConfigMap keeps its capitalized keys.
+
+
+
+_Appears in:_
+- [SchedulerProfileSpec](#schedulerprofilespec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `filter` _string array_ | Filter lists the filter plugin names enabled by this profile,<br />executed in list order. |  |  |
+| `score` _[PluginWithWeight](#pluginwithweight) array_ | Score lists the score plugins enabled by this profile, each with its<br />weight in the final score sum. Weight must be greater than 0. |  |  |
 
 
 #### ProviderAuth
@@ -535,6 +606,47 @@ _Appears in:_
 | `targetModels` _[TargetModel](#targetmodel) array_ |  |  | MaxItems: 16 <br />MinItems: 1 <br /> |
 
 
+#### SchedulerProfile
+
+
+
+
+
+
+
+_Appears in:_
+- [SchedulerProfileList](#schedulerprofilelist)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `networking.serving.volcano.sh/v1alpha1` | | |
+| `kind` _string_ | `SchedulerProfile` | | |
+| `spec` _[SchedulerProfileSpec](#schedulerprofilespec)_ |  |  |  |
+
+
+
+
+#### SchedulerProfileSpec
+
+
+
+SchedulerProfileSpec defines a complete scheduler plugin combination.
+The structure mirrors the router's global scheduler configuration
+(pluginConfig + plugins), but note the key casing differs: this API uses
+lowerCamelCase JSON names ("filter", "score"), the ConfigMap uses
+capitalized keys ("Filter", "Score").
+
+
+
+_Appears in:_
+- [SchedulerProfile](#schedulerprofile)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `pluginConfig` _[PluginConfig](#pluginconfig) array_ | PluginConfig holds per-plugin arguments, keyed by plugin name. |  |  |
+| `plugins` _[Plugins](#plugins)_ | Plugins declares which filter and score plugins are enabled, with<br />their score weights. An empty section means no plugins of that kind<br />are enabled by this profile. |  |  |
+
+
 #### SessionKeySource
 
 
@@ -643,6 +755,7 @@ _Appears in:_
 | `retry` _[Retry](#retry)_ | The retry policy for the inference request. |  |  |
 | `connectionPool` _[ConnectionPool](#connectionpool)_ | ConnectionPool configures the upstream HTTP connection pool used when<br />forwarding to this ModelServer's pods. When omitted, a shared default<br />pool is used. Each ModelServer that sets this gets its own isolated pool. |  |  |
 | `sessionSticky` _[SessionSticky](#sessionsticky)_ | SessionSticky pins requests with the same extracted session key to the same<br />backend Pod of this ModelServer for a TTL. Nil or omitted disables session<br />affinity for this ModelServer. It does not override ModelRoute weighted<br />selection among ModelServers. |  |  |
+| `loadBalancer` _[LoadBalancer](#loadbalancer)_ | LoadBalancer configures load-balancing behavior for this ModelServer. |  |  |
 
 
 #### WorkloadPort

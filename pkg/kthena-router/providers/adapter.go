@@ -51,12 +51,25 @@ type TokenUsage struct {
 	PromptTokens     int `json:"prompt_tokens,omitempty"`
 	CompletionTokens int `json:"completion_tokens,omitempty"`
 	TotalTokens      int `json:"total_tokens,omitempty"`
+
+	// CachedPromptTokens is the part of the prompt the upstream reported as
+	// served from its prompt cache.
+	CachedPromptTokens int `json:"cached_prompt_tokens,omitempty"`
+
+	// PromptTokensReported and CachedPromptTokensReported tell an explicit
+	// count from a field the upstream omitted or sent as null, so an explicit
+	// 0 is not mistaken for "not reported". Only parsers that support these
+	// fields set them.
+	PromptTokensReported       bool `json:"-"`
+	CachedPromptTokensReported bool `json:"-"`
 }
 
 // StreamUsageParseResult describes token usage found in a provider stream
-// event. SuppressLine is true when the event exists only to satisfy usage
-// reporting that the router itself injected into the request, so the line
-// must not be forwarded to the client.
+// event. When HasUsage is true, Usage is a cumulative snapshot of the request
+// so far, not an increment: a later snapshot supersedes an earlier one.
+// SuppressLine is true when the event exists only to satisfy usage reporting
+// that the router itself injected into the request, so the line must not be
+// forwarded to the client.
 type StreamUsageParseResult struct {
 	Usage        TokenUsage
 	HasUsage     bool

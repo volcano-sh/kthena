@@ -32,7 +32,7 @@ Because the router may run with multiple replicas, each router instance **pulls 
 
 The router attributes the events of a stream to the pod it connected to, so the router does not expose any endpoint for KV events. The blocks of a pod are only kept while its stream is open: when the stream ends (the pod is deleted or stops being Ready, its sidecar restarts, the connection breaks), the router drops them, and the next stream sends them again. In particular, a pod that is Ready again after a readiness probe failure gets its warm cache back as soon as the router reconnects.
 
-Stale entries are garbage-collected in the router after 24 hours, and ownership written before the owning pod's containers last restarted is ignored, same as in Redis mode.
+Entries of pods that are no longer registered are garbage-collected in the router after 24 hours, and ownership written before the owning pod's containers last restarted is ignored, same as in Redis mode.
 
 **Trade-offs of memory mode:**
 
@@ -51,9 +51,31 @@ Stale entries are garbage-collected in the router after 24 hours, and ownership 
 ## Prerequisites
 
 - **Redis** (Redis backend only): A Redis instance accessible by both the router and the runtime sidecars. Deploy Redis using the provided [redis-standalone.yaml](../assets/examples/redis/redis-standalone.yaml) example. Memory mode does not need Redis.
-- **Kthena Runtime sidecar**: Must be deployed alongside each vLLM pod. The sidecar listens to vLLM's ZMQ `kv-events` stream and either writes token block hashes into Redis or streams them to registered routers.
-- **vLLM v1 with KV event support**: The vLLM engine must be running with `VLLM_USE_V1=1` and expose the ZMQ kv-events topic.
+- **Kthena Runtime sidecar**: Must be deployed alongside each engine pod. For vLLM/SGLang the sidecar listens to the ZMQ `kv-events` stream; for TensorRT-LLM (`--engine tensorrtllm`) it polls `POST /kv_cache_events` and reuses the same vLLM-compatible Redis / memory index path. See [`examples/tensorrtllm/gpu-kvcache-aware-tensorrtllm.yaml`](https://github.com/volcano-sh/kthena/blob/main/examples/tensorrtllm/gpu-kvcache-aware-tensorrtllm.yaml).
+- **Engine KV events**: vLLM v1 with `VLLM_USE_V1=1` and ZMQ kv-events; or TensorRT-LLM with `kv_cache_config.enable_block_reuse=true` and `event_buffer_max_size>0`.
+- **SGLang v0.5.6 or later** (SGLang only): Earlier versions send no parent hash for the first page of each radix node and hash pages by their content alone, so only the first radix node of a prompt would match.
 - **Multi-pod inference deployment**: The plugin is meaningful only when multiple pods serve the same model.
+- **Tokenizer**: TensorRT-LLM **1.0.0** has no `/tokenize` or `/v1/*/render`, so [`tokenizerService`](./tokenizer-service.md) is required (set a `models` map for the served name). Use `blockSizeToHash: 32` for TinyLlama. Example for [`gpu-kvcache-aware-tensorrtllm.yaml`](https://github.com/volcano-sh/kthena/blob/main/examples/tensorrtllm/gpu-kvcache-aware-tensorrtllm.yaml):
+
+  ```bash
+  helm upgrade --install kthena charts/kthena -n kthena-system \
+    --set networking.kthenaRouter.tokenizerService.enabled=true \
+    --set networking.kthenaRouter.tokenizerService.mode=sidecar \
+    --set networking.kthenaRouter.tokenizerService.models.TinyLlama-1.1B-Chat-v1.0=TinyLlama/TinyLlama-1.1B-Chat-v1.0
+  ```
+
+  ```yaml
+  pluginConfig:
+    - name: kvcache-aware
+      args:
+        blockSizeToHash: 32
+        tokenizerService:
+          enabled: true
+          endpoint: http://127.0.0.1:8100   # sidecar; standalone: http://kthena-tokenizer.<ns>.svc:8100
+          fallbackToEngine: false            # engine has no /tokenize on 1.0.0
+  ```
+
+> **Upgrading from a version before v1.2:** Starting with v1.2, a block's hash includes the blocks before it. Entries written before the upgrade can still give a pod credit for blocks it cannot reuse. A live pod keeps those entries until it restarts, the block is evicted, or the keys are deleted, so upgrade the router and the runtime sidecars together and delete the old `matrix:kv:block:*`, `vllm:kv:block:*` and `sglang:kv:block:*` keys from Redis after the upgrade.
 
 ## Architecture
 
@@ -125,31 +147,6 @@ Stale entries are garbage-collected in the router after 24 hours, and ownership 
      │  └─────────────────┘                              │
      └───────────────────────────────────────────────────┘
 ```
-                        ┌────────────────┐
-                        │ Client Request │
-                        └───────┐────────┘
-                                │
-                                ▼
-        ┌─────────────────────┐  ┌─────────────────────┐
-        │  Kthena Router #1     │  │  Kthena Router #2     │
-        │  ┌───────────────┐  │  │  ┌───────────────┐  │
-        │  │ in-memory index │  │  │  │ in-memory index │  │
-        │  └───────────────┘  │  │  └───────────────┘  │
-        └───▲────────┐───────┘  └───▲────────┐───────┘
-            │        │              │        │
-   push KV  │        │ register     │        │ register
-   events   │        │ (heartbeat)  │        │ (heartbeat)
-            │        ▼              │        ▼
-           ┌┘────────────────────┴─────────────┐
-           │          vLLM Pods                   │
-           │  ┌───────────────┐                   │
-           │  │Runtime sidecar│ ◀── ZMQ kv-events │
-           │  └───────────────┘                   │
-           │  ┌───────────────┐                   │
-           │  │  vLLM Engine  │                   │
-           │  └───────────────┘                   │
-           └─────────────────────────────────────┘
-```
 
 - Each **router replica** registers with every runtime sidecar; the response of the registration is the sidecar's KV event stream.
 - The **Runtime sidecar** (started with `KV_EVENT_SYNC_MODE=memory`) streams standardized block hashes to every registered router; each stream starts with the full block index.
@@ -199,8 +196,7 @@ spec:
     env:
       - name: "VLLM_USE_V1"
         value: "1"
-    minReplicas: 3
-    maxReplicas: 3
+    replicas: 3
     workers:
       - type: server
         image: vllm/vllm-openai:latest
@@ -395,7 +391,7 @@ data:
 ```
 
 :::note
-Always enable `kvcache-aware` together with at least one other score plugin (e.g. `least-request`). The plugin returns no scores when there are no cached blocks yet (cold start) or when tokenization fails. Pods it does not score stay candidates with a score of 0, so if it were the only score plugin, those requests would go to an arbitrary pod instead of the least loaded one.
+Always enable `kvcache-aware` together with at least one other score plugin (e.g. `least-request`). The plugin returns no scores when there are no cached blocks yet (cold start), or when tokenization fails, including a request with media that cannot be rendered (see [Multimodal Requests](./multimodal#kv-cache-aware)). Pods it does not score stay candidates with a score of 0, so if it were the only score plugin, those requests would go to an arbitrary pod instead of the least loaded one.
 :::
 
 **Plugin arguments:**
@@ -500,8 +496,8 @@ kubectl logs <vllm-pod> -c runtime -n <namespace> | grep -iE "redis|zmq|kv"
 
 Expected messages:
 - `Redis client initialized successfully`
-- `vLLM ZMQ subscriber initialized successfully` (or `SGLang ZMQ subscriber initialized successfully`)
-- `vLLM KV-cache event handler registered` (or `SGLang KV-cache event handler registered`)
+- `vLLM ZMQ subscriber initialized successfully` (or `SGLang ZMQ subscriber initialized successfully`, or `TensorRT-LLM KV event poller initialized successfully`)
+- `vLLM KV-cache event handler registered` (or `SGLang KV-cache event handler registered`, or `TensorRT-LLM KV-cache event handler registered (vLLM-compatible)`)
 
 ### 3. Inspect Redis Keys
 
@@ -523,6 +519,8 @@ redis-cli HGETALL "matrix:kv:block:<model-name>@<hash>"
 ```
 
 The output shows pod identifiers (e.g., `pod-name.namespace`) as field names and timestamps as values.
+
+In Redis mode the router keeps, however old they are, the blocks that registered pods stored since their containers last started. Ownership stored before that start is dropped, and the fields of pods that are no longer registered are garbage-collected 24 hours after they were written. A `BlockRemoved` event that the runtime sidecar never receives is not resent, so the pod stays listed as an owner of that block until the pod or its containers restart.
 
 ### 4. Check Router Metrics
 
@@ -547,7 +545,7 @@ Send the same prompt to the router multiple times. On the first request, the `kv
 | Cache truth source     | Router heuristic          | Actual engine KV events from vLLM | Actual engine KV events from vLLM   |
 | Dependencies           | None                      | Redis + Runtime sidecar           | Runtime sidecar (no Redis)          |
 
-- Use **`prefix-cache`** when you want lightweight, dependency-free prefix matching for simple workloads.
+- Use **[`prefix-cache`](./prefix-cache)** when you want lightweight, dependency-free prefix matching for simple workloads.
 - Use **`kvcache-aware`** when you need accurate, distributed KV cache coordination backed by real engine cache events — particularly effective with long shared system prompts.
 
 ## Troubleshooting
@@ -576,4 +574,4 @@ Memory backend (`indexMode: memory`):
 | Runtime log: `Runtime is not in memory KV event sync mode`                 | Sidecar not started in memory mode                                                                                                  | Set `KV_EVENT_SYNC_MODE=memory` on the runtime sidecar                                                                             |
 | Runtime log: `KV event queue of router ... is full; ending its stream`     | The router does not read its stream fast enough                                                                                     | The router reconnects and receives the full block index again; check router CPU load                                              |
 | Router log: `reached the limit of ... indexed blocks` (`-v=2`)             | The pod holds more blocks than `maxBlocksPerPod`, so its oldest blocks are evicted                                                  | Raise `maxBlocksPerPod` if the engine KV cache legitimately holds more blocks                                                      |
-| Scores stale after pod deletion                                            | Missed removal events                                                                                                               | Blocks of deleted or not Ready pods are dropped as soon as the router notices; other stale entries are garbage-collected after 24 hours |
+| Scores stale after pod deletion                                            | Missed removal events                                                                                                               | Blocks of deleted or not Ready pods are dropped as soon as the router notices; blocks of live pods are never dropped for age alone   |

@@ -180,6 +180,47 @@ func TestParseExternalModelProviderFromRequest(t *testing.T) {
 	}
 }
 
+func TestParseSchedulerProfileFromRequest(t *testing.T) {
+	profile := &networkingv1alpha1.SchedulerProfile{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "test-profile",
+		},
+	}
+	profileRaw, _ := json.Marshal(profile)
+
+	admissionReview := &admissionv1.AdmissionReview{
+		Request: &admissionv1.AdmissionRequest{
+			Object: runtime.RawExtension{Raw: profileRaw},
+		},
+	}
+	body, _ := json.Marshal(admissionReview)
+
+	req := httptest.NewRequest(http.MethodPost, "/webhook", bytes.NewBuffer(body))
+	req.Header.Set("Content-Type", "application/json")
+
+	gotAR, gotProfile, err := ParseSchedulerProfileFromRequest(req)
+	if err != nil {
+		t.Fatalf("ParseSchedulerProfileFromRequest() unexpected error: %v", err)
+	}
+
+	if gotAR == nil || gotProfile == nil {
+		t.Fatal("ParseSchedulerProfileFromRequest() returned nil")
+	}
+
+	if gotProfile.Name != profile.Name {
+		t.Errorf("ParseSchedulerProfileFromRequest() got name = %v, want %v", gotProfile.Name, profile.Name)
+	}
+
+	admissionReview.Request.Object = runtime.RawExtension{Raw: []byte(`{"spec": {"plugins": {"filter": "not-an-array"}}}`)}
+	body, _ = json.Marshal(admissionReview)
+	req = httptest.NewRequest(http.MethodPost, "/webhook", bytes.NewBuffer(body))
+	req.Header.Set("Content-Type", "application/json")
+
+	if _, _, err := ParseSchedulerProfileFromRequest(req); err == nil {
+		t.Error("ParseSchedulerProfileFromRequest() expected an error for an invalid embedded profile")
+	}
+}
+
 func TestSendAdmissionResponse(t *testing.T) {
 	admissionReview := &admissionv1.AdmissionReview{
 		Response: &admissionv1.AdmissionResponse{

@@ -97,6 +97,102 @@ func TestBuildRevisionDataCanonicalSemantics(t *testing.T) {
 	}
 }
 
+func TestCanonicalPluginsPreservesInputAndFullScope(t *testing.T) {
+	input := []workloadv1alpha1.PluginSpec{{
+		Name:   "worker-plugin",
+		Config: &apiextensionsv1.JSON{Raw: []byte(`{"z":9007199254740993,"a":[2,1]}`)},
+		Scope: &workloadv1alpha1.PluginScope{
+			Target: workloadv1alpha1.PluginTargetWorker,
+			Roles:  []string{"prefill", "decode", "prefill"},
+		},
+	}}
+	before, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := CanonicalPlugins(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(canonical) != 1 || canonical[0].Scope.Target != workloadv1alpha1.PluginTargetWorker || len(canonical[0].Scope.Roles) != 2 {
+		t.Fatalf("canonicalization lost the complete inactive scope: %#v", canonical)
+	}
+	if got := string(canonical[0].Config.Raw); got != `{"a":[2,1],"z":9007199254740993}` {
+		t.Fatalf("canonical config changed array order or numeric precision: %s", got)
+	}
+	// Callers may retain or alter the canonical result; no nested storage may
+	// alias the admission or historical object that was compared.
+	canonical[0].Scope.Roles[0] = "changed"
+	canonical[0].Config.Raw[0] = ' '
+	after, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatalf("canonicalization or its result mutated input: before=%s after=%s", before, after)
+	}
+	for _, raw := range []string{`{"unterminated":`, `{} {}`} {
+		if _, err := CanonicalPlugins([]workloadv1alpha1.PluginSpec{{Name: "invalid", Config: &apiextensionsv1.JSON{Raw: []byte(raw)}}}); err == nil {
+			t.Fatalf("invalid plugin config %q was accepted", raw)
+		}
+	}
+}
+
+// Bootstrap acceleration only changes when ServingGroups are created and what
+// the managed plugin injects into generated Pods, so it must never roll a fleet.
+func TestRevisionNeutralToBootstrapAccelerateStrategy(t *testing.T) {
+	prefill := revisionTestRole("prefill", "prefill:v1")
+	base := revisionTestModelServing(prefill)
+	baseData, err := BuildRevisionData(base)
+	if err != nil {
+		t.Fatalf("BuildRevisionData(base) error = %v", err)
+	}
+	baseRevision := ModelServingRevision(base)
+	baseRoleHash := CalRoleTemplateHash(base.Spec.Template.Roles[0])
+	baseRoleRevisionHash, err := RoleRevisionHash(base, "prefill")
+	if err != nil {
+		t.Fatalf("RoleRevisionHash(base) error = %v", err)
+	}
+
+	variants := map[string]*workloadv1alpha1.BootstrapAccelerateStrategy{
+		"added": {
+			InitialSeedReplicas: ptr.To(intstr.FromInt32(2)),
+			Roles:               []string{"prefill"},
+			ModelExpress: &workloadv1alpha1.ModelExpressConfig{
+				EngineContainers: []string{"prefill"},
+				ReadyURL:         "http://127.0.0.1:8000/health",
+			},
+		},
+		"edited": {
+			Provider:            workloadv1alpha1.BootstrapAccelerateStrategyProviderModelExpress,
+			InitialSeedReplicas: ptr.To(intstr.FromString("50%")),
+		},
+		"removed": nil,
+	}
+	for name, strategy := range variants {
+		t.Run(name, func(t *testing.T) {
+			ms := base.DeepCopy()
+			ms.Spec.BootstrapAccelerateStrategy = strategy
+			data, err := BuildRevisionData(ms)
+			if err != nil {
+				t.Fatalf("BuildRevisionData error = %v", err)
+			}
+			if !bytes.Equal(baseData, data) {
+				t.Fatalf("revision data changed:\nbase: %s\nother: %s", baseData, data)
+			}
+			if got := ModelServingRevision(ms); got != baseRevision {
+				t.Fatalf("ModelServingRevision changed from %s to %s", baseRevision, got)
+			}
+			if got := CalRoleTemplateHash(ms.Spec.Template.Roles[0]); got != baseRoleHash {
+				t.Fatalf("CalRoleTemplateHash changed from %s to %s", baseRoleHash, got)
+			}
+			if got, err := RoleRevisionHash(ms, "prefill"); err != nil || got != baseRoleRevisionHash {
+				t.Fatalf("RoleRevisionHash changed from %s to %s (err=%v)", baseRoleRevisionHash, got, err)
+			}
+		})
+	}
+}
+
 func TestBuildRevisionDataDeduplicatesPluginScopeRoles(t *testing.T) {
 	base := revisionTestModelServing(revisionTestRole("prefill", "prefill:v1"))
 	base.Spec.Plugins = []workloadv1alpha1.PluginSpec{{
@@ -220,6 +316,7 @@ func TestBuildRevisionDataPreservesPodAPIDefaultIntent(t *testing.T) {
 
 func TestBuildRevisionDataIgnoresControllerOwnedEnvValues(t *testing.T) {
 	base := revisionTestModelServing(revisionTestRole("prefill", "prefill:v1"))
+	base.Spec.Plugins = []workloadv1alpha1.PluginSpec{{Name: "headless-service"}}
 	role := &base.Spec.Template.Roles[0]
 	role.EntryTemplate.Spec.InitContainers = []corev1.Container{{
 		Name: "entry-init", Image: "init:v1", Env: []corev1.EnvVar{{Name: "KEEP", Value: "entry-init"}},
@@ -259,6 +356,74 @@ func TestBuildRevisionDataIgnoresControllerOwnedEnvValues(t *testing.T) {
 	}
 }
 
+func TestBuildRevisionDataPreservesEntryAddressUnlessPluginOverwritesIt(t *testing.T) {
+	for _, tc := range []struct {
+		name                                string
+		plugin                              bool
+		scope                               *workloadv1alpha1.PluginScope
+		nilWorker                           bool
+		entryOverwritten, workerOverwritten bool
+	}{
+		{name: "no-plugin"},
+		{name: "all", plugin: true, entryOverwritten: true, workerOverwritten: true},
+		{name: "unsupported-entry-target", plugin: true, scope: &workloadv1alpha1.PluginScope{Target: workloadv1alpha1.PluginTargetEntry}},
+		{name: "unsupported-worker-target", plugin: true, scope: &workloadv1alpha1.PluginScope{Target: workloadv1alpha1.PluginTargetWorker}},
+		{name: "excluded-role", plugin: true, scope: &workloadv1alpha1.PluginScope{Roles: []string{"other"}}},
+		{name: "nil-worker", plugin: true, nilWorker: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := revisionTestModelServing(revisionTestRole("prefill", "prefill:v1"))
+			if tc.plugin {
+				base.Spec.Plugins = []workloadv1alpha1.PluginSpec{{Name: "headless-service", Scope: tc.scope}}
+			}
+			if tc.nilWorker {
+				base.Spec.Template.Roles[0].WorkerTemplate = nil
+			}
+			var baseData []byte
+			var err error
+			for _, worker := range []bool{false, true} {
+				if worker && tc.nilWorker {
+					continue
+				}
+				for _, init := range []bool{false, true} {
+					changed := base.DeepCopy()
+					template := &changed.Spec.Template.Roles[0].EntryTemplate
+					overwritten := tc.entryOverwritten
+					if worker {
+						template = changed.Spec.Template.Roles[0].WorkerTemplate
+						overwritten = tc.workerOverwritten
+					}
+					container := &template.Spec.Containers[0]
+					if init {
+						// Include the same init container in the baseline so the only
+						// difference under test is the user ENTRY_ADDRESS value.
+						template.Spec.InitContainers = []corev1.Container{{Name: "init", Image: "init:v1"}}
+						withoutEnv := changed.DeepCopy()
+						baseData, err = BuildRevisionData(withoutEnv)
+						if err != nil {
+							t.Fatal(err)
+						}
+						container = &template.Spec.InitContainers[0]
+					} else {
+						baseData, err = BuildRevisionData(base)
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+					container.Env = append(container.Env, corev1.EnvVar{Name: workloadv1alpha1.EntryAddressEnv, Value: "user-owned.example"})
+					data, err := BuildRevisionData(changed)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if bytes.Equal(baseData, data) != overwritten {
+						t.Fatalf("worker=%t init=%t: revision equality=%t, overwritten=%t", worker, init, bytes.Equal(baseData, data), overwritten)
+					}
+				}
+			}
+		})
+	}
+}
+
 func addControllerOwnedEnvForTest(container *corev1.Container) {
 	container.Env = append(container.Env,
 		corev1.EnvVar{Name: workloadv1alpha1.GroupSizeEnv, Value: "invalid-group-size"},
@@ -284,6 +449,8 @@ func TestBuildRevisionDataPreservesPluginConfigNumberPrecision(t *testing.T) {
 }
 
 func TestBuildRevisionDataIsStrategicMergePatchWithReplaceMembership(t *testing.T) {
+	// Defensive history coverage: current admission rejects changes to plugins
+	// and Role membership, but older or admission-bypassed snapshots can differ.
 	current := revisionTestModelServing(
 		revisionTestRole("kept", "kept:current"),
 		revisionTestRole("removed", "removed:current"),
@@ -324,6 +491,8 @@ func TestBuildRevisionDataIsStrategicMergePatchWithReplaceMembership(t *testing.
 }
 
 func TestApplyRevisionPreservesOperationalFields(t *testing.T) {
+	// Restoring persisted history must remain safe even when its identities and
+	// plugin inputs predate the immutable update rules.
 	current := revisionTestModelServing(
 		revisionTestRole("decode", "decode:current"),
 		revisionTestRole("prefill", "prefill:current"),

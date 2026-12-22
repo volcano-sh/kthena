@@ -1,5 +1,5 @@
 # Build the tokenizer service binary
-FROM golang:1.26.4 AS builder
+FROM golang:1.27.4 AS builder
 ARG TARGETOS
 ARG TARGETARCH
 

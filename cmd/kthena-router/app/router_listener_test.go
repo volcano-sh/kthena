@@ -17,10 +17,19 @@ limitations under the License.
 package app
 
 import (
+	"context"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/volcano-sh/kthena/pkg/kthena-router/common"
+	"github.com/volcano-sh/kthena/pkg/kthena-router/datastore"
 	routerpkg "github.com/volcano-sh/kthena/pkg/kthena-router/router"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -216,5 +225,139 @@ func TestMatchedListenerIsStableAfterGatewayUpdate(t *testing.T) {
 
 	if matched.GatewayKey != target.GatewayKey {
 		t.Fatalf("matched listener changed to %q after update", matched.GatewayKey)
+	}
+}
+
+// A Gateway listener serves every path, so authentication must cover every
+// path, not only the ones under /v1/.
+func TestGatewayListenerAuthenticatesEveryPath(t *testing.T) {
+	quietGin(t)
+	t.Setenv("ACCESS_LOG_ENABLED", "false")
+	issuer := newTokenIssuer(t)
+	r := NewRouter(datastore.New(), issuer.routerConfig(t), common.NewTransportRegistry())
+	lm := &ListenerManager{
+		router: r,
+		server: &Server{Port: "80"},
+		portListeners: map[int32]*PortListenerInfo{
+			80: {Listeners: []ListenerConfig{{GatewayKey: "default/gateway", ListenerName: "http", Port: 80}}},
+		},
+	}
+	valid := issuer.token(t, "https://issuer.example", "alice")
+	body := `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`
+
+	tests := []struct {
+		name          string
+		method        string
+		path          string
+		token         string
+		exposeMetrics bool
+		wantStatus    int
+	}{
+		{name: "canonical path without token", method: http.MethodPost, path: "/v1/chat/completions", wantStatus: http.StatusUnauthorized},
+		{name: "rewritten prefix without token", method: http.MethodPost, path: "/llm/v1/chat/completions", wantStatus: http.StatusUnauthorized},
+		{name: "rewritten prefix with forged token", method: http.MethodPost, path: "/llm/v1/chat/completions", token: "forged.x.y", wantStatus: http.StatusUnauthorized},
+		{name: "backend endpoint outside /v1 without token", method: http.MethodPost, path: "/tokenize", wantStatus: http.StatusUnauthorized},
+		{name: "uncleaned path without token", method: http.MethodPost, path: "//v1/chat/completions", wantStatus: http.StatusUnauthorized},
+		// Without --expose-metrics-on-router-port the router does not serve
+		// /metrics itself, so the request is proxied to the backend.
+		{name: "backend metrics without token", method: http.MethodGet, path: "/metrics", wantStatus: http.StatusUnauthorized},
+		{name: "router metrics need no token", method: http.MethodGet, path: "/metrics", exposeMetrics: true, wantStatus: http.StatusOK},
+		{name: "model list without token", method: http.MethodGet, path: "/models", wantStatus: http.StatusUnauthorized},
+		{name: "model list with valid token", method: http.MethodGet, path: "/models", token: valid, wantStatus: http.StatusOK},
+		{name: "health check needs no token", method: http.MethodGet, path: "/healthz", wantStatus: http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := newListenerHandler(listenerConfig{
+				gateway:       &listenerGatewayConfig{lm: lm, port: 80},
+				exposeMetrics: tt.exposeMetrics,
+			})
+			req := httptest.NewRequest(tt.method, tt.path, strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			if tt.token != "" {
+				req.Header.Set("Authorization", "Bearer "+tt.token)
+			}
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, req)
+			if recorder.Code != tt.wantStatus {
+				t.Fatalf("%s %s status = %d, want %d: %s", tt.method, tt.path, recorder.Code, tt.wantStatus, recorder.Body.String())
+			}
+		})
+	}
+}
+
+// TestGatewayListenerPortServesAfterHostnameChange changes the hostname of the
+// only listener on a port, which replaces the port's server, and checks that
+// the new server binds the port each time. Each round changes it twice: the
+// first change replaces a running server, the second one a server that may
+// still be starting.
+func TestGatewayListenerPortServesAfterHostnameChange(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+
+	configFile := filepath.Join(t.TempDir(), "routerConfiguration.yaml")
+	if err := os.WriteFile(configFile, []byte("scheduler:\n  plugins:\n    Score:\n      enabled:\n        - name: least-request\n          weight: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := datastore.New()
+	r := NewRouter(store, configFile, common.NewTransportRegistry())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lm := NewListenerManager(ctx, r, store, &Server{Port: "8080", drainTimeout: time.Second})
+
+	client := &http.Client{Timeout: time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	gateway := func(host string) *gatewayv1.Gateway {
+		hostname := gatewayv1.Hostname(host)
+		return &gatewayv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "gw"},
+			Spec: gatewayv1.GatewaySpec{
+				Listeners: []gatewayv1.Listener{{Name: "http", Port: gatewayv1.PortNumber(port), Protocol: gatewayv1.HTTPProtocolType, Hostname: &hostname}},
+			},
+		}
+	}
+	for i := 0; i < 300; i++ {
+		lm.StartListenersForGateway(gateway(fmt.Sprintf("a%d.example.com", i)))
+		lm.StartListenersForGateway(gateway(fmt.Sprintf("b%d.example.com", i)))
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/healthz", port))
+			if err == nil {
+				resp.Body.Close()
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("round %d: port %d does not serve after the listener hostname changed: %v", i, port, err)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
+func TestCheckAndClosePortIfEmptyDoesNotWaitForever(t *testing.T) {
+	old := listenerCloseTimeout
+	listenerCloseTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { listenerCloseTimeout = old })
+
+	lm := &ListenerManager{portListeners: map[int32]*PortListenerInfo{
+		8080: {ShutdownFunc: func() {}, listenerClosed: make(chan struct{})}, // never closed
+	}}
+	done := make(chan struct{})
+	go func() {
+		lm.mu.Lock()
+		defer lm.mu.Unlock()
+		lm.checkAndClosePortIfEmpty(8080)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("checkAndClosePortIfEmpty kept waiting for a server that never stopped listening")
+	}
+	if _, exists := lm.portListeners[8080]; exists {
+		t.Fatal("port 8080 is still registered")
 	}
 }

@@ -19,8 +19,10 @@ package plugins
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 
@@ -38,7 +40,9 @@ type Registry struct {
 var DefaultRegistry = NewRegistry()
 
 func NewRegistry() *Registry {
-	return &Registry{factories: map[string]Factory{}}
+	return &Registry{
+		factories: map[string]Factory{},
+	}
 }
 
 func (r *Registry) Register(name string, factory Factory) {
@@ -62,7 +66,12 @@ func NewChain(registry *Registry, specs []workloadv1alpha1.PluginSpec) (*Chain, 
 		return &Chain{}, nil
 	}
 	var entries []entry
+	seen := make(map[string]struct{}, len(specs))
 	for _, spec := range specs {
+		if _, ok := seen[spec.Name]; ok {
+			return nil, fmt.Errorf("plugin %s is configured more than once", spec.Name)
+		}
+		seen[spec.Name] = struct{}{}
 		if spec.Type != workloadv1alpha1.PluginTypeBuiltIn {
 			return nil, fmt.Errorf("plugin %s has unsupported type %s", spec.Name, spec.Type)
 		}
@@ -77,6 +86,58 @@ func NewChain(registry *Registry, specs []workloadv1alpha1.PluginSpec) (*Chain, 
 		entries = append(entries, entry{plugin: p, spec: spec})
 	}
 	return &Chain{entries: entries}, nil
+}
+
+// OnModelServingSync executes ModelServing sync hooks in plugin order.
+func (c *Chain) OnModelServingSync(ctx context.Context, req *HookRequest) HookResult {
+	if c == nil || req == nil {
+		return HookResult{}
+	}
+	var (
+		errs         []error
+		requeueAfter time.Duration
+	)
+	for _, entry := range c.entries {
+		res := entry.plugin.OnModelServingSync(ctx, req)
+		if res.RequeueAfter > 0 && (requeueAfter == 0 || res.RequeueAfter < requeueAfter) {
+			requeueAfter = res.RequeueAfter
+		}
+		if res.Err != nil {
+			errs = append(errs, fmt.Errorf("plugin %s OnModelServingSync: %w", entry.plugin.Name(), res.Err))
+			if !res.Continue {
+				return HookResult{
+					RequeueAfter: requeueAfter,
+					Err:          errors.Join(errs...),
+					Continue:     false,
+				}
+			}
+		}
+	}
+	if len(errs) > 0 {
+		return HookResult{
+			RequeueAfter: requeueAfter,
+			Err:          errors.Join(errs...),
+			Continue:     true,
+		}
+	}
+	return HookResult{
+		RequeueAfter: requeueAfter,
+	}
+}
+
+// WithManagedPlugin returns a chain that runs plugin after the configured
+// plugins, restricted to scope. Managed plugins are enabled by the controller
+// from other spec fields and are never listed in spec.plugins.
+func (c *Chain) WithManagedPlugin(plugin Plugin, scope *workloadv1alpha1.PluginScope) *Chain {
+	result := &Chain{}
+	if c != nil {
+		result.entries = slices.Clone(c.entries)
+	}
+	result.entries = append(result.entries, entry{
+		plugin: plugin,
+		spec:   workloadv1alpha1.PluginSpec{Name: plugin.Name(), Type: workloadv1alpha1.PluginTypeBuiltIn, Scope: scope},
+	})
+	return result
 }
 
 // OnPodCreate executes plugins in order. Mutations are applied to req.Pod.
@@ -123,6 +184,38 @@ func (c *Chain) OnPodReady(ctx context.Context, req *HookRequest) error {
 	return nil
 }
 
+// OnRoleSync executes Role sync hooks in plugin order.
+func (c *Chain) OnRoleSync(ctx context.Context, req *HookRequest) error {
+	if c == nil {
+		return nil
+	}
+	for _, entry := range c.entries {
+		if !shouldRunRole(entry.spec, req) {
+			continue
+		}
+		if err := entry.plugin.OnRoleSync(ctx, req); err != nil {
+			return fmt.Errorf("plugin %s OnRoleSync: %w", entry.plugin.Name(), err)
+		}
+	}
+	return nil
+}
+
+// OnRoleDelete executes Role delete hooks in plugin order.
+func (c *Chain) OnRoleDelete(ctx context.Context, req *HookRequest) error {
+	if c == nil {
+		return nil
+	}
+	for _, entry := range c.entries {
+		if !shouldRunRole(entry.spec, req) {
+			continue
+		}
+		if err := entry.plugin.OnRoleDelete(ctx, req); err != nil {
+			return fmt.Errorf("plugin %s OnRoleDelete: %w", entry.plugin.Name(), err)
+		}
+	}
+	return nil
+}
+
 func matchesTarget(target workloadv1alpha1.PluginTarget, needle workloadv1alpha1.PluginTarget) bool {
 	return target == needle || target == workloadv1alpha1.PluginTargetAll
 }
@@ -148,6 +241,16 @@ func shouldRun(spec workloadv1alpha1.PluginSpec, req *HookRequest) bool {
 		return matchesTarget(spec.Scope.Target, workloadv1alpha1.PluginTargetEntry)
 	}
 	return matchesTarget(spec.Scope.Target, workloadv1alpha1.PluginTargetWorker)
+}
+
+func shouldRunRole(spec workloadv1alpha1.PluginSpec, req *HookRequest) bool {
+	if req == nil {
+		return false
+	}
+	if spec.Scope == nil {
+		return true
+	}
+	return len(spec.Scope.Roles) == 0 || containsRole(spec.Scope.Roles, req.RoleName)
 }
 
 // DecodeJSON decodes a plugin config into the provided out struct. It is a helper for built-in plugins.

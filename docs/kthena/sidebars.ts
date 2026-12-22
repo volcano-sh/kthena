@@ -55,6 +55,7 @@ const sidebars: SidebarsConfig = {
             'user-guide/downloader',
             'user-guide/lws-integration',
             'user-guide/modelserving-plugin-framework',
+            'user-guide/modelserving-bootstrap-acceleration',
           ],
         },
         'user-guide/multi-node-inference',
@@ -67,6 +68,7 @@ const sidebars: SidebarsConfig = {
           type: 'category',
           label: 'Workload',
           items: [
+            'user-guide/inplace-update',
             'user-guide/binpack-scale-down',
             'user-guide/gang-scheduling',
             'user-guide/network-topology',
@@ -77,9 +79,12 @@ const sidebars: SidebarsConfig = {
           label: 'Router',
           items: [
             'user-guide/router-routing',
+            'user-guide/multimodal',
             'user-guide/external-model-provider',
             'user-guide/config-router',
             'user-guide/standalone-router',
+            'user-guide/router-watch-scope',
+            'user-guide/prefix-cache',
             'user-guide/kvcache-aware',
             'user-guide/tokenizer-service',
             'user-guide/fairness-scheduling',
@@ -117,7 +122,11 @@ const sidebars: SidebarsConfig = {
     {
       type: 'category',
       label: 'Ecosystem',
-      items: ['ecosystem/dynamo-on-kthena', 'ecosystem/llm-d-router-with-kthena'],
+      items: [
+        'ecosystem/volcano-integration',
+        'ecosystem/dynamo-on-kthena',
+        'ecosystem/llm-d-router-with-kthena',
+      ],
     },
     {
       type: 'category',

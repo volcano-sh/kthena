@@ -17,6 +17,8 @@ limitations under the License.
 package framework
 
 import (
+	"context"
+
 	"k8s.io/apimachinery/pkg/types"
 
 	aiv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
@@ -27,6 +29,12 @@ import (
 
 // Context stores information which maybe useful in Filter or Score plugins.
 type Context struct {
+	// RequestContext is the context of the client request. It is canceled when
+	// the client disconnects, so that plugins stop the work they do for it.
+	// A nil value is treated as context.Background().
+	RequestContext context.Context
+
+	// Model is the name the client sent, which selects the ModelRoute.
 	Model  string
 	Prompt *common.ChatMessage
 
@@ -38,8 +46,10 @@ type Context struct {
 
 	// ModelServer information for efficient PDGroup scheduling
 	ModelServerName types.NamespacedName
-	UpstreamModel   string
-	PDGroup         *aiv1alpha1.PDGroup
+	// UpstreamModel is the name the engine serves. It can differ from Model when
+	// ModelServer.spec.model is set.
+	UpstreamModel string
+	PDGroup       *aiv1alpha1.PDGroup
 	// 1. In PD Disaggregated mode, both DecodePods and PrefillPods are set.
 	DecodePods  []*datastore.PodInfo
 	PrefillPods []*datastore.PodInfo
@@ -54,6 +64,38 @@ type Context struct {
 
 	// MetricsRecorder for recording scheduler plugin metrics
 	MetricsRecorder *metrics.RequestMetricsRecorder
+
+	// KVCacheBlockHashes holds the KV block hashes kvcache-aware computed for
+	// the prompt once KVCacheBlockHashesComputed is set. PD scheduling scores
+	// pods several times for one request, and the prompt is tokenized, or
+	// rendered with its media, on the first call only. It is empty when the
+	// prompt could not be tokenized.
+	KVCacheBlockHashes         []uint64
+	KVCacheBlockHashesComputed bool
+
+	// ScheduleChain is the plugin chain this scheduling round uses; the
+	// router resolves it (profile chain or global chain) before Schedule
+	// and RunPostHooks reads it back. Must not be nil when Schedule runs.
+	ScheduleChain ScheduleChain
+}
+
+// WeightedScorePlugin pairs a score plugin with the weight its chain
+// configuration assigns it for aggregation.
+type WeightedScorePlugin struct {
+	Plugin ScorePlugin
+	Weight int
+}
+
+// ScheduleChain is the request-scoped handle to the plugin chain in use.
+type ScheduleChain interface {
+	// Filters returns the chain's filter plugins.
+	Filters() []FilterPlugin
+	// Scores returns the chain's score plugins with their weights.
+	Scores() []WeightedScorePlugin
+	// PreScheduleHooks returns the chain's pre-schedule hooks.
+	PreScheduleHooks() []PreScheduleHook
+	// PostScheduleHooks returns the chain's post-schedule hooks.
+	PostScheduleHooks() []PostScheduleHook
 }
 
 type ScorePlugin interface {
@@ -69,8 +111,21 @@ type FilterPlugin interface {
 	Filter(ctx *Context, pods []*datastore.PodInfo) []*datastore.PodInfo
 }
 
+// PreScheduleHook is executed before the scoring round, once per schedule.
+type PreScheduleHook interface {
+	Name() string
+	PreSchedule(ctx *Context)
+}
+
 // PostHook is an interface that is executed after the scheduling is complete.
 type PostScheduleHook interface {
 	Name() string
 	PostSchedule(ctx *Context, index int)
+}
+
+// PluginCloser is implemented by plugins that hold per-chain resources
+// (background workers, store callbacks). The PluginChainManager closes the plugins
+// of replaced or deleted chains. Close must be idempotent.
+type PluginCloser interface {
+	Close() error
 }

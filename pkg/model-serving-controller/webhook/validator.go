@@ -17,8 +17,11 @@ limitations under the License.
 package webhook
 
 import (
+	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -29,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
@@ -45,15 +49,25 @@ func NewModelServingValidator() *ModelServingValidator {
 // Handle handles admission requests for ModelServing resources
 func (v *ModelServingValidator) Handle(w http.ResponseWriter, r *http.Request) {
 	// Parse the admission request
-	admissionReview, modelServing, err := utils.ParseModelServingFromRequest(r)
+	admissionReview, modelServing, err := utils.ParseAdmissionRequest[workloadv1alpha1.ModelServing](r)
 	if err != nil {
 		klog.Errorf("Failed to parse admission request: %v", err)
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
-	// Validate the ModelServing
-	allowed, reason := v.validateModelServing(modelServing)
+	// UPDATE must compare against the existing object. Do not turn a missing or
+	// malformed oldObject into CREATE validation and bypass plugin immutability.
+	oldModelServing, err := parseOldModelServingForUpdate(admissionReview)
+	var allowed bool
+	var reason string
+	if err != nil {
+		reason = err.Error()
+	} else if oldModelServing != nil {
+		allowed, reason = v.validateModelServingUpdate(oldModelServing, modelServing)
+	} else {
+		allowed, reason = v.validateModelServing(modelServing)
+	}
 
 	// Create the admission response
 	admissionResponse := admissionv1.AdmissionResponse{
@@ -78,10 +92,45 @@ func (v *ModelServingValidator) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func parseOldModelServingForUpdate(admissionReview *admissionv1.AdmissionReview) (*workloadv1alpha1.ModelServing, error) {
+	if admissionReview.Request.Operation != admissionv1.Update {
+		return nil, nil
+	}
+	if len(admissionReview.Request.OldObject.Raw) == 0 {
+		return nil, fmt.Errorf("old ModelServing is required for update validation")
+	}
+	var oldModelServing *workloadv1alpha1.ModelServing
+	if err := json.Unmarshal(admissionReview.Request.OldObject.Raw, &oldModelServing); err != nil {
+		return nil, fmt.Errorf("failed to decode old ModelServing: %w", err)
+	}
+	if oldModelServing == nil || oldModelServing.Name == "" {
+		return nil, fmt.Errorf("old ModelServing with metadata.name is required for update validation")
+	}
+	return oldModelServing, nil
+}
+
 // validateModelServing validates the ModelServing resource
 func (v *ModelServingValidator) validateModelServing(modelServing *workloadv1alpha1.ModelServing) (bool, string) {
-	var allErrs field.ErrorList
+	allErrs := modelServingValidationErrors(modelServing)
+	allErrs = append(allErrs, validateCoordinatedPartitions(nil, modelServing)...)
+	return validationResult(allErrs)
+}
 
+func (v *ModelServingValidator) validateModelServingUpdate(
+	oldModelServing, modelServing *workloadv1alpha1.ModelServing,
+) (bool, string) {
+	allErrs := modelServingValidationErrors(modelServing)
+	allErrs = append(allErrs, validatePluginsImmutable(oldModelServing, modelServing)...)
+	allErrs = append(allErrs, validateSchedulerNameUpdate(oldModelServing, modelServing)...)
+	allErrs = append(allErrs, apivalidation.ValidateImmutableField(roleNameSet(modelServing), roleNameSet(oldModelServing), field.NewPath("spec", "template", "roles"))...)
+	allErrs = append(allErrs, validateRoleCoordinationUpdate(oldModelServing, modelServing)...)
+	allErrs = append(allErrs, validateRoleCoordinationImmutable(oldModelServing, modelServing)...)
+	allErrs = append(allErrs, validateCoordinatedPartitions(oldModelServing, modelServing)...)
+	return validationResult(allErrs)
+}
+
+func modelServingValidationErrors(modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
+	var allErrs field.ErrorList
 	allErrs = append(allErrs, validGeneratedNameLength(modelServing)...)
 	allErrs = append(allErrs, validateRoleNames(modelServing)...)
 	allErrs = append(allErrs, validateWorkerImages(modelServing)...)
@@ -89,11 +138,17 @@ func (v *ModelServingValidator) validateModelServing(modelServing *workloadv1alp
 	allErrs = append(allErrs, validatorReplicas(modelServing)...)
 	allErrs = append(allErrs, validateRollingUpdateConfiguration(modelServing)...)
 	allErrs = append(allErrs, validateMaxUnavailableForRoles(modelServing)...)
+	allErrs = append(allErrs, validateRoleCoordination(modelServing)...)
 	allErrs = append(allErrs, validateGangPolicy(modelServing)...)
 	allErrs = append(allErrs, validateWorkerReplicas(modelServing)...)
 	allErrs = append(allErrs, validateRecoveryPolicyAndRolloutStrategy(modelServing)...)
 	allErrs = append(allErrs, validateEvictionStrategy(modelServing)...)
+	allErrs = append(allErrs, validateBootstrapAccelerateStrategy(modelServing)...)
 
+	return allErrs
+}
+
+func validationResult(allErrs field.ErrorList) (bool, string) {
 	if len(allErrs) > 0 {
 		var messages []string
 		for _, err := range allErrs {
@@ -107,10 +162,21 @@ func (v *ModelServingValidator) validateModelServing(modelServing *workloadv1alp
 // validNameLength validates the resource name generated by modelServing.
 func validGeneratedNameLength(ms *workloadv1alpha1.ModelServing) field.ErrorList {
 	var allErrs field.ErrorList
-	replicas := replicasOrDefault(ms.Spec.Replicas)
+	roleRollout := ms.Spec.RolloutStrategy != nil && ms.Spec.RolloutStrategy.Type == workloadv1alpha1.RoleRollingUpdate
+	replicas := int(replicasOrDefault(ms.Spec.Replicas))
+	if !roleRollout && ms.Spec.Replicas != nil {
+		if surge, err := utils.GetMaxSurge(ms); err == nil && surge > 0 {
+			replicas += surge - 1
+		}
+	}
 	for _, role := range ms.Spec.Template.Roles {
-		roleReplicas := replicasOrDefault(role.Replicas)
-		name := ms.GetName() + "-" + strconv.Itoa(int(replicas)) + "-" + role.Name + "-" + strconv.Itoa(int(roleReplicas)) + "-" + strconv.Itoa(int(role.WorkerReplicas))
+		roleReplicas := int(replicasOrDefault(role.Replicas))
+		if roleRollout {
+			if surge, err := utils.GetMaxSurgeForRole(role); err == nil && surge > 0 {
+				roleReplicas += surge - 1
+			}
+		}
+		name := ms.GetName() + "-" + strconv.Itoa(replicas) + "-" + role.Name + "-" + strconv.Itoa(roleReplicas) + "-" + strconv.Itoa(int(role.WorkerReplicas))
 		errors := apivalidation.NameIsDNS1035Label(name, false)
 		if len(errors) > 0 {
 			klog.Errorf("name generated by modelServing is illegal, please change ms.Name or role.Name")
@@ -149,141 +215,71 @@ func validateRoleNames(ms *workloadv1alpha1.ModelServing) field.ErrorList {
 }
 
 // validateRollingUpdateConfiguration validates the ServingGroup-level rolling
-// update configuration and rejects it for RoleRollingUpdate.
+// update configuration. It is allowed but ignored for RoleRollingUpdate.
 func validateRollingUpdateConfiguration(ms *workloadv1alpha1.ModelServing) field.ErrorList {
-	var allErrs field.ErrorList
 	if ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.RollingUpdateConfiguration == nil {
-		return allErrs
+		return nil
 	}
-
-	rollingUpdateConfigurationPath := field.NewPath("spec").Child("rolloutStrategy").Child("rollingUpdateConfiguration")
-	if ms.Spec.RolloutStrategy.Type == workloadv1alpha1.RoleRollingUpdate {
-		allErrs = append(allErrs, field.Forbidden(rollingUpdateConfigurationPath, "rollingUpdateConfiguration is only valid when rolloutStrategy.type is ServingGroupRollingUpdate"))
-		return allErrs
-	}
-
-	maxUnavailable := ms.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxUnavailable
-	maxUnavailablePath := rollingUpdateConfigurationPath.Child("maxUnavailable")
-	allErrs = append(allErrs, validateIntOrPercent(maxUnavailable, maxUnavailablePath)...)
-	maxSurge := ms.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxSurge
-	maxSurgePath := rollingUpdateConfigurationPath.Child("maxSurge")
-	allErrs = append(allErrs, validateIntOrPercent(maxSurge, maxSurgePath)...)
-
-	// Validate partition field
-	if ms.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition != nil {
-		partitionPath := rollingUpdateConfigurationPath.Child("partition")
-		allErrs = append(allErrs, validateIntOrPercent(ms.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition, partitionPath)...)
-	}
-
-	if ms.Spec.Replicas != nil {
-		replicas := int(*ms.Spec.Replicas)
-		maxUnavailableValue := 1
-		maxSurgeValue := 0
-		budgetsValid := true
-		if maxUnavailable != nil {
-			var err error
-			maxUnavailableValue, err = intstr.GetScaledValueFromIntOrPercent(maxUnavailable, replicas, false)
-			if err != nil {
-				budgetsValid = false
-				allErrs = append(allErrs, field.Invalid(maxUnavailablePath, maxUnavailable, fmt.Sprintf("invalid maxUnavailable: %v", err)))
-			}
-		}
-		if maxSurge != nil {
-			var err error
-			maxSurgeValue, err = intstr.GetScaledValueFromIntOrPercent(maxSurge, replicas, true)
-			if err != nil {
-				budgetsValid = false
-				allErrs = append(allErrs, field.Invalid(maxSurgePath, maxSurge, fmt.Sprintf("invalid maxSurge: %v", err)))
-			}
-		}
-
-		partition := 0
-		if configuredPartition := ms.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition; configuredPartition != nil {
-			resolvedPartition, err := intstr.GetScaledValueFromIntOrPercent(configuredPartition, replicas, true)
-			if err == nil {
-				partition = resolvedPartition
-			}
-		}
-		if budgetsValid && replicas > partition && maxUnavailableValue == 0 && maxSurgeValue == 0 {
-			allErrs = append(allErrs, field.Invalid(rollingUpdateConfigurationPath,
-				"",
-				"maxUnavailable and maxSurge cannot both resolve to 0"))
-		}
-	}
-	return allErrs
+	return validateRolloutBudget(*ms.Spec.RolloutStrategy.RollingUpdateConfiguration, replicasOrDefault(ms.Spec.Replicas),
+		ms.Spec.RolloutStrategy.Type != workloadv1alpha1.RoleRollingUpdate, field.NewPath("spec", "rolloutStrategy", "rollingUpdateConfiguration"))
 }
 
 func validateMaxUnavailableForRoles(ms *workloadv1alpha1.ModelServing) field.ErrorList {
 	var allErrs field.ErrorList
 	roleRollingUpdate := ms.Spec.RolloutStrategy != nil && ms.Spec.RolloutStrategy.Type == workloadv1alpha1.RoleRollingUpdate
 	for i, role := range ms.Spec.Template.Roles {
-		if role.Partition == nil && role.MaxUnavailable == nil && role.MaxSurge == nil {
-			continue
-		}
-
-		rollingCfgPath := field.NewPath("spec").Child("template").Child("roles").Index(i)
-		maxSurgePath := rollingCfgPath.Child("maxSurge")
-		if role.MaxSurge != nil {
-			allErrs = append(allErrs, validateIntOrPercent(role.MaxSurge, maxSurgePath)...)
-			if !roleRollingUpdate {
-				allErrs = append(allErrs, field.Forbidden(maxSurgePath, "maxSurge is only valid when rolloutStrategy.type is RoleRollingUpdate"))
-			}
-		}
-
-		if role.Partition != nil {
-			fieldPath := rollingCfgPath.Child("partition")
-			allErrs = append(allErrs, validateIntOrPercent(role.Partition, fieldPath)...)
-			if !roleRollingUpdate {
-				allErrs = append(allErrs, field.Forbidden(fieldPath, "partition is only valid when rolloutStrategy.type is RoleRollingUpdate"))
-			}
-		}
-
-		if !roleRollingUpdate {
-			continue
-		}
-
-		replicas := 1
-		if role.Replicas != nil {
-			replicas = int(*role.Replicas)
-		}
-		maxUnavailableValue := 1
-		maxSurgeValue := 0
-		budgetsValid := true
-		maxUnavailablePath := rollingCfgPath.Child("maxUnavailable")
-		if role.MaxUnavailable != nil {
-			allErrs = append(allErrs, validateIntOrPercent(role.MaxUnavailable, maxUnavailablePath)...)
-			maxUnavailable, err := intstr.GetScaledValueFromIntOrPercent(role.MaxUnavailable, replicas, false)
-			if err != nil {
-				budgetsValid = false
-				allErrs = append(allErrs, field.Invalid(maxUnavailablePath, role.MaxUnavailable, fmt.Sprintf("invalid maxUnavailable: %v", err)))
-			} else if replicas > 0 && maxUnavailable > replicas {
-				allErrs = append(allErrs, field.Invalid(maxUnavailablePath, role.MaxUnavailable, fmt.Sprintf("maxUnavailable cannot be greater than replicas (%d)", replicas)))
-			} else {
-				maxUnavailableValue = maxUnavailable
-			}
-		}
-		if role.MaxSurge != nil {
-			maxSurge, err := intstr.GetScaledValueFromIntOrPercent(role.MaxSurge, replicas, true)
-			if err != nil {
-				budgetsValid = false
-				allErrs = append(allErrs, field.Invalid(maxSurgePath, role.MaxSurge, fmt.Sprintf("invalid maxSurge: %v", err)))
-			} else {
-				maxSurgeValue = maxSurge
-			}
-		}
-
-		partition := 0
-		if role.Partition != nil {
-			resolvedPartition, err := intstr.GetScaledValueFromIntOrPercent(role.Partition, replicas, true)
-			if err == nil {
-				partition = resolvedPartition
-			}
-		}
-		if budgetsValid && replicas > partition && maxUnavailableValue == 0 && maxSurgeValue == 0 {
-			allErrs = append(allErrs, field.Invalid(rollingCfgPath, "", "maxUnavailable and maxSurge cannot both resolve to 0"))
-		}
+		allErrs = append(allErrs, validateRolloutBudget(role.RollingUpdateConfiguration, replicasOrDefault(role.Replicas),
+			roleRollingUpdate, field.NewPath("spec", "template", "roles").Index(i))...)
 	}
 	return allErrs
+}
+
+// validateRolloutBudget applies the same rules to both rollout granularities.
+// Settings of the inactive granularity, and of zero replicas, only need valid
+// syntax because they do not bound any rollout.
+func validateRolloutBudget(config workloadv1alpha1.RollingUpdateConfiguration, replicas int32, active bool, path *field.Path) field.ErrorList {
+	maxUnavailablePath, maxSurgePath, partitionPath := path.Child("maxUnavailable"), path.Child("maxSurge"), path.Child("partition")
+	var allErrs field.ErrorList
+	allErrs = append(allErrs, validateIntOrPercent(config.MaxUnavailable, maxUnavailablePath)...)
+	allErrs = append(allErrs, validateIntOrPercentRange(config.MaxSurge, maxSurgePath, false)...)
+	allErrs = append(allErrs, validateIntOrPercent(config.Partition, partitionPath)...)
+	if len(allErrs) > 0 || !active || replicas <= 0 {
+		return allErrs
+	}
+
+	// Percentages are bounded by 100%, so only integers can exceed replicas.
+	allErrs = append(allErrs, validateIntegerReplicaLimit(config.MaxUnavailable, replicas, path, "maxUnavailable")...)
+	allErrs = append(allErrs, validateIntegerReplicaLimit(config.Partition, replicas, path, "partition")...)
+	maxSurge := ptr.Deref(config.MaxSurge, intstr.FromInt32(0))
+	if !surgeFitsInt32(maxSurge, replicas) {
+		return append(allErrs, field.Invalid(maxSurgePath, config.MaxSurge, "replicas + maxSurge cannot exceed 2147483647"))
+	}
+	maxUnavailable := ptr.Deref(config.MaxUnavailable, intstr.FromInt32(1))
+	unavailable, _ := intstr.GetScaledValueFromIntOrPercent(&maxUnavailable, int(replicas), false)
+	surge, _ := intstr.GetScaledValueFromIntOrPercent(&maxSurge, int(replicas), true)
+	if unavailable == 0 && surge == 0 {
+		allErrs = append(allErrs, field.Invalid(path, "", "maxUnavailable and maxSurge cannot both resolve to 0"))
+	}
+	return allErrs
+}
+
+func validateIntegerReplicaLimit(value *intstr.IntOrString, replicas int32, path *field.Path, name string) field.ErrorList {
+	if value != nil && value.Type == intstr.Int && value.IntVal > replicas {
+		return field.ErrorList{field.Invalid(path.Child(name), value, fmt.Sprintf("%s cannot be greater than replicas (%d)", name, replicas))}
+	}
+	return nil
+}
+
+// surgeFitsInt32 reports whether replicas plus the resolved maxSurge fits in
+// int32, the type of replica counts. It requires positive replicas.
+func surgeFitsInt32(maxSurge intstr.IntOrString, replicas int32) bool {
+	limit := int64(math.MaxInt32 - replicas)
+	if maxSurge.Type == intstr.Int {
+		return int64(maxSurge.IntVal) <= limit
+	}
+	// Compare before scaling: percent * replicas can overflow.
+	percent, _ := strconv.ParseInt(strings.TrimSuffix(maxSurge.StrVal, "%"), 10, 64)
+	return percent <= limit*100/int64(replicas)
 }
 
 func validatorReplicas(ms *workloadv1alpha1.ModelServing) field.ErrorList {
@@ -401,6 +397,12 @@ func validateWorkerReplicas(ms *workloadv1alpha1.ModelServing) field.ErrorList {
 }
 
 func validateIntOrPercent(value *intstr.IntOrString, fieldPath *field.Path) field.ErrorList {
+	return validateIntOrPercentRange(value, fieldPath, true)
+}
+
+// validateIntOrPercentRange validates a non-negative integer or percentage.
+// boundedPercent limits percentages to 100%.
+func validateIntOrPercentRange(value *intstr.IntOrString, fieldPath *field.Path, boundedPercent bool) field.ErrorList {
 	allErrs := field.ErrorList{}
 	if value == nil {
 		return allErrs
@@ -416,8 +418,12 @@ func validateIntOrPercent(value *intstr.IntOrString, fieldPath *field.Path) fiel
 		// Strip trailing '%' and parse; IsValidPercent already ensures the format is valid.
 		percentStr := strings.TrimSuffix(value.StrVal, "%")
 		percent, err := strconv.Atoi(percentStr)
-		if err != nil || percent < 0 || percent > 100 {
-			allErrs = append(allErrs, field.Invalid(fieldPath, value, "must be a valid percent value (0-100)"))
+		if err != nil || percent < 0 || (boundedPercent && percent > 100) {
+			message := "must be a valid percent value (0-100)"
+			if !boundedPercent {
+				message = "must be a non-negative integer percent"
+			}
+			allErrs = append(allErrs, field.Invalid(fieldPath, value, message))
 		}
 	case intstr.Int:
 		allErrs = append(allErrs, validateNonnegativeField(int64(value.IntValue()), fieldPath)...)
@@ -554,9 +560,9 @@ func validateEvictionStrategy(ms *workloadv1alpha1.ModelServing) field.ErrorList
 
 	switch protectionLevel {
 	case workloadv1alpha1.ProtectionLevelServingGroup:
-		allErrs = append(allErrs, validateServingGroupMinAvailable(ms, strategy.MinAvailable, fldPath.Child("minAvailable"))...)
+		allErrs = append(allErrs, validateServingGroupEvictionBudget(ms, strategy, fldPath)...)
 	case workloadv1alpha1.ProtectionLevelRole:
-		allErrs = append(allErrs, validateRoleMinAvailable(ms, strategy.RoleMinAvailable, fldPath.Child("roleMinAvailable"))...)
+		allErrs = append(allErrs, validateRoleEvictionBudget(ms, strategy, fldPath)...)
 	default:
 		allErrs = append(allErrs, field.NotSupported(
 			fldPath.Child("protectionLevel"),
@@ -568,32 +574,62 @@ func validateEvictionStrategy(ms *workloadv1alpha1.ModelServing) field.ErrorList
 	return allErrs
 }
 
-func validateServingGroupMinAvailable(ms *workloadv1alpha1.ModelServing, minAvailable *intstr.IntOrString, fldPath *field.Path) field.ErrorList {
+func validateServingGroupEvictionBudget(ms *workloadv1alpha1.ModelServing, strategy *workloadv1alpha1.EvictionStrategySpec, fldPath *field.Path) field.ErrorList {
 	var allErrs field.ErrorList
-	if minAvailable == nil {
-		return append(allErrs, field.Required(fldPath, "minAvailable is required when evictionStrategy.protectionLevel is ServingGroup"))
+	if strategy.MinAvailable == nil && strategy.MaxUnavailable == nil {
+		return append(allErrs, field.Required(fldPath, "one of minAvailable or maxUnavailable is required when evictionStrategy.protectionLevel is ServingGroup"))
+	}
+	if strategy.MinAvailable != nil && strategy.MaxUnavailable != nil {
+		return append(allErrs, field.Invalid(fldPath, strategy, "minAvailable and maxUnavailable are mutually exclusive"))
 	}
 
-	allErrs = append(allErrs, validateIntOrPercent(minAvailable, fldPath)...)
-	if len(allErrs) > 0 || ms.Spec.Replicas == nil || *ms.Spec.Replicas < 0 {
+	isMaxUnavailable := strategy.MaxUnavailable != nil
+	value := strategy.MinAvailable
+	valuePath := fldPath.Child("minAvailable")
+	fieldName := "minAvailable"
+	if isMaxUnavailable {
+		value = strategy.MaxUnavailable
+		valuePath = fldPath.Child("maxUnavailable")
+		fieldName = "maxUnavailable"
+	}
+
+	allErrs = append(allErrs, validateIntOrPercent(value, valuePath)...)
+	// Like a Kubernetes PodDisruptionBudget, maxUnavailable is an eviction
+	// budget, not a minimum replica constraint. An integer value may exceed the
+	// current replica count and is clamped to zero required healthy replicas at
+	// evaluation time.
+	if len(allErrs) > 0 || isMaxUnavailable || ms.Spec.Replicas == nil || *ms.Spec.Replicas < 0 {
 		return allErrs
 	}
 
 	totalReplicas := int(*ms.Spec.Replicas)
-	value, err := intstr.GetScaledValueFromIntOrPercent(minAvailable, totalReplicas, true)
+	resolved, err := intstr.GetScaledValueFromIntOrPercent(value, totalReplicas, true)
 	if err != nil {
-		allErrs = append(allErrs, field.Invalid(fldPath, minAvailable, fmt.Sprintf("invalid minAvailable: %v", err)))
-	} else if value > totalReplicas {
-		allErrs = append(allErrs, field.Invalid(fldPath, minAvailable, fmt.Sprintf("minAvailable (%d) cannot exceed replicas (%d)", value, totalReplicas)))
+		allErrs = append(allErrs, field.Invalid(valuePath, value, fmt.Sprintf("invalid %s: %v", fieldName, err)))
+	} else if resolved > totalReplicas {
+		allErrs = append(allErrs, field.Invalid(valuePath, value, fmt.Sprintf("%s (%d) cannot exceed replicas (%d)", fieldName, resolved, totalReplicas)))
 	}
 
 	return allErrs
 }
 
-func validateRoleMinAvailable(ms *workloadv1alpha1.ModelServing, roleMinAvailable map[string]intstr.IntOrString, fldPath *field.Path) field.ErrorList {
+func validateRoleEvictionBudget(ms *workloadv1alpha1.ModelServing, strategy *workloadv1alpha1.EvictionStrategySpec, fldPath *field.Path) field.ErrorList {
 	var allErrs field.ErrorList
-	if len(roleMinAvailable) == 0 {
-		return append(allErrs, field.Required(fldPath, "roleMinAvailable is required when evictionStrategy.protectionLevel is Role"))
+	if len(strategy.RoleMinAvailable) == 0 && len(strategy.RoleMaxUnavailable) == 0 {
+		return append(allErrs, field.Required(fldPath, "one of roleMinAvailable or roleMaxUnavailable is required when evictionStrategy.protectionLevel is Role"))
+	}
+	if len(strategy.RoleMinAvailable) > 0 && len(strategy.RoleMaxUnavailable) > 0 {
+		return append(allErrs, field.Invalid(fldPath, strategy, "roleMinAvailable and roleMaxUnavailable are mutually exclusive"))
+	}
+
+	isMaxUnavailable := len(strategy.RoleMaxUnavailable) > 0
+	values := strategy.RoleMinAvailable
+	valuePath := fldPath.Child("roleMinAvailable")
+	fieldName := "roleMinAvailable"
+	if isMaxUnavailable {
+		values = strategy.RoleMaxUnavailable
+		valuePath = fldPath.Child("roleMaxUnavailable")
+		fieldName = "roleMaxUnavailable"
 	}
 
 	roleReplicas := make(map[string]int, len(ms.Spec.Template.Roles))
@@ -604,8 +640,8 @@ func validateRoleMinAvailable(ms *workloadv1alpha1.ModelServing, roleMinAvailabl
 		roleReplicas[role.Name] = int(*role.Replicas)
 	}
 
-	for roleName, minAvailable := range roleMinAvailable {
-		rolePath := fldPath.Key(roleName)
+	for roleName, value := range values {
+		rolePath := valuePath.Key(roleName)
 		replicas, ok := roleReplicas[roleName]
 		if !ok {
 			allErrs = append(allErrs, field.Invalid(
@@ -617,18 +653,34 @@ func validateRoleMinAvailable(ms *workloadv1alpha1.ModelServing, roleMinAvailabl
 		}
 
 		before := len(allErrs)
-		allErrs = append(allErrs, validateIntOrPercent(&minAvailable, rolePath)...)
-		if len(allErrs) > before {
+		allErrs = append(allErrs, validateIntOrPercent(&value, rolePath)...)
+		if len(allErrs) > before || isMaxUnavailable {
 			continue
 		}
 
-		value, err := intstr.GetScaledValueFromIntOrPercent(&minAvailable, replicas, true)
+		resolved, err := intstr.GetScaledValueFromIntOrPercent(&value, replicas, true)
 		if err != nil {
-			allErrs = append(allErrs, field.Invalid(rolePath, minAvailable, fmt.Sprintf("invalid roleMinAvailable: %v", err)))
-		} else if value > replicas {
-			allErrs = append(allErrs, field.Invalid(rolePath, minAvailable, fmt.Sprintf("roleMinAvailable (%d) for role %s cannot exceed replicas (%d)", value, roleName, replicas)))
+			allErrs = append(allErrs, field.Invalid(rolePath, value, fmt.Sprintf("invalid %s: %v", fieldName, err)))
+		} else if resolved > replicas {
+			allErrs = append(allErrs, field.Invalid(rolePath, value, fmt.Sprintf("%s (%d) for role %s cannot exceed replicas (%d)", fieldName, resolved, roleName, replicas)))
 		}
 	}
 
 	return allErrs
+}
+
+func roleNameSet(ms *workloadv1alpha1.ModelServing) []string {
+	names := make([]string, 0, len(ms.Spec.Template.Roles))
+	for _, role := range ms.Spec.Template.Roles {
+		names = append(names, role.Name)
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// Changing scheduler requires migrating the shared PodGroup as well as Pods.
+// Keep the effective scheduler immutable; explicit empty selects default-scheduler.
+func validateSchedulerNameUpdate(old, current *workloadv1alpha1.ModelServing) field.ErrorList {
+	return apivalidation.ValidateImmutableField(utils.EffectiveSchedulerName(current.Spec.SchedulerName),
+		utils.EffectiveSchedulerName(old.Spec.SchedulerName), field.NewPath("spec", "schedulerName"))
 }

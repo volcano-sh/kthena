@@ -29,7 +29,7 @@ import (
 //
 // ExternalModelProvider is the Schema for the externalmodelproviders API.
 type ExternalModelProviderApplyConfiguration struct {
-	v1.TypeMetaApplyConfiguration    `json:",inline"`
+	v1.TypeMetaApplyConfiguration    `json:""`
 	*v1.ObjectMetaApplyConfiguration `json:"metadata,omitempty"`
 	Spec                             *ExternalModelProviderSpecApplyConfiguration   `json:"spec,omitempty"`
 	Status                           *ExternalModelProviderStatusApplyConfiguration `json:"status,omitempty"`

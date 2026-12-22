@@ -280,10 +280,10 @@ A successful download leaves the init container in the `Terminated` state with r
 
 | Symptom | What to check |
 | --- | --- |
-| Pod remains in `Init:0/1` | Check download progress in the init container logs. Large models may take time. Repeated `Error acquiring lock: [Errno 13] Permission denied` messages followed by `Failed to acquire lock. Waiting for the lock to be released.` indicate a permissions problem, not necessarily another downloader holding the lock. Check volume ownership and permissions against the container's `runAsUser` and `runAsGroup`, and configure Pod-level `fsGroup` where supported by the storage backend. Ensure the downloader can create or open `<output-dir>/.lock` for writing. If there are no lock acquisition errors, check other downloaders using the same output directory. |
+| Pod remains in `Init:0/1` | Check download progress in the init container logs. If the downloader is waiting for the lock to be released, check which other downloader is using the same output directory. |
 | Authentication or access denied errors | Verify the source URI, Secret keys, namespace, and read permissions. For gated Hugging Face models, confirm the token's account has been granted access. |
 | `access_key and secret_key must be provided together` | Supply both object storage credential fields, or omit both and configure AWS CLI credentials through another supported mechanism. |
 | Connection or endpoint errors | Check Pod DNS, network access, and the provider-specific endpoint variable: `HF_ENDPOINT` for Hugging Face, `ENDPOINT` for S3/OBS. |
 | PVC source path is not visible | Ensure the source PVC is mounted in the downloader and the `pvc://` URI matches the in-container directory, not just the claim name. |
-| Permission denied or no space left | Check volume ownership, permissions, and capacity. The downloader must be able to write model files and create or open its lock file in the output directory. Errors acquiring the lock cause repeated retries rather than a non-zero exit; see the `Init:0/1` symptom above. |
+| Permission denied or no space left | The downloader exits with an error if it cannot create or open `<output-dir>/.lock` for writing. Check volume capacity and permissions for the container's `runAsUser` and `runAsGroup`. Configure Pod-level `fsGroup` if supported by the storage backend. |
 | Download succeeds but the engine cannot load the model | Check that the engine reads the same shared directory and that the source contains all required model files. |

@@ -23,7 +23,7 @@ When multiple Score plugins are enabled, the Router adds each plugin score multi
 | Test | Signal | Main assertion |
 |------|--------|----------------|
 | KV-cache aware | Redis block ownership | A cache-hit prompt prefers the owning replica, while misses do not pin to one replica |
-| Prefix cache | Router prefix history | Repeated prompts prefer the replica with the matching prefix |
+| Prefix cache | Router prefix history and match ratio | Repeated prompts prefer the replica with the matching prefix; images participate in the prefix identity |
 | Least request | Waiting requests | Traffic avoids saturated replicas |
 | GPU usage | Backend KV-cache utilization | Traffic prefers the replica with lower cache utilization |
 | Least latency | Observed TTFT and TPOT | Traffic prefers the faster backend pool |
@@ -31,10 +31,22 @@ When multiple Score plugins are enabled, the Router adds each plugin score multi
 | Random | Random score | Traffic is distributed across ready replicas |
 | Mixed weights | KV-cache ownership and GPU usage | Changing the relative plugin weights changes the selected replica |
 
+The multimodal prefix-cache test sends Chat Completions requests with `image_url`
+content to the existing three-replica `llm-d-inference-sim` fixture. It verifies
+that repeating the same image is a full prefix-cache hit, changing text after
+the image keeps the media prefix, and the same text with different images is a
+miss. The test runs in both the Router and Gateway API categories.
+
+#### KV-cache-aware fixture
+
+The focused suite uses `test/e2e/router/router-plugins/testdata/LLM-Mock-plugins-kvcache.yaml`, which runs three `llm-d-inference-sim` replicas with a Kthena Runtime sidecar in each Pod. Direct requests to a simulator produce real KV-cache events over ZMQ. The Runtime converts those events into the engine-hash mappings and `matrix:kv:block` ownership entries used by the Router.
+
+The tests calculate prompt block hashes independently and wait for the exact Redis mapping before checking routing. Cache eviction produces `BlockRemoved`; the simulator lifecycle endpoint produces `AllBlocksCleared`. Selection is verified from Router access logs, and plugin execution is verified from Router metrics.
+
 ## Prerequisites
 
 - [Kind](https://kind.sigs.k8s.io/docs/user/quick-start/#installation) must be installed
-- Go 1.26
+- Go 1.27
 - Docker (required by Kind)
 - Helm (required to install helm charts)
 
@@ -57,7 +69,19 @@ The GitHub Actions E2E workflow runs the same category targets in parallel by us
 | `E2E (gateway-api)` | `make test-e2e-gateway-api` | `kthena-gateway-api` |
 | `E2E (gateway-inference-extension)` | `make test-e2e-gateway-inference-extension` | `kthena-gateway-inference-extension` |
 
+The KV-cache-aware tests remain part of the Router package, so the existing `E2E (router)` job runs them without another matrix entry. The focused target is for local development.
+
 The workflow only runs for pull requests that touch runtime, chart, test, or E2E workflow paths. Documentation-only changes outside those paths should not trigger this workflow.
+
+The controller-manager target runs two Go test processes sequentially in the same
+job: `TestModelCR*` covers ModelBooster, and its complement covers the remaining
+controller tests. Both groups keep the 20-minute Go timeout and run without result
+caching. The real vLLM lifecycle includes a long Pod termination grace period;
+separating its test process prevents that time from consuming the other group's
+budget. Each process uses the existing `TestMain` installation and namespace
+cleanup. The second group still runs if the first fails, and either failure makes
+the target fail. All tests and their assertions remain enabled, and the CI job's
+50-minute limit is unchanged.
 
 Each category installs only the external CRDs it needs:
 
@@ -86,7 +110,7 @@ make test-e2e
 make test-e2e-cleanup
 ```
 
-### Run Specific Category
+### Run a Category or Focused Suite
 
 ```bash
 # Controller manager tests
@@ -94,6 +118,9 @@ make test-e2e-controller-manager
 
 # Router tests (no Gateway API, includes scheduler plugins)
 make test-e2e-router
+
+# KV-cache-aware router tests only
+make test-e2e-router-kvcache-aware
 
 # Gateway API tests
 make test-e2e-gateway-api
@@ -104,6 +131,20 @@ make test-e2e-gateway-inference-extension
 # Cleanup after any test
 make test-e2e-cleanup
 ```
+
+### Extend the KV-cache-aware Suite
+
+The scenarios are in `test/e2e/router/plugins_test.go`, with fixture, Redis, tokenization, and lifecycle helpers in `test/e2e/router/plugins_helpers.go`.
+
+When adding a scenario:
+
+1. Reuse `setupKVCacheFixture` and `setupKVCacheRedisClient`.
+2. Create cache state with `utils.DirectChatToPod` or `postKVCacheLifecycle`. Do not write ownership directly to Redis.
+3. Use the bounded `waitForKVCache...` helpers to assert the expected mapping or removal.
+4. Route the request through the Router and assert the selected Pod or plugin metric.
+5. Keep cleanup registered with `t.Cleanup` and confirm a second clean run passes.
+
+On failure, the tests print Redis mappings and ownership, relevant Pod and container state, recent container logs, and namespace events before cleanup. CI also uploads the existing `kind export logs` artifact for node and cluster state. For a local failure, run `kind export logs --name kthena-e2e ./kthena-e2e-logs` before cleanup.
 
 ### Reproduce a CI Category Locally
 

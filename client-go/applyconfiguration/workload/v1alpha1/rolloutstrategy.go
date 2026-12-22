@@ -35,7 +35,7 @@ type RolloutStrategyApplyConfiguration struct {
 	// ServingGroupRollingUpdate uses rolloutStrategy.rollingUpdateConfiguration;
 	// rolling update settings on individual Roles do not take effect.
 	// RoleRollingUpdate uses the rolling update configuration on each Role;
-	// rolloutStrategy.rollingUpdateConfiguration must not be set.
+	// rolloutStrategy.rollingUpdateConfiguration is allowed but ignored.
 	// Kthena performs RoleRollingUpdate across all ServingGroups at the same time.
 	// Therefore, we recommend using it only in scenarios with a single ServingGroup.
 	Type *workloadv1alpha1.RolloutStrategyType `json:"type,omitempty"`
@@ -50,9 +50,12 @@ type RolloutStrategyApplyConfiguration struct {
 	// It only applies to in-place updates, and defaults to 1800 seconds.
 	ProgressDeadlineSeconds *int32 `json:"progressDeadlineSeconds,omitempty"`
 	// RollingUpdateConfiguration configures ServingGroupRollingUpdate.
-	// It must not be set when type is RoleRollingUpdate; configure maxUnavailable
-	// maxSurge, and partition on each Role instead.
+	// When type is RoleRollingUpdate, these settings are ignored; configure
+	// maxUnavailable, maxSurge, and partition on each Role instead.
 	RollingUpdateConfiguration *RollingUpdateConfigurationApplyConfiguration `json:"rollingUpdateConfiguration,omitempty"`
+	// RoleCoordination defines the cross-Role coordination parameters to be used
+	// when type is RoleRollingUpdate.
+	RoleCoordination *RoleCoordinationApplyConfiguration `json:"roleCoordination,omitempty"`
 	// EvictionStrategy defines the protection policy during node eviction.
 	EvictionStrategy *EvictionStrategySpecApplyConfiguration `json:"evictionStrategy,omitempty"`
 }
@@ -92,6 +95,14 @@ func (b *RolloutStrategyApplyConfiguration) WithProgressDeadlineSeconds(value in
 // If called multiple times, the RollingUpdateConfiguration field is set to the value of the last call.
 func (b *RolloutStrategyApplyConfiguration) WithRollingUpdateConfiguration(value *RollingUpdateConfigurationApplyConfiguration) *RolloutStrategyApplyConfiguration {
 	b.RollingUpdateConfiguration = value
+	return b
+}
+
+// WithRoleCoordination sets the RoleCoordination field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the RoleCoordination field is set to the value of the last call.
+func (b *RolloutStrategyApplyConfiguration) WithRoleCoordination(value *RoleCoordinationApplyConfiguration) *RolloutStrategyApplyConfiguration {
+	b.RoleCoordination = value
 	return b
 }
 

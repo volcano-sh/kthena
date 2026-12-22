@@ -19,10 +19,14 @@ package router
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
+	networkingv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler/plugins"
 	plugincontext "github.com/volcano-sh/kthena/test/e2e/router/router-plugins/context"
 	"github.com/volcano-sh/kthena/test/e2e/utils"
@@ -33,19 +37,24 @@ import (
 // TestSchedulerPluginKVCacheAware verifies cache hits prefer the owning replica and misses do not pin to one replica.
 func TestSchedulerPluginKVCacheAware(t *testing.T) {
 	ctx := context.Background()
+	var redisClient *redis.Client
+	defer func() {
+		logKVCacheDiagnostics(t, testCtx.KubeClient, redisClient, testNamespace, kthenaNamespace, plugincontext.ModelName)
+	}()
 	redisCleanup := ensureRedis(t, testCtx.KubeClient, kthenaNamespace)
 	t.Cleanup(redisCleanup)
 
 	pods := setupKVCacheFixture(t, testCtx.KubeClient, testNamespace, kthenaNamespace)
+	redisClient = setupKVCacheRedisClient(t, kthenaNamespace)
 	_ = utils.CreateModelServerFromFile(t, ctx, testCtx.KthenaClient, plugincontext.TestDataDir, testNamespace, "ModelServer-plugins-kvcache.yaml")
 
-	chatURL, metricsURL, restoreCfg := utils.ApplySchedulerConfig(t, testCtx.KubeClient, testCtx.KthenaClient, kthenaNamespace, testNamespace, schedulerKVCacheAware, kvCacheFixtureDeploymentName, plugincontext.ModelName)
+	chatURL, metricsURL, restoreCfg := utils.ApplySchedulerConfig(t, testCtx.KubeClient, testCtx.KthenaClient, kthenaNamespace, testNamespace, schedulerKVCacheAware, kvCacheFixtureName, plugincontext.ModelName)
 	t.Cleanup(restoreCfg)
 
 	route := utils.CreateModelRouteFromFile(t, ctx, testCtx.KthenaClient, plugincontext.TestDataDir, testNamespace, "ModelRoute-plugins-kvcache.yaml")
 	prompt := "kthena kvcache routing test"
 	warmedPod := pods[0]
-	waitForKVCacheOwnership(t, warmedPod, kthenaNamespace, route.Spec.ModelName, prompt)
+	waitForKVCacheOwnership(t, warmedPod, redisClient, route.Spec.ModelName, prompt)
 
 	hitSince := metav1.NewTime(time.Now())
 	utils.SendRouterChatRequests(t, chatURL, route.Spec.ModelName, prompt, kvCacheRoutingRequestCount)
@@ -81,13 +90,140 @@ func TestSchedulerPluginKVCacheAware(t *testing.T) {
 	waitForSchedulerPluginInMetrics(t, metricsURL, plugins.KVCacheAwarePluginName, "score")
 }
 
-// TestSchedulerPluginMixedWeights verifies plugin weights decide the winner when score plugins disagree.
-func TestSchedulerPluginMixedWeights(t *testing.T) {
+// TestSchedulerPluginKVCacheAwarePrefixAndLifecycle verifies longest-prefix scoring, removal events, and stale ownership handling.
+func TestSchedulerPluginKVCacheAwarePrefixAndLifecycle(t *testing.T) {
 	ctx := context.Background()
+	var redisClient *redis.Client
+	defer func() {
+		logKVCacheDiagnostics(t, testCtx.KubeClient, redisClient, testNamespace, kthenaNamespace, plugincontext.ModelName)
+	}()
 	redisCleanup := ensureRedis(t, testCtx.KubeClient, kthenaNamespace)
 	t.Cleanup(redisCleanup)
 
 	pods := setupKVCacheFixture(t, testCtx.KubeClient, testNamespace, kthenaNamespace)
+	redisClient = setupKVCacheRedisClient(t, kthenaNamespace)
+	_ = utils.CreateModelServerFromFile(t, ctx, testCtx.KthenaClient, plugincontext.TestDataDir, testNamespace, "ModelServer-plugins-kvcache.yaml")
+
+	chatURL, metricsURL, restoreCfg := utils.ApplySchedulerConfig(t, testCtx.KubeClient, testCtx.KthenaClient, kthenaNamespace, testNamespace, schedulerKVCacheAware, kvCacheFixtureName, plugincontext.ModelName)
+	t.Cleanup(restoreCfg)
+
+	route := utils.CreateModelRouteFromFile(t, ctx, testCtx.KthenaClient, plugincontext.TestDataDir, testNamespace, "ModelRoute-plugins-kvcache.yaml")
+	shortPrompt := "phase four alpha beta"
+	longPrompt := shortPrompt + " gamma delta epsilon zeta eta theta iota"
+	shortHashes := kvCachePromptHashes(t, pods[0], route.Spec.ModelName, shortPrompt)
+	longHashes := kvCachePromptHashes(t, pods[0], route.Spec.ModelName, longPrompt)
+	sharedBlocks := 0
+	for sharedBlocks < len(shortHashes) && sharedBlocks < len(longHashes) && shortHashes[sharedBlocks] == longHashes[sharedBlocks] {
+		sharedBlocks++
+	}
+	require.GreaterOrEqual(t, sharedBlocks, 1, "prompts must share at least one complete block")
+	require.Less(t, sharedBlocks, len(longHashes), "long prompt needs an additional complete block")
+
+	shortPrefixPod := pods[0]
+	longPrefixPod := pods[1]
+	coldPod := pods[2]
+	waitForKVCacheOwnership(t, shortPrefixPod, redisClient, route.Spec.ModelName, shortPrompt)
+	longOwnership := waitForKVCacheHashOwnership(t, longPrefixPod, redisClient, route.Spec.ModelName, longPrompt, longHashes[sharedBlocks])
+	messages := []utils.ChatMessage{utils.NewChatMessage("user", longPrompt)}
+	selectedPod := utils.SelectedPodAfterChatURLHeaders(t, testCtx.KubeClient, kthenaNamespace, chatURL, route.Spec.ModelName, messages, nil)
+	require.Equal(t, longPrefixPod.Name, selectedPod)
+
+	for i := 0; i < 12; i++ {
+		evictionPrompt := fmt.Sprintf("phase four eviction %02d unique alpha beta gamma delta epsilon zeta", i)
+		utils.DirectChatToPod(t, longPrefixPod, route.Spec.ModelName, evictionPrompt, 1)
+	}
+	waitForKVCacheOwnershipRemoved(t, redisClient, longOwnership)
+	waitForKVCacheHashOwnership(t, coldPod, redisClient, route.Spec.ModelName, longPrompt, longHashes[sharedBlocks])
+	selectedPod = utils.SelectedPodAfterChatURLHeaders(t, testCtx.KubeClient, kthenaNamespace, chatURL, route.Spec.ModelName, messages, nil)
+	require.Equal(t, coldPod.Name, selectedPod)
+
+	postKVCacheLifecycle(t, longPrefixPod, "/sleep")
+	waitForAllKVCacheOwnershipRemoved(t, redisClient, longPrefixPod, route.Spec.ModelName)
+	postKVCacheLifecycle(t, longPrefixPod, "/wake_up")
+	postKVCacheLifecycle(t, coldPod, "/sleep")
+	waitForAllKVCacheOwnershipRemoved(t, redisClient, coldPod, route.Spec.ModelName)
+	postKVCacheLifecycle(t, coldPod, "/wake_up")
+	selectedPod = utils.SelectedPodAfterChatURLHeaders(t, testCtx.KubeClient, kthenaNamespace, chatURL, route.Spec.ModelName, messages, nil)
+	require.Equal(t, shortPrefixPod.Name, selectedPod)
+
+	postKVCacheLifecycle(t, shortPrefixPod, "/sleep")
+	waitForAllKVCacheOwnershipRemoved(t, redisClient, shortPrefixPod, route.Spec.ModelName)
+	postKVCacheLifecycle(t, shortPrefixPod, "/wake_up")
+	waitForKVCacheOwnership(t, shortPrefixPod, redisClient, route.Spec.ModelName, shortPrompt)
+
+	staleOwnership := waitForKVCacheHashOwnership(t, coldPod, redisClient, route.Spec.ModelName, longPrompt, longHashes[sharedBlocks])
+	var engineStartedAt metav1.Time
+	for _, status := range coldPod.Status.ContainerStatuses {
+		if status.Name == "llm-engine" && status.State.Running != nil {
+			engineStartedAt = status.State.Running.StartedAt
+		}
+	}
+	require.False(t, engineStartedAt.IsZero(), "warmed simulator container should be running")
+	originalUID := coldPod.UID
+	zero := int64(0)
+	err := testCtx.KubeClient.CoreV1().Pods(coldPod.Namespace).Delete(ctx, coldPod.Name, metav1.DeleteOptions{GracePeriodSeconds: &zero})
+	require.NoError(t, err, "delete warmed simulator Pod")
+	var replacementPod corev1.Pod
+	var replacementLastContainerStartedAt metav1.Time
+	require.Eventually(t, func() bool {
+		pod, err := testCtx.KubeClient.CoreV1().Pods(coldPod.Namespace).Get(ctx, coldPod.Name, metav1.GetOptions{})
+		if err != nil || pod.UID == originalUID || !utils.IsPodReady(*pod) {
+			return false
+		}
+		for _, status := range pod.Status.ContainerStatuses {
+			if status.Name == "llm-engine" && status.State.Running != nil && status.State.Running.StartedAt.After(engineStartedAt.Time) {
+				replacementPod = *pod
+				for _, replacementStatus := range pod.Status.ContainerStatuses {
+					if replacementStatus.State.Running != nil && replacementStatus.State.Running.StartedAt.After(replacementLastContainerStartedAt.Time) {
+						replacementLastContainerStartedAt = replacementStatus.State.Running.StartedAt
+					}
+				}
+				return true
+			}
+		}
+		return false
+	}, 5*time.Minute, 2*time.Second, "KV-cache fixture did not restart %s with the same Pod name", coldPod.Name)
+
+	redisCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	staleOwnerExists, err := redisClient.HExists(redisCtx, staleOwnership.ownershipKey, staleOwnership.owner).Result()
+	cancel()
+	require.NoError(t, err)
+	require.True(t, staleOwnerExists, "abrupt Pod deletion should leave stale ownership for this check")
+
+	candidatePrompt := "replacement candidate turquoise onyx magenta saffron"
+	candidateHashes := kvCachePromptHashes(t, replacementPod, route.Spec.ModelName, candidatePrompt)
+	for _, candidateHash := range candidateHashes {
+		require.NotContains(t, longHashes, candidateHash, "candidate probe must not refresh the stale prompt")
+	}
+	require.Eventually(t, func() bool {
+		return time.Now().Unix() > replacementLastContainerStartedAt.Unix()
+	}, 2*time.Second, 50*time.Millisecond, "replacement ownership must be newer than its container start time")
+	waitForKVCacheOwnership(t, replacementPod, redisClient, route.Spec.ModelName, candidatePrompt)
+	candidateMessages := []utils.ChatMessage{utils.NewChatMessage("user", candidatePrompt)}
+	selectedPod = utils.SelectedPodAfterChatURLHeaders(t, testCtx.KubeClient, kthenaNamespace, chatURL, route.Spec.ModelName, candidateMessages, nil)
+	require.Equal(t, replacementPod.Name, selectedPod, "replacement Pod should remain a routing candidate")
+
+	selectedPod = utils.SelectedPodAfterChatURLHeaders(t, testCtx.KubeClient, kthenaNamespace, chatURL, route.Spec.ModelName, messages, nil)
+	require.Equal(t, shortPrefixPod.Name, selectedPod, "stale ownership from before the same-name Pod restart must not affect selection")
+
+	waitForSchedulerPluginInMetrics(t, metricsURL, plugins.KVCacheAwarePluginName, "score")
+}
+
+// TestSchedulerPluginMixedWeights verifies plugin weights decide the winner when score plugins disagree.
+func TestSchedulerPluginMixedWeights(t *testing.T) {
+	ctx := context.Background()
+	var redisClient *redis.Client
+	setupFinished := false
+	defer func() {
+		if !setupFinished {
+			logKVCacheDiagnostics(t, testCtx.KubeClient, redisClient, testNamespace, kthenaNamespace, plugincontext.ModelName)
+		}
+	}()
+	redisCleanup := ensureRedis(t, testCtx.KubeClient, kthenaNamespace)
+	t.Cleanup(redisCleanup)
+
+	pods := setupKVCacheFixture(t, testCtx.KubeClient, testNamespace, kthenaNamespace)
+	redisClient = setupKVCacheRedisClient(t, kthenaNamespace)
 	_ = utils.CreateModelServerFromFile(t, ctx, testCtx.KthenaClient, plugincontext.TestDataDir, testNamespace, "ModelServer-plugins-kvcache.yaml")
 	route := utils.CreateModelRouteFromFile(t, ctx, testCtx.KthenaClient, plugincontext.TestDataDir, testNamespace, "ModelRoute-plugins-kvcache.yaml")
 	prompt := "kthena kvcache routing test"
@@ -96,16 +232,18 @@ func TestSchedulerPluginMixedWeights(t *testing.T) {
 	coldPod := pods[2]
 	hotPods := []corev1.Pod{warmedPod, otherHotPod}
 	coldPods := []corev1.Pod{coldPod}
-	waitForKVCacheOwnership(t, warmedPod, kthenaNamespace, route.Spec.ModelName, prompt)
+	waitForKVCacheOwnership(t, warmedPod, redisClient, route.Spec.ModelName, prompt)
 	stopWarmedLoad := utils.StartSustainedLongRequestsToPod(t, warmedPod, route.Spec.ModelName, prompt, gpuCacheUsageLoadConcurrency, gpuCacheUsageLoadMaxTokens)
 	t.Cleanup(stopWarmedLoad)
 	stopOtherLoad := utils.StartSustainedLongRequestsToPod(t, otherHotPod, route.Spec.ModelName, "unrelated gpu load prompt", gpuCacheUsageLoadConcurrency, gpuCacheUsageLoadMaxTokens)
 	t.Cleanup(stopOtherLoad)
 	messages := []utils.ChatMessage{utils.NewChatMessage("user", prompt)}
+	setupFinished = true
 
 	t.Run("kvcache weight wins", func(t *testing.T) {
+		defer logKVCacheDiagnostics(t, testCtx.KubeClient, redisClient, testNamespace, kthenaNamespace, plugincontext.ModelName)
 		schedulerConfig := schedulerKVCacheAndGPUUsage(mixedPluginDominantWeight, 1)
-		chatURL, metricsURL, restoreCfg := utils.ApplySchedulerConfig(t, testCtx.KubeClient, testCtx.KthenaClient, kthenaNamespace, testNamespace, schedulerConfig, kvCacheFixtureDeploymentName, plugincontext.ModelName)
+		chatURL, metricsURL, restoreCfg := utils.ApplySchedulerConfig(t, testCtx.KubeClient, testCtx.KthenaClient, kthenaNamespace, testNamespace, schedulerConfig, kvCacheFixtureName, plugincontext.ModelName)
 		t.Cleanup(restoreCfg)
 		waitForRouterGPUCacheSeparation(t, testCtx.KubeClient, kthenaNamespace, hotPods, coldPods)
 
@@ -116,8 +254,9 @@ func TestSchedulerPluginMixedWeights(t *testing.T) {
 	})
 
 	t.Run("gpu usage weight wins", func(t *testing.T) {
+		defer logKVCacheDiagnostics(t, testCtx.KubeClient, redisClient, testNamespace, kthenaNamespace, plugincontext.ModelName)
 		schedulerConfig := schedulerKVCacheAndGPUUsage(1, mixedPluginDominantWeight)
-		chatURL, metricsURL, restoreCfg := utils.ApplySchedulerConfig(t, testCtx.KubeClient, testCtx.KthenaClient, kthenaNamespace, testNamespace, schedulerConfig, kvCacheFixtureDeploymentName, plugincontext.ModelName)
+		chatURL, metricsURL, restoreCfg := utils.ApplySchedulerConfig(t, testCtx.KubeClient, testCtx.KthenaClient, kthenaNamespace, testNamespace, schedulerConfig, kvCacheFixtureName, plugincontext.ModelName)
 		t.Cleanup(restoreCfg)
 		waitForRouterGPUCacheSeparation(t, testCtx.KubeClient, kthenaNamespace, hotPods, coldPods)
 
@@ -202,6 +341,124 @@ func TestSchedulerPluginLeastRequest(t *testing.T) {
 
 	waitForSchedulerPluginInMetrics(t, metricsURL, plugins.LeastRequestPluginName, "score")
 	waitForSchedulerPluginInMetrics(t, metricsURL, plugins.LeastRequestPluginName, "filter")
+}
+
+// TestSchedulerPluginLeastRequestOnFlightAcrossRouters runs two router replicas
+// on one Redis. Each publishes the requests it has in flight under its own key,
+// and the counts of a replica that is killed while requests are in flight
+// leave Redis once they expire, instead of staying there (issue #2160).
+func TestSchedulerPluginLeastRequestOnFlightAcrossRouters(t *testing.T) {
+	ctx := context.Background()
+	kube := testCtx.KubeClient
+
+	redisCleanup := ensureRedis(t, kube, kthenaNamespace)
+	t.Cleanup(redisCleanup)
+	scaleCleanup := scaleRouterDeployment(t, kube, kthenaNamespace, 2)
+	t.Cleanup(scaleCleanup)
+	// The rollout restarts both replicas, so that they start with REDIS_HOST
+	// from the redis-config ConfigMap that ensureRedis created. Routers publish
+	// their on-flight counts whatever the scheduler plugins are.
+	preRollout := utils.SessionStickyPreRolloutRouterPodNames(t, kube, kthenaNamespace)
+	_, _, restoreCfg := utils.ApplySchedulerConfig(t, kube, testCtx.KthenaClient, kthenaNamespace, testNamespace, schedulerOnlyRandom, plugincontext.ModelServerName, plugincontext.ModelName)
+	t.Cleanup(restoreCfg)
+	routerPods := utils.SessionStickyWaitRouterReplicasAfterRollout(t, kube, kthenaNamespace, preRollout, 2, 2, utils.RouterRolloutTimeout)
+	require.Len(t, routerPods, 2, "need two router replicas")
+
+	modelServer := utils.CreateModelServerFromFile(t, ctx, testCtx.KthenaClient, plugincontext.TestDataDir, testNamespace, "ModelServer-plugins-onflight.yaml")
+	route := utils.LoadYAMLFromFile[networkingv1alpha1.ModelRoute](filepath.Join(plugincontext.TestDataDir, "ModelRoute-plugins.yaml"))
+	route.Namespace = testNamespace
+	route.Name = modelServer.Name
+	route.Spec.Rules[0].TargetModels[0].ModelServerName = modelServer.Name
+	_, err := testCtx.KthenaClient.NetworkingV1alpha1().ModelRoutes(testNamespace).Create(ctx, route, metav1.CreateOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = testCtx.KthenaClient.NetworkingV1alpha1().ModelRoutes(testNamespace).Delete(context.Background(), route.Name, metav1.DeleteOptions{})
+	})
+	model := route.Spec.ModelName
+	redisClient := setupKVCacheRedisClient(t, kthenaNamespace)
+
+	chatURLs := make([]string, len(routerPods))
+	for i, pod := range routerPods {
+		localPort := utils.AllocateLocalPort(t)
+		pf, err := utils.SetupPortForwardToPod(kthenaNamespace, pod.Name, localPort, "8080")
+		require.NoError(t, err, "failed to port-forward router pod %s", pod.Name)
+		t.Cleanup(pf.Close)
+		chatURLs[i] = fmt.Sprintf("http://127.0.0.1:%s/v1/chat/completions", localPort)
+		utils.WaitForChatModelReady(t, chatURLs[i], model, []utils.ChatMessage{utils.NewChatMessage("user", "hi")}, 2*time.Minute)
+	}
+
+	// Each replica publishes the streams it has in flight under its own ID.
+	const killedStreams, liveStreams = 4, 2
+	killedLoad := startOnFlightStreams(t, chatURLs[0], model, killedStreams)
+	t.Cleanup(killedLoad.stop)
+	liveLoad := startOnFlightStreams(t, chatURLs[1], model, liveStreams)
+	t.Cleanup(liveLoad.stop)
+	var killedID, liveID string
+	require.Eventually(t, func() bool {
+		ids, err := redisClient.ZRange(ctx, onFlightRoutersKey, 0, -1).Result()
+		if err != nil {
+			return false
+		}
+		var ok bool
+		if killedID, ok = onFlightRouterID(ids, routerPods[0].Name); !ok {
+			return false
+		}
+		if liveID, ok = onFlightRouterID(ids, routerPods[1].Name); !ok {
+			return false
+		}
+		killedTotal, err := onFlightRouterTotal(ctx, redisClient, killedID)
+		if err != nil {
+			return false
+		}
+		liveTotal, err := onFlightRouterTotal(ctx, redisClient, liveID)
+		return err == nil && killedTotal == killedStreams && liveTotal == liveStreams
+	}, time.Minute, 100*time.Millisecond, "each router should publish its own in-flight streams")
+	t.Logf("router %s publishes as %s, router %s as %s", routerPods[0].Name, killedID, routerPods[1].Name, liveID)
+
+	// Kill the first replica right after one of its streams started, so that
+	// the stream is still in flight when the replica dies and the replica
+	// cannot drain and withdraw its counts first.
+	require.Eventually(t, func() bool { return killedLoad.sinceLastStart() < 500*time.Millisecond },
+		time.Minute, 10*time.Millisecond, "a stream of the first router should start")
+	gracePeriod := int64(0)
+	require.NoError(t, kube.CoreV1().Pods(kthenaNamespace).Delete(ctx, routerPods[0].Name, metav1.DeleteOptions{GracePeriodSeconds: &gracePeriod}))
+	killedAt := time.Now()
+
+	killedKey := onFlightRouterKeyPrefix + killedID
+	sawStaleCounts := false
+	require.Eventually(t, func() bool {
+		total, err := onFlightRouterTotal(ctx, redisClient, killedID)
+		if err != nil {
+			return false
+		}
+		if total == 0 {
+			// The hash is gone.
+			return true
+		}
+		// A live router refreshes the expiry every 100ms. Counts whose expiry
+		// has run down by a second are those of a router that died with
+		// requests in flight.
+		if ttl, err := redisClient.PTTL(ctx, killedKey).Result(); err == nil && ttl > 0 && ttl < onFlightTTL-time.Second {
+			sawStaleCounts = true
+		}
+		return false
+	}, 30*time.Second, 50*time.Millisecond, "the killed router's counts should leave Redis")
+	t.Logf("the killed router's counts left Redis %v after its pod was deleted", time.Since(killedAt).Round(100*time.Millisecond))
+	require.True(t, sawStaleCounts, "the killed router's counts should stay until they expire, as after a crash")
+	killedLoad.stop()
+
+	// The other replica keeps publishing its own streams.
+	require.Eventually(t, func() bool {
+		total, err := onFlightRouterTotal(ctx, redisClient, liveID)
+		return err == nil && total == liveStreams
+	}, 10*time.Second, 100*time.Millisecond, "the live router should keep publishing its streams")
+
+	// Once its requests finish, the live replica clears its counts at once.
+	liveLoad.stop()
+	require.Eventually(t, func() bool {
+		n, err := redisClient.Exists(ctx, onFlightRouterKeyPrefix+liveID).Result()
+		return err == nil && n == 0
+	}, 10*time.Second, 100*time.Millisecond, "the live router should clear its counts once its requests finished")
 }
 
 // TestSchedulerPluginGPUCacheUsage verifies gpu-usage prefers replicas with lower KV cache
@@ -401,4 +658,86 @@ func TestSchedulerPluginRandom(t *testing.T) {
 	}
 
 	waitForSchedulerPluginInMetrics(t, metricsURL, plugins.RandomPluginName, "score")
+}
+
+// TestSchedulerPluginKVCacheAwareIgnoresBlocksAfterDifferentPrefix checks that a
+// pod gets no credit for blocks it cached after a different prefix (#2131).
+// One pod caches A+X and B+Y, another caches A and the first half of Y, and the
+// request is A+Y. Engines can reuse only the first pod's A, so the second pod
+// must win. With block hashes that ignore the blocks before them, the first
+// pod's Y blocks from B+Y matched as well and it won instead.
+func TestSchedulerPluginKVCacheAwareIgnoresBlocksAfterDifferentPrefix(t *testing.T) {
+	ctx := context.Background()
+	var redisClient *redis.Client
+	defer func() {
+		logKVCacheDiagnostics(t, testCtx.KubeClient, redisClient, testNamespace, kthenaNamespace, plugincontext.ModelName)
+	}()
+	redisCleanup := ensureRedis(t, testCtx.KubeClient, kthenaNamespace)
+	t.Cleanup(redisCleanup)
+
+	pods := setupKVCacheFixture(t, testCtx.KubeClient, testNamespace, kthenaNamespace)
+	redisClient = setupKVCacheRedisClient(t, kthenaNamespace)
+	_ = utils.CreateModelServerFromFile(t, ctx, testCtx.KthenaClient, plugincontext.TestDataDir, testNamespace, "ModelServer-plugins-kvcache.yaml")
+	chatURL, _, restoreCfg := utils.ApplySchedulerConfig(t, testCtx.KubeClient, testCtx.KthenaClient, kthenaNamespace, testNamespace, schedulerKVCacheAware, kvCacheFixtureName, plugincontext.ModelName)
+	t.Cleanup(restoreCfg)
+	route := utils.CreateModelRouteFromFile(t, ctx, testCtx.KthenaClient, plugincontext.TestDataDir, testNamespace, "ModelRoute-plugins-kvcache.yaml")
+	model := route.Spec.ModelName
+
+	// The Y blocks of A+Y and B+Y only have equal token-only hashes when A
+	// and B both end on a block boundary, so pad them with filler words.
+	// The echo-mode mock rejects prompts longer than max_tokens, which is 32
+	// for DirectChatToPod, so keep every prompt short.
+	tokenize := newKVCacheTokenizer(t, pods[0], model)
+	const x = "marble statues and copper bells ringing in a quiet mountain town"
+	const y = "the quick brown fox jumps over the lazy dog near the old stone bridge in the cold morning"
+	yHalf := y[:len(y)/2]
+	// leading counts the request's blocks, from the first, that a pod caching
+	// prompts owns.
+	leading := func(request []uint32, chained bool, prompts ...[]uint32) int {
+		owned := map[string]bool{}
+		for _, prompt := range prompts {
+			for _, hash := range kvCacheBlockHashes(prompt, chained) {
+				owned[hash] = true
+			}
+		}
+		n := 0
+		for _, hash := range kvCacheBlockHashes(request, chained) {
+			if !owned[hash] {
+				break
+			}
+			n++
+		}
+		return n
+	}
+	var a, b string
+	var request, aX, bY, aHalfY []uint32
+	found := false
+	for padA := 0; padA < kvCacheBlockSize && !found; padA++ {
+		for padB := 0; padB < kvCacheBlockSize && !found; padB++ {
+			a = "notes about apples" + strings.Repeat(" ok", padA)
+			b = "notes about rivers" + strings.Repeat(" ok", padB)
+			request, aX, bY, aHalfY = tokenize(a+" "+y), tokenize(a+" "+x), tokenize(b+" "+y), tokenize(a+" "+yHalf)
+			// Without chaining the first pod would lead; with it the second must.
+			found = leading(request, false, aX, bY) > leading(request, false, aHalfY) &&
+				leading(request, true, aHalfY) > leading(request, true, aX, bY)
+		}
+	}
+	require.True(t, found, "no padding makes A and B end on a block boundary")
+
+	// Wait for the last complete block of each prompt in either hash format,
+	// so the test runs unchanged against a router and runtime without chaining.
+	lastBlock := func(tokens []uint32) []string {
+		chained, unchained := kvCacheBlockHashes(tokens, true), kvCacheBlockHashes(tokens, false)
+		return []string{chained[len(chained)-1], unchained[len(unchained)-1]}
+	}
+	decoyPod, prefixPod := pods[0], pods[1]
+	waitForKVCacheHashOwnership(t, decoyPod, redisClient, model, a+" "+x, lastBlock(aX)...)
+	waitForKVCacheHashOwnership(t, decoyPod, redisClient, model, b+" "+y, lastBlock(bY)...)
+	waitForKVCacheHashOwnership(t, prefixPod, redisClient, model, a+" "+yHalf, lastBlock(aHalfY)...)
+
+	messages := []utils.ChatMessage{utils.NewChatMessage("user", a+" "+y)}
+	for i := 0; i < 5; i++ {
+		selectedPod := utils.SelectedPodAfterChatURLMaxTokens(t, testCtx.KubeClient, kthenaNamespace, chatURL, model, messages, 32)
+		require.Equal(t, prefixPod.Name, selectedPod, "request %d went to a pod whose matching blocks follow a different prefix", i)
+	}
 }

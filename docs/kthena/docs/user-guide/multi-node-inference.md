@@ -99,6 +99,9 @@ metadata:
   name: llama-multinode
   namespace: default
 spec:
+  plugins:
+    - name: headless-service
+      type: BuiltIn
   schedulerName: volcano
   replicas: 1  # inferGroup replicas
   template:
@@ -177,7 +180,7 @@ spec:
 ```
 
 :::tip
-`ENTRY_ADDRESS` is an environment variable that Kthena automatically injects into every worker pod. Its value is set to the headless service address of the corresponding entry pod (e.g., `llama-multinode-0-llama-405b-0-0.default`). You do not need to define it yourself. When multiple Role replicas exist, each worker pod receives the correct entry address for its own replica, so Ray workers always connect to the right head node. See the [Labels and Environment Variables](../architecture/model-serving-controller.mdx#environment-variables) section for the full list of injected variables.
+The example enables `headless-service` at creation. This plugin injects `ENTRY_ADDRESS` into Entry and Worker Pods with a worker template. Its value is the entry-only Headless Service address for that Role instance (e.g., `llama-multinode-0-llama-405b-0-0.default`), so Ray workers connect to their own head node. A separate discovery Service provides each member's DNS record through its hostname and subdomain, including before readiness. Ordinary ModelServings without this plugin do not receive these generated DNS settings. See [plugin configuration and migration](modelserving-plugin-framework.md#upgrade-and-migration) before upgrading existing workloads, and [Labels and Environment Variables](../architecture/model-serving-controller.mdx#environment-variables) for the injected variables.
 :::
 
 ### Combined PD-Disaggregation and Multi-Node Layout
@@ -428,12 +431,14 @@ spec:
 - A unit that cannot be updated in place is recreated instead, as with `Recreate`, and an `InPlaceUpdateFallback` event explains why. This happens when its update changes anything other than regular-container images, when a Pod does not have `restartPolicy: Always` or a container sets its own restart policy.
 - Every outdated resource is recreated when a plugin does not support in-place updates, or when `maxUnavailable` resolves to `0`. Under `RoleRollingUpdate`, a Role whose `maxUnavailable` resolves to `0` is recreated. The `lws-standard-labels` plugin supports in-place updates.
 - `maxSurge` only applies when every outdated resource is recreated, as described above. A single unit that cannot be updated in place is recreated within `maxUnavailable`, without a surge unit.
-- If a unit is not Ready on the new image within `progressDeadlineSeconds` (default 1800), a warning `InPlaceUpdateTimeout` event is emitted and its unfinished Pods are handled like failed Pods according to `recoveryPolicy`: `RoleRecreate` recreates the Role, `ServingGroupRecreate` recreates the whole `ServingGroup` (after `restartGracePeriodSeconds`), and `None` leaves the Pods alone, so the update stays pending until the image becomes Ready.
+- If a unit is not Ready on the new image within `progressDeadlineSeconds` (default 1800), a warning `InPlaceUpdateTimeout` event is emitted and its unfinished Pods are handled like failed Pods according to `recoveryPolicy`: `RoleRecreate` recreates the Role, `ServingGroupRecreate` recreates the whole `ServingGroup` (after `restartGracePeriodSeconds`), and `None` or `restartGracePeriodSeconds: -1` leaves the Pods alone, so the update stays pending until the image becomes Ready.
 - You can switch back to `updateMethod: Recreate` at any time. A unit whose in-place update is unfinished then counts as outdated and is recreated by the rolling update.
 
 :::note
 A ModelServing with a single `ServingGroup` and a single Role replica (`replicas: 1` and the Role's `replicas: 1`) is also supported. An in-place update takes that `ServingGroup` out of service, so the service is unavailable until it is Ready on the new image. If this interruption is not acceptable, set `maxUnavailable: 0` and `maxSurge: 1` so that the `ServingGroup` is recreated next to a surge `ServingGroup` instead, or run more than one `ServingGroup`.
 :::
+
+For a step-by-step walkthrough, fallback reasons, and troubleshooting, see the [In-place Update](./inplace-update.md) guide.
 
 ## Gang Scheduling and Network Topology
 

@@ -376,9 +376,13 @@ func (idx *KVBlockMemoryIndex) RemoveOwner(owner string) {
 	}
 }
 
-// gcStaleEntries drops ownership entries older than freshDuration, mirroring
-// the Redis backend GC so restarts or missed removal events cannot leave dead
-// entries behind forever.
+// gcStaleEntries drops ownership entries that can no longer be served by a
+// live pod, mirroring the Redis backend GC so restarts or missed removal
+// events cannot leave dead entries behind forever. live carries the container
+// start time of every registered owner (0 when unknown, e.g. a static
+// endpoint); entries of registered owners are kept however old they are,
+// except those written before the owner's containers last started (see
+// staleOwnership), because a block that keeps getting hits is never re-stored.
 //
 // The full map is traversed while holding the write lock, blocking concurrent
 // lookups for the duration of the sweep. This is a deliberate simplicity
@@ -388,8 +392,8 @@ func (idx *KVBlockMemoryIndex) RemoveOwner(owner string) {
 // only once per kvCacheGCInterval (hourly). If the pause ever becomes a
 // problem, the sweep can be made incremental, like the cursor-based SCAN GC
 // of the Redis backend.
-func (idx *KVBlockMemoryIndex) gcStaleEntries(freshDuration time.Duration) {
-	cutoff := time.Now().Add(-freshDuration).Unix()
+func (idx *KVBlockMemoryIndex) gcStaleEntries(live map[string]int64) {
+	now := time.Now()
 
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
@@ -397,7 +401,7 @@ func (idx *KVBlockMemoryIndex) gcStaleEntries(freshDuration time.Duration) {
 	for model, modelBlocks := range idx.blocks {
 		for hash, owners := range modelBlocks {
 			for owner, ts := range owners {
-				if ts < cutoff {
+				if staleOwnership(owner, ts, live, now) {
 					delete(owners, owner)
 					key := ownerModelKey{owner: owner, model: model}
 					owned := idx.ownerBlocks[key]
@@ -421,7 +425,7 @@ func (idx *KVBlockMemoryIndex) gcStaleEntries(freshDuration time.Duration) {
 }
 
 // runGC periodically removes stale entries until ctx is done.
-func (idx *KVBlockMemoryIndex) runGC(ctx context.Context, interval, freshDuration time.Duration) {
+func (idx *KVBlockMemoryIndex) runGC(ctx context.Context, interval time.Duration, live func() map[string]int64) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -429,7 +433,7 @@ func (idx *KVBlockMemoryIndex) runGC(ctx context.Context, interval, freshDuratio
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			idx.gcStaleEntries(freshDuration)
+			idx.gcStaleEntries(live())
 		}
 	}
 }
