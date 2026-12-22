@@ -122,6 +122,36 @@ async def test_publish_stored_chains_blocks_of_one_event():
 
 
 @pytest.mark.asyncio
+async def test_short_block_before_any_full_block_keeps_its_parent():
+    """The block size is only known once a full block was seen.
+
+    A short block that arrives first is the longest one so far, so it is
+    stored as a full block, with its parent. The same block after a full
+    one is stored without it.
+    """
+    poller = TensorRTLLMKVEventPoller(
+        engine_base_url="http://127.0.0.1:9",
+        pod_identifier="pod-a",
+        model_name="TinyLlama-1.1B-Chat-v1.0",
+        client=AsyncMock(),
+    )
+    published = []
+
+    async def fake_publish(event):
+        published.append(event)
+
+    poller.event_publisher = AsyncMock()
+    poller.event_publisher.publish = fake_publish
+
+    await poller._publish_stored(_stored(11, (101, [1])), datetime.now())
+    await poller._publish_stored(_stored(12, (102, [2, 3])), datetime.now())
+    await poller._publish_stored(_stored(11, (103, [1])), datetime.now())
+
+    parents = [(p.vllm_event.block_hashes[0], p.vllm_event.parent_block_hash) for p in published]
+    assert parents == [(101, 11), (102, 12), (103, None)]
+
+
+@pytest.mark.asyncio
 async def test_stored_event_indexes_the_hashes_the_router_looks_up():
     # Same vector as TestTokenBlockProcessor_ChainedHashGolden in the router:
     # tokens 0..63 in blocks of 16.
