@@ -81,6 +81,7 @@ type routerRegistrationRequest struct {
 // subscriberStore is the subset of datastore.Store used to resolve the pods a
 // chain streams KV events from.
 type subscriberStore interface {
+	HasSynced() bool
 	GetAllPods() map[types.NamespacedName]*datastore.PodInfo
 	GetAllModelServers() map[types.NamespacedName]*aiv1alpha1.ModelServer
 	GetPodsByModelServer(name types.NamespacedName) ([]*datastore.PodInfo, error)

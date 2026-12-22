@@ -26,6 +26,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/utils"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 )
 
@@ -54,6 +55,10 @@ type redisGC struct {
 // runGC periodically removes block-index fields whose pod can no longer serve
 // their blocks. It returns when ctx is done.
 func (h *redisGC) runGC(ctx context.Context) {
+	// A store that has not synced lists no pods, so every owner would look gone.
+	if h.store != nil && !cache.WaitForCacheSync(ctx.Done(), h.store.HasSynced) {
+		return
+	}
 	wait.Until(func() { h.gcStaleFields(ctx) }, kvCacheGCInterval, ctx.Done())
 }
 

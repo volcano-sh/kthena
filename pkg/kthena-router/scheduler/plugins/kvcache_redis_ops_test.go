@@ -26,6 +26,8 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 )
 
 func TestRedisGC_GCStaleFields(t *testing.T) {
@@ -71,6 +73,36 @@ func TestRedisGC_GCStaleFields(t *testing.T) {
 		if !exists {
 			t.Errorf("expected %s to remain", pod)
 		}
+	}
+}
+
+func TestRedisGC_WaitsForStoreSync(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer client.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	key := KVCacheAwareBlock{ModelName: "qwen", ChunkHash: 1}.String(kvCacheKeyPrefix)
+	written := time.Now().Add(-48 * time.Hour)
+	if err := client.HSet(ctx, key, "pod-live.default", written.Unix(), "pod-gone.default", written.Unix()).Err(); err != nil {
+		t.Fatalf("failed to seed redis: %v", err)
+	}
+	store := newFakeSubscriberStore()
+	store.unsynced.Store(true)
+	go (&redisGC{client: client, store: store, keyPrefix: kvCacheKeyPrefix}).runGC(ctx)
+
+	// The second check proves that the GC is still waiting after the first one.
+	require.Eventually(t, func() bool { return store.syncChecks.Load() >= 2 }, 5*time.Second, 10*time.Millisecond)
+	if n := len(client.HGetAll(ctx, key).Val()); n != 2 {
+		t.Fatalf("GC ran before the store synced, %d of 2 owners left", n)
+	}
+
+	store.add("pod-live", "uid-live", "10.0.0.1", corev1.PodRunning)
+	store.unsynced.Store(false)
+	require.Eventually(t, func() bool { return !client.HExists(ctx, key, "pod-gone.default").Val() }, 5*time.Second, 10*time.Millisecond)
+	if !client.HExists(ctx, key, "pod-live.default").Val() {
+		t.Error("expected the live owner to remain")
 	}
 }
 
