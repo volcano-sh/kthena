@@ -263,7 +263,8 @@ spec:
                     type: object
                     x-kubernetes-validations:
                     - message: sessionSticky.weight is only valid when mode is Soft
-                      rule: '!has(self.weight) || (has(self.mode) && self.mode == ''Soft'')'
+                      rule: '!has(self.weight) || (has(self.mode) && self.mode ==
+                        ''Soft'')'
                   timeout:
                     description: |-
                       Timeout bounds how long the router waits for the backend to start responding,
