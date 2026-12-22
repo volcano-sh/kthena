@@ -266,7 +266,7 @@ func TestModelServingAtRevision(t *testing.T) {
 		cr, err := CreateControllerRevision(ctx, client, current, "legacy", source.Spec.Template.Roles)
 		require.NoError(t, err)
 
-		got, err := ModelServingAtRevision(current, cr)
+		got, err := ModelServingForControllerRevision(current, cr)
 		require.NoError(t, err)
 		assert.Equal(t, "engine:v1", got.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image)
 		assert.Equal(t, "current-scheduler", got.Spec.SchedulerName)
@@ -280,14 +280,14 @@ func TestModelServingAtRevision(t *testing.T) {
 		cr, _, err := RecordModelServingRevision(ctx, client, current, data)
 		require.NoError(t, err)
 
-		got, err := ModelServingAtRevision(current, cr)
+		got, err := ModelServingForControllerRevision(current, cr)
 		require.NoError(t, err)
 		assert.Equal(t, "engine:v1", got.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image)
 		assert.Equal(t, "source-scheduler", got.Spec.SchedulerName)
 	})
 
 	t.Run("unreadable revision", func(t *testing.T) {
-		_, err := ModelServingAtRevision(current, &appsv1.ControllerRevision{})
+		_, err := ModelServingForControllerRevision(current, &appsv1.ControllerRevision{})
 		assert.Error(t, err)
 	})
 }

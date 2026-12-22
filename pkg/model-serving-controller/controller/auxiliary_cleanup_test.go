@@ -350,7 +350,7 @@ func TestSparseOrphanCleanupRequiresStableSurvivingCapacity(t *testing.T) {
 					pod.Status.Conditions[0].Status = corev1.ConditionFalse
 				case "in-place":
 					pod.Annotations = map[string]string{workload.InPlaceUpdateStateAnnotationKey: `{"revision":"target","patched":{"main":{"image":"next"}}}`}
-					require.True(t, inplace.Updating(pod), "fixture must be logically unavailable despite stale Ready")
+					require.True(t, inplace.IsUpdating(pod), "fixture must be logically unavailable despite stale Ready")
 				case "foreign-pod":
 					pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(ms, workload.ModelServingKind)}
 					pod.OwnerReferences[0].UID = "foreign"
@@ -410,7 +410,7 @@ func TestInPlaceFallbackPropagatesCleanupFailure(t *testing.T) {
 				return false, nil, nil
 			})
 			if path == "resume-recreate" {
-				err = c.recreateInPlaceUnit(context.Background(), ms, &inPlaceUnit{groupName: "cleanup-0", roleName: "infer", roleID: "infer-0"})
+				err = c.recreateUnit(context.Background(), ms, &inPlaceUnit{groupName: "cleanup-0", roleName: "infer", roleID: "infer-0"})
 			} else {
 				err = c.updateRole(context.Background(), ms, "cleanup-0", "infer", "infer-0", utils.ModelServingRevision(ms))
 			}

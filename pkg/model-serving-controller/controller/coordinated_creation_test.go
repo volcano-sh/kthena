@@ -221,7 +221,7 @@ func TestCoordinatedCreationRejectsLiveForeignDespiteStaleOwnedLister(t *testing
 
 	// Exercise the AlreadyExists boundary directly: scaleUpRoles would already
 	// see the stale entry's indexed ordinal as occupied and never reach it.
-	err := c.CreatePodsByRole(withCoordinatedRound(context.Background(), ms), *role.DeepCopy(), ms, 0, 0, revision, utils.CalRoleTemplateHash(role))
+	_, err := c.createPodsByRole(withCoordinatedRound(context.Background(), ms), *role.DeepCopy(), ms, 0, 0, revision)
 	require.ErrorContains(t, err, "does not match expected identity")
 	require.ErrorContains(t, err, "owner=false")
 	entryAttempted, entryReadLive := false, false

@@ -333,3 +333,71 @@ func TestDesiredRevisionFailureStillBoundsReplicaDecrease(t *testing.T) {
 		}
 	}
 }
+
+func TestRevisionErrorPreservesMarkedSurgeWhenWorkerReplicasShrinksToZero(t *testing.T) {
+	for _, strategy := range []api.RolloutStrategyType{api.ServingGroupRollingUpdate, api.RoleRollingUpdate} {
+		t.Run(string(strategy), func(t *testing.T) {
+			c := newAppliedHistoryController(t)
+			old := appliedHistoryWorkload(strategy, "image:v1", 1)
+			current := appliedHistoryWorkload(strategy, "image:v2", 0)
+			cfg := api.RollingUpdateConfiguration{
+				Partition: ptr.To(intstr.FromInt(0)), MaxUnavailable: ptr.To(intstr.FromInt(1)), MaxSurge: ptr.To(intstr.FromInt(1)),
+			}
+			current.Spec.RecoveryPolicy = api.RoleRecreate
+			current.Spec.RolloutStrategy.UpdateMethod = api.InPlaceUpdateMethod
+			if strategy == api.ServingGroupRollingUpdate {
+				old.Spec.Replicas, current.Spec.Replicas = ptr.To[int32](2), ptr.To[int32](2)
+				current.Spec.RolloutStrategy.RollingUpdateConfiguration = &cfg
+			} else {
+				old.Spec.Template.Roles[0].Replicas, current.Spec.Template.Roles[0].Replicas = ptr.To[int32](2), ptr.To[int32](2)
+				current.Spec.Template.Roles[0].RollingUpdateConfiguration = cfg
+			}
+			current.Status.CurrentRevision, current.Status.UpdateRevision = "old", "new"
+			recordTestRevision(t, c.kubeClientSet, old, "old")
+
+			for ordinal := 0; ordinal < 3; ordinal++ {
+				workload, revision := old, "old"
+				if ordinal == 2 {
+					workload, revision = current, "new"
+				}
+				groupOrdinal, roleOrdinal := ordinal, 0
+				if strategy == api.RoleRollingUpdate {
+					groupOrdinal, roleOrdinal = 0, ordinal
+				}
+				seedAppliedRole(t, c, workload, workload.Spec.Template.Roles[0], groupOrdinal, roleOrdinal, revision, -1)
+				group := utils.GenerateServingGroupName(current.Name, groupOrdinal)
+				if ordinal == 2 {
+					scope := surgeServingGroup
+					if strategy == api.RoleRollingUpdate {
+						scope = surgeRole
+					}
+					podName := utils.GeneratePodName(group, utils.GenerateRoleID("decode", roleOrdinal), 0)
+					pod, err := c.kubeClientSet.CoreV1().Pods(current.Namespace).Get(context.Background(), podName, metav1.GetOptions{})
+					require.NoError(t, err)
+					setSurgeScope(pod, scope)
+					_, err = c.kubeClientSet.CoreV1().Pods(current.Namespace).Update(context.Background(), pod, metav1.UpdateOptions{})
+					require.NoError(t, err)
+					require.NoError(t, c.podsInformer.GetIndexer().Update(pod))
+				}
+				require.NoError(t, c.store.UpdateRoleStatus(utils.GetNamespaceName(current), group, "decode", utils.GenerateRoleID("decode", roleOrdinal), datastore.RoleRunning))
+				require.NoError(t, c.store.UpdateServingGroupStatus(utils.GetNamespaceName(current), group, datastore.ServingGroupRunning))
+			}
+
+			require.NoError(t, c.modelServingsInformer.GetIndexer().Add(current))
+			_, err := c.modelServingClient.WorkloadV1alpha1().ModelServings(current.Namespace).Create(context.Background(), current, metav1.CreateOptions{})
+			require.NoError(t, err)
+
+			client := c.kubeClientSet.(*kubefake.Clientset)
+			client.PrependReactor("list", "controllerrevisions", func(kt.Action) (bool, runtime.Object, error) {
+				return true, nil, fmt.Errorf("injected desired revision list failure")
+			})
+			client.ClearActions()
+
+			err = c.syncModelServing(context.Background(), namespacedKey(current.Namespace, current.Name))
+			require.ErrorContains(t, err, "injected desired revision list failure")
+			for _, action := range client.Actions() {
+				require.False(t, action.Matches("delete", "pods"), "marked surge must be retained while desired revision is unresolved")
+			}
+		})
+	}
+}

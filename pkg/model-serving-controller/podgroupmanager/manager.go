@@ -44,7 +44,6 @@ import (
 	volcanoschedulerlister "volcano.sh/apis/pkg/client/listers/scheduling/v1beta1"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
-	"github.com/volcano-sh/kthena/pkg/model-serving-controller/datastore"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
 
@@ -522,31 +521,6 @@ func (m *Manager) CleanupPodGroups(ctx context.Context, ms *workloadv1alpha1.Mod
 	}
 
 	return nil
-}
-
-// calculateRequiredRoleNames is used in Role scale up scenario to get the roleName list that need scale up.
-// Therefore, the default value for `expectedReplicas` is greater than `length(RoleList)`.
-// Or the Role update scenario. (This scenario is This scenario is relatively rare. Since it is not permitted to modify an already configured gangPolicy,
-// and in practical applications, the workerReplicas within a deployed role are rarely altered.)
-func calculateRequiredRoleNames(expectedReplicas int, existRoleList []datastore.Role, roleName string) []datastore.Role {
-	maxIndex := -1
-	if len(existRoleList) > 0 {
-		// As the existRoleList is already sorted in ascending order by index, the maxIndex represents the index of the last role.
-		_, maxIndex = utils.GetParentNameAndOrdinal(existRoleList[len(existRoleList)-1].Name)
-	}
-
-	toCreate := expectedReplicas - len(existRoleList)
-	if toCreate <= 0 {
-		return existRoleList
-	}
-
-	for i := 0; i < toCreate; i++ {
-		newIndex := maxIndex + 1 + i
-		existRoleList = append(existRoleList, datastore.Role{
-			Name: utils.GenerateRoleID(roleName, newIndex),
-		})
-	}
-	return existRoleList
 }
 
 // AnnotatePodWithPodGroup annotates a pod with the appropriate PodGroup information

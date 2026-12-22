@@ -371,10 +371,6 @@ func (c *ModelServingController) retireCoordinatedSurge(ctx context.Context, ms 
 	return true, nil
 }
 
-func (c *ModelServingController) refreshCoordinatedAvailability(ms *api.ModelServing) error {
-	return c.refreshCoordinatedAvailabilityInRound(withCoordinatedRound(context.Background(), ms), ms)
-}
-
 // protectedRoleNames returns the names of the roles whose ordinal is below the
 // rollout partition. A role rolling update must never replace these instances,
 // so they are excluded from the eligible candidates.

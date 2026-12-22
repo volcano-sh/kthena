@@ -310,7 +310,7 @@ func TestRolePodGroupHistoricalCompleteButInPlaceUpdatingIsNotReady(t *testing.T
 				state, err := json.Marshal(inplace.State{Revision: "new", Patched: map[string]inplace.PatchedContainer{"main": {Image: "image:v2"}}})
 				require.NoError(t, err)
 				pod.Annotations = map[string]string{workloadv1alpha1.InPlaceUpdateStateAnnotationKey: string(state)}
-				require.True(t, inplace.Updating(pod), "fixture retains stale Ready while an in-place update is unfinished")
+				require.True(t, inplace.IsUpdating(pod), "fixture retains stale Ready while an in-place update is unfinished")
 				require.NoError(t, c.podsInformer.GetIndexer().Update(pod))
 				ready, err = c.checkRoleReady(ms, group, "decode", "decode-0")
 				require.NoError(t, err)

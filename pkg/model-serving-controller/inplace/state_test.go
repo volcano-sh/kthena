@@ -73,7 +73,7 @@ func TestStatePredicates(t *testing.T) {
 		ready                 bool
 		status                corev1.ContainerStatus
 		wantInProgress        bool
-		wantCompleted         bool
+		wantFinished          bool
 		wantUpdating          bool
 		wantUnexpectedRestart bool
 	}{
@@ -81,21 +81,21 @@ func TestStatePredicates(t *testing.T) {
 		{name: "no state, crash loop", status: corev1.ContainerStatus{RestartCount: 1}, wantUnexpectedRestart: true},
 		{name: "started, stale ready before kubelet notices", state: started, ready: true, status: old, wantInProgress: true, wantUpdating: true},
 		{name: "started, restarted but not ready", state: started, status: updated, wantInProgress: true, wantUpdating: true},
-		{name: "started, restarted and ready", state: started, ready: true, status: updated, wantInProgress: true, wantCompleted: true},
+		{name: "started, restarted and ready", state: started, ready: true, status: updated, wantInProgress: true, wantFinished: true},
 		{
-			name: "started, old image crashed and restarted", state: started, ready: true, wantInProgress: true, wantUpdating: true, wantUnexpectedRestart: true,
+			name: "started, old image crashed and restarted", state: started, ready: true, wantInProgress: true, wantUpdating: true,
 			status: corev1.ContainerStatus{RestartCount: 2, ContainerID: "c2", Image: "registry/app:v1", ImageID: "id1"},
 		},
 		{
-			name: "started, extra crash on the target image is not completed", state: started, ready: true, wantInProgress: true, wantUpdating: true, wantUnexpectedRestart: true,
+			name: "started, extra crash on the target image is not finished", state: started, ready: true, wantInProgress: true, wantUpdating: true, wantUnexpectedRestart: true,
 			status: corev1.ContainerStatus{RestartCount: 3, ContainerID: "c3", Image: "registry/app:v2", ImageID: "id2"},
 		},
 		{
-			name: "started, runtime reports normalized name", state: started, ready: true, wantInProgress: true, wantCompleted: true,
+			name: "started, runtime reports normalized name", state: started, ready: true, wantInProgress: true, wantFinished: true,
 			status: corev1.ContainerStatus{RestartCount: 2, ContainerID: "c2", Image: "registry/app:v2", ImageID: "id2"},
 		},
 		{
-			name: "started, runtime reports a digest instead of the name", state: started, ready: true, wantInProgress: true, wantCompleted: true,
+			name: "started, runtime reports a digest instead of the name", state: started, ready: true, wantInProgress: true, wantFinished: true,
 			status: corev1.ContainerStatus{RestartCount: 2, ContainerID: "c2", Image: "sha256:abcd", ImageID: "id2"},
 		},
 		{
@@ -103,7 +103,7 @@ func TestStatePredicates(t *testing.T) {
 			wantInProgress: true, wantUpdating: true, wantUnexpectedRestart: true,
 		},
 		{
-			name: "first start after fixing a bad image has no restart", wantInProgress: true, wantCompleted: true, ready: true,
+			name: "first start after fixing a bad image has no restart", wantInProgress: true, wantFinished: true, ready: true,
 			state:  &State{Revision: "v2", Patched: map[string]PatchedContainer{"main": {Image: "app:v2"}}, Expected: map[string]int32{"main": 1}},
 			status: corev1.ContainerStatus{ContainerID: "c1", Image: "docker.io/library/app:v2", ImageID: "id2"},
 		},
@@ -113,7 +113,7 @@ func TestStatePredicates(t *testing.T) {
 			status: corev1.ContainerStatus{ContainerID: "c1", Image: "sha256:old", ImageID: "id1"},
 		},
 		{
-			name: "digest-pinned target matches a tagless runtime report", ready: true, wantInProgress: true, wantCompleted: true,
+			name: "digest-pinned target matches a tagless runtime report", ready: true, wantInProgress: true, wantFinished: true,
 			state:  &State{Revision: "v2", Patched: map[string]PatchedContainer{"main": {Image: "app:v2@sha256:" + digest, PrevContainerID: "c1", PrevImageID: "id1"}}, Expected: map[string]int32{"main": 2}},
 			status: corev1.ContainerStatus{RestartCount: 2, ContainerID: "c2", Image: "docker.io/library/app@sha256:" + digest, ImageID: "id2"},
 		},
@@ -124,14 +124,70 @@ func TestStatePredicates(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			pod := podWithState(t, tt.state, tt.ready, tt.status)
 			assert.Equal(t, tt.wantInProgress, InProgress(pod))
-			assert.Equal(t, tt.wantCompleted, Completed(pod))
-			assert.Equal(t, tt.wantUpdating, Updating(pod))
-			assert.Equal(t, tt.wantUnexpectedRestart, UnexpectedRestart(pod))
+			assert.Equal(t, tt.wantFinished, IsFinished(pod))
+			assert.Equal(t, tt.wantUpdating, IsUpdating(pod))
+			assert.Equal(t, tt.wantUnexpectedRestart, HasUnexpectedRestart(pod))
 		})
 	}
 }
 
-func TestStartKeepsExpectedRestartsAcrossUpdates(t *testing.T) {
+func TestImagesUpdatedWaitsForKubeletToObserveTheSpec(t *testing.T) {
+	state := &State{
+		Revision: "v2",
+		Patched:  map[string]PatchedContainer{"main": {Image: "registry/app:v2", PrevContainerID: "c1", PrevImageID: "id1"}},
+		Expected: map[string]int32{"main": 1},
+	}
+	updated := corev1.ContainerStatus{RestartCount: 1, ContainerID: "c2", Image: "registry/app:v2", ImageID: "id2"}
+	tests := []struct {
+		name               string
+		generation         int64
+		observedGeneration int64
+		want               bool
+	}{
+		{name: "kubelet observed the patched spec", generation: 2, observedGeneration: 2, want: true},
+		{name: "kubelet has not observed the patched spec", generation: 2, observedGeneration: 1},
+		// A later spec change (for example an image edit) must be observed too.
+		{name: "kubelet lags behind a later spec change", generation: 3, observedGeneration: 2},
+		// Pods patched by an earlier release on a cluster without generation tracking.
+		{name: "cluster without generation tracking", want: true},
+		// The API server sets metadata.generation since Kubernetes 1.33, also where kubelet
+		// does not report status.observedGeneration. New updates fall back to recreation there,
+		// but one an earlier release started must still finish.
+		{name: "update an earlier release started where kubelet does not report observedGeneration", generation: 2, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := podWithState(t, state, true, updated)
+			pod.Generation, pod.Status.ObservedGeneration = tt.generation, tt.observedGeneration
+			assert.Equal(t, tt.want, GetState(pod).ImagesUpdated(pod))
+			// Another actor may change the spec at any time (a resize, a toleration). A lagging
+			// observedGeneration only delays completion; it must not turn the expected update
+			// restart into a crash, which would send the Pod to recovery.
+			assert.False(t, GetState(pod).HasUnexpectedRestart(pod))
+		})
+	}
+}
+
+func TestTracksGeneration(t *testing.T) {
+	tests := []struct {
+		name               string
+		generation         int64
+		observedGeneration int64
+		want               bool
+	}{
+		{name: "API server and kubelet track generation", generation: 1, observedGeneration: 1, want: true},
+		{name: "kubelet does not report observedGeneration", generation: 1},
+		{name: "API server does not set generation"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Generation: tt.generation}, Status: corev1.PodStatus{ObservedGeneration: tt.observedGeneration}}
+			assert.Equal(t, tt.want, TracksGeneration(pod))
+		})
+	}
+}
+
+func TestUpdateImagesKeepsExpectedRestartsAcrossUpdates(t *testing.T) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "p", UID: "uid", ResourceVersion: "7"},
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "a", Image: "a:v2"}, {Name: "b", Image: "b:v1"}}},
@@ -143,29 +199,65 @@ func TestStartKeepsExpectedRestartsAcrossUpdates(t *testing.T) {
 	pod.Annotations = map[string]string{workloadv1alpha1.InPlaceUpdateStateAnnotationKey: `{"revision":"v2","startedAt":null,"expected":{"a":1},"done":true}`}
 	client := kubefake.NewSimpleClientset(pod)
 
-	started, err := Start(context.Background(), client, pod, map[string]string{"a": "a:v2", "b": "b:v2"}, "v3", time.Now())
+	started, err := UpdateImages(context.Background(), client, pod, map[string]string{"a": "a:v2", "b": "b:v2"}, "v3", time.Now())
 	require.NoError(t, err)
 	require.True(t, started)
 
 	got, err := client.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
 	require.NoError(t, err)
-	state := StateOf(got)
+	state := GetState(got)
 	require.NotNil(t, state)
 	assert.Equal(t, map[string]int32{"a": 1, "b": 1}, state.Expected, "an earlier update restart stays expected")
 	assert.Equal(t, map[string]PatchedContainer{"b": {Image: "b:v2", PrevContainerID: "b0", PrevImageID: "ib1"}}, state.Patched)
 	assert.Equal(t, "b:v2", got.Spec.Containers[1].Image)
 }
 
-func TestUnexpectedRestartInitContainer(t *testing.T) {
-	pod := podWithState(t, nil, true, corev1.ContainerStatus{})
-	pod.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: "init", RestartCount: 1}}
-	assert.True(t, UnexpectedRestart(pod))
+func TestUpdateImagesNeverRedirectsAnUnfinishedUpdate(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "p", UID: "uid", ResourceVersion: "7"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "app:v1"}}},
+		Status:     corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "main", ContainerID: "c1", ImageID: "id1"}}},
+	}
+	client := kubefake.NewSimpleClientset(pod)
+	_, err := UpdateImages(context.Background(), client, pod, map[string]string{"main": "app:v2"}, "v2", time.Now())
+	require.NoError(t, err)
+	pod, err = client.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
+	require.NoError(t, err)
 
-	pod.Status.Phase = corev1.PodSucceeded
-	assert.False(t, UnexpectedRestart(pod))
+	tests := []struct {
+		name        string
+		image       string
+		revision    string
+		wantStarted bool
+		wantErr     bool
+	}{
+		{name: "same revision is a no-op", image: "app:v2", revision: "v2"},
+		{name: "another revision is refused", image: "app:v3", revision: "v3", wantErr: true},
+		{name: "a revert is refused", image: "app:v1", revision: "v1", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			started, err := UpdateImages(context.Background(), client, pod, map[string]string{"main": tt.image}, tt.revision, time.Now())
+			assert.Equal(t, tt.wantErr, err != nil)
+			assert.Equal(t, tt.wantStarted, started)
+			got, err := client.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, "app:v2", got.Spec.Containers[0].Image)
+			assert.Equal(t, "v2", GetState(got).Revision)
+		})
+	}
 }
 
-func TestTargetImages(t *testing.T) {
+func TestHasUnexpectedRestartInitContainer(t *testing.T) {
+	pod := podWithState(t, nil, true, corev1.ContainerStatus{})
+	pod.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: "init", RestartCount: 1}}
+	assert.True(t, HasUnexpectedRestart(pod))
+
+	pod.Status.Phase = corev1.PodSucceeded
+	assert.False(t, HasUnexpectedRestart(pod))
+}
+
+func TestTemplateImages(t *testing.T) {
 	template := func(image string) workloadv1alpha1.PodTemplateSpec {
 		return workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: image}}}}
 	}
@@ -186,12 +278,12 @@ func TestTargetImages(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: tt.labels}}
-			assert.Equal(t, tt.want, TargetImages(ms, pod))
+			assert.Equal(t, tt.want, TemplateImages(ms, pod))
 		})
 	}
 }
 
-func TestStateOfMigratesLegacyAnnotation(t *testing.T) {
+func TestGetStateReadsAnnotationsOfEarlierReleases(t *testing.T) {
 	annotate := func(raw string) *corev1.Pod {
 		pod := podWithState(t, nil, true, corev1.ContainerStatus{RestartCount: 1, ContainerID: "c2", Image: "app:v2", ImageID: "id2"})
 		pod.Annotations[workloadv1alpha1.InPlaceUpdateStateAnnotationKey] = raw
@@ -201,41 +293,48 @@ func TestStateOfMigratesLegacyAnnotation(t *testing.T) {
 	tests := []struct {
 		name           string
 		raw            string
+		wantState      bool
 		wantInProgress bool
-		wantCompleted  bool
+		wantFinished   bool
 		wantUnexpected bool
-		wantRevision   string
 	}{
 		{
-			name:         "finished update keeps its expected restart",
-			raw:          `{"version":1,"phase":"Done","targetRevision":"v2","baseline":{"main":{"containerID":"c2","restartCount":1}}}`,
-			wantRevision: "v2",
+			name:      "v1.1.0 finished update keeps its expected restart and ignores revert fields",
+			raw:       `{"revision":"v2","startedAt":null,"expected":{"main":1},"done":true,"revertUntil":"2026-01-01T00:00:00Z","revertBaseline":{"main":0}}`,
+			wantState: true,
 		},
 		{
-			name:           "unfinished update that already restarted completes",
-			raw:            `{"version":1,"phase":"Patched","targetRevision":"v2","baseline":{"main":{"containerID":"c1","restartCount":0}},"patched":{"main":{"image":"app:v2","imageID":"id1"}}}`,
-			wantInProgress: true, wantCompleted: true, wantRevision: "v2",
+			name:           "v1.1.0 unfinished update that already restarted finishes",
+			raw:            `{"revision":"v2","startedAt":null,"patched":{"main":{"image":"app:v2","prevImage":"app:v1","prevContainerID":"c1","prevImageID":"id1"}},"expected":{"main":1}}`,
+			wantState:      true,
+			wantInProgress: true, wantFinished: true,
 		},
 		{
-			name:           "unfinished update whose container has not restarted keeps waiting",
-			raw:            `{"version":1,"phase":"Patched","targetRevision":"v2","baseline":{"main":{"containerID":"c2","restartCount":1}},"patched":{"main":{"image":"app:v2","imageID":"id2"}}}`,
-			wantInProgress: true, wantRevision: "v2",
+			name:           "v1.1.0 unfinished update whose container has not restarted keeps waiting",
+			raw:            `{"revision":"v2","startedAt":null,"patched":{"main":{"image":"app:v2","prevContainerID":"c2","prevImageID":"id2"}},"expected":{"main":2}}`,
+			wantState:      true,
+			wantInProgress: true,
 		},
+		{
+			// This format was never released; without a revision it carries no usable state.
+			name:           "unreleased versioned format is no state",
+			raw:            `{"version":1,"phase":"Done","targetRevision":"v2"}`,
+			wantUnexpected: true,
+		},
+		{name: "malformed annotation is no state", raw: `{`, wantUnexpected: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			pod := annotate(tt.raw)
-			state := StateOf(pod)
-			require.NotNil(t, state)
-			assert.Equal(t, tt.wantRevision, state.Revision)
+			assert.Equal(t, tt.wantState, GetState(pod) != nil)
 			assert.Equal(t, tt.wantInProgress, InProgress(pod))
-			assert.Equal(t, tt.wantCompleted, Completed(pod))
-			assert.Equal(t, tt.wantUnexpected, UnexpectedRestart(pod))
+			assert.Equal(t, tt.wantFinished, IsFinished(pod))
+			assert.Equal(t, tt.wantUnexpected, HasUnexpectedRestart(pod))
 		})
 	}
 }
 
-func TestCompleteDropsUnusedRestartAllowance(t *testing.T) {
+func TestCompleteUpdateDropsUnusedRestartAllowance(t *testing.T) {
 	tests := []struct {
 		name         string
 		restartCount int32
@@ -252,11 +351,11 @@ func TestCompleteDropsUnusedRestartAllowance(t *testing.T) {
 			pod.Namespace, pod.Name = "ns", "p"
 			client := kubefake.NewSimpleClientset(pod)
 
-			require.NoError(t, Complete(context.Background(), client, pod, "v2", ""))
+			require.NoError(t, CompleteUpdate(context.Background(), client, pod, "v2", ""))
 
 			got, err := client.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
 			require.NoError(t, err)
-			done := StateOf(got)
+			done := GetState(got)
 			require.NotNil(t, done)
 			assert.True(t, done.Done)
 			assert.Equal(t, tt.want, done.Expected["main"])
@@ -264,7 +363,7 @@ func TestCompleteDropsUnusedRestartAllowance(t *testing.T) {
 	}
 }
 
-func TestStartBaselinesEarlierRestarts(t *testing.T) {
+func TestUpdateImagesBaselinesEarlierRestarts(t *testing.T) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "p", UID: "uid", ResourceVersion: "1"},
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "app:v1"}, {Name: "side", Image: "side:v1"}}},
@@ -279,11 +378,11 @@ func TestStartBaselinesEarlierRestarts(t *testing.T) {
 	}
 	client := kubefake.NewSimpleClientset(pod)
 
-	_, err := Start(context.Background(), client, pod, map[string]string{"main": "app:v2", "side": "side:v1"}, "v2", time.Now())
+	_, err := UpdateImages(context.Background(), client, pod, map[string]string{"main": "app:v2", "side": "side:v1"}, "v2", time.Now())
 	require.NoError(t, err)
 	got, err := client.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
 	require.NoError(t, err)
-	state := StateOf(got)
+	state := GetState(got)
 	require.NotNil(t, state)
 	assert.Equal(t, map[string]int32{"main": 2}, state.Expected, "earlier restart plus the update restart")
 
@@ -291,11 +390,11 @@ func TestStartBaselinesEarlierRestarts(t *testing.T) {
 	got.Status = pod.Status
 	kubeletRestart := &got.Status.ContainerStatuses[0]
 	kubeletRestart.RestartCount, kubeletRestart.ContainerID, kubeletRestart.Image, kubeletRestart.ImageID = 2, "c2", "app:v2", "id2"
-	assert.False(t, UnexpectedRestart(got))
-	assert.True(t, Completed(got))
+	assert.False(t, HasUnexpectedRestart(got))
+	assert.True(t, IsFinished(got))
 }
 
-func TestCompletedRequiresLiveSpecToKeepTargetImage(t *testing.T) {
+func TestFinishedRequiresLiveSpecToKeepTargetImage(t *testing.T) {
 	state := &State{
 		Revision: "v2",
 		Patched:  map[string]PatchedContainer{"main": {Image: "registry/app:v2", PrevContainerID: "c1", PrevImageID: "id1"}},
@@ -316,7 +415,7 @@ func TestCompletedRequiresLiveSpecToKeepTargetImage(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			pod := podWithState(t, state, true, status)
 			pod.Spec.Containers = tt.containers
-			assert.Equal(t, tt.want, Completed(pod))
+			assert.Equal(t, tt.want, IsFinished(pod))
 		})
 	}
 }
@@ -353,9 +452,9 @@ func TestMissingContainers(t *testing.T) {
 	}
 }
 
-func TestImagesToPatch(t *testing.T) {
-	pod := func(images map[string]string, state *State) *corev1.Pod {
-		p := podWithState(t, state, true, corev1.ContainerStatus{})
+func TestChangedImages(t *testing.T) {
+	pod := func(images map[string]string) *corev1.Pod {
+		p := podWithState(t, nil, true, corev1.ContainerStatus{})
 		p.Spec.Containers = nil
 		for _, name := range []string{"main", "sidecar"} {
 			if image, ok := images[name]; ok {
@@ -375,42 +474,32 @@ func TestImagesToPatch(t *testing.T) {
 		wantImages map[string]string
 		wantDrift  []string
 	}{
-		{name: "changed container on the source image", pod: pod(source, nil), target: target, source: source, wantImages: map[string]string{"main": "app:v2"}},
-		{name: "unchanged container rewritten by a webhook is kept", pod: pod(map[string]string{"main": "app:v1", "sidecar": "side:injected"}, nil), target: target, source: source, wantImages: map[string]string{"main": "app:v2"}},
-		{name: "changed container rewritten by a webhook is drift", pod: pod(map[string]string{"main": "app:injected", "sidecar": "side:v1"}, nil), target: target, source: source, wantImages: map[string]string{}, wantDrift: []string{"main"}},
-		{
-			name: "container patched by an unfinished update is patched again", target: map[string]string{"main": "app:v3"}, source: source,
-			pod:        pod(map[string]string{"main": "app:v2"}, &State{Revision: "v2", Patched: map[string]PatchedContainer{"main": {Image: "app:v2"}}}),
-			wantImages: map[string]string{"main": "app:v3"},
-		},
-		{
-			name: "earlier patched container edited externally is drift", target: map[string]string{"main": "app:v3"}, source: source,
-			pod:        pod(map[string]string{"main": "app:hotfix"}, &State{Revision: "v2", Patched: map[string]PatchedContainer{"main": {Image: "app:v2"}}}),
-			wantImages: map[string]string{}, wantDrift: []string{"main"},
-		},
+		{name: "changed container on the source image", pod: pod(source), target: target, source: source, wantImages: map[string]string{"main": "app:v2"}},
+		{name: "unchanged container rewritten by a webhook is kept", pod: pod(map[string]string{"main": "app:v1", "sidecar": "side:injected"}), target: target, source: source, wantImages: map[string]string{"main": "app:v2"}},
+		{name: "changed container rewritten by a webhook is drift", pod: pod(map[string]string{"main": "app:injected", "sidecar": "side:v1"}), target: target, source: source, wantImages: map[string]string{}, wantDrift: []string{"main"}},
 		{
 			name: "container already at the target without an update of ours is drift", target: target, source: source,
-			pod:        pod(map[string]string{"main": "app:v2", "sidecar": "side:v1"}, nil),
+			pod:        pod(map[string]string{"main": "app:v2", "sidecar": "side:v1"}),
 			wantImages: map[string]string{}, wantDrift: []string{"main"},
 		},
-		{name: "no source patches only earlier patched containers", pod: pod(source, nil), target: target, wantImages: map[string]string{}, wantDrift: []string{"main"}},
+		{name: "no source template is drift", pod: pod(source), target: target, wantImages: map[string]string{}, wantDrift: []string{"main"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			images, drift := ImagesToPatch(tt.pod, tt.target, tt.source)
+			images, drift := ChangedImages(tt.pod, tt.target, tt.source)
 			assert.Equal(t, tt.wantImages, images)
 			assert.Equal(t, tt.wantDrift, drift)
 		})
 	}
 }
 
-func TestOnTargetIgnoresCrashes(t *testing.T) {
+func TestImagesUpdatedIgnoresCrashes(t *testing.T) {
 	state := &State{
 		Revision: "v2",
 		Patched:  map[string]PatchedContainer{"main": {Image: "registry/app:v2", PrevContainerID: "c1", PrevImageID: "id1"}},
 		Expected: map[string]int32{"main": 2},
 	}
 	pod := podWithState(t, state, true, corev1.ContainerStatus{RestartCount: 3, ContainerID: "c3", Image: "registry/app:v2", ImageID: "id2"})
-	assert.True(t, OnTarget(pod))
-	assert.False(t, Completed(pod))
+	assert.True(t, state.ImagesUpdated(pod))
+	assert.False(t, IsFinished(pod))
 }

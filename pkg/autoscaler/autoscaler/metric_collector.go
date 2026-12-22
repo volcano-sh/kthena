@@ -289,7 +289,7 @@ func evaluatePodsReadiness(pods []*corev1.Pod) (unreadyPods sets.Set[string], fa
 		if !inferControllerUtils.IsPodRunningAndReady(pod) {
 			unreadyPods.Insert(metricPodKey(pod))
 		}
-		if util.IsPodFailed(pod) || inplace.UnexpectedRestart(pod) {
+		if util.IsPodFailed(pod) || inplace.HasUnexpectedRestart(pod) {
 			failed = true
 		}
 	}

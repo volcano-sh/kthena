@@ -235,7 +235,7 @@ func TestUpdateModelServingStatusUnschedulableReplicas(t *testing.T) {
 				require.NoError(t, c.podsInformer.GetIndexer().Add(worker))
 			}
 
-			require.NoError(t, c.UpdateModelServingStatus(ms, unschedulableTestRevision))
+			require.NoError(t, updateModelServingStatusForTest(c, ms, unschedulableTestRevision))
 
 			actual, err := c.modelServingClient.WorkloadV1alpha1().ModelServings(ms.Namespace).Get(context.Background(), ms.Name, metav1.GetOptions{})
 			require.NoError(t, err)

@@ -283,7 +283,7 @@ func rolePodsComplete(ms *workloadv1alpha1.ModelServing, groupName, roleID strin
 	}
 	for ordinal := 0; ordinal <= int(role.WorkerReplicas); ordinal++ {
 		pod := members[utils.GeneratePodName(groupName, roleID, ordinal)]
-		if pod == nil || (requireReady && (pod.DeletionTimestamp != nil || !utils.IsPodRunningAndReady(pod) || inplace.Updating(pod))) {
+		if pod == nil || (requireReady && (pod.DeletionTimestamp != nil || !utils.IsPodRunningAndReady(pod) || inplace.IsUpdating(pod))) {
 			return false
 		}
 	}

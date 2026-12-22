@@ -87,78 +87,63 @@ func (c *ModelServingController) markedPods(ms *workloadv1alpha1.ModelServing, s
 	return marked, nil
 }
 
-// surgeServingGroups returns the marked ServingGroups beyond the desired range.
+func collectSurgeUnits[T any](c *ModelServingController, ms *workloadv1alpha1.ModelServing, scope, index string, items []T, replicas int, nameOf func(T) string, keyOf func(string) string) (sets.Set[string], error) {
+	surge := sets.New[string]()
+	for _, item := range items {
+		name := nameOf(item)
+		if _, ordinal := utils.GetParentNameAndOrdinal(name); ordinal < replicas {
+			continue
+		}
+		marked, err := c.markedPods(ms, scope, index, keyOf(name))
+		if err != nil {
+			return nil, err
+		}
+		if len(marked) > 0 {
+			surge.Insert(name)
+		}
+	}
+	return surge, nil
+}
+
+func adoptSurgeUnits[T any](ctx context.Context, c *ModelServingController, ms *workloadv1alpha1.ModelServing, scope, index string, items []T, replicas int, nameOf func(T) string, keyOf func(string) string) error {
+	for _, item := range items {
+		name := nameOf(item)
+		if _, ordinal := utils.GetParentNameAndOrdinal(name); ordinal >= replicas {
+			continue
+		}
+		marked, err := c.markedPods(ms, scope, index, keyOf(name))
+		if err != nil {
+			return err
+		}
+		c.clearSurgeMarker(ctx, ms, marked)
+	}
+	return nil
+}
+
 func (c *ModelServingController) surgeServingGroups(ms *workloadv1alpha1.ModelServing, groups []datastore.ServingGroup) (sets.Set[string], error) {
-	surge := sets.New[string]()
 	if !servingGroupRollout(ms) {
-		return surge, nil
+		return sets.New[string](), nil
 	}
-	for _, group := range groups {
-		if _, ordinal := utils.GetParentNameAndOrdinal(group.Name); ordinal < modelServingReplicas(ms) {
-			continue
-		}
-		marked, err := c.markedPods(ms, surgeServingGroup, GroupNameKey, servingGroupPodKey(ms, group.Name))
-		if err != nil {
-			return nil, err
-		}
-		if len(marked) > 0 {
-			surge.Insert(group.Name)
-		}
-	}
-	return surge, nil
+	return collectSurgeUnits(c, ms, surgeServingGroup, GroupNameKey, groups, modelServingReplicas(ms),
+		func(g datastore.ServingGroup) string { return g.Name }, func(n string) string { return servingGroupPodKey(ms, n) })
 }
 
-// surgeRoles returns the marked instances of a Role beyond its desired range.
 func (c *ModelServingController) surgeRoles(ms *workloadv1alpha1.ModelServing, groupName string, role workloadv1alpha1.Role, instances []datastore.Role) (sets.Set[string], error) {
-	surge := sets.New[string]()
 	if !independentRoleRollout(ms) {
-		return surge, nil
+		return sets.New[string](), nil
 	}
-	for _, instance := range instances {
-		if _, ordinal := utils.GetParentNameAndOrdinal(instance.Name); ordinal < roleReplicas(role) {
-			continue
-		}
-		marked, err := c.markedPods(ms, surgeRole, RoleIDKey, rolePodKey(ms, groupName, role.Name, instance.Name))
-		if err != nil {
-			return nil, err
-		}
-		if len(marked) > 0 {
-			surge.Insert(instance.Name)
-		}
-	}
-	return surge, nil
+	return collectSurgeUnits(c, ms, surgeRole, RoleIDKey, instances, roleReplicas(role),
+		func(r datastore.Role) string { return r.Name }, func(n string) string { return rolePodKey(ms, groupName, role.Name, n) })
 }
 
-// adoptServingGroupSurge turns the marked ServingGroups that a replica
-// increase moved into the desired range into regular replicas. Otherwise a
-// later scale-down would treat them as surge again.
 func (c *ModelServingController) adoptServingGroupSurge(ctx context.Context, ms *workloadv1alpha1.ModelServing, groups []datastore.ServingGroup) error {
-	for _, group := range groups {
-		if _, ordinal := utils.GetParentNameAndOrdinal(group.Name); ordinal >= modelServingReplicas(ms) {
-			continue
-		}
-		marked, err := c.markedPods(ms, surgeServingGroup, GroupNameKey, servingGroupPodKey(ms, group.Name))
-		if err != nil {
-			return err
-		}
-		c.clearSurgeMarker(ctx, ms, marked)
-	}
-	return nil
+	return adoptSurgeUnits(ctx, c, ms, surgeServingGroup, GroupNameKey, groups, modelServingReplicas(ms),
+		func(g datastore.ServingGroup) string { return g.Name }, func(n string) string { return servingGroupPodKey(ms, n) })
 }
 
-// adoptRoleSurge is adoptServingGroupSurge for the instances of a Role.
 func (c *ModelServingController) adoptRoleSurge(ctx context.Context, ms *workloadv1alpha1.ModelServing, groupName string, role workloadv1alpha1.Role, instances []datastore.Role) error {
-	for _, instance := range instances {
-		if _, ordinal := utils.GetParentNameAndOrdinal(instance.Name); ordinal >= roleReplicas(role) {
-			continue
-		}
-		marked, err := c.markedPods(ms, surgeRole, RoleIDKey, rolePodKey(ms, groupName, role.Name, instance.Name))
-		if err != nil {
-			return err
-		}
-		c.clearSurgeMarker(ctx, ms, marked)
-	}
-	return nil
+	return adoptSurgeUnits(ctx, c, ms, surgeRole, RoleIDKey, instances, roleReplicas(role),
+		func(r datastore.Role) string { return r.Name }, func(n string) string { return rolePodKey(ms, groupName, role.Name, n) })
 }
 
 // clearSurgeMarker removes the marker without replacing the Pods. The UID
@@ -183,6 +168,62 @@ func (c *ModelServingController) clearSurgeMarker(ctx context.Context, ms *workl
 			c.enqueueModelServingAfter(ms, enqueueAfter)
 		}
 	}
+}
+
+// rolloutRecreatesUnit predicts whether the rolling update recreates an outdated unit
+// of ms instead of updating it in place, so that replica sync provisions maxSurge for
+// it as with Recreate. It applies the template-only levels of the update decision
+// (inPlaceAllowed and restartScopeReason, see inplace_update.go); a unit that falls
+// back because of its live Pods gets no surge. roleName selects a Role instance unit
+// of RoleRollingUpdate and is empty for a ServingGroup unit. source is the template the
+// unit runs; nil judges ms alone and, for a ServingGroup unit, assumes that any Role
+// may change.
+func (c *ModelServingController) rolloutRecreatesUnit(ms, source *workloadv1alpha1.ModelServing, roleName string) bool {
+	if !c.inPlaceAllowed(ms, roleName) {
+		return true
+	}
+	if !anyRoleRestartsAlone(ms) {
+		klog.V(2).Infof("recoveryPolicy %s of ModelServing %s/%s restarts no Pod on its own, fall back to recreate", effectiveRecoveryPolicy(ms), ms.Namespace, ms.Name)
+		return true
+	}
+	if roleName != "" || source != nil {
+		return restartScopeReason(ms, source, roleName) != ""
+	}
+	for _, role := range ms.Spec.Template.Roles {
+		if roleReplicas(role) > 0 && coupledRestartReason(ms, nil, role.Name) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// outdatedGroupsUseInPlaceUpdate reports whether ServingGroupRollingUpdate may update
+// some outdated ServingGroup outside partition in place. When the rollout recreates
+// every one of them, maxSurge is provisioned just like Recreate.
+func (c *ModelServingController) outdatedGroupsUseInPlaceUpdate(
+	ctx context.Context,
+	ms *workloadv1alpha1.ModelServing,
+	groups []datastore.ServingGroup,
+	newRevision string,
+	partition int,
+) bool {
+	hasOutdated := false
+	for _, group := range groups {
+		if partitionProtected(group.Name, partition) || c.compareServingGroupTemplate(ctx, ms, group, newRevision) != templateDifferent {
+			continue
+		}
+		hasOutdated = true
+		source, err := c.revisionHistory(ctx, ms).workload(ctx, group.Revision)
+		if err != nil {
+			// Unknown history is conservative: do not provision surge prematurely,
+			// unless ms recreates every unit whatever template it runs.
+			return c.inPlaceAllowed(ms, "") && anyRoleRestartsAlone(ms)
+		}
+		if !c.rolloutRecreatesUnit(ms, source, "") {
+			return true
+		}
+	}
+	return !hasOutdated
 }
 
 // expectedWithSurge is the expected unit count once no outdated unit remains.

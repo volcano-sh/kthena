@@ -144,7 +144,3 @@ func (c *ModelServingController) stageCoordinatedExpansionGang(
 	}
 	return nil
 }
-
-func (c *ModelServingController) coordinatedPodGroupLayout(ms *workloadv1alpha1.ModelServing, group string) (*workloadv1alpha1.ModelServing, error) {
-	return c.coordinatedPodGroupLayoutInRound(context.Background(), ms, group)
-}
