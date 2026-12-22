@@ -25,20 +25,16 @@ import (
 )
 
 // NewRedisClient builds a client from REDIS_HOST, REDIS_PORT and REDIS_PASSWORD without connecting.
-func NewRedisClient(changes ...func(*redis.Options)) *redis.Client {
+func NewRedisClient() *redis.Client {
 	redisHost := LoadEnv("REDIS_HOST", "redis-server")
 	redisPort := LoadEnv("REDIS_PORT", "6379")
 	redisPassword := LoadEnv("REDIS_PASSWORD", "")
 
-	options := &redis.Options{
+	return redis.NewClient(&redis.Options{
 		Addr:     redisHost + ":" + redisPort,
 		Password: redisPassword,
 		DB:       0,
-	}
-	for _, change := range changes {
-		change(options)
-	}
-	return redis.NewClient(options)
+	})
 }
 
 func TryGetRedisClient() *redis.Client {

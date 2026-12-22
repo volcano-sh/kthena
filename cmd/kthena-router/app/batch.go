@@ -121,10 +121,12 @@ func (s *Server) startBatch(ctx context.Context, r *router.Router) <-chan struct
 
 // newBatchRedis is the batch API's own Redis client.
 func newBatchRedis() *redis.Client {
-	return utils.NewRedisClient(func(options *redis.Options) {
-		// Without this, go-redis waits for an answer past the time limit of a call.
-		options.ContextTimeoutEnabled = true
-	})
+	client := utils.NewRedisClient()
+	options := *client.Options()
+	_ = client.Close()
+	// Without this, go-redis waits for an answer past the time limit of a call.
+	options.ContextTimeoutEnabled = true
+	return redis.NewClient(&options)
 }
 
 // newBatchPipeline is the chain a batch line takes, as a listener's but with the batch identity in place of authentication; no port serves it.
