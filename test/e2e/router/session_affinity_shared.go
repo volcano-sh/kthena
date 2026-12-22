@@ -17,15 +17,24 @@ limitations under the License.
 package router
 
 // TestSessionAffinityModeShared covers Hard/Soft session affinity with the same
-// experiment setup as TestSessionStickyShared.
-//  1. Reuse the 1.5B sticky ModelServer/ModelRoute fixtures, random score, Filter
-//     disabled, header X-Sticky-Session, and selected_pod from router access logs.
-//  2. Soft keeps an idle session on one backend, isolates two session keys, and
-//     rebinds after the bound Pod is deleted.
-//  3. For a busy replica, switch to least-request scoring and the latency plugin
-//     mock so router on-flight counts are observable.
-//  4. Under that load, Hard and high-weight Soft keep the bound backend; low-weight
-//     Soft moves the session and persists the new binding.
+// experiment setup as TestSessionStickyShared: 1.5B sticky fixtures, random score,
+// Filter disabled, header X-Sticky-Session, and selected_pod from router access logs.
+//
+//  1. SoftSourceStickiness
+//     The same Soft session stays on one backend across repeated requests.
+//  2. SoftSessionKeyIsolation
+//     Two Soft session keys bind independently and do not share a backend.
+//  3. SoftFailoverDeletesStaleBinding
+//     After the bound Pod is deleted, the Soft session moves and keeps the new binding.
+//  4. BusyReplicaHardSoftTradeoff
+//     Switch to least-request scoring and the latency plugin mock, then load the
+//     bound backend so router on-flight counts are observable.
+//     4.1 HardKeepsBusyBackend
+//         Hard keeps the bound backend even when it is busy.
+//     4.2 WeakSoftMovesOffBusyBackend
+//         Low-weight Soft leaves the busy backend and persists the new binding.
+//     4.3 StrongSoftKeepsBusyBackend
+//         High-weight Soft keeps the bound backend even when it is busy.
 
 import (
 	"bytes"
