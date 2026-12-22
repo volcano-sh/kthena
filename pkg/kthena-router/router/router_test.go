@@ -3320,7 +3320,7 @@ func TestProxy_RetryBodyNotDrained(t *testing.T) {
 	// Give pod-2 an in-flight request so least-request scores pod-1 higher and
 	// it is always BestPods[0]. This guarantees the 503 is hit on pod-1 first,
 	// forcing a retry to pod-2.
-	store.IncrPodOnFlightRequests(types.NamespacedName{Name: "pod-retry-2", Namespace: "default"})
+	store.IncrPodOnFlightRequests(datastore.OnFlightPodOf(pod2))
 
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -3364,15 +3364,11 @@ type countingPodFlightAccountingStore struct {
 	decrCalls atomic.Int32
 }
 
-func (s *countingPodFlightAccountingStore) IncrPodOnFlightRequests(
-	_ types.NamespacedName,
-) {
+func (s *countingPodFlightAccountingStore) IncrPodOnFlightRequests(datastore.OnFlightPod) {
 	s.incrCalls.Add(1)
 }
 
-func (s *countingPodFlightAccountingStore) DecrPodOnFlightRequests(
-	_ types.NamespacedName,
-) {
+func (s *countingPodFlightAccountingStore) DecrPodOnFlightRequests(datastore.OnFlightPod) {
 	s.decrCalls.Add(1)
 }
 

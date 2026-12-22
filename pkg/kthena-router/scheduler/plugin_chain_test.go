@@ -80,16 +80,22 @@ func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, msg string
 	}
 }
 
+// scoreWithPreSchedule is a score plugin that also runs a pre-schedule hook.
+type scoreWithPreSchedule struct{ framework.ScorePlugin }
+
+func (scoreWithPreSchedule) PreSchedule(*framework.Context) {}
+
 func TestGetPreScheduleHooks(t *testing.T) {
 	store := datastore.New()
-	newScore := func(t *testing.T, name string) framework.WeightedScorePlugin {
+	newScore := func(t *testing.T, name string) framework.ScorePlugin {
 		t.Helper()
 		meta, ok := plugins.GetPlugin(name)
 		require.True(t, ok)
 		p, err := meta.NewScore(plugins.BuildContext{Store: store})
 		require.NoError(t, err)
-		return framework.WeightedScorePlugin{Plugin: p}
+		return p
 	}
+	plain := newScore(t, plugins.GPUCacheUsagePluginName)
 
 	tests := []struct {
 		name   string
@@ -97,22 +103,19 @@ func TestGetPreScheduleHooks(t *testing.T) {
 		want   int
 	}{
 		{
-			name:   "least-request score",
-			scores: []framework.WeightedScorePlugin{newScore(t, plugins.LeastRequestPluginName)},
+			name:   "score with a hook",
+			scores: []framework.WeightedScorePlugin{{Plugin: scoreWithPreSchedule{plain}}, {Plugin: plain}},
 			want:   1,
 		},
 		{
-			name:   "no least-request",
-			scores: []framework.WeightedScorePlugin{newScore(t, plugins.GPUCacheUsagePluginName)},
+			name:   "scores without hooks",
+			scores: []framework.WeightedScorePlugin{{Plugin: newScore(t, plugins.LeastRequestPluginName)}, {Plugin: plain}},
 			want:   0,
 		},
 		{name: "empty chain", want: 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Only score plugins contribute pre-schedule hooks; filter-only
-			// least-request (which reads the engine's waiting queue, not
-			// on-flight) must not run one.
 			assert.Len(t, getPreScheduleHooks(tt.scores), tt.want)
 		})
 	}
