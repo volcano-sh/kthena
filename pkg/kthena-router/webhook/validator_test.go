@@ -1183,6 +1183,87 @@ func TestValidateModelServer(t *testing.T) {
 			expectValid:    false,
 			expectedReason: "validation failed:\n  - spec.trafficPolicy.sessionSticky.sessionAffinitySeconds: Invalid value: 0: must be >= 1",
 		},
+		{
+			name: "valid soft session sticky with weight",
+			modelServer: &networkingv1alpha1.ModelServer{
+				TypeMeta: metav1.TypeMeta{
+					APIVersion: "networking.serving.volcano.sh/v1alpha1",
+					Kind:       "ModelServer",
+				},
+				ObjectMeta: metav1.ObjectMeta{Name: "test-server", Namespace: "default"},
+				Spec: networkingv1alpha1.ModelServerSpec{
+					InferenceEngine: networkingv1alpha1.VLLM,
+					WorkloadSelector: &networkingv1alpha1.WorkloadSelector{
+						MatchLabels: map[string]string{"app": "test-server"},
+					},
+					WorkloadPort: networkingv1alpha1.WorkloadPort{Port: 8000},
+					TrafficPolicy: &networkingv1alpha1.TrafficPolicy{
+						SessionSticky: &networkingv1alpha1.SessionSticky{
+							Mode:   networkingv1alpha1.SessionAffinityModeSoft,
+							Weight: func() *int32 { v := int32(3); return &v }(),
+							Sources: []networkingv1alpha1.SessionKeySource{
+								{Type: networkingv1alpha1.SessionKeySourceHeader, Name: "X-S"},
+							},
+						},
+					},
+				},
+			},
+			expectValid: true,
+		},
+		{
+			name: "invalid session sticky mode",
+			modelServer: &networkingv1alpha1.ModelServer{
+				TypeMeta: metav1.TypeMeta{
+					APIVersion: "networking.serving.volcano.sh/v1alpha1",
+					Kind:       "ModelServer",
+				},
+				ObjectMeta: metav1.ObjectMeta{Name: "test-server", Namespace: "default"},
+				Spec: networkingv1alpha1.ModelServerSpec{
+					InferenceEngine: networkingv1alpha1.VLLM,
+					WorkloadSelector: &networkingv1alpha1.WorkloadSelector{
+						MatchLabels: map[string]string{"app": "test-server"},
+					},
+					WorkloadPort: networkingv1alpha1.WorkloadPort{Port: 8000},
+					TrafficPolicy: &networkingv1alpha1.TrafficPolicy{
+						SessionSticky: &networkingv1alpha1.SessionSticky{
+							Mode: "Loose",
+							Sources: []networkingv1alpha1.SessionKeySource{
+								{Type: networkingv1alpha1.SessionKeySourceHeader, Name: "X-S"},
+							},
+						},
+					},
+				},
+			},
+			expectValid:    false,
+			expectedReason: "validation failed:\n  - spec.trafficPolicy.sessionSticky.mode: Unsupported value: \"Loose\": supported values: \"Hard\", \"Soft\"",
+		},
+		{
+			name: "hard session sticky rejects weight",
+			modelServer: &networkingv1alpha1.ModelServer{
+				TypeMeta: metav1.TypeMeta{
+					APIVersion: "networking.serving.volcano.sh/v1alpha1",
+					Kind:       "ModelServer",
+				},
+				ObjectMeta: metav1.ObjectMeta{Name: "test-server", Namespace: "default"},
+				Spec: networkingv1alpha1.ModelServerSpec{
+					InferenceEngine: networkingv1alpha1.VLLM,
+					WorkloadSelector: &networkingv1alpha1.WorkloadSelector{
+						MatchLabels: map[string]string{"app": "test-server"},
+					},
+					WorkloadPort: networkingv1alpha1.WorkloadPort{Port: 8000},
+					TrafficPolicy: &networkingv1alpha1.TrafficPolicy{
+						SessionSticky: &networkingv1alpha1.SessionSticky{
+							Weight: func() *int32 { v := int32(2); return &v }(),
+							Sources: []networkingv1alpha1.SessionKeySource{
+								{Type: networkingv1alpha1.SessionKeySourceHeader, Name: "X-S"},
+							},
+						},
+					},
+				},
+			},
+			expectValid:    false,
+			expectedReason: "validation failed:\n  - spec.trafficPolicy.sessionSticky.weight: Forbidden: weight is only valid when mode is Soft",
+		},
 	}
 
 	for _, tt := range tests {

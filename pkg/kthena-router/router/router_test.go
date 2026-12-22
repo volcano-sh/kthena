@@ -150,6 +150,40 @@ func TestRouter_FinalizeSessionSticky_CommitsPodWhileItIsUpdated(t *testing.T) {
 	require.Equal(t, sessionsticky.Binding{ModelServer: "ms", Pod: "pod-a"}, got)
 }
 
+func TestRouter_FinalizeSessionSticky_SoftRebindsToNewPod(t *testing.T) {
+	store := sessionsticky.NewMemoryStore()
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	router := &Router{sessionStickyStore: store}
+	key := "sticky:model-route:session"
+	prev := sessionsticky.Binding{ModelServer: "ms", Pod: "pod-a"}
+	_, err := store.Commit(t.Context(), key, prev, time.Minute)
+	require.NoError(t, err)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	ctx := &framework.Context{
+		BestPods: []*datastore.PodInfo{
+			datastore.NewPodInfo(&corev1.Pod{ObjectMeta: v1.ObjectMeta{Name: "pod-b"}}, ""),
+		},
+	}
+
+	router.finalizeSessionSticky(
+		c,
+		ctx,
+		&aiv1alpha1.SessionSticky{Mode: aiv1alpha1.SessionAffinityModeSoft},
+		"session",
+		key,
+		prev,
+		true,
+		"ms",
+	)
+
+	got, ok := store.Get(t.Context(), key)
+	require.True(t, ok)
+	require.Equal(t, sessionsticky.Binding{ModelServer: "ms", Pod: "pod-b"}, got)
+}
+
 func withMetricsEndpoint(handler http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/metrics" {

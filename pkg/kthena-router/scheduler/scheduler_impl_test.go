@@ -504,6 +504,119 @@ func TestScheduleStickyPod(t *testing.T) {
 	}
 }
 
+type namedScorePlugin struct {
+	scores map[string]int
+}
+
+func (p namedScorePlugin) Name() string { return "named-score" }
+
+func (p namedScorePlugin) Score(_ *framework.Context, pods []*datastore.PodInfo) map[*datastore.PodInfo]int {
+	out := make(map[*datastore.PodInfo]int, len(pods))
+	for _, pod := range pods {
+		out[pod] = p.scores[pod.GetPodNamespacedName().Name]
+	}
+	return out
+}
+
+func TestScheduleSoftSessionAffinity(t *testing.T) {
+	pods := []*datastore.PodInfo{
+		testutil.PodInfoWithEngine("pod-a", "default", "10.0.0.1", ""),
+		testutil.PodInfoWithEngine("pod-b", "default", "10.0.0.2", ""),
+	}
+	store := datastore.New()
+	scheduler := NewScheduler(store).(*SchedulerImpl)
+
+	tests := []struct {
+		name         string
+		pluginWeight int
+		softWeight   int
+		want         string
+	}{
+		{name: "soft affinity keeps the bound pod when the bonus wins", pluginWeight: 1, softWeight: 2, want: "pod-b"},
+		{name: "soft affinity yields when load score wins", pluginWeight: 3, softWeight: 2, want: "pod-a"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := &framework.Context{
+				Prompt:          &common.ChatMessage{},
+				ModelServerName: types.NamespacedName{Namespace: "default", Name: "test"},
+				ScheduleChain: &PluginChain{
+					scores: []framework.WeightedScorePlugin{{
+						Plugin: namedScorePlugin{scores: map[string]int{"pod-a": 100, "pod-b": 0}},
+						Weight: tt.pluginWeight,
+					}},
+				},
+				StickyPodName: "pod-b",
+				StickySoft:    true,
+				StickyWeight:  tt.softWeight,
+			}
+			require.NoError(t, scheduler.Schedule(ctx, pods))
+			require.NotEmpty(t, ctx.BestPods)
+			require.Equal(t, tt.want, ctx.BestPods[0].GetPod().Name)
+		})
+	}
+}
+
+func TestScheduleSoftPDSessionAffinityPrefersBoundPair(t *testing.T) {
+	store := datastore.New()
+	modelServerName := types.NamespacedName{Namespace: "default", Name: "test-model-server"}
+	modelServer := &aiv1alpha1.ModelServer{
+		ObjectMeta: metav1.ObjectMeta{Name: modelServerName.Name, Namespace: modelServerName.Namespace},
+		Spec: aiv1alpha1.ModelServerSpec{
+			WorkloadSelector: &aiv1alpha1.WorkloadSelector{
+				PDGroup: &aiv1alpha1.PDGroup{
+					GroupKey:      "pd-group",
+					DecodeLabels:  map[string]string{"role": "decode"},
+					PrefillLabels: map[string]string{"role": "prefill"},
+				},
+			},
+		},
+	}
+	require.NoError(t, store.AddOrUpdateModelServer(modelServer, nil))
+	for _, pod := range []*corev1.Pod{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "decode-a", Namespace: "default",
+				Labels: map[string]string{"pd-group": "group-a", "role": "decode"}},
+			Status: corev1.PodStatus{PodIP: "10.0.0.1"},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "prefill-a", Namespace: "default",
+				Labels: map[string]string{"pd-group": "group-a", "role": "prefill"}},
+			Status: corev1.PodStatus{PodIP: "10.0.0.2"},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "decode-b", Namespace: "default",
+				Labels: map[string]string{"pd-group": "group-b", "role": "decode"}},
+			Status: corev1.PodStatus{PodIP: "10.0.0.3"},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "prefill-b", Namespace: "default",
+				Labels: map[string]string{"pd-group": "group-b", "role": "prefill"}},
+			Status: corev1.PodStatus{PodIP: "10.0.0.4"},
+		},
+	} {
+		require.NoError(t, store.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{modelServer}))
+	}
+
+	ctx := &framework.Context{
+		Prompt:               &common.ChatMessage{},
+		ModelServerName:      modelServerName,
+		ScheduleChain:        &PluginChain{},
+		PDGroup:              modelServer.Spec.WorkloadSelector.PDGroup,
+		StickyPodName:        "decode-b",
+		StickyPrefillPodName: "prefill-b",
+		StickySoft:           true,
+		StickyWeight:         2,
+	}
+	require.NoError(t, NewScheduler(store).Schedule(ctx, nil))
+	require.NotEmpty(t, ctx.DecodePods)
+	require.NotEmpty(t, ctx.PrefillPods)
+	require.Equal(t, "decode-b", ctx.DecodePods[0].Pod.Name)
+	require.Equal(t, "prefill-b", ctx.PrefillPods[0].Pod.Name)
+	require.GreaterOrEqual(t, len(ctx.DecodePods), 2, "soft PD affinity must keep scoring")
+}
+
 // newDefaultTestChain builds the default global plugin chain, the same one
 // the router builds when no scheduler section is configured.
 func newDefaultTestChain(t *testing.T, store datastore.Store) *PluginChain {

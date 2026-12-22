@@ -310,6 +310,31 @@ func TestRedisStore(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestRedisStoreRebind(t *testing.T) {
+	mr := miniredis.RunT(t)
+	store, err := NewRedisStore(mr.Addr())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Close()) }()
+
+	ctx := t.Context()
+	key := "ns/llama/session-soft"
+	first := Binding{ModelServer: "llama", Pod: "llama-0"}
+	second := Binding{ModelServer: "llama", Pod: "llama-1"}
+	third := Binding{ModelServer: "llama", Pod: "llama-2"}
+
+	got, err := store.Rebind(ctx, key, Binding{}, first, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, first, got)
+
+	got, err = store.Rebind(ctx, key, first, second, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, second, got)
+
+	got, err = store.Rebind(ctx, key, first, third, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, second, got)
+}
+
 func TestRedisStorePDBinding(t *testing.T) {
 	mr := miniredis.RunT(t)
 	store, err := NewRedisStore(mr.Addr())
