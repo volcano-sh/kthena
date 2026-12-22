@@ -661,8 +661,8 @@ _Appears in:_
 
 | Field | Description |
 | --- | --- |
-| `Hard` | Hard pins a still-selectable bound backend and skips scoring. |
-| `Soft` | Soft scores the bound backend as a weighted preference. |
+| `Hard` | SessionAffinityModeHard pins a still-selectable bound backend and skips scoring.<br /> |
+| `Soft` | SessionAffinityModeSoft scores the bound backend as a weighted preference.<br /> |
 
 
 #### SessionKeySource
@@ -716,9 +716,9 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `mode` _[SessionAffinityMode](#sessionaffinitymode)_ | Mode is Hard or Soft. Omitted or Hard keeps the current pin-and-skip-score<br />behavior. Soft keeps scoring and adds a weighted affinity bonus to the<br />bound backend. |  | Enum: [Hard Soft] <br /> |
 | `sessionAffinitySeconds` _integer_ | SessionAffinitySeconds is binding TTL in seconds.<br />Once the session has been idle for more than the specified duration, the session becomes invalid.<br />When unset, the default is 300 (5 minutes). |  | Minimum: 1 <br /> |
 | `sources` _[SessionKeySource](#sessionkeysource) array_ | Sources are evaluated in order; the first non-empty extracted value is the session key. |  | MaxItems: 16 <br /> |
+| `mode` _[SessionAffinityMode](#sessionaffinitymode)_ | Mode is Hard or Soft. Omitted or Hard keeps the current pin-and-skip-score<br />behavior. Soft keeps scoring and adds a weighted affinity bonus to the<br />bound backend. |  | Enum: [Hard Soft] <br /> |
 | `weight` _integer_ | Weight is the Soft affinity score multiplier. The bound backend receives<br />100 * weight extra score. Valid only when mode is Soft. When unset, Soft<br />uses 2. |  | Minimum: 1 <br /> |
 
 
