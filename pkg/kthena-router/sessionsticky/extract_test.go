@@ -17,6 +17,7 @@ limitations under the License.
 package sessionsticky
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -27,7 +28,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	networkingv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
-	"github.com/volcano-sh/kthena/pkg/kthena-router/common"
 )
 
 func TestExtractSessionKey_HeaderFirstWins(t *testing.T) {
@@ -45,7 +45,7 @@ func TestExtractSessionKey_HeaderFirstWins(t *testing.T) {
 			{Type: networkingv1alpha1.SessionKeySourceQuery, Name: "sid"},
 		},
 	}
-	got := ExtractSessionKey(c, spec)
+	got := ExtractSessionKey(c, spec, nil)
 	require.Equal(t, "a1", got)
 }
 
@@ -62,7 +62,7 @@ func TestExtractSessionKey_QueryFallback(t *testing.T) {
 			{Type: networkingv1alpha1.SessionKeySourceQuery, Name: "sid"},
 		},
 	}
-	require.Equal(t, "qval", ExtractSessionKey(c, spec))
+	require.Equal(t, "qval", ExtractSessionKey(c, spec, nil))
 }
 
 func TestExtractSessionKey_Cookie(t *testing.T) {
@@ -78,7 +78,7 @@ func TestExtractSessionKey_Cookie(t *testing.T) {
 			{Type: networkingv1alpha1.SessionKeySourceCookie, Name: "sid"},
 		},
 	}
-	require.Equal(t, "cval", ExtractSessionKey(c, spec))
+	require.Equal(t, "cval", ExtractSessionKey(c, spec, nil))
 }
 
 func TestExtractSessionKey_NilSpec(t *testing.T) {
@@ -86,7 +86,7 @@ func TestExtractSessionKey_NilSpec(t *testing.T) {
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
-	require.Equal(t, "", ExtractSessionKey(c, nil))
+	require.Equal(t, "", ExtractSessionKey(c, nil, nil))
 }
 
 func TestExtractSessionKey_ConfiguredSourceBeatsNativeHarness(t *testing.T) {
@@ -100,7 +100,7 @@ func TestExtractSessionKey_ConfiguredSourceBeatsNativeHarness(t *testing.T) {
 			{Type: networkingv1alpha1.SessionKeySourceHeader, Name: "X-Session-ID"},
 		},
 	}
-	require.Equal(t, "configured", ExtractSessionKey(c, spec))
+	require.Equal(t, "configured", ExtractSessionKey(c, spec, nil))
 }
 
 func TestExtractSessionKey_NativeIdentities(t *testing.T) {
@@ -192,10 +192,11 @@ func TestExtractSessionKey_NativeIdentities(t *testing.T) {
 			for k, v := range tt.headers {
 				c.Request.Header.Set(k, v)
 			}
+			var body map[string]interface{}
 			if tt.body != "" {
-				c.Set(common.RawRequestBodyKey, []byte(tt.body))
+				require.NoError(t, json.Unmarshal([]byte(tt.body), &body))
 			}
-			require.Equal(t, tt.want, ExtractSessionKey(c, spec))
+			require.Equal(t, tt.want, ExtractSessionKey(c, spec, body))
 		})
 	}
 }
@@ -234,7 +235,7 @@ func TestLookupBinding_NilGuards(t *testing.T) {
 
 	// 1. Nil context
 	require.NotPanics(t, func() {
-		sessKey, storeKey, binding, ok := LookupBinding(nil, owner, spec, store)
+		sessKey, storeKey, binding, ok := LookupBinding(nil, owner, spec, store, nil)
 		require.False(t, ok)
 		require.Equal(t, "", sessKey)
 		require.Equal(t, "", storeKey)
@@ -245,7 +246,7 @@ func TestLookupBinding_NilGuards(t *testing.T) {
 	cNilReq, _ := gin.CreateTestContext(httptest.NewRecorder())
 	cNilReq.Request = nil
 	require.NotPanics(t, func() {
-		sessKey, storeKey, binding, ok := LookupBinding(cNilReq, owner, spec, store)
+		sessKey, storeKey, binding, ok := LookupBinding(cNilReq, owner, spec, store, nil)
 		require.False(t, ok)
 		require.Equal(t, "", sessKey)
 		require.Equal(t, "", storeKey)
@@ -253,14 +254,14 @@ func TestLookupBinding_NilGuards(t *testing.T) {
 	})
 
 	// 3. Nil spec
-	sessKey, storeKey, binding, ok := LookupBinding(c, owner, nil, store)
+	sessKey, storeKey, binding, ok := LookupBinding(c, owner, nil, store, nil)
 	require.False(t, ok)
 	require.Equal(t, "", sessKey)
 	require.Equal(t, "", storeKey)
 	require.Equal(t, Binding{}, binding)
 
 	// 4. Nil store
-	sessKey, storeKey, binding, ok = LookupBinding(c, owner, spec, nil)
+	sessKey, storeKey, binding, ok = LookupBinding(c, owner, spec, nil, nil)
 	require.False(t, ok)
 	require.Equal(t, "", sessKey)
 	require.Equal(t, "", storeKey)
@@ -281,7 +282,7 @@ func TestLookupBinding_NativeHarnessFallback(t *testing.T) {
 		_, err := store.Commit(c.Request.Context(), key, bound, time.Minute)
 		require.NoError(t, err)
 
-		sessionKey, storeKey, binding, ok := LookupBinding(c, owner, spec, store)
+		sessionKey, storeKey, binding, ok := LookupBinding(c, owner, spec, store, nil)
 		require.True(t, ok)
 		require.Equal(t, "codex-1", sessionKey)
 		require.Equal(t, key, storeKey)
@@ -297,7 +298,7 @@ func TestLookupBinding_NativeHarnessFallback(t *testing.T) {
 		_, err := store.Commit(c.Request.Context(), key, bound, time.Minute)
 		require.NoError(t, err)
 
-		sessionKey, storeKey, binding, ok := LookupBinding(c, owner, spec, store)
+		sessionKey, storeKey, binding, ok := LookupBinding(c, owner, spec, store, nil)
 		require.True(t, ok)
 		require.Equal(t, "dsh-1", sessionKey)
 		require.Equal(t, key, storeKey)

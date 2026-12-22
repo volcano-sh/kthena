@@ -22,11 +22,6 @@ set -euo pipefail
 E2E_HARNESS_PREFIX=${E2E_HARNESS_PREFIX:-${HOME}/.local}
 bin_dir="${E2E_HARNESS_PREFIX}/bin"
 
-if [ -x "${bin_dir}/codex" ] && [ -x "${bin_dir}/claude" ] && [ -x "${bin_dir}/dsh" ]; then
-    echo "Agent harnesses already installed in ${bin_dir}"
-    exit 0
-fi
-
 command -v npm >/dev/null 2>&1 || { echo "npm is required to install agent harnesses" >&2; exit 1; }
 command -v node >/dev/null 2>&1 || { echo "Node.js >= 24.9.0 is required to install dsh" >&2; exit 1; }
 node -e '

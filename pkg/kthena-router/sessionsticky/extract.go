@@ -17,7 +17,6 @@ limitations under the License.
 package sessionsticky
 
 import (
-	"encoding/json"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -25,7 +24,6 @@ import (
 
 	networkingv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/accesslog"
-	"github.com/volcano-sh/kthena/pkg/kthena-router/common"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/filters/auth"
 )
 
@@ -40,7 +38,7 @@ const (
 
 // ExtractSessionKey returns the first non-empty session key from spec.Sources,
 // then falls back to native agent session identities.
-func ExtractSessionKey(c *gin.Context, spec *networkingv1alpha1.SessionSticky) string {
+func ExtractSessionKey(c *gin.Context, spec *networkingv1alpha1.SessionSticky, body map[string]interface{}) string {
 	if spec == nil || len(spec.Sources) == 0 || c == nil || c.Request == nil {
 		return ""
 	}
@@ -49,16 +47,16 @@ func ExtractSessionKey(c *gin.Context, spec *networkingv1alpha1.SessionSticky) s
 			return v
 		}
 	}
-	return extractNativeSessionKey(c)
+	return extractNativeSessionKey(c, body)
 }
 
 // LookupBinding extracts the session key and returns a mapped Pod binding when present.
 // owner is the ModelServer identity used to scope the store key.
-func LookupBinding(c *gin.Context, owner types.NamespacedName, spec *networkingv1alpha1.SessionSticky, store Store) (sessionKey, storeKey string, binding Binding, ok bool) {
+func LookupBinding(c *gin.Context, owner types.NamespacedName, spec *networkingv1alpha1.SessionSticky, store Store, body map[string]interface{}) (sessionKey, storeKey string, binding Binding, ok bool) {
 	if spec == nil || store == nil || c == nil || c.Request == nil {
 		return "", "", Binding{}, false
 	}
-	sessionKey = ExtractSessionKey(c, spec)
+	sessionKey = ExtractSessionKey(c, spec, body)
 	if sessionKey == "" {
 		return "", "", Binding{}, false
 	}
@@ -94,8 +92,7 @@ func extractOne(c *gin.Context, src *networkingv1alpha1.SessionKeySource) string
 
 // extractNativeSessionKey follows Dynamo's session identity order, then the
 // DeepSeek Harness header. Parent IDs are ignored: sticky pins the current chain.
-func extractNativeSessionKey(c *gin.Context) string {
-	body := requestJSONMap(c)
+func extractNativeSessionKey(c *gin.Context, body map[string]interface{}) string {
 	if isResponsesRequest(c) {
 		if v := nestedString(body, "conversation_params", "conversation_id"); v != "" {
 			return v
@@ -136,22 +133,6 @@ func isResponsesRequest(c *gin.Context) bool {
 	}
 	accessCtx := accesslog.GetAccessLogContext(c)
 	return accessCtx != nil && accessCtx.Path == responsesPath
-}
-
-func requestJSONMap(c *gin.Context) map[string]interface{} {
-	raw, ok := c.Get(common.RawRequestBodyKey)
-	if !ok {
-		return nil
-	}
-	body, ok := raw.([]byte)
-	if !ok || len(body) == 0 {
-		return nil
-	}
-	var parsed map[string]interface{}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil
-	}
-	return parsed
 }
 
 func nestedString(m map[string]interface{}, keys ...string) string {

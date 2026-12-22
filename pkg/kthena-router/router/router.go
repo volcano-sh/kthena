@@ -845,7 +845,7 @@ func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error 
 	var sessionKey, stickyStoreKey string
 	var stickyBinding sessionsticky.Binding
 	var stickyBindingOK bool
-	stickySpec, sessionKey, stickyStoreKey, stickyBinding, stickyBindingOK = r.lookupSessionStickyBinding(c, modelServer)
+	stickySpec, sessionKey, stickyStoreKey, stickyBinding, stickyBindingOK = r.lookupSessionStickyBinding(c, modelServer, modelRequest)
 	stickyBindingFound := stickyBindingOK
 	// PD sticky requires a complete Prefill/Decode binding; aggregated uses Pod only.
 	if stickyBindingOK && pdGroup != nil {
@@ -990,7 +990,7 @@ func sessionStickyFromModelServer(ms *v1alpha1.ModelServer) *v1alpha1.SessionSti
 	return ms.Spec.TrafficPolicy.SessionSticky
 }
 
-func (r *Router) lookupSessionStickyBinding(c *gin.Context, modelServer *v1alpha1.ModelServer) (
+func (r *Router) lookupSessionStickyBinding(c *gin.Context, modelServer *v1alpha1.ModelServer, body ModelRequest) (
 	stickySpec *v1alpha1.SessionSticky, sessionKey, stickyStoreKey string, binding sessionsticky.Binding, ok bool,
 ) {
 	stickySpec = sessionStickyFromModelServer(modelServer)
@@ -1002,6 +1002,7 @@ func (r *Router) lookupSessionStickyBinding(c *gin.Context, modelServer *v1alpha
 		types.NamespacedName{Namespace: modelServer.Namespace, Name: modelServer.Name},
 		stickySpec,
 		r.sessionStickyStore,
+		body,
 	)
 	return stickySpec, sessionKey, stickyStoreKey, binding, ok
 }
