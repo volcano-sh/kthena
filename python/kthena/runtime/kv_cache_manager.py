@@ -96,6 +96,24 @@ def multimodal_block_keys(block_extra_keys: Optional[List[Any]]) -> List[Tuple[s
     return keys
 
 
+def has_cache_salt(extra_keys: Optional[List[Any]], lora_name: Optional[str] = None) -> bool:
+    """Tell whether the extra keys of a vLLM BlockStored event hold a cache salt.
+
+    vLLM publishes the salt as a bare string among the extra keys of the first
+    block of a request. The only other bare string is the LoRA name, which
+    comes first in every block when the event has a lora_name.
+    """
+    for block_keys in extra_keys or ():
+        if not isinstance(block_keys, (list, tuple)):
+            continue
+        names = [key for key in block_keys if isinstance(key, str)]
+        if lora_name is not None and names and names[0] == lora_name:
+            names = names[1:]
+        if names:
+            return True
+    return False
+
+
 def standardize_block_hashes(engine_hashes: List[int],
                              token_ids: List[int],
                              extra_keys: Optional[List[Any]] = None,
@@ -387,6 +405,10 @@ class VLLMKVCacheEventHandler(EventHandler):
     # clear_all_blocks, e.g. VLLMKVCacheRedisManager or MemoryKVCacheManager.
     def __init__(self, kv_manager=None):
         self.kv_manager = kv_manager or VLLMKVCacheRedisManager()
+        # Engine hashes of salted blocks that were kept out of the index. A
+        # block stored on top of one of them is salted too, and their removal
+        # must not be reported as a block that cannot be resolved.
+        self._salted_hashes: Set[int] = set()
 
     async def handle(self, event_data: EventData) -> None:
         if not event_data:
@@ -418,6 +440,17 @@ class VLLMKVCacheEventHandler(EventHandler):
             return
 
         block_event = event_data.vllm_event
+        if (has_cache_salt(block_event.extra_keys, block_event.lora_name)
+                or block_event.parent_block_hash in self._salted_hashes):
+            # vLLM reuses a salted block only for requests with the same salt.
+            # The salt is an extra key of the first block of a request; later
+            # blocks carry it through their parent. The standardized hash
+            # covers neither, and the router does not match salts, so an
+            # indexed salted block would look reusable by any request with the
+            # same tokens. Keep the whole chain out of the index.
+            self._salted_hashes.update(block_event.block_hashes)
+            return
+
         await self.kv_manager.add_blocks(
             model_name=event_data.model_name,
             block_hashes=block_event.block_hashes,
@@ -432,13 +465,20 @@ class VLLMKVCacheEventHandler(EventHandler):
             return
 
         block_event = event_data.vllm_event
+        # Salted blocks were never indexed, so there is nothing to remove.
+        block_hashes = [h for h in block_event.block_hashes if h not in self._salted_hashes]
+        self._salted_hashes.difference_update(block_event.block_hashes)
+        if not block_hashes:
+            return
+
         await self.kv_manager.remove_blocks(
             model_name=event_data.model_name,
-            block_hashes=block_event.block_hashes,
+            block_hashes=block_hashes,
             pod_identifier=event_data.pod_identifier
         )
 
     async def _handle_all_blocks_cleared(self, event_data: VLLMEventData) -> None:
+        self._salted_hashes.clear()
         await self.kv_manager.clear_all_blocks(
             model_name=event_data.model_name,
             pod_identifier=event_data.pod_identifier
