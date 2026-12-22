@@ -10,7 +10,7 @@ ConfigMap is a Kubernetes API object used to store configuration data. Kthena Ro
 
 ### Scheduler Configuration
 
-The scheduler configuration includes plugin configurations and lists of enabled/disabled plugins.
+The scheduler configuration includes plugin configurations and lists of enabled/disabled plugins. See the [Least Request Plugin](./least-request) guide for configuration examples and Redis behavior.
 
 Plugin Configuration (PluginConfig):
 
