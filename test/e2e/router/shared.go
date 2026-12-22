@@ -78,8 +78,7 @@ type pdDisaggregationFixtures struct {
 	modelRoute   string
 }
 
-// WaitForKthenaRouterValidatingWebhook polls until a DryRun ModelRoute create reaches the
-// validating webhook (avoids flaky tests while cert-manager / deployment finishes).
+// WaitForKthenaRouterValidatingWebhook polls until the router answers on its validating webhooks.
 func WaitForKthenaRouterValidatingWebhook(t *testing.T, ctx context.Context, kthenaClient *clientset.Clientset, namespace string) {
 	t.Helper()
 	utils.WaitForRouterValidatingWebhook(t, ctx, kthenaClient, namespace, routercontext.ModelServer1_5bName, "probe-model")
@@ -1911,6 +1910,9 @@ func TestRouterConfigUpdateShared(t *testing.T, testCtx *routercontext.RouterTes
 		// Wait for the router to become ready with the restored config.
 		if err := utils.WaitForDeploymentReadyE(cleanupCtx, testCtx.KubeClient, kthenaNamespace, routerDeploymentName, defaultScalingTimeout); err != nil {
 			t.Logf("warning: cleanup failed to wait for router deployment readiness: %v", err)
+		}
+		if err := utils.WaitForRouterValidatingWebhookE(cleanupCtx, testCtx.KthenaClient, testNamespace, routercontext.ModelServer1_5bName, "probe-model"); err != nil {
+			t.Logf("warning: kthena-router webhook not ready after restore: %v", err)
 		}
 	})
 
