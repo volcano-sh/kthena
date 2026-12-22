@@ -62,22 +62,39 @@ func (h *redisGC) runGC(ctx context.Context) {
 	wait.Until(func() { h.gcStaleFields(ctx) }, kvCacheGCInterval, ctx.Done())
 }
 
+// gcStaleFields scans batches until the cursor wraps or the tick's time budget runs out.
 func (h *redisGC) gcStaleFields(ctx context.Context) {
 	scanCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	keys, nextCursor, err := h.client.Scan(scanCtx, h.gcCursor, h.keyPrefix+"*", kvCacheGCScanSize).Result()
-	if err != nil {
-		klog.V(4).Infof("KVCacheAware.gcStaleFields: scan failed: %v", err)
-		return
+	for {
+		keys, nextCursor, err := h.client.Scan(scanCtx, h.gcCursor, h.keyPrefix+"*", kvCacheGCScanSize).Result()
+		if err != nil {
+			klog.V(4).Infof("KVCacheAware.gcStaleFields: scan failed: %v", err)
+			return
+		}
+		h.gcBatch(ctx, scanCtx, keys)
+		if scanCtx.Err() != nil {
+			// The cursor stays put, so the next tick retries this batch.
+			return
+		}
+		h.gcCursor = nextCursor
+		if nextCursor == 0 {
+			return
+		}
 	}
-	h.gcCursor = nextCursor
+}
 
+// gcBatch drops the stale fields of keys; only the reads count against scanCtx.
+func (h *redisGC) gcBatch(ctx, scanCtx context.Context, keys []string) {
 	owners := liveOwners(h.store)
 	now := time.Now()
 	staleFields := make(map[string][]string)
 	for _, key := range keys {
 		podTimes, err := h.client.HGetAll(scanCtx, key).Result()
+		if scanCtx.Err() != nil {
+			break
+		}
 		if err != nil {
 			klog.V(4).Infof("KVCacheAware.gcStaleFields: failed to read %s: %v", key, err)
 			continue

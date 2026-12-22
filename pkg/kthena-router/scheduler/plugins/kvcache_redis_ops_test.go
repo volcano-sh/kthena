@@ -76,6 +76,84 @@ func TestRedisGC_GCStaleFields(t *testing.T) {
 	}
 }
 
+// pagedScan serves SCAN page by page, because miniredis returns every key at once.
+type pagedScan struct {
+	keys      []string
+	onHGetAll func()
+}
+
+func (p pagedScan) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (p pagedScan) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func (p pagedScan) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() == "hgetall" && p.onHGetAll != nil {
+			p.onHGetAll()
+		}
+		scan, ok := cmd.(*redis.ScanCmd)
+		if !ok {
+			return next(ctx, cmd)
+		}
+		start := int(scan.Args()[1].(uint64))
+		end := min(start+int(kvCacheGCScanSize), len(p.keys))
+		cursor := uint64(end)
+		if end == len(p.keys) {
+			cursor = 0
+		}
+		scan.SetVal(p.keys[start:end], cursor)
+		return nil
+	}
+}
+
+// newPagedGC seeds total keys, each with one dead owner, and counts the keys still left.
+func newPagedGC(t *testing.T, total int, onHGetAll func()) (gc *redisGC, left func() int) {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	keys := make([]string, total)
+	for i := range keys {
+		keys[i] = KVCacheAwareBlock{ModelName: "qwen", ChunkHash: uint64(i)}.String(kvCacheKeyPrefix)
+		mr.HSet(keys[i], "pod-gone.default", fmt.Sprint(time.Now().Add(-25*time.Hour).Unix()))
+	}
+	client.AddHook(pagedScan{keys: keys, onHGetAll: onHGetAll})
+	return &redisGC{client: client, keyPrefix: kvCacheKeyPrefix}, func() int { return len(mr.Keys()) }
+}
+
+func TestRedisGC_FullPassInOneTick(t *testing.T) {
+	gc, left := newPagedGC(t, 2*int(kvCacheGCScanSize)+50, nil)
+
+	gc.gcStaleFields(context.Background())
+
+	if n := left(); n != 0 || gc.gcCursor != 0 {
+		t.Errorf("after one tick: %d stale keys left, cursor %d, want 0 and 0", n, gc.gcCursor)
+	}
+}
+
+func TestRedisGC_RetriesInterruptedBatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reads := 0
+	gc, left := newPagedGC(t, 2*int(kvCacheGCScanSize)+50, func() {
+		if reads++; reads == int(kvCacheGCScanSize)+20 {
+			cancel()
+		}
+	})
+
+	gc.gcStaleFields(ctx)
+	if gc.gcCursor != uint64(kvCacheGCScanSize) {
+		t.Fatalf("cursor = %d after an interrupted second batch, want %d", gc.gcCursor, kvCacheGCScanSize)
+	}
+
+	gc.gcStaleFields(context.Background())
+	if n := left(); n != 0 {
+		t.Errorf("%d stale keys left after the next tick, want 0", n)
+	}
+}
+
 func TestRedisGC_WaitsForStoreSync(t *testing.T) {
 	mr := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
