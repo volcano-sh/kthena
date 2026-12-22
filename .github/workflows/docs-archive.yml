@@ -96,7 +96,7 @@ jobs:
       # so that branch protection rules are respected.
       - name: Open pull request with archived docs
         if: steps.guard.outputs.skip == 'false' && steps.idempotency.outputs.skip == 'false'
-        uses: peter-evans/create-pull-request@v7
+        uses: peter-evans/create-pull-request@v8
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           # Tag-triggered checkouts use a detached HEAD, so set the PR base explicitly.
