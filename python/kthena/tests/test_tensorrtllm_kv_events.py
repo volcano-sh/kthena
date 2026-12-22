@@ -15,6 +15,7 @@ import asyncio
 from datetime import datetime
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from kthena.runtime.events import EventType
@@ -190,3 +191,35 @@ async def test_run_backoff_resets_on_data(monkeypatch):
     assert sleeps[1] == pytest.approx(0.0075)
     assert sleeps[2] == pytest.approx(0.005)
     assert sleeps[3] == pytest.approx(0.005)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("malformed", [None, {"data": ["invalid"]}])
+async def test_poll_keeps_valid_events_after_malformed_entry(monkeypatch, malformed):
+    client = AsyncMock()
+    client.post.return_value = httpx.Response(
+        200,
+        request=httpx.Request("POST", "http://engine.local/kv_cache_events"),
+        json=[
+            {"data": {"type": "removed", "block_hashes": [10]}},
+            malformed,
+            {"data": {"type": "removed", "block_hashes": [11]}},
+        ],
+    )
+    poller = TensorRTLLMKVEventPoller(
+        engine_base_url="http://engine.local",
+        pod_identifier="pod-a",
+        model_name="m",
+        client=client,
+    )
+    poller.event_publisher = AsyncMock()
+
+    async def stop_after_batch(_delay):
+        poller.running = False
+
+    monkeypatch.setattr(asyncio, "sleep", stop_after_batch)
+    await poller.start()
+
+    client.post.assert_awaited_once_with("http://engine.local/kv_cache_events", json={})
+    published = poller.event_publisher.publish.await_args_list
+    assert [call.args[0].vllm_event.block_hashes for call in published] == [[10], [11]]
