@@ -4,7 +4,7 @@ starlette==1.11.0
 prometheus-client==0.27.0
 httpx==0.29.0
 typing-extensions==4.16.0
-redis==8.2.0
+redis==8.2.1
 msgpack==1.2.4
 msgspec==0.23.0
 pyzmq==27.3.0
