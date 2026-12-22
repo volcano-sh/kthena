@@ -57,10 +57,16 @@ type Context struct {
 	// 2. PD aggregated mode, BestPods is selected for inference.
 	BestPods []*datastore.PodInfo
 
-	// StickyPodName pins aggregated scheduling or the PD Decode Pod if it survives filters.
+	// StickyPodName is the bound aggregated Pod or PD Decode Pod.
+	// Hard mode pins it when it survives filters; Soft mode scores it as a preference.
 	StickyPodName string
 	// StickyPrefillPodName completes the PD pair identified by StickyPodName.
 	StickyPrefillPodName string
+	// StickySoft selects Soft affinity: keep scoring and add a weighted bonus
+	// to the bound backend. False keeps Hard pin-and-skip-score behavior.
+	StickySoft bool
+	// StickyWeight is the Soft affinity score multiplier. Ignored unless StickySoft.
+	StickyWeight int
 
 	// MetricsRecorder for recording scheduler plugin metrics
 	MetricsRecorder *metrics.RequestMetricsRecorder
