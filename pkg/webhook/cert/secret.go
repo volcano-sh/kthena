@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"time"
 
-	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -118,93 +117,101 @@ func EnsureCertificate(ctx context.Context, kubeClient kubernetes.Interface, nam
 
 // UpdateValidatingWebhookCABundle waits for the ValidatingWebhookConfiguration to exist and
 // updates it with the provided CA bundle. Helm may create the Deployment before the webhook
-// configuration, so NotFound is retried until the timeout elapses.
+// configuration, so NotFound and Conflict errors are retried until the timeout elapses.
 func UpdateValidatingWebhookCABundle(ctx context.Context, kubeClient kubernetes.Interface, webhookName string, caBundle []byte) error {
-	var webhook *admissionregistrationv1.ValidatingWebhookConfiguration
-	var err error
-	if err = wait.PollUntilContextTimeout(ctx, webhookCABundleRetryInterval, webhookCABundleRetryTimeout, true,
+	err := wait.PollUntilContextTimeout(ctx, webhookCABundleRetryInterval, webhookCABundleRetryTimeout, true,
 		func(ctx context.Context) (bool, error) {
-			webhook, err = kubeClient.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, webhookName, metav1.GetOptions{})
+			// Get the ValidatingWebhookConfiguration
+			webhook, err := kubeClient.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, webhookName, metav1.GetOptions{})
 			if err != nil {
 				if apierrors.IsNotFound(err) {
-					klog.Infof("ValidatingWebhookConfiguration %s not found, will retry", webhookName)
+					klog.Infof("ValidatingWebhookConfiguration %s not found, will retry: %v", webhookName, err)
 					return false, nil
 				}
 				return false, fmt.Errorf("failed to get ValidatingWebhookConfiguration %s: %w", webhookName, err)
 			}
+
+			// Update all webhooks with the CA bundle
+			updated := false
+			for i := range webhook.Webhooks {
+				// Update if caBundle differs from desired CA (reconcile)
+				if !bytes.Equal(webhook.Webhooks[i].ClientConfig.CABundle, caBundle) {
+					webhook.Webhooks[i].ClientConfig.CABundle = caBundle
+					updated = true
+				}
+			}
+
+			if !updated {
+				klog.Infof("ValidatingWebhookConfiguration %s already has CA bundle, skipping update", webhookName)
+				return true, nil
+			}
+
+			// Update the ValidatingWebhookConfiguration
+			_, err = kubeClient.AdmissionregistrationV1().ValidatingWebhookConfigurations().Update(ctx, webhook, metav1.UpdateOptions{})
+			if err != nil {
+				if apierrors.IsConflict(err) {
+					klog.Infof("Conflict updating ValidatingWebhookConfiguration %s, will retry: %v", webhookName, err)
+					return false, nil
+				}
+				return false, fmt.Errorf("failed to update ValidatingWebhookConfiguration %s: %w", webhookName, err)
+			}
+
+			klog.Infof("Successfully updated ValidatingWebhookConfiguration %s with CA bundle", webhookName)
 			return true, nil
-		}); err != nil {
-		return fmt.Errorf("failed to get ValidatingWebhookConfiguration %s: %w", webhookName, err)
-	}
-
-	// Update all webhooks with the CA bundle
-	updated := false
-	for i := range webhook.Webhooks {
-		// Update if caBundle differs from desired CA (reconcile)
-		if !bytes.Equal(webhook.Webhooks[i].ClientConfig.CABundle, caBundle) {
-			webhook.Webhooks[i].ClientConfig.CABundle = caBundle
-			updated = true
-		}
-	}
-
-	if !updated {
-		klog.Infof("ValidatingWebhookConfiguration %s already has CA bundle, skipping update", webhookName)
-		return nil
-	}
-
-	// Update the ValidatingWebhookConfiguration
-	_, err = kubeClient.AdmissionregistrationV1().ValidatingWebhookConfigurations().Update(ctx, webhook, metav1.UpdateOptions{})
+		})
 	if err != nil {
-		return fmt.Errorf("failed to update ValidatingWebhookConfiguration %s: %w", webhookName, err)
+		return fmt.Errorf("failed to update ValidatingWebhookConfiguration %s CA bundle: %w", webhookName, err)
 	}
-
-	klog.Infof("Successfully updated ValidatingWebhookConfiguration %s with CA bundle", webhookName)
 	return nil
 }
 
 // UpdateMutatingWebhookCABundle waits for the MutatingWebhookConfiguration to exist and
 // updates it with the provided CA bundle. Helm may create the Deployment before the webhook
-// configuration, so NotFound is retried until the timeout elapses.
+// configuration, so NotFound and Conflict errors are retried until the timeout elapses.
 func UpdateMutatingWebhookCABundle(ctx context.Context, kubeClient kubernetes.Interface, webhookName string, caBundle []byte) error {
-	var webhook *admissionregistrationv1.MutatingWebhookConfiguration
-	var err error
-	if err = wait.PollUntilContextTimeout(ctx, webhookCABundleRetryInterval, webhookCABundleRetryTimeout, true,
+	err := wait.PollUntilContextTimeout(ctx, webhookCABundleRetryInterval, webhookCABundleRetryTimeout, true,
 		func(ctx context.Context) (bool, error) {
-			webhook, err = kubeClient.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, webhookName, metav1.GetOptions{})
+			// Get the MutatingWebhookConfiguration
+			webhook, err := kubeClient.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, webhookName, metav1.GetOptions{})
 			if err != nil {
 				if apierrors.IsNotFound(err) {
-					klog.Infof("MutatingWebhookConfiguration %s not found, will retry", webhookName)
+					klog.Infof("MutatingWebhookConfiguration %s not found, will retry: %v", webhookName, err)
 					return false, nil
 				}
 				return false, fmt.Errorf("failed to get MutatingWebhookConfiguration %s: %w", webhookName, err)
 			}
+
+			// Update all webhooks with the CA bundle
+			updated := false
+			for i := range webhook.Webhooks {
+				// Update if caBundle differs from desired CA (reconcile)
+				if !bytes.Equal(webhook.Webhooks[i].ClientConfig.CABundle, caBundle) {
+					webhook.Webhooks[i].ClientConfig.CABundle = caBundle
+					updated = true
+				}
+			}
+
+			if !updated {
+				klog.Infof("MutatingWebhookConfiguration %s already has CA bundle, skipping update", webhookName)
+				return true, nil
+			}
+
+			// Update the MutatingWebhookConfiguration
+			_, err = kubeClient.AdmissionregistrationV1().MutatingWebhookConfigurations().Update(ctx, webhook, metav1.UpdateOptions{})
+			if err != nil {
+				if apierrors.IsConflict(err) {
+					klog.Infof("Conflict updating MutatingWebhookConfiguration %s, will retry: %v", webhookName, err)
+					return false, nil
+				}
+				return false, fmt.Errorf("failed to update MutatingWebhookConfiguration %s: %w", webhookName, err)
+			}
+
+			klog.Infof("Successfully updated MutatingWebhookConfiguration %s with CA bundle", webhookName)
 			return true, nil
-		}); err != nil {
-		return fmt.Errorf("failed to get MutatingWebhookConfiguration %s: %w", webhookName, err)
-	}
-
-	// Update all webhooks with the CA bundle
-	updated := false
-	for i := range webhook.Webhooks {
-		// Update if caBundle differs from desired CA (reconcile)
-		if !bytes.Equal(webhook.Webhooks[i].ClientConfig.CABundle, caBundle) {
-			webhook.Webhooks[i].ClientConfig.CABundle = caBundle
-			updated = true
-		}
-	}
-
-	if !updated {
-		klog.Infof("MutatingWebhookConfiguration %s already has CA bundle, skipping update", webhookName)
-		return nil
-	}
-
-	// Update the MutatingWebhookConfiguration
-	_, err = kubeClient.AdmissionregistrationV1().MutatingWebhookConfigurations().Update(ctx, webhook, metav1.UpdateOptions{})
+		})
 	if err != nil {
-		return fmt.Errorf("failed to update MutatingWebhookConfiguration %s: %w", webhookName, err)
+		return fmt.Errorf("failed to update MutatingWebhookConfiguration %s CA bundle: %w", webhookName, err)
 	}
-
-	klog.Infof("Successfully updated MutatingWebhookConfiguration %s with CA bundle", webhookName)
 	return nil
 }
 
