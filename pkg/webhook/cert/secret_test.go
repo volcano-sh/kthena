@@ -231,6 +231,93 @@ func TestUpdateMutatingWebhookCABundleReconcile(t *testing.T) {
 	}
 }
 
+func TestUpdateWebhookCABundleUpdatesAllWebhooks(t *testing.T) {
+	withShortRetry(t)
+
+	desiredCA := []byte("new-ca-cert")
+
+	tests := []struct {
+		name      string
+		kind      string
+		update    func(context.Context, *fake.Clientset) error
+		getResult func(*fake.Clientset) ([][]byte, error)
+	}{
+		{
+			name: "validating webhook",
+			kind: "validatingwebhookconfigurations",
+			update: func(ctx context.Context, client *fake.Clientset) error {
+				return UpdateValidatingWebhookCABundle(ctx, client, "test-validating-webhook", desiredCA)
+			},
+			getResult: func(client *fake.Clientset) ([][]byte, error) {
+				result, err := client.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(
+					context.Background(), "test-validating-webhook", metav1.GetOptions{})
+				if err != nil {
+					return nil, err
+				}
+				bundles := make([][]byte, 0, len(result.Webhooks))
+				for _, webhook := range result.Webhooks {
+					bundles = append(bundles, webhook.ClientConfig.CABundle)
+				}
+				return bundles, nil
+			},
+		},
+		{
+			name: "mutating webhook",
+			kind: "mutatingwebhookconfigurations",
+			update: func(ctx context.Context, client *fake.Clientset) error {
+				return UpdateMutatingWebhookCABundle(ctx, client, "test-mutating-webhook", desiredCA)
+			},
+			getResult: func(client *fake.Clientset) ([][]byte, error) {
+				result, err := client.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(
+					context.Background(), "test-mutating-webhook", metav1.GetOptions{})
+				if err != nil {
+					return nil, err
+				}
+				bundles := make([][]byte, 0, len(result.Webhooks))
+				for _, webhook := range result.Webhooks {
+					bundles = append(bundles, webhook.ClientConfig.CABundle)
+				}
+				return bundles, nil
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var client *fake.Clientset
+			if tt.kind == "validatingwebhookconfigurations" {
+				client = fake.NewSimpleClientset(&admissionregistrationv1.ValidatingWebhookConfiguration{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-validating-webhook"},
+					Webhooks: []admissionregistrationv1.ValidatingWebhook{
+						{ClientConfig: admissionregistrationv1.WebhookClientConfig{CABundle: desiredCA}},
+						{ClientConfig: admissionregistrationv1.WebhookClientConfig{}},
+						{ClientConfig: admissionregistrationv1.WebhookClientConfig{CABundle: []byte("stale-ca")}},
+					},
+				})
+			} else {
+				client = fake.NewSimpleClientset(&admissionregistrationv1.MutatingWebhookConfiguration{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-mutating-webhook"},
+					Webhooks: []admissionregistrationv1.MutatingWebhook{
+						{ClientConfig: admissionregistrationv1.WebhookClientConfig{CABundle: desiredCA}},
+						{ClientConfig: admissionregistrationv1.WebhookClientConfig{}},
+						{ClientConfig: admissionregistrationv1.WebhookClientConfig{CABundle: []byte("stale-ca")}},
+					},
+				})
+			}
+
+			err := tt.update(context.Background(), client)
+			assert.NoError(t, err)
+
+			bundles, err := tt.getResult(client)
+			assert.NoError(t, err)
+			assert.Len(t, bundles, 3)
+			for i, bundle := range bundles {
+				assert.Equal(t, desiredCA, bundle, "webhook %d caBundle mismatch", i)
+			}
+		})
+	}
+}
+
 func TestUpdateValidatingWebhookCABundleNotFound(t *testing.T) {
 	withShortRetry(t)
 	client := fake.NewSimpleClientset()
