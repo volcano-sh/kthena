@@ -20,10 +20,13 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"time"
 
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 )
@@ -35,6 +38,12 @@ const (
 	TLSKeyKey = "tls.key"
 	// CAKey is the key for the CA certificate in the secret
 	CAKey = "ca.crt"
+)
+
+// Retry settings for CA bundle backfill. These are variables so tests can shorten them.
+var (
+	webhookCABundleRetryInterval = time.Second
+	webhookCABundleRetryTimeout  = 5 * time.Minute
 )
 
 // EnsureCertificate ensures that a certificate exists for the webhook server.
@@ -107,15 +116,24 @@ func EnsureCertificate(ctx context.Context, kubeClient kubernetes.Interface, nam
 	return certBundle.CAPEM, nil
 }
 
-// UpdateValidatingWebhookCABundle updates the ValidatingWebhookConfiguration with the provided CA bundle
+// UpdateValidatingWebhookCABundle waits for the ValidatingWebhookConfiguration to exist and
+// updates it with the provided CA bundle. Helm may create the Deployment before the webhook
+// configuration, so NotFound is retried until the timeout elapses.
 func UpdateValidatingWebhookCABundle(ctx context.Context, kubeClient kubernetes.Interface, webhookName string, caBundle []byte) error {
-	// Get the ValidatingWebhookConfiguration
-	webhook, err := kubeClient.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, webhookName, metav1.GetOptions{})
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			klog.Infof("ValidatingWebhookConfiguration %s not found, skipping CA bundle update", webhookName)
-			return nil
-		}
+	var webhook *admissionregistrationv1.ValidatingWebhookConfiguration
+	var err error
+	if err = wait.PollUntilContextTimeout(ctx, webhookCABundleRetryInterval, webhookCABundleRetryTimeout, true,
+		func(ctx context.Context) (bool, error) {
+			webhook, err = kubeClient.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, webhookName, metav1.GetOptions{})
+			if err != nil {
+				if apierrors.IsNotFound(err) {
+					klog.Infof("ValidatingWebhookConfiguration %s not found, will retry", webhookName)
+					return false, nil
+				}
+				return false, fmt.Errorf("failed to get ValidatingWebhookConfiguration %s: %w", webhookName, err)
+			}
+			return true, nil
+		}); err != nil {
 		return fmt.Errorf("failed to get ValidatingWebhookConfiguration %s: %w", webhookName, err)
 	}
 
@@ -144,15 +162,24 @@ func UpdateValidatingWebhookCABundle(ctx context.Context, kubeClient kubernetes.
 	return nil
 }
 
-// UpdateMutatingWebhookCABundle updates the MutatingWebhookConfiguration with the provided CA bundle
+// UpdateMutatingWebhookCABundle waits for the MutatingWebhookConfiguration to exist and
+// updates it with the provided CA bundle. Helm may create the Deployment before the webhook
+// configuration, so NotFound is retried until the timeout elapses.
 func UpdateMutatingWebhookCABundle(ctx context.Context, kubeClient kubernetes.Interface, webhookName string, caBundle []byte) error {
-	// Get the MutatingWebhookConfiguration
-	webhook, err := kubeClient.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, webhookName, metav1.GetOptions{})
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			klog.Infof("MutatingWebhookConfiguration %s not found, skipping CA bundle update", webhookName)
-			return nil
-		}
+	var webhook *admissionregistrationv1.MutatingWebhookConfiguration
+	var err error
+	if err = wait.PollUntilContextTimeout(ctx, webhookCABundleRetryInterval, webhookCABundleRetryTimeout, true,
+		func(ctx context.Context) (bool, error) {
+			webhook, err = kubeClient.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, webhookName, metav1.GetOptions{})
+			if err != nil {
+				if apierrors.IsNotFound(err) {
+					klog.Infof("MutatingWebhookConfiguration %s not found, will retry", webhookName)
+					return false, nil
+				}
+				return false, fmt.Errorf("failed to get MutatingWebhookConfiguration %s: %w", webhookName, err)
+			}
+			return true, nil
+		}); err != nil {
 		return fmt.Errorf("failed to get MutatingWebhookConfiguration %s: %w", webhookName, err)
 	}
 

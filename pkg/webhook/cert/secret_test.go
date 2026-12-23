@@ -19,12 +19,17 @@ package cert
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func TestEnsureCertificateCreatesSecret(t *testing.T) {
@@ -227,25 +232,206 @@ func TestUpdateMutatingWebhookCABundleReconcile(t *testing.T) {
 }
 
 func TestUpdateValidatingWebhookCABundleNotFound(t *testing.T) {
+	withShortRetry(t)
 	client := fake.NewSimpleClientset()
+	getCalls := 0
+	client.PrependReactor("get", "validatingwebhookconfigurations", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		getCalls++
+		return false, nil, nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
 
 	err := UpdateValidatingWebhookCABundle(
-		context.Background(),
+		ctx,
 		client,
 		"nonexistent-webhook",
 		[]byte("ca-cert"),
 	)
-	assert.NoError(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Greater(t, getCalls, 1, "expected the missing webhook configuration lookup to be retried")
 }
 
 func TestUpdateMutatingWebhookCABundleNotFound(t *testing.T) {
+	withShortRetry(t)
 	client := fake.NewSimpleClientset()
+	getCalls := 0
+	client.PrependReactor("get", "mutatingwebhookconfigurations", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		getCalls++
+		return false, nil, nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
 
 	err := UpdateMutatingWebhookCABundle(
-		context.Background(),
+		ctx,
 		client,
 		"nonexistent-webhook",
 		[]byte("ca-cert"),
 	)
-	assert.NoError(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Greater(t, getCalls, 1, "expected the missing webhook configuration lookup to be retried")
+}
+
+func withShortRetry(t *testing.T) {
+	t.Helper()
+	oldInterval, oldTimeout := webhookCABundleRetryInterval, webhookCABundleRetryTimeout
+	webhookCABundleRetryInterval = 5 * time.Millisecond
+	webhookCABundleRetryTimeout = time.Second
+	t.Cleanup(func() {
+		webhookCABundleRetryInterval = oldInterval
+		webhookCABundleRetryTimeout = oldTimeout
+	})
+}
+
+func TestUpdateWebhookCABundleRetriesUntilWebhookExists(t *testing.T) {
+	withShortRetry(t)
+
+	desiredCA := []byte("new-ca-cert")
+
+	// First Get fails with NotFound and the retry succeeds. Without the retry loop in
+	// Update*WebhookCABundle, the error would be swallowed/skipped and caBundle would
+	// remain empty, so these assertions would fail.
+	tests := []struct {
+		name      string
+		kind      string
+		webhook   string
+		update    func(context.Context, *fake.Clientset) error
+		getResult func(*fake.Clientset) ([]byte, error)
+	}{
+		{
+			name:    "validating webhook created after startup",
+			kind:    "validatingwebhookconfigurations",
+			webhook: "test-validating-webhook",
+			update: func(ctx context.Context, client *fake.Clientset) error {
+				return UpdateValidatingWebhookCABundle(ctx, client, "test-validating-webhook", desiredCA)
+			},
+			getResult: func(client *fake.Clientset) ([]byte, error) {
+				result, err := client.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(
+					context.Background(), "test-validating-webhook", metav1.GetOptions{})
+				if err != nil {
+					return nil, err
+				}
+				return result.Webhooks[0].ClientConfig.CABundle, nil
+			},
+		},
+		{
+			name:    "mutating webhook created after startup",
+			kind:    "mutatingwebhookconfigurations",
+			webhook: "test-mutating-webhook",
+			update: func(ctx context.Context, client *fake.Clientset) error {
+				return UpdateMutatingWebhookCABundle(ctx, client, "test-mutating-webhook", desiredCA)
+			},
+			getResult: func(client *fake.Clientset) ([]byte, error) {
+				result, err := client.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(
+					context.Background(), "test-mutating-webhook", metav1.GetOptions{})
+				if err != nil {
+					return nil, err
+				}
+				return result.Webhooks[0].ClientConfig.CABundle, nil
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var config runtime.Object
+			var newConfig func() runtime.Object
+			if tt.kind == "validatingwebhookconfigurations" {
+				newConfig = func() runtime.Object {
+					return &admissionregistrationv1.ValidatingWebhookConfiguration{
+						ObjectMeta: metav1.ObjectMeta{Name: tt.webhook},
+						Webhooks:   []admissionregistrationv1.ValidatingWebhook{{}},
+					}
+				}
+			} else {
+				newConfig = func() runtime.Object {
+					return &admissionregistrationv1.MutatingWebhookConfiguration{
+						ObjectMeta: metav1.ObjectMeta{Name: tt.webhook},
+						Webhooks:   []admissionregistrationv1.MutatingWebhook{{}},
+					}
+				}
+			}
+			config = newConfig()
+			client := fake.NewSimpleClientset(config)
+
+			getCalls := 0
+			client.PrependReactor("get", tt.kind, func(action k8stesting.Action) (bool, runtime.Object, error) {
+				getCalls++
+				if getCalls == 1 {
+					return true, nil, apierrors.NewNotFound(
+						schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: tt.kind}, tt.webhook)
+				}
+				return false, nil, nil
+			})
+			updateCalls := 0
+			client.PrependReactor("update", tt.kind, func(action k8stesting.Action) (bool, runtime.Object, error) {
+				updateCalls++
+				return false, nil, nil
+			})
+
+			err := tt.update(context.Background(), client)
+			assert.NoError(t, err)
+			assert.Equal(t, 2, getCalls, "expected one failed Get followed by one successful retry")
+			assert.Equal(t, 1, updateCalls, "expected caBundle to be written once the retry succeeds")
+
+			caBundle, err := tt.getResult(client)
+			assert.NoError(t, err)
+			assert.Equal(t, desiredCA, caBundle)
+		})
+	}
+}
+
+func TestUpdateValidatingWebhookCABundleUpdateError(t *testing.T) {
+	withShortRetry(t)
+
+	desiredCA := []byte("new-ca-cert")
+	webhookConfig := &admissionregistrationv1.ValidatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-validating-webhook"},
+		Webhooks:   []admissionregistrationv1.ValidatingWebhook{{}},
+	}
+	client := fake.NewSimpleClientset(webhookConfig)
+
+	updateCalls := 0
+	client.PrependReactor("update", "validatingwebhookconfigurations", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		updateCalls++
+		return true, nil, apierrors.NewConflict(
+			schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "validatingwebhookconfigurations"},
+			"test-validating-webhook", nil)
+	})
+
+	err := UpdateValidatingWebhookCABundle(context.Background(), client, "test-validating-webhook", desiredCA)
+	assert.Error(t, err)
+	assert.True(t, apierrors.IsConflict(err), "expected Conflict error, got %v", err)
+	assert.Equal(t, 1, updateCalls)
+}
+
+func TestUpdateValidatingWebhookCABundleFailsFastOnNonRetryableError(t *testing.T) {
+	withShortRetry(t)
+
+	client := fake.NewSimpleClientset()
+	getCalls := 0
+	client.PrependReactor("get", "validatingwebhookconfigurations", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		getCalls++
+		return true, nil, apierrors.NewForbidden(
+			schema.GroupResource{Group: "admissionregistration.k8s.io", Resource: "validatingwebhookconfigurations"},
+			"test-validating-webhook", nil)
+	})
+
+	err := UpdateValidatingWebhookCABundle(context.Background(), client, "test-validating-webhook", []byte("ca"))
+	assert.Error(t, err)
+	assert.True(t, apierrors.IsForbidden(err), "expected Forbidden error, got %v", err)
+	assert.Equal(t, 1, getCalls)
+}
+
+func TestUpdateValidatingWebhookCABundleStopsOnContextCancel(t *testing.T) {
+	withShortRetry(t)
+	webhookCABundleRetryTimeout = time.Minute
+
+	client := fake.NewSimpleClientset()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := UpdateValidatingWebhookCABundle(ctx, client, "test-validating-webhook", []byte("ca"))
+	assert.Error(t, err)
 }
