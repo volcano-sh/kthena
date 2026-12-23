@@ -115,7 +115,7 @@ func main() {
 	wc.kubeAPIBurst = cc.KubeAPIBurst
 	if enableWebhook {
 		go func() {
-			if err := setupWebhook(ctx, wc); err != nil {
+			if err := setupWebhook(ctx, wc); err != nil && ctx.Err() == nil {
 				os.Exit(1)
 			}
 		}()
