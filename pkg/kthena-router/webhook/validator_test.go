@@ -945,6 +945,87 @@ func TestValidateModelServer(t *testing.T) {
 			expectedReason: "validation failed:\n  - spec.endpoints[1].name: Duplicate value: \"vllm-0\"\n  - spec.endpoints[1].address: Required value: address must be specified",
 		},
 		{
+			name: "valid model server - endpoint addresses as IPv6, FQDN and underscore host name",
+			modelServer: &networkingv1alpha1.ModelServer{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-server",
+					Namespace: "default",
+				},
+				Spec: networkingv1alpha1.ModelServerSpec{
+					InferenceEngine: networkingv1alpha1.VLLM,
+					WorkloadPort: networkingv1alpha1.WorkloadPort{
+						Port: 8000,
+					},
+					Endpoints: []networkingv1alpha1.Endpoint{
+						{Name: "vllm-0", Address: "fd00::1"},
+						{Name: "vllm-1", Address: "vllm.example.com."},
+						{Name: "vllm-2", Address: "vllm_2"},
+					},
+				},
+			},
+			expectValid: true,
+		},
+		{
+			name: "invalid model server - endpoint address with a port",
+			modelServer: &networkingv1alpha1.ModelServer{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-server",
+					Namespace: "default",
+				},
+				Spec: networkingv1alpha1.ModelServerSpec{
+					InferenceEngine: networkingv1alpha1.VLLM,
+					WorkloadPort: networkingv1alpha1.WorkloadPort{
+						Port: 8000,
+					},
+					Endpoints: []networkingv1alpha1.Endpoint{
+						{Name: "vllm-0", Address: "10.0.0.1:8000"},
+					},
+				},
+			},
+			expectValid:    false,
+			expectedReason: "validation failed:\n  - spec.endpoints[0].address: Invalid value: \"10.0.0.1:8000\": must be an IP address or DNS name without a port or URL scheme",
+		},
+		{
+			name: "invalid model server - endpoint address as a URL",
+			modelServer: &networkingv1alpha1.ModelServer{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-server",
+					Namespace: "default",
+				},
+				Spec: networkingv1alpha1.ModelServerSpec{
+					InferenceEngine: networkingv1alpha1.VLLM,
+					WorkloadPort: networkingv1alpha1.WorkloadPort{
+						Port: 8000,
+					},
+					Endpoints: []networkingv1alpha1.Endpoint{
+						{Name: "vllm-0", Address: "http://vllm.example.com"},
+					},
+				},
+			},
+			expectValid:    false,
+			expectedReason: "validation failed:\n  - spec.endpoints[0].address: Invalid value: \"http://vllm.example.com\": must be an IP address or DNS name without a port or URL scheme",
+		},
+		{
+			name: "invalid model server - endpoint address as a bracketed IPv6",
+			modelServer: &networkingv1alpha1.ModelServer{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-server",
+					Namespace: "default",
+				},
+				Spec: networkingv1alpha1.ModelServerSpec{
+					InferenceEngine: networkingv1alpha1.VLLM,
+					WorkloadPort: networkingv1alpha1.WorkloadPort{
+						Port: 8000,
+					},
+					Endpoints: []networkingv1alpha1.Endpoint{
+						{Name: "vllm-0", Address: "[fd00::1]"},
+					},
+				},
+			},
+			expectValid:    false,
+			expectedReason: "validation failed:\n  - spec.endpoints[0].address: Invalid value: \"[fd00::1]\": must be an IP address or DNS name without a port or URL scheme",
+		},
+		{
 			name: "invalid model server - endpoint without any port",
 			modelServer: &networkingv1alpha1.ModelServer{
 				ObjectMeta: metav1.ObjectMeta{
