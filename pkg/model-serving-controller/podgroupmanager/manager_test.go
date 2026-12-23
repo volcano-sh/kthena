@@ -1813,7 +1813,8 @@ func TestUpdatePodGroupSkipsEquivalentStoredSpec(t *testing.T) {
 			}
 			// Preserve fields managed by other writers when a real update is needed.
 			pg.Spec.MinTaskMember = map[string]int32{"external": 1}
-			pg.Spec.PriorityClassName = "external-priority"
+			ms.Spec.PriorityClassName = "configured-priority"
+			pg.Spec.PriorityClassName = ms.Spec.PriorityClassName
 			syncPodGroupNetworkTopology(ms, &pg.Spec)
 			pg = appendSubGroupPolicy(ms, pg, minRoleMember)
 			// Informers observe serialized quantities and the server's default queue.
@@ -1936,6 +1937,68 @@ func TestPodGroupComparisonIncludesPolicies(t *testing.T) {
 				updated.Spec.MinResources = &corev1.ResourceList{}
 			}
 			require.True(t, hasPodGroupChanged(current, updated))
+		})
+	}
+}
+
+func TestExtractPriorityClassName(t *testing.T) {
+	configured := newMinimalMS("")
+	configured.Spec.PriorityClassName = "gang-priority"
+	configured.Spec.Template.Roles[0].EntryTemplate.Spec.PriorityClassName = "pod-priority"
+	podOnly := configured.DeepCopy()
+	podOnly.Spec.PriorityClassName = ""
+
+	for _, tc := range []struct {
+		name string
+		ms   *workloadv1alpha1.ModelServing
+		want string
+	}{
+		{"nil ModelServing", nil, ""},
+		{"Pod priority only", podOnly, ""},
+		{"configured gang priority", configured, "gang-priority"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, extractPriorityClassName(tc.ms))
+		})
+	}
+}
+
+func TestPodGroupPriorityClass(t *testing.T) {
+	for _, tc := range []struct {
+		name, old, current string
+	}{
+		{"unset", "", ""},
+		{"set", "", "high"},
+		{"change", "low", "high"},
+		{"clear", "high", ""},
+		{"unchanged", "high", "high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := newMinimalMS("")
+			ms.Spec.PriorityClassName = tc.old
+			ms.Spec.Template.Roles[0].EntryTemplate.Spec.PriorityClassName = "pod-priority"
+			client := volcanofake.NewSimpleClientset()
+			manager := &Manager{volcanoClient: client}
+			ctx := context.Background()
+			require.NoError(t, manager.createPodGroup(ctx, ms, "test-pg"))
+			pg, err := client.SchedulingV1beta1().PodGroups(ms.Namespace).Get(ctx, "test-pg", metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, tc.old, pg.Spec.PriorityClassName)
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			require.NoError(t, indexer.Add(pg))
+			manager.PodGroupLister = volcanoschedulerlister.NewPodGroupLister(indexer)
+			ms.Spec.PriorityClassName = tc.current
+			client.ClearActions()
+			require.NoError(t, manager.updatePodGroupIfNeeded(ctx, pg, ms))
+			if tc.old == tc.current {
+				require.Empty(t, client.Actions())
+			} else {
+				require.Len(t, client.Actions(), 1)
+			}
+			updated, err := client.SchedulingV1beta1().PodGroups(ms.Namespace).Get(ctx, pg.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, tc.current, updated.Spec.PriorityClassName)
+			require.Equal(t, "pod-priority", ms.Spec.Template.Roles[0].EntryTemplate.Spec.PriorityClassName)
 		})
 	}
 }

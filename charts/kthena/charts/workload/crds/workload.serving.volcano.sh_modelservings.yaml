@@ -165,6 +165,15 @@ spec:
                   - type
                   type: object
                 type: array
+              priorityClassName:
+                description: |-
+                  PriorityClassName is the priority class applied to the Volcano PodGroup of
+                  every ServingGroup in this ModelServing. A PodGroup carries a single
+                  priority class for its whole gang, so all ServingGroups share this value.
+                  When empty the PodGroup is created without a priority class. The class
+                  must exist in the cluster; the webhook rejects unknown names instead of
+                  letting the scheduler silently fall back to the default priority.
+                type: string
               recoveryPolicy:
                 default: RoleRecreate
                 description: RecoveryPolicy defines the recovery policy for the failed

@@ -289,6 +289,14 @@ func extractQueueName(ms *workloadv1alpha1.ModelServing) string {
 	return ms.Annotations[schedulingv1beta1.QueueNameAnnotationKey]
 }
 
+// extractPriorityClassName returns the gang-level priority class from ModelServing.
+func extractPriorityClassName(ms *workloadv1alpha1.ModelServing) string {
+	if ms == nil {
+		return ""
+	}
+	return ms.Spec.PriorityClassName
+}
+
 // createPodGroup creates a PodGroup for group-level gang scheduling
 func (m *Manager) createPodGroup(ctx context.Context, ms *workloadv1alpha1.ModelServing, podGroupName string) error {
 	// Calculate total pods and resources for this ServingGroup
@@ -311,8 +319,9 @@ func (m *Manager) createPodGroup(ctx context.Context, ms *workloadv1alpha1.Model
 			OwnerReferences: m.buildOwnerReference(ms),
 		},
 		Spec: schedulingv1beta1.PodGroupSpec{
-			MinMember:    int32(minMember),
-			MinResources: &minResources,
+			MinMember:         int32(minMember),
+			MinResources:      &minResources,
+			PriorityClassName: extractPriorityClassName(ms),
 		},
 	}
 
@@ -468,6 +477,8 @@ func (m *Manager) updatePodGroupIfNeeded(ctx context.Context, existing *scheduli
 		updated := currentPodGroup.DeepCopy()
 		updated.Spec.MinMember = int32(minMember)
 		updated.Spec.MinResources = &minResources
+		// ModelServing is the source of truth for gang priority, including clearing it.
+		updated.Spec.PriorityClassName = extractPriorityClassName(ms)
 
 		// Preserve the server-assigned queue unless ModelServing explicitly overrides it.
 		if queue := extractQueueName(ms); queue != "" {
