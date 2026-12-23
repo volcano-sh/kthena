@@ -140,11 +140,16 @@ class EventPublisher:
 
         self._running = False
 
-        self._event_queue.put_nowait(None)
+        queue = self._event_queue
+        queue.put_nowait(None)
         try:
             await asyncio.wait_for(self._worker_task, timeout=2.0)
         except asyncio.TimeoutError:
-            logger.warning("Timed out draining the KV event queue")
+            # The shutdown marker is queued after all accepted events.
+            logger.warning(
+                "Timed out draining the KV event queue (events still queued: %d)",
+                max(0, queue.qsize() - 1),
+            )
 
     async def _worker(self, queue: asyncio.Queue[Optional[EventData]]) -> None:
         while True:

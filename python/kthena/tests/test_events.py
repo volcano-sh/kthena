@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+import asyncio
 from datetime import datetime
 
 import pytest
@@ -40,3 +41,33 @@ async def test_publisher_stop_delivers_queued_events():
         await publisher.stop()
 
     assert delivered == ["first-model", "second-model", "third-model"]
+
+
+@pytest.mark.asyncio
+async def test_publisher_stop_logs_queued_events_on_timeout(monkeypatch, caplog):
+    publisher = EventPublisher()
+    processing = asyncio.Event()
+
+    class BlockingHandler(EventHandler):
+        async def handle(self, event_data):
+            processing.set()
+            await asyncio.Future()
+
+    publisher.subscribe(EventType.VLLM_BLOCK_REMOVED, BlockingHandler())
+    await publisher.start()
+    for model in ("in-flight", "queued"):
+        await publisher.publish(
+            EventData(EventType.VLLM_BLOCK_REMOVED, datetime.now(), model)
+        )
+    await asyncio.wait_for(processing.wait(), timeout=1.0)
+
+    wait_for = asyncio.wait_for
+
+    async def expire_immediately(awaitable, timeout):
+        assert timeout == 2.0
+        return await wait_for(awaitable, timeout=0)
+
+    monkeypatch.setattr(asyncio, "wait_for", expire_immediately)
+    await publisher.stop()
+
+    assert "Timed out draining the KV event queue (events still queued: 1)" in caplog.text
