@@ -112,11 +112,23 @@ deepseek-v3-gx7k2p-rb3n6w-1  second copy, worker
 | Name component | Meaning |
 | --- | --- |
 | `msName` | ModelServing Name |
-| `servinggroupHash` | Short group ID shared by all Pods in the SG. `msName-servinggroupHash` is the `group-name` label and the Volcano PodGroup name. |
-| `roleHash` | Short ID of one copy of a Role, stored as `role-id`. It must be unique across the SG, even across different Role names. |
+| `servinggroupHash` | Random ID unique within the ModelServing. All Pods in the SG share `msName-servinggroupHash` as their `group-name`, which is also the Volcano PodGroup name. |
+| `roleHash` | Random ID of one Role copy, stored as `role-id`. It must be unique across the SG, even across different Role names. |
 | `roleindex` | Pod rank within that copy, equal to `WORKER_INDEX`: 0 for the entry and 1 through W for W workers. It is not the ordinal of the Role copy. |
 
-Read `group-name` and `role` from the `modelserving.volcano.sh/` labels rather than parsing Pod names. The controller verifies the MS owner UID and uses the protected `group-instance-id`, `role`, `role-instance-id` and `rank` labels to identify a logical member. The Pod UID identifies the specific Kubernetes object at that rank. A retried create uses the same name; a name collision never authorizes adoption or deletion of a different object.
+The hashes are the replica IDs, not abbreviations of separate IDs or hashes of the template. For example, the first `decode` entry has these identity and discovery labels:
+
+```yaml
+metadata:
+  name: deepseek-v3-gx7k2p-rh4q2m-0
+  labels:
+    modelserving.volcano.sh/name: deepseek-v3
+    modelserving.volcano.sh/group-name: deepseek-v3-gx7k2p
+    modelserving.volcano.sh/role: decode
+    modelserving.volcano.sh/role-id: rh4q2m
+    modelserving.volcano.sh/rank: "0"
+    modelserving.volcano.sh/entry: "true"
+```
 
 ##### What survives a replacement
 
@@ -132,7 +144,7 @@ The ModelServing remains the direct Kubernetes controller owner of Pods, managed
 
 **Scheduling.** When Volcano PodGroups are enabled, ensure the shared PodGroup exists before creating the first Pod in the SG. Update its scheduling requirements as membership changes. Keep it during creation retries and while replacing the only Role copy in a retained group, even if there are temporarily no Pods.
 
-**Discovery.** When the headless-service plugin applies and the Role has a `workerTemplate`,A headless service will be created on the node where the pod is created. If only one Service was created, retry the missing one before proceeding.
+**Discovery.** When the headless-service plugin applies and the Role has a `workerTemplate`, the controller ensures both Services during `OnRoleSync` before creating Pods. If only one Service was created, retry the missing one before proceeding.
 
 | Headless Service | Selector and purpose |
 | --- | --- |
