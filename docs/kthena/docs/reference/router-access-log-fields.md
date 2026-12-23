@@ -101,29 +101,43 @@ for the protocols that report these counts.
 
 ## JWT claim fields
 
-`accessLog.claimFields` maps access log field names of your choice to
+`accessLog.jwtClaims` maps output names of your choice to
 top-level claims of the JWT the router validated, for example `user_id: sub`.
-Each configured field whose claim has a usable value is written under the
-configured name as a string: in JSON after all other fields, and in text just
-before `timings`. Fields appear in field name order. See
+JSON records end with a `jwt_claims` object. Text records use the prefix
+`jwt_claims.` just before `timings`. Both formats write usable values as
+strings in output name order. See
 [JWT claim fields](../user-guide/router-observability.md#jwt-claim-fields) for
 setup, the value rules, example mappings for common issuers, and privacy
 guidance.
 
+If no mapped JWT claim has a usable value, the router must produce the same
+JSON or text log line, byte for byte, as it did for the same entry before
+claim mapping was introduced. This includes requests without a validated JWT
+and deployments with no mappings configured.
+
 | Field | Type | Presence | Description | Example |
 | --- | --- | --- | --- | --- |
-| Configured name, e.g. `user_id` | String | When the request carried a validated JWT whose claim has a usable value | Value of the mapped top-level claim | `u-1024` |
+| `jwt_claims.<name>`, e.g. `jwt_claims.user_id` | String | When the request carried a validated JWT whose claim has a usable value | Value of the mapped top-level claim | `u-1024` |
 
-A configured field name must not be a name the access log writes itself,
-including `tokens` and `timings` and the fields listed on this page. Otherwise
-the router rejects its configuration with `claim field name "<name>" is
-reserved by the access log` and does not start.
+Mapped names can match existing or future router field names. For example,
+with `model_name: preferred_model`, the router records its own model name
+and the JWT's `preferred_model` separately. The following excerpts show
+both values for the same request.
 
-:::note Upgrading
-`selected_prefill_pod` is reserved by the access log. If
-`accessLog.claimFields` uses it as a field name, rename that key before
-upgrading, for example change `selected_prefill_pod: pod` to
-`jwt_prefill_pod: pod`. Keep the JWT claim name (the value) unchanged.
+```json
+{"model_name":"qwen3","jwt_claims":{"model_name":"llama3"}}
+```
+
+```text
+model_name=qwen3 jwt_claims.model_name=llama3
+```
+
+:::note Upgrading from a development build
+Keep `accessLog.claimFields` until all routers support `accessLog.jwtClaims`,
+then rename the key and keep the entries. New routers write mapped fields
+under `jwt_claims.<name>` with either key. Update log queries accordingly.
+See [Access log configuration](../user-guide/config-router.md#access-log-configuration)
+for the Helm path and migration rules.
 :::
 
 A claim value is written like any other string value in text, so it is quoted
@@ -213,13 +227,13 @@ networking:
       format: text
       output: stdout
       includeUpstreamUsage: false
-      claimFields: {}
+      jwtClaims: {}
 ```
 
 Set `format: json` explicitly when a structured log pipeline requires JSON.
-`includeUpstreamUsage` and `claimFields` are rendered into the router ConfigMap
-as `accessLog.includeUpstreamUsage` and `accessLog.claimFields` rather than
-environment variables.
+Helm renders `includeUpstreamUsage` and `jwtClaims` into the router ConfigMap
+as `accessLog.includeUpstreamUsage` and `accessLog.jwtClaims`. If only the legacy
+mapping is non-empty, Helm preserves `accessLog.claimFields` for older routers.
 
 For the standalone networking subchart, omit the `networking` prefix:
 

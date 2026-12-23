@@ -103,7 +103,13 @@ kthenaRouter:
 | `kthenaRouter.accessLog.format`            | string  | `"text"`         | Access-log format: `text` or `json`                                            |
 | `kthenaRouter.accessLog.output`            | string  | `"stdout"`       | Access-log destination: `stdout`, `stderr`, or a file path                     |
 | `kthenaRouter.accessLog.includeUpstreamUsage` | boolean | `false`       | Record upstream-reported input and cached-input token counts                   |
-| `kthenaRouter.accessLog.claimFields`       | map     | `{}`             | Access-log field names mapped to top-level JWT claim names                     |
+| `kthenaRouter.accessLog.jwtClaims`         | map     | `{}`             | Map output names under `jwt_claims` to top-level claims of a validated JWT     |
+
+Keep `kthenaRouter.accessLog.claimFields` until all router images support
+`jwtClaims`. Then move all required mappings to `kthenaRouter.accessLog.jwtClaims`.
+A non-empty `jwtClaims` replaces the entire old mapping, including any
+`claimFields` restored by `--reuse-values`. New routers write mapped values
+under `jwt_claims.<field>` with either key.
 
 #### Session Boost Configuration
 
