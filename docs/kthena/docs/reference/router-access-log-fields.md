@@ -17,7 +17,7 @@ Access logs support two formats:
 The text representation is a single line with this shape:
 
 ```text
-[timestamp] "METHOD /path PROTOCOL" status_code [error=type:message] [model_name=name] [model_route=route] [model_server=server] [selected_pod=pod] [selected_prefill_pod=pod] [request_id=id] [gateway=gateway] [http_route=route] [inference_pool=pool] [tokens=input/output] [upstream_input_tokens=n] [cached_input_tokens=n] [claim_field=value ...] timings=totalms(request+upstream+response)
+[timestamp] "METHOD /path PROTOCOL" status_code [error=type:message] [model_name=name] [model_route=route] [model_server=server] [selected_pod=pod] [selected_prefill_pod=pod] [request_id=id] [gateway=gateway] [http_route=route] [inference_pool=pool] [tokens=input/output] [upstream_input_tokens=n] [cached_input_tokens=n] [jwt_claims.<name>=value ...] timings=totalms(request+upstream+response)
 ```
 
 Fields in square brackets are omitted when no value is available. JSON uses
@@ -132,14 +132,6 @@ both values for the same request.
 model_name=qwen3 jwt_claims.model_name=llama3
 ```
 
-:::note Upgrading from a development build
-Keep `accessLog.claimFields` until all routers support `accessLog.jwtClaims`,
-then rename the key and keep the entries. New routers write mapped fields
-under `jwt_claims.<name>` with either key. Update log queries accordingly.
-See [Access log configuration](../user-guide/config-router.md#access-log-configuration)
-for the Helm path and migration rules.
-:::
-
 A claim value is written like any other string value in text, so it is quoted
 when it contains a space, a quote or a control character and cannot add fields
 to the line.
@@ -232,8 +224,7 @@ networking:
 
 Set `format: json` explicitly when a structured log pipeline requires JSON.
 Helm renders `includeUpstreamUsage` and `jwtClaims` into the router ConfigMap
-as `accessLog.includeUpstreamUsage` and `accessLog.jwtClaims`. If only the legacy
-mapping is non-empty, Helm preserves `accessLog.claimFields` for older routers.
+as `accessLog.includeUpstreamUsage` and `accessLog.jwtClaims`.
 
 For the standalone networking subchart, omit the `networking` prefix:
 

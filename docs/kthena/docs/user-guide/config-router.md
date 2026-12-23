@@ -106,31 +106,16 @@ When installing with Helm, set `networking.kthenaRouter.accessLog.includeUpstrea
 and `networking.kthenaRouter.accessLog.jwtClaims` instead of editing the
 ConfigMap by hand.
 
-:::note Upgrading from a development build
-Keep `accessLog.claimFields` while any router sharing the ConfigMap still
-runs an older image. Helm preserves that key when it is the only non-empty
-mapping. Both versions can read it. Older routers can silently ignore
-`jwtClaims`. New routers warn about the old key and write mapped fields under
-`jwt_claims` even before you rename it. Update queries for new routers to
-read `.jwt_claims.user_id` in JSON and `jwt_claims.user_id=` in text.
+:::note[Upgrading from a development build]
+Development builds after v1.1.0 named this setting `accessLog.claimFields`.
+Upgrade both the chart and the routers, then rename the key and keep its
+entries. Until then the old key still works with a warning. With either key the
+values now appear under `jwt_claims`, so update log queries, for example from
+`user_id` to `jwt_claims.user_id`.
 
-Once all routers support `jwtClaims`, rename `networking.kthenaRouter.accessLog.claimFields`
-to `networking.kthenaRouter.accessLog.jwtClaims` in Helm values. Copy **all**
-the mappings you want to keep. With `helm upgrade --reuse-values`, Helm can
-restore a saved `claimFields` mapping even if you set it to `null`. A non-empty
-`jwtClaims` takes precedence. The chart warns and ignores the entire old
-mapping, including entries absent from the new one.
-
-To remove a saved legacy mapping, use `--reset-then-reuse-values` with
-`networking.kthenaRouter.accessLog.claimFields` set to `null`, or pass
-`--reset-values` with your complete values file. Otherwise, clearing
-`jwtClaims` can reactivate the saved mapping. Empty or null legacy mappings
-produce no warning.
-
-If you manage the router configuration directly, rename `accessLog.claimFields`
-to `accessLog.jwtClaims`. The router refuses to start if both keys contain
-mappings. Before rolling back to an older image, restore the old key and
-check the older router's field name restrictions.
+If both keys are set, Helm uses only `jwtClaims`, including when
+`--reuse-values` restores the old key. A router configuration written by hand
+must not set both.
 :::
 
 ### Watch Scope Configuration
