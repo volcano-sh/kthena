@@ -19,6 +19,7 @@ package charts_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -136,26 +137,19 @@ func TestRouterAccessLogJWTClaims(t *testing.T) {
 				assert.Empty(t, routerConfig.AccessLog.JWTClaims)
 			}
 
-			// Render through the parent so the networking chart has its shared helpers.
-			parent := rendered["kthena/templates/NOTES.txt"]
-			child := rendered["kthena/charts/networking/templates/NOTES.txt"]
+			notes := rendered["kthena/templates/NOTES.txt"]
 			if tt.wantNotice {
-				assert.Contains(t, manifest, "accessLog.claimFields is deprecated")
-				assert.Contains(t, parent, "networking.kthenaRouter.accessLog.jwtClaims")
-				assert.Contains(t, child, "kthenaRouter.accessLog.jwtClaims")
-				assert.NotContains(t, child, "networking.kthenaRouter")
-				for _, notes := range []string{parent, child} {
-					assert.Contains(t, notes, "claimFields is deprecated")
-					assert.Contains(t, notes, "jwt_claims.<field>")
-					if tt.wantKey == "jwtClaims" {
-						assert.Contains(t, notes, "claimFields is ignored")
-					}
+				// Operators set values on the parent chart, so both places must show its full path.
+				for _, notice := range []string{notes, manifest} {
+					assert.Contains(t, notice, "networking.kthenaRouter.accessLog.claimFields is deprecated")
+					assert.Contains(t, notice, "networking.kthenaRouter.accessLog.jwtClaims")
+					assert.Contains(t, notice, "jwt_claims.<field>")
+					assert.Equal(t, tt.wantKey == "jwtClaims", strings.Contains(notice, "It is ignored"))
 				}
 			} else {
 				assert.NotContains(t, manifest, "claimFields is deprecated")
 				// Helm prints a NOTES heading even for a single newline.
-				assert.Empty(t, parent)
-				assert.Empty(t, child)
+				assert.Empty(t, notes)
 			}
 		})
 	}
