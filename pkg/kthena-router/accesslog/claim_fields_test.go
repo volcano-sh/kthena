@@ -58,6 +58,12 @@ func TestValidateClaimFields(t *testing.T) {
 		{name: "same claim twice", claimFields: map[string]string{"user_id": "sub", "subject": "sub"}},
 		{name: "maximum field count", claimFields: maxFields},
 		{name: "maximum name lengths", claimFields: map[string]string{longestFieldName: longestClaimName}},
+		{name: "64 byte UTF-8 claim name", claimFields: map[string]string{"tenant": strings.Repeat("租", 21) + "a"}},
+		{
+			name:        "65 byte UTF-8 claim name",
+			claimFields: map[string]string{"tenant": strings.Repeat("租", 21) + "ab"},
+			wantErr:     `claim field "tenant" names a 65-byte JWT claim, at most 64 bytes are allowed`,
+		},
 		{
 			name:        "too many fields",
 			claimFields: tooManyFields,
@@ -94,6 +100,11 @@ func TestValidateClaimFields(t *testing.T) {
 			wantErr:     `claim field name "user-id" must match ^[a-z][a-z0-9_]*$`,
 		},
 		{
+			name:        "field names cannot supply their own namespace",
+			claimFields: map[string]string{"jwt_claims.user_id": "sub"},
+			wantErr:     `claim field name "jwt_claims.user_id" must match ^[a-z][a-z0-9_]*$`,
+		},
+		{
 			name:        "field name with a space",
 			claimFields: map[string]string{"user id": "sub"},
 			wantErr:     `claim field name "user id" must match ^[a-z][a-z0-9_]*$`,
@@ -109,19 +120,15 @@ func TestValidateClaimFields(t *testing.T) {
 			wantErr:     `claim field name "user\n" must match ^[a-z][a-z0-9_]*$`,
 		},
 		{
-			name:        "reserved JSON field",
-			claimFields: map[string]string{"request_id": "jti"},
-			wantErr:     `claim field name "request_id" is reserved by the access log`,
-		},
-		{
-			name:        "reserved text field",
-			claimFields: map[string]string{"tokens": "sub"},
-			wantErr:     `claim field name "tokens" is reserved by the access log`,
-		},
-		{
-			name:        "reserved upstream usage field",
-			claimFields: map[string]string{"cached_input_tokens": "sub"},
-			wantErr:     `claim field name "cached_input_tokens" is reserved by the access log`,
+			name: "built-in names are valid inside jwt_claims",
+			claimFields: map[string]string{
+				"model_name":          "preferred_model",
+				"request_id":          "jti",
+				"tokens":              "sub",
+				"timings":             "latency",
+				"jwt_claims":          "tid",
+				"cached_input_tokens": "quota",
+			},
 		},
 		{
 			name:        "empty claim name",
@@ -137,6 +144,11 @@ func TestValidateClaimFields(t *testing.T) {
 			name:        "claim name with surrounding whitespace",
 			claimFields: map[string]string{"user_id": " sub"},
 			wantErr:     `claim field "user_id" names JWT claim " sub", which has leading or trailing whitespace`,
+		},
+		{
+			name:        "claim name with trailing whitespace",
+			claimFields: map[string]string{"user_id": "sub "},
+			wantErr:     `claim field "user_id" names JWT claim "sub ", which has leading or trailing whitespace`,
 		},
 		{
 			name:        "claim name too long",
@@ -161,28 +173,6 @@ func TestValidateClaimFields(t *testing.T) {
 			require.Error(t, err)
 			assert.Equal(t, tt.wantErr, err.Error())
 		})
-	}
-}
-
-func TestIsReservedFieldName(t *testing.T) {
-	// Every field either format writes is reserved, including fields behind
-	// options that are off by default.
-	reserved := []string{
-		"timestamp", "method", "path", "protocol", "status_code", "error",
-		"model_name", "model_route", "model_server", "selected_pod", "selected_prefill_pod", "request_id",
-		"backend_type", "backend_name", "upstream_model", "upstream_status_code",
-		"upstream_attempts", "error_origin", "gateway", "http_route", "inference_pool",
-		"input_tokens", "upstream_input_tokens", "cached_input_tokens", "output_tokens",
-		"duration_total", "duration_request_processing", "duration_upstream_processing",
-		"duration_response_processing", "tokens", "timings",
-	}
-	for _, name := range reserved {
-		assert.True(t, IsReservedFieldName(name), "%q should be reserved", name)
-	}
-	assert.Len(t, reservedFieldNames, len(reserved), "reserved names changed; update this list")
-
-	for _, name := range []string{"user_id", "tenant", "client_id", "type", "message"} {
-		assert.False(t, IsReservedFieldName(name), "%q should not be reserved", name)
 	}
 }
 
@@ -213,6 +203,7 @@ func TestClaimValue(t *testing.T) {
 		{name: "registered string claim", claim: "sub", payload: `{"sub":"u-1024"}`, wantValue: "u-1024", wantOK: true},
 		{name: "namespaced claim", claim: "https://example.com/tenant", payload: `{"https://example.com/tenant":"acme"}`, wantValue: "acme", wantOK: true},
 		{name: "integer", claim: "org_id", payload: `{"org_id":1024}`, wantValue: "1024", wantOK: true},
+		{name: "zero is usable", claim: "org_id", payload: `{"org_id":0}`, wantValue: "0", wantOK: true},
 		{name: "negative decimal", claim: "score", payload: `{"score":-1.5}`, wantValue: "-1.5", wantOK: true},
 		{name: "large integer", claim: "org_id", payload: `{"org_id":1e21}`, wantValue: "1000000000000000000000", wantOK: true},
 		{name: "true", claim: "admin", payload: `{"admin":true}`, wantValue: "true", wantOK: true},
@@ -220,6 +211,8 @@ func TestClaimValue(t *testing.T) {
 		{name: "numeric date", claim: "iat", payload: `{"iat":1700000000}`, wantValue: "1700000000", wantOK: true},
 		{name: "value at the length limit", claim: "tid", payload: `{"tid":"` + longest + `"}`, wantValue: longest, wantOK: true},
 		{name: "multi-byte value under the limit", claim: "tid", payload: `{"tid":"` + multiByteFits + `"}`, wantValue: multiByteFits, wantOK: true},
+		{name: "256 bytes after trimming", claim: "tid", payload: `{"tid":" ` + multiByteFits + `x "}`, wantValue: multiByteFits + "x", wantOK: true},
+		{name: "257 bytes omitted", claim: "tid", payload: `{"tid":"` + multiByteFits + `xy"}`},
 		{name: "missing", claim: "tid", payload: `{"sub":"u-1024"}`},
 		{name: "claim names are case sensitive", claim: "TID", payload: `{"tid":"team-search"}`},
 		{name: "null", claim: "tid", payload: `{"tid":null}`},

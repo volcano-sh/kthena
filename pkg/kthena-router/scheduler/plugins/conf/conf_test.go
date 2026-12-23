@@ -129,12 +129,19 @@ func TestParseRouterConfigAccessLog(t *testing.T) {
 		want   AccessLogConfig
 	}{
 		{name: "section absent", config: "scheduler: {}\n", want: AccessLogConfig{}},
+		{name: "empty JWT mapping", config: "accessLog:\n  jwtClaims: {}\n", want: AccessLogConfig{JWTClaims: map[string]string{}}},
+		{name: "null JWT mapping", config: "accessLog:\n  jwtClaims: null\n", want: AccessLogConfig{}},
 		{name: "upstream usage disabled", config: "accessLog:\n  includeUpstreamUsage: false\n", want: AccessLogConfig{}},
 		{name: "upstream usage enabled", config: "accessLog:\n  includeUpstreamUsage: true\n", want: AccessLogConfig{IncludeUpstreamUsage: true}},
 		{
+			name:   "JWT claim shares the router model name",
+			config: "accessLog:\n  jwtClaims:\n    model_name: preferred_model\n",
+			want:   AccessLogConfig{JWTClaims: map[string]string{"model_name": "preferred_model"}},
+		},
+		{
 			name:   "claim fields",
-			config: "accessLog:\n  claimFields:\n    user_id: sub\n    tenant: https://example.com/tenant\n",
-			want:   AccessLogConfig{ClaimFields: map[string]string{"user_id": "sub", "tenant": "https://example.com/tenant"}},
+			config: "accessLog:\n  jwtClaims:\n    user_id: sub\n    tenant: https://example.com/tenant\n",
+			want:   AccessLogConfig{JWTClaims: map[string]string{"user_id": "sub", "tenant": "https://example.com/tenant"}},
 		},
 	}
 
@@ -162,24 +169,19 @@ func TestParseRouterConfigRejectsInvalidClaimFields(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name:    "reserved field name",
-			config:  "accessLog:\n  claimFields:\n    model_name: sub\n",
-			wantErr: `invalid accessLog.claimFields: claim field name "model_name" is reserved by the access log`,
-		},
-		{
 			name:    "invalid field name",
-			config:  "accessLog:\n  claimFields:\n    User: sub\n",
-			wantErr: `invalid accessLog.claimFields: claim field name "User" must match ^[a-z][a-z0-9_]*$`,
+			config:  "accessLog:\n  jwtClaims:\n    User: sub\n",
+			wantErr: `invalid accessLog.jwtClaims: claim field name "User" must match ^[a-z][a-z0-9_]*$`,
 		},
 		{
 			name:    "empty claim name",
-			config:  "accessLog:\n  claimFields:\n    user_id: \"\"\n",
-			wantErr: `invalid accessLog.claimFields: claim field "user_id" must name a JWT claim`,
+			config:  "accessLog:\n  jwtClaims:\n    user_id: \"\"\n",
+			wantErr: `invalid accessLog.jwtClaims: claim field "user_id" must name a JWT claim`,
 		},
 		{
 			// goyaml.v3 rejects duplicate keys before validation runs.
 			name:    "duplicate field name",
-			config:  "accessLog:\n  claimFields:\n    user_id: sub\n    user_id: oid\n",
+			config:  "accessLog:\n  jwtClaims:\n    user_id: sub\n    user_id: oid\n",
 			wantErr: `mapping key "user_id" already defined`,
 		},
 	}
