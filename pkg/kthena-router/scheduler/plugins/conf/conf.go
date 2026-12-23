@@ -44,9 +44,43 @@ type AccessLogConfig struct {
 	// upstream reports in its usage as upstream_input_tokens and
 	// cached_input_tokens.
 	IncludeUpstreamUsage bool `yaml:"includeUpstreamUsage"`
-	// ClaimFields maps access log field names to top-level JWT claim names.
+	// JWTClaims maps names under jwt_claims to top-level JWT claim names.
 	// Values are taken only from a JWT the router has validated.
-	ClaimFields map[string]string `yaml:"claimFields,omitempty"`
+	JWTClaims map[string]string `yaml:"jwtClaims,omitempty"`
+}
+
+// UnmarshalYAML validates the mapping under its original key so errors point to
+// the configuration the operator supplied. Only JWTClaims is kept afterwards.
+func (cfg *AccessLogConfig) UnmarshalYAML(value *yaml.Node) error {
+	var raw struct {
+		IncludeUpstreamUsage bool      `yaml:"includeUpstreamUsage"`
+		JWTClaims            yaml.Node `yaml:"jwtClaims"`
+		ClaimFields          yaml.Node `yaml:"claimFields"`
+	}
+	if err := value.Decode(&raw); err != nil {
+		return fmt.Errorf("invalid accessLog configuration: %w", err)
+	}
+	var claims, legacy map[string]string
+	if err := raw.JWTClaims.Decode(&claims); err != nil {
+		return fmt.Errorf("invalid accessLog.jwtClaims: %w", err)
+	}
+	key := "jwtClaims"
+	// Older Helm releases can carry forward an empty claimFields default.
+	if err := raw.ClaimFields.Decode(&legacy); err != nil || len(legacy) > 0 {
+		klog.Warning("accessLog.claimFields is deprecated. Rename it to accessLog.jwtClaims without changing the mapping entries. Update log queries to use jwt_claims.<field>.")
+		if err != nil {
+			return fmt.Errorf("invalid accessLog.claimFields, use accessLog.jwtClaims: %w", err)
+		}
+		if len(claims) > 0 {
+			return fmt.Errorf("accessLog.claimFields and accessLog.jwtClaims cannot both be non-empty. Move the mappings to accessLog.jwtClaims")
+		}
+		key, claims = "claimFields", legacy
+	}
+	if err := accesslog.ValidateClaimFields(claims); err != nil {
+		return fmt.Errorf("invalid accessLog.%s: %w", key, err)
+	}
+	*cfg = AccessLogConfig{IncludeUpstreamUsage: raw.IncludeUpstreamUsage, JWTClaims: claims}
+	return nil
 }
 
 // SessionStickyConfig selects the session affinity backing store for the router.
@@ -135,9 +169,6 @@ func ParseRouterConfig(configMapPath string) (*RouterConfiguration, error) {
 	if err := yaml.Unmarshal(data, &routerConfig); err != nil {
 		klog.Errorf("failed to Unmarshal routerConfiguration: %v", err)
 		return nil, fmt.Errorf("failed to Unmarshal routerConfiguration: %v", err)
-	}
-	if err := accesslog.ValidateClaimFields(routerConfig.AccessLog.ClaimFields); err != nil {
-		return nil, fmt.Errorf("invalid accessLog.claimFields: %w", err)
 	}
 	if err := validateWatchScope(routerConfig.WatchScope); err != nil {
 		return nil, fmt.Errorf("invalid watchScope: %w", err)
