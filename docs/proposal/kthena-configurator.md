@@ -1,7 +1,7 @@
 ---
 title: Kthena Configurator Proposal V1
 authors:
-- @Senbo Fu
+- "@Senbo Fu"
 reviewers:
 - TBD
 approvers:
