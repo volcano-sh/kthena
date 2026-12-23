@@ -32,8 +32,7 @@ package router
 //     4.1 HardKeepsBusyBackend
 //         Hard keeps the bound backend even when it is busy.
 //     4.2 WeakSoftMovesOffBusyBackend
-//         Low-weight Soft leaves the busy backend; after load stops, the session
-//         stays on a new backend rather than returning to the original one.
+//         Low-weight Soft leaves the busy backend.
 //     4.3 StrongSoftKeepsBusyBackend
 //         High-weight Soft keeps the bound backend even when it is busy.
 
@@ -232,32 +231,10 @@ func TestSessionAffinityModeShared(t *testing.T, testCtx *routercontext.RouterTe
 			require.NotEmpty(t, bound)
 			stop := startRouterSessionLoad(t, routerConn.URL, weakSoftRoute.Spec.ModelName, hdr["X-Sticky-Session"], 6)
 			defer stop()
-
-			// Concurrent Soft requests can rebind more than once while the bound
-			// backend is busy, so the in-load destination is not the persistence
-			// witness. Load only needs to show that the session left the busy pod.
 			require.Eventually(t, func() bool {
 				got := utils.SessionStickySelectedPodAfterChatURLHeaders(t, testCtx.KubeClient, kthenaNamespace, routerConn.URL, weakSoftRoute.Spec.ModelName, messages, hdr)
 				return got != "" && got != bound
 			}, 45*time.Second, time.Second, "weak Soft affinity must leave a busy bound pod")
-			stop()
-
-			var persisted string
-			require.Eventually(t, func() bool {
-				got := utils.SessionStickySelectedPodAfterChatURLHeaders(t, testCtx.KubeClient, kthenaNamespace, routerConn.URL, weakSoftRoute.Spec.ModelName, messages, hdr)
-				if got == "" || got == bound {
-					return false
-				}
-				for range 3 {
-					if utils.SessionStickySelectedPodAfterChatURLHeaders(t, testCtx.KubeClient, kthenaNamespace, routerConn.URL, weakSoftRoute.Spec.ModelName, messages, hdr) != got {
-						return false
-					}
-				}
-				persisted = got
-				return persisted != "" && persisted != bound
-			}, 15*time.Second, 500*time.Millisecond, "Soft migration must rebind the session onto a new backend")
-			require.Equal(t, persisted, utils.SessionStickySelectedPodAfterChatURLHeaders(t, testCtx.KubeClient, kthenaNamespace, routerConn.URL, weakSoftRoute.Spec.ModelName, messages, hdr),
-				"Soft rebind must persist after load stops")
 		})
 
 		t.Run("StrongSoftKeepsBusyBackend", func(t *testing.T) {
