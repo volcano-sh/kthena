@@ -17,6 +17,19 @@ kthena-
 {{- printf "%s.%s" .Release.Namespace .Release.Name -}}
 {{- end -}}
 
+{{/* Share the migration notice between Helm notes and rendered manifests. */}}
+{{- define "kthena.router.jwtClaimsNotice" -}}
+{{- if .accessLog.claimFields -}}
+WARNING: {{ .path }}.claimFields is deprecated.
+{{- if .accessLog.jwtClaims }}
+{{ .path }}.claimFields is ignored because {{ .path }}.jwtClaims is non-empty. Check that it contains all required mappings.
+{{- else }}
+Once all routers support {{ .path }}.jwtClaims, rename claimFields to jwtClaims and keep the mapping entries.
+{{- end }}
+Update log queries for the new router to read jwt_claims.<field>.
+{{- end -}}
+{{- end -}}
+
 {{/* Prefix chart defaults only; explicitly named Secrets are supplied by the operator. */}}
 {{- define "kthena.router.webhookSecret" -}}
 {{- $name := .Values.kthenaRouter.webhook.tls.secretName -}}

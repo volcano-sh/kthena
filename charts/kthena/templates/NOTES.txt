@@ -1,0 +1,3 @@
+{{- if .Values.networking.enabled -}}
+{{- include "kthena.router.jwtClaimsNotice" (dict "accessLog" .Values.networking.kthenaRouter.accessLog "path" "networking.kthenaRouter.accessLog") -}}
+{{- end -}}

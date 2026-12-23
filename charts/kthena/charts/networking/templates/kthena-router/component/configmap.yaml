@@ -40,6 +40,16 @@
 {{- if and $watchScoped .Values.kthenaRouter.gatewayAPI.enabled }}
 {{- fail "kthenaRouter.watchScope is not supported together with kthenaRouter.gatewayAPI.enabled" }}
 {{- end }}
+{{- $accessLog := .Values.kthenaRouter.accessLog }}
+{{- if not (or (kindIs "map" $accessLog.claimFields) (kindIs "invalid" $accessLog.claimFields)) }}
+{{- fail "kthenaRouter.accessLog.claimFields is deprecated. Use a map under kthenaRouter.accessLog.jwtClaims" }}
+{{- end }}
+{{- if not (or (kindIs "map" $accessLog.jwtClaims) (kindIs "invalid" $accessLog.jwtClaims)) }}
+{{- fail "kthenaRouter.accessLog.jwtClaims must be a mapping" }}
+{{- end }}
+{{- with include "kthena.router.jwtClaimsNotice" (dict "accessLog" $accessLog "path" "kthenaRouter.accessLog") }}
+# {{ . | replace "\n" "\n# " }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -88,14 +98,18 @@ data:
       redis:
         address: {{ required "kthenaRouter.sessionSticky.redis.address is required when sessionSticky.backend is redis" $redis.address | quote }}
       {{- end }}
-    {{- if or .Values.kthenaRouter.accessLog.includeUpstreamUsage .Values.kthenaRouter.accessLog.claimFields }}
+    {{- if or $accessLog.includeUpstreamUsage $accessLog.jwtClaims $accessLog.claimFields }}
     accessLog:
-      {{- if .Values.kthenaRouter.accessLog.includeUpstreamUsage }}
+      {{- if $accessLog.includeUpstreamUsage }}
       includeUpstreamUsage: true
       {{- end }}
-      {{- with .Values.kthenaRouter.accessLog.claimFields }}
+      {{- /* Prefer new mappings over reused values. Preserve the old key for older routers. */}}
+      {{- if $accessLog.jwtClaims }}
+      jwtClaims:
+        {{- toYaml $accessLog.jwtClaims | nindent 8 }}
+      {{- else if $accessLog.claimFields }}
       claimFields:
-        {{- toYaml . | nindent 8 }}
+        {{- toYaml $accessLog.claimFields | nindent 8 }}
       {{- end }}
     {{- end }}
     {{- if $watchScoped }}
