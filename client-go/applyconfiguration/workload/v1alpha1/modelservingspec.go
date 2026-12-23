@@ -32,6 +32,13 @@ type ModelServingSpecApplyConfiguration struct {
 	Replicas *int32 `json:"replicas,omitempty"`
 	// SchedulerName defines the name of the scheduler used by ModelServing
 	SchedulerName *string `json:"schedulerName,omitempty"`
+	// PriorityClassName is the priority class applied to the Volcano PodGroup of
+	// every ServingGroup in this ModelServing. A PodGroup carries a single
+	// priority class for its whole gang, so all ServingGroups share this value.
+	// When empty the PodGroup is created without a priority class. The class
+	// must exist in the cluster; the webhook rejects unknown names instead of
+	// letting the scheduler silently fall back to the default priority.
+	PriorityClassName *string `json:"priorityClassName,omitempty"`
 	// Plugins defines optional plugins that customize serving pods or manage
 	// auxiliary resources through controller lifecycle hooks.
 	Plugins []PluginSpecApplyConfiguration `json:"plugins,omitempty"`
@@ -69,6 +76,14 @@ func (b *ModelServingSpecApplyConfiguration) WithReplicas(value int32) *ModelSer
 // If called multiple times, the SchedulerName field is set to the value of the last call.
 func (b *ModelServingSpecApplyConfiguration) WithSchedulerName(value string) *ModelServingSpecApplyConfiguration {
 	b.SchedulerName = &value
+	return b
+}
+
+// WithPriorityClassName sets the PriorityClassName field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the PriorityClassName field is set to the value of the last call.
+func (b *ModelServingSpecApplyConfiguration) WithPriorityClassName(value string) *ModelServingSpecApplyConfiguration {
+	b.PriorityClassName = &value
 	return b
 }
 

@@ -133,6 +133,12 @@ rules:
       - update
       - watch
   - apiGroups:
+      - scheduling.k8s.io
+    resources:
+      - priorityclasses
+    verbs:
+      - get
+  - apiGroups:
       - scheduling.volcano.sh
     resources:
       - podgroups

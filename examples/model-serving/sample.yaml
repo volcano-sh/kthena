@@ -5,6 +5,10 @@ metadata:
   namespace: default
 spec:
   schedulerName: volcano
+  # Optional: priority class applied to the PodGroup of every ServingGroup.
+  # The PriorityClass must exist in the cluster before applying. Uncomment after
+  # creating it, e.g. kubectl create priorityclass high-priority --value=1000.
+  # priorityClassName: high-priority
   replicas: 1  # inferGroup replicas
   template:
     restartGracePeriodSeconds: 60
