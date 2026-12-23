@@ -1,1 +1,0 @@
-{{- include "kthena.router.jwtClaimsNotice" (dict "accessLog" .Values.kthenaRouter.accessLog "path" "kthenaRouter.accessLog") -}}

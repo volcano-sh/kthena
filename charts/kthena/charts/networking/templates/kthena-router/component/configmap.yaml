@@ -47,7 +47,7 @@
 {{- if not (or (kindIs "map" $accessLog.jwtClaims) (kindIs "invalid" $accessLog.jwtClaims)) }}
 {{- fail "kthenaRouter.accessLog.jwtClaims must be a mapping" }}
 {{- end }}
-{{- with include "kthena.router.jwtClaimsNotice" (dict "accessLog" $accessLog "path" "kthenaRouter.accessLog") }}
+{{- with include "kthena.router.jwtClaimsNotice" $accessLog }}
 # {{ . | replace "\n" "\n# " }}
 {{- end }}
 apiVersion: v1

@@ -17,16 +17,16 @@ kthena-
 {{- printf "%s.%s" .Release.Namespace .Release.Name -}}
 {{- end -}}
 
-{{/* Share the migration notice between Helm notes and rendered manifests. */}}
+{{/* Shown in the Helm release notes and as a comment in the rendered ConfigMap. */}}
 {{- define "kthena.router.jwtClaimsNotice" -}}
-{{- if .accessLog.claimFields -}}
-WARNING: {{ .path }}.claimFields is deprecated.
-{{- if .accessLog.jwtClaims }}
-{{ .path }}.claimFields is ignored because {{ .path }}.jwtClaims is non-empty. Check that it contains all required mappings.
+{{- if .claimFields -}}
+WARNING: networking.kthenaRouter.accessLog.claimFields is deprecated.
+{{- if .jwtClaims }}
+It is ignored because networking.kthenaRouter.accessLog.jwtClaims is non-empty. Check that jwtClaims contains all required mappings.
 {{- else }}
-Once all routers support {{ .path }}.jwtClaims, rename claimFields to jwtClaims and keep the mapping entries.
+Once all routers support jwtClaims, rename the key to networking.kthenaRouter.accessLog.jwtClaims and keep the mapping entries.
 {{- end }}
-Update log queries for the new router to read jwt_claims.<field>.
+Update log queries to read jwt_claims.<field>.
 {{- end -}}
 {{- end -}}
 
