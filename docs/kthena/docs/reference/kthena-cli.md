@@ -158,7 +158,9 @@ not gain one.
   `Updating`, `Progressing`, or `Unknown`. For a ModelBooster it is `Failed`,
   `Active`, `Initialized`, or `Unknown`.
 - `ENGINE` is `spec.inferenceEngine`, one of `vLLM`, `SGLang`, or
-  `TensorRTLLM`, and `PORT` is `spec.workloadPort.port`.
+  `TensorRTLLM`. `PORT` lists the distinct ports of the serving instances,
+  comma-separated: each endpoint's `port`, or `spec.workloadPort.port` when an
+  endpoint omits it. Without `endpoints`, it is `spec.workloadPort.port`.
 - `MODEL` is `spec.modelName`. When a route only serves LoRA adapters, it lists
   them comma-separated, or prints `<lora>` when none are set. `RULES` is the
   number of rules in the route.
