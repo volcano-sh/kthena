@@ -187,10 +187,16 @@ class TensorRTLLMKVEventPoller:
             except asyncio.CancelledError:
                 break
 
-    async def _handle_events(self, events: List[Dict[str, Any]]) -> None:
+    async def _handle_events(self, events: List[object]) -> None:
         now = datetime.now()
         for item in events:
-            data = item.get("data") or {}
+            if not isinstance(item, dict):
+                logger.warning("Ignoring TensorRT-LLM KV event with a non-object envelope")
+                continue
+            data = item.get("data")
+            if not isinstance(data, dict):
+                logger.warning("Ignoring TensorRT-LLM KV event with non-object data")
+                continue
             event_type = data.get("type")
             try:
                 if event_type == "stored":
