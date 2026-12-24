@@ -47,8 +47,10 @@
 {{- if not (or (kindIs "map" $accessLog.jwtClaims) (kindIs "invalid" $accessLog.jwtClaims)) }}
 {{- fail "kthenaRouter.accessLog.jwtClaims must be a mapping" }}
 {{- end }}
+{{- if .Values.kthenaRouter.enabled }}
 {{- with include "kthena.router.jwtClaimsNotice" $accessLog }}
 # {{ . | replace "\n" "\n# " }}
+{{- end }}
 {{- end }}
 apiVersion: v1
 kind: ConfigMap
