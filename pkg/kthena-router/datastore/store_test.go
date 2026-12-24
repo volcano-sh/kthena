@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"sync"
@@ -33,6 +34,7 @@ import (
 
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -112,6 +114,35 @@ func TestNewStoreUsesDefaultMetricsScrapeInterval(t *testing.T) {
 	t.Setenv("METRICS_SCRAPE_INTERVAL", "")
 	s := New().(*store)
 	assert.Equal(t, defaultMetricsScrapeInterval, s.metricsScrapeInterval)
+}
+
+func TestStore_GetSessionIDHeader(t *testing.T) {
+	const multi = " X-Claude-Code-Session-Id, ,thread-id, "
+	tests := []struct {
+		name    string
+		enabled bool
+		unset   bool
+		header  string
+		want    string
+	}{
+		{name: "unset", enabled: true, unset: true, want: "X-Session-ID"},
+		{name: "empty", enabled: true, want: "X-Session-ID"},
+		{name: "single", enabled: true, header: "thread-id", want: "thread-id"},
+		{name: "ordered list passed through", enabled: true, header: multi, want: multi},
+		{name: "no names", enabled: true, header: " , ", want: " , "},
+		{name: "disabled", header: multi, want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("ENABLE_FAIRNESS_SCHEDULING", "false")
+			t.Setenv("ENABLE_SESSION_BOOST", strconv.FormatBool(tt.enabled))
+			t.Setenv("SESSION_BOOST_HEADER", tt.header)
+			if tt.unset {
+				require.NoError(t, os.Unsetenv("SESSION_BOOST_HEADER"))
+			}
+			assert.Equal(t, tt.want, New().GetSessionIDHeader())
+		})
+	}
 }
 
 func TestCreateFairnessQueueConfig_RejectsInvalidWeights(t *testing.T) {
