@@ -40,6 +40,8 @@ type DisaggregatedTargetApplyConfiguration struct {
 	// It enforces that replicas[numeratorRole] / replicas[denominatorRole] stays
 	// within [minRatio, maxRatio] when denominator replica is non-zero.
 	RatioConstraint *RoleRatioConstraintApplyConfiguration `json:"ratioConstraint,omitempty"`
+	// Schedules overrides per-role bounds during time windows.
+	Schedules []AutoscalingScheduleApplyConfiguration `json:"schedules,omitempty"`
 }
 
 // DisaggregatedTargetApplyConfiguration constructs a declarative configuration of the DisaggregatedTarget type for use with
@@ -75,5 +77,18 @@ func (b *DisaggregatedTargetApplyConfiguration) WithRoles(entries map[string]Rol
 // If called multiple times, the RatioConstraint field is set to the value of the last call.
 func (b *DisaggregatedTargetApplyConfiguration) WithRatioConstraint(value *RoleRatioConstraintApplyConfiguration) *DisaggregatedTargetApplyConfiguration {
 	b.RatioConstraint = value
+	return b
+}
+
+// WithSchedules adds the given value to the Schedules field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the Schedules field.
+func (b *DisaggregatedTargetApplyConfiguration) WithSchedules(values ...*AutoscalingScheduleApplyConfiguration) *DisaggregatedTargetApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithSchedules")
+		}
+		b.Schedules = append(b.Schedules, *values[i])
+	}
 	return b
 }

@@ -187,6 +187,30 @@ _Appears in:_
 | `heterogeneousStatus` _[TargetScalingStatus](#targetscalingstatus) array_ | HeterogeneousStatus reports the per-target observed state when<br />HeterogeneousTarget is used. |  |  |
 
 
+#### AutoscalingSchedule
+
+
+
+AutoscalingSchedule defines a time window and the replica bounds active in it.
+
+
+
+_Appears in:_
+- [DisaggregatedTarget](#disaggregatedtarget)
+- [HomogeneousTarget](#homogeneoustarget)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | Name is unique within the target. |  | MinLength: 1 <br /> |
+| `timezone` _string_ | Timezone is an IANA name; defaults to UTC. |  |  |
+| `daysOfWeek` _string array_ | DaysOfWeek: Mon..Sun; empty means every day. |  |  |
+| `startTime` _string_ | StartTime/EndTime are HH:MM; EndTime is exclusive. |  |  |
+| `endTime` _string_ |  |  |  |
+| `minReplicas` _integer_ | Default bounds of the target in this window. |  | Maximum: 1e+06 <br />Minimum: 0 <br /> |
+| `maxReplicas` _integer_ |  |  | Maximum: 1e+06 <br />Minimum: 1 <br /> |
+| `roles` _object (keys:string, values:[ReplicaBounds](#replicabounds))_ | Per-role bounds for DisaggregatedTarget. |  |  |
+
+
 #### BootstrapAccelerateStrategy
 
 
@@ -258,6 +282,7 @@ _Appears in:_
 | `targetRef` _[ObjectReference](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#objectreference-v1-core)_ | TargetRef references the ModelServing deployment that contains<br />all scalable roles. |  |  |
 | `roles` _object (keys:string, values:[RoleScalingParam](#rolescalingparam))_ | Roles defines per-role scaling parameters. The map key is roleName<br />from ModelServing.spec.template.roles[].name. A single role is allowed so<br />users can autoscale one role independently without configuring a P/D pair.<br />RatioConstraint, when set, still requires two distinct roles. |  | MaxProperties: 2 <br />MinProperties: 1 <br /> |
 | `ratioConstraint` _[RoleRatioConstraint](#roleratioconstraint)_ | RatioConstraint defines the acceptable ratio range of a single role pair.<br />It enforces that replicas[numeratorRole] / replicas[denominatorRole] stays<br />within [minRatio, maxRatio] when denominator replica is non-zero. |  |  |
+| `schedules` _[AutoscalingSchedule](#autoscalingschedule) array_ | Schedules overrides per-role bounds during time windows. |  |  |
 
 
 #### EvictionStrategySpec
@@ -397,6 +422,7 @@ _Appears in:_
 | `target` _[Target](#target)_ | Target defines the object to be monitored and scaled. |  |  |
 | `minReplicas` _integer_ | MinReplicas defines the minimum number of replicas to maintain (e.g., 1). |  | Maximum: 1e+06 <br />Minimum: 0 <br /> |
 | `maxReplicas` _integer_ | MaxReplicas defines the maximum number of replicas allowed (e.g., 6). |  | Maximum: 1e+06 <br />Minimum: 1 <br /> |
+| `schedules` _[AutoscalingSchedule](#autoscalingschedule) array_ | Schedules overrides min/max during time windows. |  |  |
 
 
 #### Metadata
@@ -970,6 +996,23 @@ _Appears in:_
 | `ServingGroupRecreate` | ServingGroupRecreate will recreate all the pods in the ServingGroup if<br />1. Any individual pod in the group is recreated; 2. Any containers/init-containers<br />in a pod is restarted. This is to ensure all pods/containers in the group will be<br />started in the same time.<br /> |
 | `RoleRecreate` | RoleRecreate will recreate all pods in one Role if<br />1. Any individual pod in the group is recreated; 2. Any containers/init-containers<br />in a pod is restarted.<br /> |
 | `None` | NoneRestartPolicy never deletes a failed or restarted Pod; the kubelet handles it<br />according to the Pod's restartPolicy. A Pod deleted by others is recreated on its own.<br /> |
+
+
+#### ReplicaBounds
+
+
+
+ReplicaBounds defines the replica range of one role in a schedule window.
+
+
+
+_Appears in:_
+- [AutoscalingSchedule](#autoscalingschedule)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `minReplicas` _integer_ |  |  | Maximum: 1e+06 <br />Minimum: 0 <br /> |
+| `maxReplicas` _integer_ |  |  | Maximum: 1e+06 <br />Minimum: 1 <br /> |
 
 
 #### Role

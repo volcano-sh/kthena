@@ -118,6 +118,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &applyconfigurationworkloadv1alpha1.AutoscalingPolicyStablePolicyApplyConfiguration{}
 	case workloadv1alpha1.SchemeGroupVersion.WithKind("AutoscalingPolicyStatus"):
 		return &applyconfigurationworkloadv1alpha1.AutoscalingPolicyStatusApplyConfiguration{}
+	case workloadv1alpha1.SchemeGroupVersion.WithKind("AutoscalingSchedule"):
+		return &applyconfigurationworkloadv1alpha1.AutoscalingScheduleApplyConfiguration{}
 	case workloadv1alpha1.SchemeGroupVersion.WithKind("BootstrapAccelerateStrategy"):
 		return &applyconfigurationworkloadv1alpha1.BootstrapAccelerateStrategyApplyConfiguration{}
 	case workloadv1alpha1.SchemeGroupVersion.WithKind("DisaggregatedScalingStatus"):
@@ -168,6 +170,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &applyconfigurationworkloadv1alpha1.PodTemplateSpecApplyConfiguration{}
 	case workloadv1alpha1.SchemeGroupVersion.WithKind("PrometheusMetricSource"):
 		return &applyconfigurationworkloadv1alpha1.PrometheusMetricSourceApplyConfiguration{}
+	case workloadv1alpha1.SchemeGroupVersion.WithKind("ReplicaBounds"):
+		return &applyconfigurationworkloadv1alpha1.ReplicaBoundsApplyConfiguration{}
 	case workloadv1alpha1.SchemeGroupVersion.WithKind("Role"):
 		return &applyconfigurationworkloadv1alpha1.RoleApplyConfiguration{}
 	case workloadv1alpha1.SchemeGroupVersion.WithKind("RoleCoordination"):

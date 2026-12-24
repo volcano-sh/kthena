@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"time"
 
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/autoscaler/algorithm"
@@ -131,22 +132,29 @@ func (autoscaler *DisaggregatedAutoscaler) Scale(ctx context.Context, podLister 
 		return nil, fmt.Errorf("scaler is not properly initialized")
 	}
 
+	active, err := algorithm.ResolveSchedule(autoscaler.Meta.Config.Schedules, time.Now())
+	if err != nil {
+		return nil, fmt.Errorf("resolve schedules: %w", err)
+	}
+
 	correctedReplicas := make(map[string]int32, len(autoscaler.Meta.Config.Roles))
 	desiredReplicas := make(map[string]int32, len(autoscaler.Meta.Config.Roles))
 	scaleResults := make(map[string]scaleOneTargetResult, len(autoscaler.Meta.Config.Roles))
 	bounds := make(map[string]algorithm.ReplicaBounds, len(autoscaler.Meta.Config.Roles))
 	roleNames := make([]string, 0, len(autoscaler.Meta.Config.Roles))
 
-	// Build deterministic role order for stable status output and collect each
-	// role's replica bounds for the later ratio projection.
-	for roleName, roleParam := range autoscaler.Meta.Config.Roles {
+	// Build deterministic role order for stable status output.
+	for roleName := range autoscaler.Meta.Config.Roles {
 		roleNames = append(roleNames, roleName)
-		bounds[roleName] = algorithm.ReplicaBounds{Min: roleParam.MinReplicas, Max: roleParam.MaxReplicas}
 	}
 	sort.Strings(roleNames)
 
 	for _, roleName := range roleNames {
 		roleParam := autoscaler.Meta.Config.Roles[roleName]
+		// Apply the active schedule to this role's bounds. roleParam is a value
+		// copy, so the policy config is not mutated.
+		roleParam.MinReplicas, roleParam.MaxReplicas = scheduleBounds(active, roleName, roleParam.MinReplicas, roleParam.MaxReplicas)
+		bounds[roleName] = algorithm.ReplicaBounds{Min: roleParam.MinReplicas, Max: roleParam.MaxReplicas}
 		current := currentReplicas[roleName]
 		if isFixedRole(roleParam) {
 			// A fixed role is intentionally not autoscaled. This allows policies that
@@ -247,7 +255,9 @@ func GetDisaggregatedMetricTargets(policy *workload.AutoscalingPolicy) map[strin
 		return metricTargetsByRole
 	}
 	for roleName, roleParam := range policy.Spec.DisaggregatedTarget.Roles {
-		if isFixedRole(roleParam) {
+		// A schedule can make a statically fixed role scalable inside a window,
+		// so keep its metric targets unless no schedule is configured at all.
+		if len(policy.Spec.DisaggregatedTarget.Schedules) == 0 && isFixedRole(roleParam) {
 			metricTargetsByRole[roleName] = algorithm.Metrics{}
 			continue
 		}
