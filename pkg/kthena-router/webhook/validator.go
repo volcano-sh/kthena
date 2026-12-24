@@ -409,7 +409,7 @@ func validateEndpoints(modelServer *networkingv1alpha1.ModelServer, endpointsFie
 
 		if endpoint.Address == "" {
 			allErrs = append(allErrs, field.Required(endpointField.Child("address"), "address must be specified"))
-		} else if net.ParseIP(endpoint.Address) == nil && strings.ContainsAny(endpoint.Address, ":/[]@?# ") {
+		} else if net.ParseIP(endpoint.Address) == nil && strings.ContainsAny(endpoint.Address, ":/[]@?# \t\r\n") {
 			// The router joins the address and port itself, so a host:port or URL cannot be dialed.
 			allErrs = append(allErrs, field.Invalid(endpointField.Child("address"), endpoint.Address, "must be an IP address or DNS name without a port or URL scheme"))
 		}
