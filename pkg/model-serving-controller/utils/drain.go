@@ -207,6 +207,10 @@ func injectDrainHook(pod *corev1.Pod, timeoutSeconds, bufferSeconds int) {
 	// Only serving containers drain; initContainers do not serve traffic.
 	for i := range pod.Spec.Containers {
 		c := &pod.Spec.Containers[i]
+		// The runtime sidecar proxies KV events; it must not drain the engine.
+		if c.Name == runtimeContainerName {
+			continue
+		}
 		// Each container reads its own termination message file so the
 		// truncation warning is visible via kubectl describe pod.
 		termLog := c.TerminationMessagePath
