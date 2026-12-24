@@ -501,6 +501,8 @@ Expected messages:
 
 ### 3. Inspect Redis Keys
 
+Skip this step if the plugin uses `indexMode: memory`. There is no Redis block index in that mode.
+
 After some inference requests have been processed, the runtime sidecar writes token block hashes into Redis. Verify that keys exist:
 
 ```bash
@@ -508,8 +510,10 @@ After some inference requests have been processed, the runtime sidecar writes to
 kubectl port-forward svc/redis-server 6379:6379 -n kthena-system
 
 # In another terminal, scan for block keys
-redis-cli KEYS "matrix:kv:block:*"
+redis-cli --scan --pattern "matrix:kv:block:*"
 ```
+
+The scan reads keys in batches, letting Redis serve other commands between batches.
 
 Each key follows the format `matrix:kv:block:{model}@{hash}` and its hash fields are the pod identifiers that have cached that block:
 
