@@ -210,12 +210,14 @@ func runWebhook(ctx context.Context, port int, certFile, keyFile, secretName, se
 	}
 
 	if caBundle != nil {
-		// attempt to update the ValidatingWebhookConfiguration CA bundle.
+		// Wait for the ValidatingWebhookConfiguration to exist and update its CA bundle.
 		if err := webhookcert.UpdateValidatingWebhookCABundle(ctx, kubeClient, webhookConfigName, caBundle); err != nil {
-			klog.Warningf("Failed to update ValidatingWebhookConfiguration CA bundle: %v", err)
-		} else {
-			klog.Infof("Updated ValidatingWebhookConfiguration %s CA bundle", webhookConfigName)
+			if ctx.Err() != nil {
+				return // shutting down; let server.Run drain
+			}
+			klog.Fatalf("Failed to update ValidatingWebhookConfiguration CA bundle: %v", err)
 		}
+		klog.Infof("Updated ValidatingWebhookConfiguration %s CA bundle", webhookConfigName)
 	}
 
 	validator := webhook.NewKthenaRouterValidator(kubeClient, port)
