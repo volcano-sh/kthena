@@ -103,9 +103,11 @@ func (alg CorrectedInstancesAlgorithm) getCorrectedInstancesForStableScaleUp() i
 		corrected = min(corrected, betterRecommendation)
 	}
 	if pastSample, ok := alg.History.MinCorrectedForStable.GetBest(alg.CurrentInstances); ok {
-		absoluteConstraint := pastSample + *alg.Behavior.ScaleUp.StablePolicy.Instances
-		relativeConstraint := pastSample + pastSample*(*alg.Behavior.ScaleUp.StablePolicy.Percent)/100
-		var constraint int32
+		// Both policy limits can exceed the range of the replica count before clamping.
+		pastReplicas := int64(pastSample)
+		absoluteConstraint := pastReplicas + int64(*alg.Behavior.ScaleUp.StablePolicy.Instances)
+		relativeConstraint := pastReplicas + pastReplicas*int64(*alg.Behavior.ScaleUp.StablePolicy.Percent)/100
+		var constraint int64
 		switch alg.Behavior.ScaleUp.StablePolicy.SelectPolicy {
 		case v1alpha1.SelectPolicyOr:
 			constraint = max(absoluteConstraint, relativeConstraint)
@@ -114,7 +116,7 @@ func (alg CorrectedInstancesAlgorithm) getCorrectedInstancesForStableScaleUp() i
 		default:
 			constraint = math.MaxInt32
 		}
-		corrected = min(corrected, constraint)
+		corrected = int32(min(int64(corrected), constraint))
 	}
 	corrected = max(corrected, alg.CurrentInstances)
 	return corrected
