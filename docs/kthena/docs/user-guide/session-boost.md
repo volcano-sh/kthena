@@ -23,10 +23,11 @@ The following diagram summarizes this flow:
 ```mermaid
 flowchart TD
     A[Incoming request] --> B[Extract session ID from SESSION_BOOST_HEADER]
-    B --> C{Session recently<br/>completed? in LRU cache}
+    B --> T[Match route and select target]
+    T --> C{Session recently<br/>completed? in LRU cache}
     C -- Yes --> D[Mark request as boosted<br/>promote ahead of non-boosted]
     C -- No --> E[Enqueue as normal request]
-    D --> F{Backend has capacity?<br/>inflight limit + pod metrics}
+    D --> F{Selected target has capacity?<br/>inflight limit + pod metrics}
     E --> F
     F -- Yes --> G[Dispatch to backend]
     F -- No --> H[Wait / backpressure]
@@ -112,7 +113,7 @@ env:
 | `ENABLE_SESSION_BOOST`           | Enable the session-boost scheduling strategy                                     | `false`        | Mutually exclusive with `ENABLE_FAIRNESS_SCHEDULING`                                                                                                                                                                                                              |
 | `SESSION_BOOST_HEADER`           | HTTP header used to identify conversation sessions                               | `X-Session-ID` | Must match what your clients send                                                                                                                                                                                                                                 |
 | `SESSION_BOOST_MAX_SESSIONS`     | Max number of recently-completed sessions kept "warm" for boosting (LRU-bounded) | `4096`         | When the cache is full, the least-recently-used session is evicted automatically. Size it by the number of concurrent conversations you want to keep boosted—no time-based tuning required                                                                        |
-| `SESSION_BOOST_INFLIGHT_PER_POD` | Inflight requests admitted per backend pod                                       | `16`           | The total inflight limit is this value multiplied by the number of backend pods. Size it from the per-pod concurrency (e.g., vLLM's `--max-num-seqs`)                                                                                                             |
+| `SESSION_BOOST_INFLIGHT_PER_POD` | Inflight requests admitted per backend pod                                       | `16`           | The limit scales with the number of schedulable pods per ModelServer and across the model. Size it from per-pod concurrency (e.g., vLLM's `--max-num-seqs`)                                                                                                             |
 | `SESSION_BOOST_TIMEOUT`          | Maximum time a request may wait in the queue before it is rejected with 504      | `30s`          | Enabled by default. A request queued longer than this is rejected with `504 Gateway Timeout`. Set a non-positive duration (e.g. `0s`) to disable it. This is the only server-side queue-wait bound in session-boost mode; `FAIRNESS_QUEUE_TIMEOUT` does not apply |
 
 > `SESSION_BOOST_GRACE_PERIOD` is intentionally omitted from the table above. It is an advanced, scenario-specific knob that is disabled by default; see [Advanced: Grace Period](#advanced-grace-period-use-with-caution).
@@ -166,26 +167,24 @@ This design is intentional: inference engines such as vLLM evict their prefix (K
 
 ### Priority Ordering
 
-The session boost queue uses a simple two-level priority:
+The queue orders requests whose destinations have capacity as follows.
 
-1. **Boosted requests** (session tracked in the LRU cache) are always dequeued before non-boosted requests.
+1. **Boosted requests** (session tracked in the LRU cache) take priority over non-boosted requests.
 2. **Within the boosted group**, requests are ordered by their session's **completion time**: the session whose previous turn completed most recently is served first. Its prefix (KV) cache is the most likely to still be warm on the backend, so serving it first maximizes cache reuse. This ordering does not depend on when the follow-up request arrived, only on how recently the session's last turn finished; ties are broken FIFO by arrival time.
 3. **Among non-boosted requests**, ordering is FIFO (earliest arrival first).
 
-Ordering by completion time (rather than a plain LIFO on arrival) keeps the queue fair: a boosted request cannot be starved by newer arrivals, because a session's completion time is fixed once its turn finishes and does not keep getting pushed back. Every boosted request also still leapfrogs the entire non-boosted tier, so a follow-up turn is always prioritized over unrelated traffic.
+If a destination is full, requests for it keep their priority while the queue serves requests for available destinations. A new arrival cannot change the completion time of a queued session's previous turn.
 
 ### Backpressure Control
 
-The queue uses two-level admission control to avoid flooding backends:
+For requests routed to a ModelServer, the router matches the request and selects a weighted target before queuing. It uses the same target for admission and dispatch. If the ModelRoute changes while a request waits, the router checks the new destination before dispatch without resetting the queue timeout.
 
-1. **Inflight limit**: at most `SESSION_BOOST_INFLIGHT_PER_POD` requests can be in-flight per backend pod; the total limit is that value times the number of backend pods. The backend pods of a model are the pods of the `ModelServer`s that its `ModelRoute` targets, so the limit also applies when the `ModelRoute` model name differs from the model name served by the backend. Rules whose `modelMatch.body.model` names another model and targets with `weight: 0` are not counted, and for a LoRA adapter only pods that have loaded the adapter are counted.
-2. **Backend metrics check**: the queue checks the metrics of these backend pods to confirm at least one pod has available capacity before dispatching. These metrics are refreshed by the router's periodic metrics scrape (`METRICS_SCRAPE_INTERVAL`, default `1s`). The backpressure loop is event-driven: it re-checks capacity on request completion, on new arrivals, and whenever a backend pod's metrics or served models are refreshed while requests are held. The refresh re-check is triggered per pod as soon as that pod's scrape completes, so a slow or unresponsive pod does not delay re-checks driven by other pods. It is needed because the capacity check reads cached metrics: when a request completes, the cached metrics can still show the backend as busy, and capacity can also grow without a completion (for example, when a new backend pod becomes Ready).
+1. **Inflight limit**. Within a model queue, the limit for each ModelServer is `SESSION_BOOST_INFLIGHT_PER_POD` multiplied by its schedulable pod count. Only pods with the requested LoRA adapter loaded count toward its limit. The model-wide limit counts shared pods once and excludes targets with zero weight and rules for other models.
+2. **Backend metrics check**. At least one eligible pod on the selected server must report an empty waiting queue. These metrics are refreshed by the router's periodic metrics scrape (`METRICS_SCRAPE_INTERVAL`, default `1s`). The backpressure loop is event-driven: it re-checks capacity on request completion, on new arrivals, and whenever a backend pod's metrics or served models are refreshed while requests are held. The refresh re-check is triggered per pod as soon as that pod's scrape completes, so a slow or unresponsive pod does not delay re-checks driven by other pods. It is needed because the capacity check reads cached metrics: when a request completes, the cached metrics can still show the backend as busy, and capacity can also grow without a completion (for example, when a new backend pod becomes Ready).
 
 When a request completes, the queue immediately attempts to dequeue the next request (release-driven dequeue) rather than waiting for the next metrics refresh.
 
-:::note
-Both checks are computed per model name over all backend pods the model can be routed to. The `ModelServer` a request actually reaches is chosen only after it leaves the queue (by rule matching on headers or URI and by target weights), so when a model is split across several `ModelServer`s the checks are approximate and can admit more requests than the selected `ModelServer` can absorb. For example, with 90/10 weights an idle pod of the 10% `ModelServer` lets a request through that most likely lands on the saturated 90% one; with 50/50 weights over a 1-pod and a 4-pod `ModelServer`, the limit is 5 x `SESSION_BOOST_INFLIGHT_PER_POD` but the 1-pod `ModelServer` receives about 2.5 times its share. This only loosens backpressure and never blocks requests. Backpressure is most accurate when a route targets a single `ModelServer`, or when target weights are roughly proportional to the pod counts of similarly sized `ModelServer`s.
-:::
+For example, suppose one model routes requests with `X-Lane: A` to server A and all other requests to server B. Each server has one pod with 16 slots. If 32 requests for A arrive together, 16 can run and the rest wait. A request for B can still run without waiting for A to finish.
 
 ### Queue Wait Timeout (504 Rejection)
 
