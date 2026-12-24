@@ -27,6 +27,7 @@ import (
 	"time"
 
 	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	networkingv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
 	backendmetrics "github.com/volcano-sh/kthena/pkg/kthena-router/backend/metrics"
@@ -125,7 +126,12 @@ func TestSessionBoostAdvancedShared(t *testing.T, testCtx *routercontext.RouterT
 
 	utils.WaitForDeploymentReady(t, ctx, testCtx.KubeClient, testNamespace, sessionBoostMockName, 1, 2*time.Minute)
 
+	const (
+		claudeHeader = "X-Claude-Code-Session-Id"
+		threadHeader = "thread-id"
+	)
 	enableRouterSessionBoost(t, testCtx, testNamespace, kthenaNamespace,
+		claudeHeader+","+threadHeader+","+sessionBoostHeader,
 		corev1.EnvVar{Name: "SESSION_BOOST_INFLIGHT_PER_POD", Value: "1"},
 		corev1.EnvVar{Name: "SESSION_BOOST_TIMEOUT", Value: sessionBoostAdvancedTimeout.String()},
 		corev1.EnvVar{Name: "SESSION_BOOST_MAX_SESSIONS", Value: fmt.Sprint(sessionBoostAdvancedMaxSessions)},
@@ -146,6 +152,47 @@ func TestSessionBoostAdvancedShared(t *testing.T, testCtx *routercontext.RouterT
 		metricsURL:      metricsURL,
 	}
 	utils.WaitForChatModelReady(t, chatURL, sessionBoostMockModel, shortSessionBoostMessages(), 2*time.Minute)
+
+	t.Run("FirstNonEmptySessionHeader", func(t *testing.T) {
+		env.waitForQueueIdle(t)
+		suffix := utils.RandomString(8)
+		a, b, b2 := "sb-a-"+suffix, "sb-b-"+suffix, "sb-b2-"+suffix
+		steps := []struct {
+			headers map[string]string
+			boosted bool
+		}{
+			{map[string]string{threadHeader: b}, false},
+			{map[string]string{claudeHeader: a, threadHeader: b}, false}, // A new session wins over a completed thread.
+			{map[string]string{claudeHeader: a}, true},
+			{map[string]string{threadHeader: b}, true},
+			{map[string]string{claudeHeader: a, threadHeader: b2}, true},
+			{map[string]string{threadHeader: b2}, false}, // Only the selected ID was recorded.
+		}
+		since := metav1.Now()
+		for i, step := range steps {
+			step.headers["X-Request-ID"] = fmt.Sprintf("sb-headers-%s-%d", suffix, i+1)
+			sendSessionBoostChat(t, chatURL, sessionBoostMockModel, shortSessionBoostMessages(), step.headers)
+			env.waitForQueueIdle(t)
+		}
+
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			logs, err := podLogs(testCtx, kthenaNamespace, env.routerPod, since)
+			require.NoError(c, err, "Failed to read kthena-router logs")
+			for _, step := range steps {
+				id := step.headers["X-Request-ID"]
+				prefix := "[SessionBoost] request dequeued: reqID=" + id + " "
+				if !assert.Equal(c, 1, strings.Count(logs, prefix), "dequeue count for %s", id) {
+					continue
+				}
+				_, rest, _ := strings.Cut(logs, prefix)
+				line, _, _ := strings.Cut(rest, "\n")
+				assert.Contains(c, line, fmt.Sprintf(" sessionBoost=%t ", step.boosted), "request %s", id)
+			}
+			for id, count := range map[string]int{a: 2, b: 1, b2: 0} {
+				assert.Equal(c, count, strings.Count(logs, sessionBoostPromotedLog(id)), "promotion count for %s", id)
+			}
+		}, sessionBoostLogWaitPeriod, time.Second)
+	})
 
 	// With SESSION_BOOST_INFLIGHT_PER_POD=1 and one backend pod, a single request occupies the
 	// only inflight slot and the following ones wait in the queue.
