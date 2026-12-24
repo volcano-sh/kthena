@@ -113,9 +113,15 @@ entries. Until then the old key still works with a warning. With either key the
 values now appear under `jwt_claims`, so update log queries, for example from
 `user_id` to `jwt_claims.user_id`.
 
-If both keys are set, Helm uses only `jwtClaims`, including when
-`--reuse-values` restores the old key. A router configuration written by hand
-must not set both.
+When both mappings are non-empty, Helm uses only `jwtClaims`. The router
+rejects a hand-written configuration with two non-empty mappings.
+
+With `--reuse-values`, Helm can restore a saved `claimFields` mapping even
+if you set it to `null`. An empty `jwtClaims: {}` leaves that mapping active.
+To stop logging mapped claims, remove both keys from your values file and
+run `helm upgrade` with `--reset-values -f values.yaml`. Include all other
+overrides you want to keep in that file because Helm resets omitted settings
+to the chart defaults.
 :::
 
 ### Watch Scope Configuration
