@@ -1026,6 +1026,45 @@ func TestValidateModelServer(t *testing.T) {
 			expectedReason: "validation failed:\n  - spec.endpoints[0].address: Invalid value: \"[fd00::1]\": must be an IP address or DNS name without a port or URL scheme",
 		},
 		{
+			name: "invalid model server - endpoint address with a trailing tab",
+			modelServer: &networkingv1alpha1.ModelServer{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-server", Namespace: "default"},
+				Spec: networkingv1alpha1.ModelServerSpec{
+					InferenceEngine: networkingv1alpha1.VLLM,
+					WorkloadPort:    networkingv1alpha1.WorkloadPort{Port: 8000},
+					Endpoints:       []networkingv1alpha1.Endpoint{{Name: "vllm-0", Address: "vllm\t"}},
+				},
+			},
+			expectValid:    false,
+			expectedReason: "validation failed:\n  - spec.endpoints[0].address: Invalid value: \"vllm\\t\": must be an IP address or DNS name without a port or URL scheme",
+		},
+		{
+			name: "invalid model server - endpoint address with a trailing carriage return",
+			modelServer: &networkingv1alpha1.ModelServer{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-server", Namespace: "default"},
+				Spec: networkingv1alpha1.ModelServerSpec{
+					InferenceEngine: networkingv1alpha1.VLLM,
+					WorkloadPort:    networkingv1alpha1.WorkloadPort{Port: 8000},
+					Endpoints:       []networkingv1alpha1.Endpoint{{Name: "vllm-0", Address: "vllm\r"}},
+				},
+			},
+			expectValid:    false,
+			expectedReason: "validation failed:\n  - spec.endpoints[0].address: Invalid value: \"vllm\\r\": must be an IP address or DNS name without a port or URL scheme",
+		},
+		{
+			name: "invalid model server - endpoint address with a trailing newline",
+			modelServer: &networkingv1alpha1.ModelServer{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-server", Namespace: "default"},
+				Spec: networkingv1alpha1.ModelServerSpec{
+					InferenceEngine: networkingv1alpha1.VLLM,
+					WorkloadPort:    networkingv1alpha1.WorkloadPort{Port: 8000},
+					Endpoints:       []networkingv1alpha1.Endpoint{{Name: "vllm-0", Address: "vllm\n"}},
+				},
+			},
+			expectValid:    false,
+			expectedReason: "validation failed:\n  - spec.endpoints[0].address: Invalid value: \"vllm\\n\": must be an IP address or DNS name without a port or URL scheme",
+		},
+		{
 			name: "invalid model server - endpoint without any port",
 			modelServer: &networkingv1alpha1.ModelServer{
 				ObjectMeta: metav1.ObjectMeta{
