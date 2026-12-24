@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	api "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
+	"github.com/volcano-sh/kthena/pkg/model-serving-controller/datastore"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
 
@@ -58,13 +59,6 @@ func newRestartPod(t *testing.T, c *ModelServingController, ms *api.ModelServing
 	return created
 }
 
-// recovered reports whether updatePod sent the Pod to handleErrorPod, which
-// claims the grace period entry before it deletes the Pod.
-func recovered(c *ModelServingController, pod *corev1.Pod) bool {
-	_, ok := c.graceMap.Load(getPodGracePeriodKey(pod))
-	return ok
-}
-
 // An init container restart is not a crash while kubelet is still retrying it,
 // nor once it has exited cleanly, because the count never resets.
 func TestUnexpectedRestartRecovery(t *testing.T) {
@@ -74,14 +68,14 @@ func TestUnexpectedRestartRecovery(t *testing.T) {
 		initRestarts      int32
 		initDone          bool
 		containerRestarts int32
-		recover           bool
+		wantGroupStatus   datastore.ServingGroupStatus
 	}{
-		{"pending pod, init container being retried", corev1.PodPending, 1, false, 0, false},
-		{"running pod, init container retried then succeeded", corev1.PodRunning, 1, true, 0, false},
-		{"running pod, init container still down", corev1.PodRunning, 1, false, 0, true},
-		{"pending pod, nothing restarted", corev1.PodPending, 0, false, 0, false},
-		{"pending pod, container restarted", corev1.PodPending, 0, false, 1, true},
-		{"running pod, container restarted", corev1.PodRunning, 0, false, 1, true},
+		{"pending pod, init container being retried", corev1.PodPending, 1, false, 0, datastore.ServingGroupRunning},
+		{"running pod, init container retried then succeeded", corev1.PodRunning, 1, true, 0, datastore.ServingGroupRunning},
+		{"running pod, init container still down", corev1.PodRunning, 1, false, 0, datastore.ServingGroupCreating},
+		{"pending pod, nothing restarted", corev1.PodPending, 0, false, 0, datastore.ServingGroupRunning},
+		{"pending pod, container restarted", corev1.PodPending, 0, false, 1, datastore.ServingGroupCreating},
+		{"running pod, container restarted", corev1.PodRunning, 0, false, 1, datastore.ServingGroupCreating},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -90,9 +84,15 @@ func TestUnexpectedRestartRecovery(t *testing.T) {
 			c := newRevisionTestController(t, ms)
 			pod := newRestartPod(t, c, ms, tc.phase, tc.initRestarts, tc.initDone, tc.containerRestarts)
 
+			key := utils.GetNamespaceName(ms)
+			_, group, ok := utils.GetModelServingAndGroupByLabel(pod.Labels)
+			require.True(t, ok)
+			require.NoError(t, c.store.UpdateServingGroupStatus(key, group, datastore.ServingGroupRunning))
+
 			c.updatePod(nil, pod)
 
-			require.Equal(t, tc.recover, recovered(c, pod))
+			// Recovery marks the group unavailable before starting asynchronous deletion.
+			require.Equal(t, tc.wantGroupStatus, c.store.GetServingGroupStatus(key, group))
 		})
 	}
 }
