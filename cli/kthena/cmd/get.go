@@ -30,6 +30,7 @@ import (
 	networking "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/duration"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/yaml"
@@ -263,6 +264,15 @@ func resolveGetNamespace(contextNamespace string) string {
 	return contextNamespace
 }
 
+// resourceAge formats the time since a resource was created the way kubectl's
+// AGE column does, such as 21d or 3h5m.
+func resourceAge(created metav1.Time) string {
+	if created.IsZero() {
+		return "<unknown>"
+	}
+	return duration.HumanDuration(time.Since(created.Time))
+}
+
 // getModelServingStatus derives a human-readable status from ModelServing conditions.
 func getModelServingStatus(conditions []metav1.Condition) string {
 	for _, c := range conditions {
@@ -355,7 +365,7 @@ func runGetModelBoosters(cmd *cobra.Command, args []string) error {
 	// Print matching Models
 	for _, model := range models.Items {
 		if nameFilter == "" || strings.Contains(strings.ToLower(model.Name), strings.ToLower(nameFilter)) {
-			age := time.Since(model.CreationTimestamp.Time).Truncate(time.Second)
+			age := resourceAge(model.CreationTimestamp)
 			status := getModelBoosterStatus(model.Status.Conditions)
 			if getAllNamespaces {
 				fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", model.Namespace, model.Name, status, age)
@@ -401,7 +411,7 @@ func runGetModelServings(cmd *cobra.Command, args []string) error {
 
 	// Print ModelServings
 	for _, ms := range modelServingList.Items {
-		age := time.Since(ms.CreationTimestamp.Time).Truncate(time.Second)
+		age := resourceAge(ms.CreationTimestamp)
 		ready := fmt.Sprintf("%d/%d", ms.Status.AvailableReplicas, ms.Status.Replicas)
 		status := getModelServingStatus(ms.Status.Conditions)
 		if getAllNamespaces {
@@ -446,7 +456,7 @@ func runGetAutoscalingPolicies(cmd *cobra.Command, args []string) error {
 
 	// Print AutoscalingPolicies
 	for _, policy := range policies.Items {
-		age := time.Since(policy.CreationTimestamp.Time).Truncate(time.Second)
+		age := resourceAge(policy.CreationTimestamp)
 		if getAllNamespaces {
 			fmt.Fprintf(w, "%s\t%s\t%s\n", policy.Namespace, policy.Name, age)
 		} else {
@@ -506,7 +516,7 @@ func runGetModelRoutes(cmd *cobra.Command, args []string) error {
 	}
 
 	for _, route := range routes.Items {
-		age := time.Since(route.CreationTimestamp.Time).Truncate(time.Second)
+		age := resourceAge(route.CreationTimestamp)
 		model := route.Spec.ModelName
 		if model == "" {
 			if len(route.Spec.LoraAdapters) > 0 {
@@ -557,7 +567,7 @@ func runGetModelServers(cmd *cobra.Command, args []string) error {
 	}
 
 	for _, server := range servers.Items {
-		age := time.Since(server.CreationTimestamp.Time).Truncate(time.Second)
+		age := resourceAge(server.CreationTimestamp)
 		engine := string(server.Spec.InferenceEngine)
 		ports := modelServerPorts(server.Spec)
 		if getAllNamespaces {
