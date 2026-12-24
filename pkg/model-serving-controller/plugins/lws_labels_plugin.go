@@ -95,7 +95,8 @@ func (p *LWSLabelsPlugin) OnPodCreate(_ context.Context, req *HookRequest) error
 	}
 	req.Pod.Spec.Subdomain = lwsName
 
-	return lwspodutils.AddLWSVariables(req.Pod)
+	leaderAddress := fmt.Sprintf("%s.%s.%s", leaderHostname, req.Pod.Spec.Subdomain, req.Pod.Namespace)
+	return lwspodutils.AddLWSVariables(req.Pod, leaderAddress)
 }
 
 // SupportsInPlaceUpdate is true, because an image patch does not change these labels.
