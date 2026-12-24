@@ -194,6 +194,10 @@ type Router struct {
 	tokenWeight      float64 // Weight for token-based priority in the fairness strategy (default 1.0)
 	requestNumWeight float64 // Weight for request-count-based priority in the fairness strategy (default 0.0)
 
+	// sessionBoostHeaders lists session ID headers in priority order. It is
+	// read-only after initialization and empty when session boost is disabled.
+	sessionBoostHeaders []string
+
 	// Session-boost queue-wait timeout. A request that waits in the session-boost
 	// queue longer than sessionBoostTimeout is rejected with HTTP 504 instead of
 	// waiting indefinitely for backend capacity. It defaults to 30s; a non-positive
@@ -322,6 +326,7 @@ func NewRouter(store datastore.Store, routerConfigPath string, transportRegistry
 		tokenWeight:       parseEnvFloat("FAIRNESS_PRIORITY_TOKEN_WEIGHT", 1.0),
 		requestNumWeight:  parseEnvFloat("FAIRNESS_PRIORITY_REQUEST_NUM_WEIGHT", 0.0),
 
+		sessionBoostHeaders: parseSessionBoostHeaders(store.GetSessionIDHeader()),
 		sessionBoostTimeout: parseSessionBoostTimeout(),
 		sessionStickyStore:  sessionStickyStore,
 
@@ -412,6 +417,29 @@ func parseQueueTimeout() time.Duration {
 		klog.Warningf("Invalid FAIRNESS_QUEUE_TIMEOUT %q, using default %v", s, defaultQueueTimeout)
 	}
 	return defaultQueueTimeout
+}
+
+func parseSessionBoostHeaders(raw string) []string {
+	var headers []string
+	for name := range strings.SplitSeq(raw, ",") {
+		name = strings.TrimSpace(name)
+		if name != "" {
+			headers = append(headers, http.CanonicalHeaderKey(name))
+		}
+	}
+	if raw != "" && len(headers) == 0 {
+		klog.Warning("SESSION_BOOST_HEADER contains no header names. Requests will queue without a session boost.")
+	}
+	return headers
+}
+
+func (r *Router) extractSessionID(headers http.Header) string {
+	for _, name := range r.sessionBoostHeaders {
+		if id := headers.Get(name); id != "" {
+			return id
+		}
+	}
+	return ""
 }
 
 // defaultSessionBoostTimeout is the session-boost queue-wait timeout applied
@@ -598,7 +626,7 @@ func (r *Router) HandlerFunc() gin.HandlerFunc {
 		// (a model may be routable via InferencePool/HTTPRoute even without a
 		// registered ModelRoute), so HasModel is not checked here.
 		if !EnableFairnessScheduling && !EnableSessionBoost {
-			_ = r.doLoadbalance(c, modelRequest)
+			_ = r.doLoadbalance(c, modelRequest, "")
 			return
 		}
 
@@ -636,7 +664,7 @@ func (r *Router) HandlerFunc() gin.HandlerFunc {
 	}
 }
 
-func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error {
+func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest, sessionID string) error {
 	modelName := modelRequest["model"].(string)
 
 	// Check if this is an InferencePool request from HTTPRoute
@@ -839,12 +867,6 @@ func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error 
 	var pdGroup *v1alpha1.PDGroup
 	if modelServer != nil && modelServer.Spec.WorkloadSelector != nil {
 		pdGroup = modelServer.Spec.WorkloadSelector.PDGroup
-	}
-
-	sessionHeader := r.store.GetSessionIDHeader()
-	var sessionID string
-	if sessionHeader != "" {
-		sessionID = c.Request.Header.Get(sessionHeader)
 	}
 
 	upstreamModelForMetrics := modelName
@@ -1959,12 +1981,6 @@ func (r *Router) proxyToPDDisaggregated(
 // ModelRoute before invoking this function, so Enqueue can never be reached
 // for an unregistered model name.
 func (r *Router) handleFairnessScheduling(c *gin.Context, modelRequest ModelRequest, requestID string, modelName string) error {
-	// Extract session ID from HTTP header for multi-turn conversation tracking.
-	sessionHeader := r.store.GetSessionIDHeader()
-	var sessionID string
-	if sessionHeader != "" {
-		sessionID = c.Request.Header.Get(sessionHeader)
-	}
 	// Use the request ID from header if available, otherwise fall back to the generated one
 	if headerReqID := c.Request.Header.Get("X-Request-ID"); headerReqID != "" {
 		requestID = headerReqID
@@ -2023,6 +2039,8 @@ func (r *Router) handleFairnessScheduling(c *gin.Context, modelRequest ModelRequ
 		// starve authenticated users (lower value = higher priority).
 		pri = math.MaxFloat64
 	}
+	// Select once, before the queue checks the session's completion history.
+	sessionID := r.extractSessionID(c.Request.Header)
 	var queueClosed atomic.Bool
 	queueReq := &datastore.Request{
 		UserID:      userId,
@@ -2093,7 +2111,7 @@ func (r *Router) handleFairnessScheduling(c *gin.Context, modelRequest ModelRequ
 		}
 		klog.V(4).Infof("%s request dequeued: reqID=%s user=%s model=%s sessionBoost=%v waitTime=%v",
 			logPrefix, requestID, userId, modelName, queueReq.SessionBoost, time.Since(queueReq.RequestTime))
-		lbErr := r.doLoadbalance(c, modelRequest)
+		lbErr := r.doLoadbalance(c, modelRequest, sessionID)
 
 		// After a successful proxy, mark the session request as completed so follow-up
 		// requests from the same session get priority boost for prefix cache. Skip on
