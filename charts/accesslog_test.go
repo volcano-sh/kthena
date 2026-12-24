@@ -27,11 +27,59 @@ import (
 	"helm.sh/helm/v3/pkg/chart/loader"
 	"helm.sh/helm/v3/pkg/chartutil"
 	"helm.sh/helm/v3/pkg/engine"
+	"helm.sh/helm/v3/pkg/strvals"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/yaml"
 
 	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler/plugins/conf"
 )
+
+func renderRouterChart(t *testing.T, settings string) map[string]string {
+	t.Helper()
+	chart, err := loader.Load("kthena")
+	require.NoError(t, err)
+	values, err := strvals.Parse(settings)
+	require.NoError(t, err)
+	require.NoError(t, chartutil.ProcessDependencies(chart, values))
+	opts := chartutil.ReleaseOptions{Name: "test", Namespace: "default", IsInstall: true}
+	renderValues, err := chartutil.ToRenderValues(chart, values, opts, nil)
+	require.NoError(t, err)
+	rendered, err := engine.Render(chart, renderValues)
+	require.NoError(t, err)
+	return rendered
+}
+
+func TestJWTClaimsNoticeWhenDisabled(t *testing.T) {
+	for _, setting := range []string{"networking.enabled=false", "networking.kthenaRouter.enabled=false"} {
+		t.Run(setting, func(t *testing.T) {
+			rendered := renderRouterChart(t, setting+",networking.kthenaRouter.accessLog.claimFields.user_id=sub")
+			assert.Empty(t, rendered["kthena/templates/NOTES.txt"])
+			manifest := rendered["kthena/charts/networking/templates/kthena-router/component/configmap.yaml"]
+			assert.NotContains(t, manifest, "claimFields is deprecated")
+		})
+	}
+}
+
+func TestRouterJWTClaimsChecksum(t *testing.T) {
+	checksum := func(settings string) string {
+		t.Helper()
+		rendered := renderRouterChart(t, settings)
+		var deploy appsv1.Deployment
+		manifest := rendered["kthena/charts/networking/templates/kthena-router/component/deployment.yaml"]
+		require.NoError(t, yaml.Unmarshal([]byte(manifest), &deploy))
+		value := deploy.Spec.Template.Annotations["checksum/config"]
+		require.NotEmpty(t, value)
+		return value
+	}
+
+	const current = "networking.kthenaRouter.accessLog.jwtClaims.user_id=sub"
+	want := checksum(current)
+	assert.Equal(t, want, checksum(current+",networking.kthenaRouter.accessLog.claimFields.tenant_id=tid"),
+		"removing an ignored legacy mapping must not roll the router")
+	assert.NotEqual(t, want, checksum("networking.kthenaRouter.accessLog.jwtClaims.user_id=oid"),
+		"changing the active mapping must roll the router")
+}
 
 func TestRouterAccessLogJWTClaims(t *testing.T) {
 	claims := map[string]any{"model_name": "preferred_model", "tenant_id": "tid"}
@@ -68,6 +116,13 @@ func TestRouterAccessLogJWTClaims(t *testing.T) {
 			name:       "both set uses only the new mapping",
 			accessLog:  map[string]any{"jwtClaims": claims, "claimFields": previous},
 			wantKey:    "jwtClaims",
+			wantNotice: true,
+		},
+		{
+			name:       "reuse-values with an empty new mapping can restore the old key",
+			accessLog:  map[string]any{"jwtClaims": map[string]any{}, "claimFields": nil},
+			reuse:      true,
+			wantKey:    "claimFields",
 			wantNotice: true,
 		},
 		{
