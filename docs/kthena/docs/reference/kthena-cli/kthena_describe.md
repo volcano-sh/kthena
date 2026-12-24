@@ -20,8 +20,8 @@ Examples:
 ### Options
 
 ```
-  -h, --help               help for describe
-  -n, --namespace string   Kubernetes namespace (default: current context namespace)
+  -h, --help[=true|false]   help for describe
+  -n, --namespace string    Kubernetes namespace (default: current context namespace)
 ```
 
 ### SEE ALSO

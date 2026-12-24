@@ -18,7 +18,7 @@ kthena describe model-booster [NAME] [flags]
 ### Options
 
 ```
-  -h, --help   help for model-booster
+  -h, --help[=true|false]   help for model-booster
 ```
 
 ### Options inherited from parent commands

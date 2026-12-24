@@ -27,7 +27,7 @@ Examples:
 ### Options
 
 ```
-  -h, --help   help for kthena
+  -h, --help[=true|false]   help for kthena
 ```
 
 ### SEE ALSO

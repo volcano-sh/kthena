@@ -19,7 +19,7 @@ kthena describe template [NAME] [flags]
 ### Options
 
 ```
-  -h, --help   help for template
+  -h, --help[=true|false]   help for template
 ```
 
 ### Options inherited from parent commands

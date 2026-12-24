@@ -32,13 +32,13 @@ kthena create manifest [flags]
 ### Options
 
 ```
-      --dry-run              Show rendered template without applying to cluster
-  -h, --help                 help for manifest
-      --name string          Name for the inference workload
-  -n, --namespace string     Kubernetes namespace to create resources in (default "default")
-      --set stringToString   Set template values (can specify multiple or separate values with commas: key1=val1,key2=val2) (default [])
-  -t, --template string      Template name to use (required)
-  -f, --values-file string   YAML file containing template values
+      --dry-run[=true|false]   Show rendered template without applying to cluster
+  -h, --help[=true|false]      help for manifest
+      --name string            Name for the inference workload
+  -n, --namespace string       Kubernetes namespace to create resources in (default "default")
+      --set stringToString     Set template values (can specify multiple or separate values with commas: key1=val1,key2=val2) (default [])
+  -t, --template string        Template name to use (required)
+  -f, --values-file string     YAML file containing template values
 ```
 
 ### SEE ALSO

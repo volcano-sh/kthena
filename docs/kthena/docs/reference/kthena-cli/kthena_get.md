@@ -22,10 +22,10 @@ Examples:
 ### Options
 
 ```
-  -A, --all-namespaces     List resources across all namespaces
-  -h, --help               help for get
-  -n, --namespace string   Kubernetes namespace (default: current context namespace)
-  -o, --output string      Output format (yaml|json|table)
+  -A, --all-namespaces[=true|false]   List resources across all namespaces
+  -h, --help[=true|false]             help for get
+  -n, --namespace string              Kubernetes namespace (default: current context namespace)
+  -o, --output string                 Output format (yaml|json|table)
 ```
 
 ### SEE ALSO

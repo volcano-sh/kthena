@@ -18,7 +18,7 @@ kthena describe model-route [NAME] [flags]
 ### Options
 
 ```
-  -h, --help   help for model-route
+  -h, --help[=true|false]   help for model-route
 ```
 
 ### Options inherited from parent commands
