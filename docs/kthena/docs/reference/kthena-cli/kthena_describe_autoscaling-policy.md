@@ -18,7 +18,7 @@ kthena describe autoscaling-policy [NAME] [flags]
 ### Options
 
 ```
-  -h, --help   help for autoscaling-policy
+  -h, --help[=true|false]   help for autoscaling-policy
 ```
 
 ### Options inherited from parent commands

@@ -12,7 +12,7 @@ Create kthena resources using predefined manifests and templates.
 ### Options
 
 ```
-  -h, --help   help for create
+  -h, --help[=true|false]   help for create
 ```
 
 ### SEE ALSO

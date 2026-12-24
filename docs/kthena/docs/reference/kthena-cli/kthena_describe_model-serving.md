@@ -18,7 +18,7 @@ kthena describe model-serving [NAME] [flags]
 ### Options
 
 ```
-  -h, --help   help for model-serving
+  -h, --help[=true|false]   help for model-serving
 ```
 
 ### Options inherited from parent commands

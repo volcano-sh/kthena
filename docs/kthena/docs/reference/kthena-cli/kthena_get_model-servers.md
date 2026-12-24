@@ -16,15 +16,15 @@ kthena get model-servers [flags]
 ### Options
 
 ```
-  -h, --help   help for model-servers
+  -h, --help[=true|false]   help for model-servers
 ```
 
 ### Options inherited from parent commands
 
 ```
-  -A, --all-namespaces     List resources across all namespaces
-  -n, --namespace string   Kubernetes namespace (default: current context namespace)
-  -o, --output string      Output format (yaml|json|table)
+  -A, --all-namespaces[=true|false]   List resources across all namespaces
+  -n, --namespace string              Kubernetes namespace (default: current context namespace)
+  -o, --output string                 Output format (yaml|json|table)
 ```
 
 ### SEE ALSO
