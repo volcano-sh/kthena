@@ -208,6 +208,18 @@ func TestSourceRejectsResourceWithoutName(t *testing.T) {
 	assert.ErrorContains(t, source.sync(), "metadata.name")
 }
 
+func TestSourceRejectsUnknownFields(t *testing.T) {
+	dir := t.TempDir()
+	writeManifest(t, dir, "route.yaml", modelRouteManifest)
+
+	source, store := newTestSource(t, dir)
+	require.NoError(t, source.sync())
+
+	writeManifest(t, dir, "route.yaml", modelRouteManifest+"          weights: 0\n")
+	require.ErrorContains(t, source.sync(), `unknown field "weights"`)
+	assert.NotNil(t, store.GetModelRoute("default/demo"))
+}
+
 func TestSourceRejectsInvalidResources(t *testing.T) {
 	dir := t.TempDir()
 	writeManifest(t, dir, "route.yaml", modelRouteManifest)
