@@ -61,7 +61,7 @@ Entries of pods that are no longer registered are garbage-collected in the route
   helm upgrade --install kthena charts/kthena -n kthena-system \
     --set networking.kthenaRouter.tokenizerService.enabled=true \
     --set networking.kthenaRouter.tokenizerService.mode=sidecar \
-    --set networking.kthenaRouter.tokenizerService.models.TinyLlama-1.1B-Chat-v1.0=TinyLlama/TinyLlama-1.1B-Chat-v1.0
+    --set networking.kthenaRouter.tokenizerService.models."TinyLlama-1\.1B-Chat-v1\.0"=TinyLlama/TinyLlama-1.1B-Chat-v1.0
   ```
 
   ```yaml
