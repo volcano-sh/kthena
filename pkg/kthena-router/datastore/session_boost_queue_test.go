@@ -22,6 +22,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // sessionBoostConfig returns a FairnessQueueConfig with session-boost mode enabled.
@@ -34,6 +37,57 @@ func sessionBoostConfig() FairnessQueueConfig {
 // newSessionBoostQueue constructs a session-boost-mode priority queue for tests.
 func newSessionBoostQueue(cfg FairnessQueueConfig, checker BackendWaitingChecker) *RequestPriorityQueue {
 	return NewRequestPriorityQueueWithConfig(nil, cfg, nil, checker)
+}
+
+func TestSessionBoostQueue_SkipsFullServerInPriorityOrder(t *testing.T) {
+	cfg := sessionBoostConfig()
+	cfg.InflightPerPod = 1
+	q := newSessionBoostQueue(cfg, func() bool { return true })
+	defer q.Close()
+	q.podCounter = func() int { return 2 }
+	q.serverCapacity = func(*Request, int) int { return 1 }
+
+	// Equal server names in separate namespaces must have independent limits.
+	a := types.NamespacedName{Namespace: "a", Name: "server"}
+	b := types.NamespacedName{Namespace: "b", Name: "server"}
+	now := time.Now()
+	running := &Request{ModelServer: a, RequestTime: now}
+	require.NoError(t, q.PushRequest(running))
+	q.tryBackpressureDequeue(t.Context())
+	require.NotNil(t, running.Release)
+
+	// The freshest session is blocked on A. The other boosted request must
+	// outrank B's earlier first turn, even if it sits later in the heap.
+	q.sessionTracker.now = func() time.Time { return now }
+	q.MarkSessionRequestCompleted("warm")
+	q.sessionTracker.now = func() time.Time { return now.Add(time.Second) }
+	q.MarkSessionRequestCompleted("hot")
+	blocked := &Request{ModelServer: a, SessionID: "hot", RequestTime: now}
+	first := &Request{ModelServer: b, RequestTime: now}
+	warm := &Request{ModelServer: b, SessionID: "warm", RequestTime: now.Add(time.Second)}
+	for _, req := range []*Request{blocked, first, warm} {
+		require.NoError(t, q.PushRequest(req))
+	}
+	q.tryBackpressureDequeue(t.Context())
+	require.Nil(t, blocked.Release)
+	require.Nil(t, first.Release)
+	require.NotNil(t, warm.Release)
+
+	// A cancellation racing with normal release returns just one permit.
+	warm.Abandon()
+	warm.Release()
+	q.tryBackpressureDequeue(t.Context())
+	require.NotNil(t, first.Release)
+	require.Nil(t, blocked.Release)
+	running.Release()
+	q.tryBackpressureDequeue(t.Context())
+	require.NotNil(t, blocked.Release)
+
+	first.Release()
+	blocked.Release()
+	require.Zero(t, q.GetInflightCount())
+	require.Empty(t, q.serverInflight)
+	require.Zero(t, q.Len())
 }
 
 func TestSessionBoostQueue_BasicPriorityOrdering(t *testing.T) {
@@ -871,9 +925,10 @@ func TestSessionBoost_ConcurrentAdmitAbandonNoLeak(t *testing.T) {
 	const iterations = 2000
 	for i := 0; i < iterations; i++ {
 		req := &Request{
-			UserID:     "user-A",
-			ModelName:  "model-1",
-			NotifyChan: make(chan struct{}),
+			UserID:      "user-A",
+			ModelName:   "model-1",
+			ModelServer: types.NamespacedName{Namespace: "default", Name: "server"},
+			NotifyChan:  make(chan struct{}),
 		}
 
 		var wg sync.WaitGroup
@@ -898,6 +953,9 @@ func TestSessionBoost_ConcurrentAdmitAbandonNoLeak(t *testing.T) {
 		default:
 		}
 
+		if len(q.serverInflight) != 0 {
+			t.Fatalf("iteration %d: server permits leaked: %v", i, q.serverInflight)
+		}
 		if got := q.GetInflightCount(); got != 0 {
 			t.Fatalf("iteration %d: inflight leaked, count=%d", i, got)
 		}
