@@ -598,7 +598,7 @@ func (r *Router) HandlerFunc() gin.HandlerFunc {
 		// (a model may be routable via InferencePool/HTTPRoute even without a
 		// registered ModelRoute), so HasModel is not checked here.
 		if !EnableFairnessScheduling && !EnableSessionBoost {
-			_ = r.doLoadbalance(c, modelRequest)
+			_ = r.doLoadbalance(c, modelRequest, nil)
 			return
 		}
 
@@ -636,33 +636,42 @@ func (r *Router) HandlerFunc() gin.HandlerFunc {
 	}
 }
 
-func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error {
+// modelRouteMatch keeps a weighted destination and its routing metadata together
+// so admission and dispatch use the same selection.
+type modelRouteMatch struct {
+	target datastore.ModelTarget
+	isLora bool
+	route  *v1alpha1.ModelRoute
+	rule   *v1alpha1.Rule
+	err    error
+}
+
+func (r *Router) matchModelRoute(c *gin.Context, modelName string) *modelRouteMatch {
+	var m modelRouteMatch
+	m.target, m.isLora, m.route, m.rule, m.err = r.store.MatchModelTarget(modelName, c.Request, c.GetString(GatewayKey))
+	return &m
+}
+
+func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest, match *modelRouteMatch) error {
 	modelName := modelRequest["model"].(string)
 
 	// Check if this is an InferencePool request from HTTPRoute
 	var pods []*datastore.PodInfo
 	var port int32
 	var modelServerName types.NamespacedName
-	var modelTarget datastore.ModelTarget
-	var modelRoute *v1alpha1.ModelRoute
-	var matchedRule *v1alpha1.Rule
 	var modelServer *v1alpha1.ModelServer
 	var inferencePoolFullName string
 
 	// Get gateway key from context if available (set by Gateway listener)
-	var gatewayKey string
-	if key, exists := c.Get(GatewayKey); exists {
-		if k, ok := key.(string); ok {
-			gatewayKey = k
-		}
-	}
+	gatewayKey := c.GetString(GatewayKey)
 	if gatewayKey != "" {
 		accesslog.SetGatewayAPIInfo(c, gatewayKey, "", "")
 	}
 
-	var isLora bool
-	var err error
-	modelTarget, isLora, modelRoute, matchedRule, err = r.store.MatchModelTarget(modelName, c.Request, gatewayKey)
+	if match == nil {
+		match = r.matchModelRoute(c, modelName)
+	}
+	modelTarget, isLora, modelRoute, matchedRule, err := match.target, match.isLora, match.route, match.rule, match.err
 	if err != nil {
 		accesslog.SetError(c, "model_route_matching", fmt.Sprintf("failed to match model route target: %v", err))
 	}
@@ -2024,25 +2033,7 @@ func (r *Router) handleFairnessScheduling(c *gin.Context, modelRequest ModelRequ
 		pri = math.MaxFloat64
 	}
 	var queueClosed atomic.Bool
-	queueReq := &datastore.Request{
-		UserID:      userId,
-		ModelName:   modelName,
-		SessionID:   sessionID,
-		Priority:    pri,
-		RequestTime: time.Now(),
-		NotifyChan:  make(chan struct{}),
-		CancelCh:    reqCtx.Done(),
-		Cancel:      func() { queueClosed.Store(true); cancel() },
-	}
-
-	if err := r.store.Enqueue(queueReq); err != nil {
-		klog.Errorf("%s failed to enqueue: reqID=%s sessionID=%s user=%s model=%s err=%v",
-			logPrefix, requestID, sessionID, userId, modelName, err)
-		c.AbortWithStatusJSON(http.StatusInternalServerError, fmt.Sprintf("failed to enqueue request: %v", err))
-		return fmt.Errorf("failed to enqueue request: %v", err)
-	}
-
-	handleQueueCancellation := func() error {
+	handleQueueCancellation := func(queueReq *datastore.Request) error {
 		// Abandon() atomically coordinates with the dequeue loop: if admission raced
 		// in first it releases the inflight permit we own; otherwise it marks the
 		// request abandoned so the loop skips admission and no permit can leak.
@@ -2082,18 +2073,62 @@ func (r *Router) handleFairnessScheduling(c *gin.Context, modelRequest ModelRequ
 		return markRequestContextCancellation(requestErr)
 	}
 
-	select {
-	case <-queueReq.NotifyChan:
+	requestTime := time.Now()
+	for {
+		queueReq := &datastore.Request{
+			UserID:      userId,
+			ModelName:   modelName,
+			SessionID:   sessionID,
+			Priority:    pri,
+			RequestTime: requestTime,
+			NotifyChan:  make(chan struct{}),
+			CancelCh:    reqCtx.Done(),
+			Cancel:      func() { queueClosed.Store(true); cancel() },
+		}
+
+		var match *modelRouteMatch
+		if EnableSessionBoost && strings.HasPrefix(c.Request.URL.Path, "/v1/") {
+			match = r.matchModelRoute(c, modelName)
+			if match.err == nil && match.target.Kind == datastore.ModelTargetKindModelServer {
+				queueReq.ModelServer = match.target.Name
+				queueReq.IsLora = match.isLora
+			}
+		}
+
+		if err := r.store.Enqueue(queueReq); err != nil {
+			klog.Errorf("%s failed to enqueue: reqID=%s sessionID=%s user=%s model=%s err=%v",
+				logPrefix, requestID, sessionID, userId, modelName, err)
+			c.AbortWithStatusJSON(http.StatusInternalServerError, fmt.Sprintf("failed to enqueue request: %v", err))
+			return fmt.Errorf("failed to enqueue request: %v", err)
+		}
+
+		select {
+		case <-reqCtx.Done():
+			return handleQueueCancellation(queueReq)
+		case <-queueReq.NotifyChan:
+			if reqCtx.Err() != nil {
+				return handleQueueCancellation(queueReq)
+			}
+		}
+
+		// A route can be replaced while a request waits. Give back the old
+		// permit and queue for the new destination under the original deadline.
+		if match != nil && match.route != nil && r.store.GetModelRoute(match.route.Namespace+"/"+match.route.Name) != match.route {
+			queueReq.Abandon()
+			if !r.store.HasModel(modelName) {
+				accesslog.SetError(c, "route_not_found", "route not found")
+				c.AbortWithStatusJSON(http.StatusNotFound, "route not found")
+				c.Set("finishReason", "route_not_found")
+				return nil
+			}
+			continue
+		}
 		if queueReq.Release != nil {
 			defer queueReq.Release()
 		}
-
-		if reqCtx.Err() != nil {
-			return handleQueueCancellation()
-		}
 		klog.V(4).Infof("%s request dequeued: reqID=%s user=%s model=%s sessionBoost=%v waitTime=%v",
 			logPrefix, requestID, userId, modelName, queueReq.SessionBoost, time.Since(queueReq.RequestTime))
-		lbErr := r.doLoadbalance(c, modelRequest)
+		lbErr := r.doLoadbalance(c, modelRequest, match)
 
 		// After a successful proxy, mark the session request as completed so follow-up
 		// requests from the same session get priority boost for prefix cache. Skip on
@@ -2102,7 +2137,5 @@ func (r *Router) handleFairnessScheduling(c *gin.Context, modelRequest ModelRequ
 			r.store.MarkSessionRequestCompleted(modelName, sessionID)
 		}
 		return nil
-	case <-reqCtx.Done():
-		return handleQueueCancellation()
 	}
 }
