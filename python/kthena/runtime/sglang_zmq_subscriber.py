@@ -162,7 +162,7 @@ class SGLangZMQSubscriber:
 
             while self.running:
                 try:
-                    parts = await self.socket.recv_multipart(zmq.NOBLOCK)
+                    parts = await self.socket.recv_multipart()
 
                     if not self._validate_message_parts(parts):
                         continue
@@ -174,7 +174,6 @@ class SGLangZMQSubscriber:
                     await self._process_message(payload, self.config.pod_identifier, self.config.model_name)
 
                 except zmq.Again:
-                    await asyncio.sleep(0.001)
                     continue
                 except asyncio.CancelledError:
                     logger.info("SGLang ZMQ subscriber cancelled")
