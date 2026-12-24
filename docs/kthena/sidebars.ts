@@ -84,6 +84,7 @@ const sidebars: SidebarsConfig = {
             'user-guide/config-router',
             'user-guide/standalone-router',
             'user-guide/router-watch-scope',
+            'user-guide/least-request',
             'user-guide/prefix-cache',
             'user-guide/kvcache-aware',
             'user-guide/tokenizer-service',
