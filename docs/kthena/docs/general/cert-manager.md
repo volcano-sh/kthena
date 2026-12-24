@@ -215,6 +215,38 @@ kubectl get certificates -n <namespace>
 kubectl describe secret <webhook-secret-name> -n <namespace>
 ```
 
+#### Empty Webhook CA Bundle in Auto Mode
+
+With `global.certManagementMode: auto`, Kthena fills each webhook's
+`clientConfig.caBundle` during startup. It waits for the webhook configuration
+to appear and retries update conflicts within a five-minute window per
+configuration. If backfill fails, the component fails startup. An empty bundle
+can lead to an `x509: certificate signed by unknown authority` error when the
+API server calls the webhook.
+
+Check the bundle on each webhook entry without printing the certificate.
+Use the configuration named in the startup log if you installed a
+namespace-scoped router or are checking a controller-manager webhook:
+
+```bash
+kubectl get validatingwebhookconfiguration kthena-router-validating-webhook -o json \
+  | jq -r '.webhooks[] | [.name, (if (.clientConfig.caBundle // "") == "" then "missing" else "set" end)] | @tsv'
+```
+
+If the configuration is missing, check that Helm rendered and installed it
+with the component's webhook enabled. If the bundle is missing, check the
+affected component's startup logs for the configuration name and API error:
+
+```bash
+kubectl logs -n kthena-system deployment/kthena-router
+kubectl logs -n kthena-system deployment/kthena-controller-manager
+```
+
+A `forbidden` error on the configuration points to the component's service
+account permissions. Check that it can get and update that webhook
+configuration. If the container is restarting, use `kubectl logs --previous`
+to see the error from the last container.
+
 #### DNS Resolution Issues
 
 ```
