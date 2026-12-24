@@ -26,7 +26,7 @@ This page summarizes Kthena releases, notable breaking changes, and upgrade guid
 | `v1.0.0` | 2026-07-16 | `AutoscalingPolicy` consolidation, P/D coordinated disaggregated autoscaling, session boost, Gateway API & `HTTPRoute` fixes, `GET /v1/models` | [v1.0.0 Blog](/blog/release-v1.0.0) |
 | `v0.4.0` | 2026-04-21 | Role status Kubernetes Events, router access logging, deterministic `ModelRoute` conflict resolution, configurable prefix caching, role-based rolling updates | [v0.4.0 Blog](/blog/release-v0.4.0) |
 | `v0.3.0` | 2026-01-31 | `LeaderWorkerSet` (LWS) integration, role-level gang scheduling & network topology awareness, partition revision control, router observability | [v0.3.0 Blog](/blog/release-v0.3.0) |
-| `v0.2.0` | 2025-12-10 | Gateway API support and enhancements across router, `ModelBooster`, and `ModelServing` | [v0.2.0 Release](https://github.com/volcano-sh/kthena/releases/tag/v0.2.0) |
+| `v0.2.0` | 2025-12-10 | Gateway API & Gateway API Inference Extension support, role-level network-topology-aware scheduling, and binpack scale-down | [v0.2.0 Release](https://github.com/volcano-sh/kthena/releases/tag/v0.2.0) |
 | `v0.1.0` | 2025-10-31 | First release | [v0.1.0 Release](https://github.com/volcano-sh/kthena/releases/tag/v0.1.0) |
 
 ## Breaking Changes
