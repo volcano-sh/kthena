@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -87,6 +88,36 @@ func TestReconciliationEmitsRoleRunningEvent(t *testing.T) {
 		}
 	}
 	require.True(t, announced, "reconciling a Role to Running must emit a RoleRunning Event")
+	require.Zero(t, c.workqueue.Len(), "without Role coordination the same sync already uses the Running Role")
+}
+
+// A coordinated sync that finds a Role Running after it planned must requeue,
+// like the Pod handler does. The Ready events that come later find the Role
+// Running and do not requeue, so without this the rollout waits for an event
+// that never comes. This also holds for a Role outside roleCoordination.roles.
+func TestReconciliationRequeuesCoordinatedRoleRunning(t *testing.T) {
+	for _, listed := range [][]string{nil, {"decode"}} {
+		t.Run(fmt.Sprintf("roles-%v", listed), func(t *testing.T) {
+			c, ms, role, group, revision := newCoordinatedCreationFixture(t)
+			ms.Spec.RolloutStrategy.RoleCoordination.Roles = listed
+			key, id := utils.GetNamespaceName(ms), utils.GenerateRoleID(role.Name, 0)
+			pods := addMergeReadyInstance(t, c, ms, group, role, 0, revision, revision, utils.CalRoleTemplateHash(role))
+			require.NoError(t, c.updateRoleStatus(ms, group, role.Name, id, datastore.RoleCreating))
+			require.Zero(t, c.workqueue.Len(), "a Role that is not Running cannot let the rollout continue")
+
+			require.NoError(t, c.refreshCoordinatedAvailabilityInRound(withCoordinatedRound(context.Background(), ms), ms))
+			require.Equal(t, datastore.RoleRunning, c.store.GetRoleStatus(key, group, role.Name, id))
+			for _, pod := range pods {
+				require.NoError(t, c.handleReadyPod(ms, group, pod))
+			}
+			require.Equal(t, 1, c.workqueue.Len(), "the rollout must sync again after the Role turned Running")
+
+			item, _ := c.workqueue.Get()
+			c.workqueue.Done(item)
+			require.NoError(t, c.refreshCoordinatedAvailabilityInRound(withCoordinatedRound(context.Background(), ms), ms))
+			require.Zero(t, c.workqueue.Len(), "a Role that stays Running must not requeue, or every sync starts the next one")
+		})
+	}
 }
 
 // Re-running a sync that changes nothing must stay quiet, so the Event stream

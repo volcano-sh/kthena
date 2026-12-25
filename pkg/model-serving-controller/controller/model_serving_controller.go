@@ -1728,6 +1728,12 @@ func (c *ModelServingController) updateRoleStatus(
 	}
 	message := fmt.Sprintf("Role %s/%s in ServingGroup %s is now %s", roleName, roleID, groupName, status)
 	c.emitRoleStatusEvent(ms, corev1.EventTypeNormal, "Role"+string(status), message)
+	// handleReadyPod requeues when a Role turns Running. A coordinated sync
+	// can see the Role Ready first, maybe after it already planned. The Ready
+	// event then finds the Role Running and skips that requeue, so requeue here.
+	if status == datastore.RoleRunning && roleCoordination(ms) != nil {
+		c.enqueueModelServing(ms)
+	}
 	return nil
 }
 
