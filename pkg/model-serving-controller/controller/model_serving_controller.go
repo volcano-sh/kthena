@@ -40,7 +40,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/kubernetes/scheme"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	listerv1 "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
@@ -52,6 +51,7 @@ import (
 	volcano "volcano.sh/apis/pkg/client/clientset/versioned"
 
 	clientset "github.com/volcano-sh/kthena/client-go/clientset/versioned"
+	kthenascheme "github.com/volcano-sh/kthena/client-go/clientset/versioned/scheme"
 	informersv1alpha1 "github.com/volcano-sh/kthena/client-go/informers/externalversions"
 	listerv1alpha1 "github.com/volcano-sh/kthena/client-go/listers/workload/v1alpha1"
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
@@ -140,11 +140,6 @@ func NewModelServingController(kubeClientSet kubernetes.Interface, modelServingC
 		return nil, fmt.Errorf("cannot create label selector, err: %v", err)
 	}
 
-	// Register ModelServing types in the global scheme for event recording.
-	if err := workloadv1alpha1.Install(scheme.Scheme); err != nil {
-		return nil, fmt.Errorf("failed to register ModelServing API scheme: %v", err)
-	}
-
 	kubeInformerFactory := informers.NewSharedInformerFactoryWithOptions(
 		kubeClientSet,
 		0,
@@ -175,14 +170,19 @@ func NewModelServingController(kubeClientSet kubernetes.Interface, modelServingC
 
 	store := datastore.New()
 
-	// setup event broadcaster & recorder
+	// setup event broadcaster & recorder.
+	// The recorder currently only records ModelServing events. kthenascheme.Scheme
+	// registers the ModelServing types during init and is never mutated afterwards,
+	// so reading it concurrently here is safe. If the recorder is later used with
+	// any other object types, this scheme must be updated to one that registers
+	// those types as well.
 	eventBroadcaster := record.NewBroadcaster()
 	eventBroadcaster.StartStructuredLogging(0)
 	eventBroadcaster.StartRecordingToSink(&typedcorev1.EventSinkImpl{
 		Interface: kubeClientSet.CoreV1().Events(""),
 	})
 	recorder := eventBroadcaster.NewRecorder(
-		scheme.Scheme,
+		kthenascheme.Scheme,
 		corev1.EventSource{Component: "modelserving-controller"},
 	)
 
