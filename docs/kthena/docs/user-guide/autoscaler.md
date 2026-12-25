@@ -270,6 +270,27 @@ If your autoscaling configuration doesn't behave as expected:
 5. **Test Load Patterns**: Gradually increase or decrease load to observe scaling behavior across different conditions
 6. **Check Resource Availability**: Verify cluster has sufficient resources for scaling operations
 
+#### Replicas stay unchanged when a metric is unavailable
+
+If an autoscaling target is within its replica bounds and a configured metric
+cannot produce a recommendation, the autoscaler holds a scale-down recommendation
+from the remaining metrics at the current replica count. An available metric can
+still recommend scale-up. If no metric produces a recommendation, the autoscaler
+skips the recommendation for that reconcile. Replica bounds still apply.
+
+For example, a target has four replicas and uses both queue depth and cache
+utilization. If queue depth recommends one replica but cache utilization is
+unavailable, the recommendation stays at four. If queue depth recommends six,
+the autoscaler can still recommend six. Scaling behavior settings can further
+limit the resulting replica change.
+
+Look for `Holding scale-down because a configured metric is unavailable` in the
+controller-manager logs. Check each configured metric and its `metricSources`
+entry to find which source failed to supply a usable sample. For a Pod source,
+check that the selected Pods are ready and the configured endpoint returns the
+expected metric. For a Prometheus source, run the configured query and check that
+it returns a sample for the target.
+
 By following these monitoring and verification practices, you can ensure your autoscaling configurations work correctly and optimize workload resource usage efficiently.
 
 ## Summary
