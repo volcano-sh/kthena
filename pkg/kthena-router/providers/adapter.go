@@ -126,9 +126,22 @@ func NewAdapter(providerType networkingv1alpha1.ExternalProviderType) (Adapter, 
 }
 
 // DefaultAdapter returns the adapter for in-cluster model servers, which
-// expose OpenAI-compatible APIs.
+// expose OpenAI-compatible APIs and may also serve the Anthropic Messages API.
 func DefaultAdapter() Adapter {
-	return openAIAdapter{}
+	return modelServerAdapter{}
+}
+
+// modelServerAdapter is the OpenAI adapter, except that Messages API responses
+// are parsed in the Anthropic usage format.
+type modelServerAdapter struct {
+	openAIAdapter
+}
+
+func (a modelServerAdapter) ResponseParser(c *gin.Context, path string) ResponseUsageParser {
+	if path == "/v1/messages" {
+		return anthropicAdapter{}.ResponseParser(c, path)
+	}
+	return a.openAIAdapter.ResponseParser(c, path)
 }
 
 // routerInjectedUsage reports whether the router injected usage reporting
