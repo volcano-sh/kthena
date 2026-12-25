@@ -6,7 +6,7 @@ This page contains answers to frequently asked questions about Kthena.
 
 ### What is Kthena and which inference engines does it support?
 
-Kthena is a lightweight, Kubernetes-native LLM inference platform split into two decoupled components: `kthena-controller-manager` (workload lifecycle and autoscaling) and `kthena-router` (request routing and traffic control). It supports **vLLM**, **SGLang**, and **TensorRT-LLM**, including prefill-decode (PD) disaggregation.
+Kthena is a lightweight, Kubernetes-native LLM inference platform split into two decoupled components: `kthena-controller-manager` (workload lifecycle and autoscaling) and `kthena-router` (request routing and traffic control). It supports **vLLM** and **SGLang**, including prefill-decode (PD) disaggregation.
 
 ### Can I try Kthena without GPUs or NPUs?
 
@@ -43,11 +43,11 @@ No. `global.certManagementMode` defaults to `auto`, where webhook servers automa
 
 ### Can Kthena Router route to external LLM APIs?
 
-Yes. Use the `ExternalModelProvider` CRD (Alpha in v1.1.0) to route `ModelRoute` traffic to OpenAI-compatible and Anthropic APIs with shared authentication, rate limiting, and metrics.
+Yes. Use the `ExternalModelProvider` CRD (Alpha in v1.1.0) to route `ModelRoute` traffic to OpenAI-compatible and Anthropic APIs with shared authentication, rate limiting, and metrics. See [External Model Providers](../user-guide/external-model-provider.md).
 
 ### Can Kthena Router run without a Kubernetes cluster?
 
-Yes. In standalone mode (`--config-source=file`), `kthena-router` reads `ModelRoute`, `ModelServer`, `ExternalModelProvider`, and `Secret` manifests from a local directory without requiring a Kubernetes API server.
+Yes. In standalone mode (`--config-source=file`, Alpha in v1.1.0), `kthena-router` reads `ModelRoute`, `ModelServer`, `ExternalModelProvider`, and `Secret` manifests from a local directory without requiring a Kubernetes API server. See [Standalone Router](../user-guide/standalone-router.md).
 
 ## Troubleshooting
 
