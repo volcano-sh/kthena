@@ -88,9 +88,11 @@ becomes Ready once its own containers are ready and all required workers in the
 same Role instance are Running, Ready, and not terminating. If a required worker
 later loses readiness, the gate becomes false again.
 
-Workers can still connect to the entry Pod while it is unready. Kthena's generated
-headless entry Service publishes its address before readiness so workers can
-join through `ENTRY_ADDRESS`.
+When the ModelServing enables the `headless-service` plugin, workers can still
+connect to the entry Pod before it is Ready. The plugin creates a headless entry
+Service that publishes the Pod's address before readiness and injects
+`ENTRY_ADDRESS` for worker discovery. See the
+[ModelServing Plugin Framework](./modelserving-plugin-framework.md) for configuration.
 
 If the entry containers are ready but the Pod is still unready, inspect its
 conditions. These commands use the entry and worker names and namespace from the
