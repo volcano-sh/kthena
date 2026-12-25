@@ -90,9 +90,9 @@ spec:
     type: ServingGroupRollingUpdate
 ```
 
-An omitted value means `Index`, including for previously stored objects. Admission compares effective values on update and rejects dropping `Hash`. Scaling to zero and back, changing templates and restarting the controller never select a new mode. The LWS adapter continues to use Index.
+An omitted value means `Index`, including for previously stored objects. Admission compares effective values on update and rejects dropping `Hash`. Admission also rejects `Hash` for `ModelServing` objects owned by a `LeaderWorkerSet` or `Model` (ModelBooster), or configured with the `lws-standard-labels` plugin. Scaling to zero and back, changing templates and restarting the controller never select a new mode. The LWS adapter continues to use Index.
 
-Use one event entry point. Read the current object, verify its UID and dispatch to exactly one of the Index or Hash reconcilers. Neither falls back to the other. For Hash, serialize decisions per ModelServing UID so that concurrent Role changes cannot spend the same capacity twice. Recheck destructive actions against current objects. Just because the kube-apiserver has accepted it does not mean there are no residual resources in the cluster.
+Use one event entry point. Read the current object, verify its UID and dispatch to exactly one of the Index or Hash reconcilers. Neither falls back to the other. For Hash, serialize decisions per ModelServing UID so that concurrent Role changes cannot spend the same capacity twice. Protect controller-managed Hash identity labels, the scale representative label and Hash `ModelServing` status with a validating admission webhook restricted to the controller manager, and recheck constraints during reconciliation in case `/scale` updates bypass the main webhook. Recheck destructive actions against current objects. Just because the kube-apiserver has accepted it does not mean there are no residual resources in the cluster.
 
 #### Identity and resource ownership
 
@@ -149,7 +149,7 @@ The ModelServing remains the direct Kubernetes controller owner of Pods, managed
 | Headless Service | Selector and purpose |
 | --- | --- |
 | Entry | Selects only the entry of this copy. Its name matches the rank-0 Pod and supplies `ENTRY_ADDRESS`. |
-| Discovery | Selects all members of this copy. Its name supplies the default Pod subdomain, using the [short-name fallback](../../pkg/model-serving-controller/plugins/headless_service_plugin.go#L67-L79) when necessary. |
+| Discovery | Selects all members of this copy. Its name supplies the default Pod subdomain, using the [short-name fallback](../../../pkg/model-serving-controller/plugins/headless_service_plugin.go#L67-L79) when necessary. |
 
 Both Services publish not-ready addresses. Their lifetime follows the in-memory Role state, not the entry Pod UID. For example, while a missing entry is being refilled, the Entry Service can have no endpoints while the Discovery Service still resolves the surviving workers.
 
@@ -213,8 +213,8 @@ Now suppose the operator raises `partition` from 2 to 10 **before** the fifth de
 
 - Recompute progress when `N` or `P` changes. Count a reservation and its resulting copy once. If a Role is already ahead, block further starts rather than deleting copies to enforce skew.
 - Skip the cross-Role limit when fewer than two Roles participate in a direction. A Role with `d = 0` is excluded from that calculation but still participates in dependency checks.
-- Rounding up allows a small Role to advance by one whole copy. `maxSkew` limits new replacement starts, not the instantaneous gap between Ready percentages. It does not override `maxSurge`, `maxUnavailable` or dependency checks. The [full-rollout tail exception](coordinated-role-rolling-update.md#full-rollout-terminal-rounding) does not apply to partial rollouts or rollbacks.
-- Index retains its [existing progress calculation](coordinated-role-rolling-update.md#progress-and-partitions), which includes partition-protected copies in the denominator.
+- Rounding up allows a small Role to advance by one whole copy. `maxSkew` limits new replacement starts, not the instantaneous gap between Ready percentages. It does not override `maxSurge`, `maxUnavailable` or dependency checks. The [full-rollout tail exception](../coordinated-role-rolling-update.md#full-rollout-terminal-rounding) does not apply to partial rollouts or rollbacks.
+- Index retains its [existing progress calculation](../coordinated-role-rolling-update.md#progress-and-partitions), which includes partition-protected copies in the denominator.
 
 #### Recover missing members
 
@@ -225,13 +225,17 @@ Check the previously observed Role state **before** marking an incomplete Role a
 | Known `Creating` in the current controller term | Continue creating missing members. |
 | Role or parent group is exiting | Continue the authorized cleanup, without replacing departing members. |
 | Previously `Running`, unexpected member loss confirmed | Apply `recoveryPolicy`. |
-| Restart or leader change, previous state unknown | After complete observation and verification, apply `recoveryPolicy` to an unexplained missing member. |
+| Restart or leader change, previous state unknown | Wait for cache sync, recompute desired counts and version quotas first so surplus incomplete copies finish retiring, then apply `recoveryPolicy` to any retained copy with an unexplained missing member. |
+
+After a restart or leader change, the controller does not rely on a separate durable deletion marker. Instead, it follows a fixed decision order: (1) wait for informer sync and rebuild membership from owned Pods, Services and PodGroups; (2) recompute scaling, partition and rollout targets from the current spec, prioritizing eligible incomplete copies for removal so a scale-down interrupted mid-delete continues retiring rather than recreating; (3) respect any remaining planned operations; and (4) apply `recoveryPolicy` only to copies that must be retained and still have verified missing ranks. This accepts an extra rebuild if a leader change occurs mid-creation or races with an unobserved delete, in exchange for keeping the state model stateless and simple.
 
 `None` fills the missing rank, `RoleRecreate` (default) replaces that copy of the Role, and `ServingGroupRecreate` replaces the group where supported. An incomplete read is not a missing member. A Failed Pod still follows the failure and grace-period rules. If the entire identity is gone, reconcile the count deficit instead of inferring an old identity. See the [recovery cases](https://github.com/VanderChen/kthena/blob/e90d07c4811f30a8eda6bbadf29f0aa3d5e9fc1c/docs/proposal/modelserving-deployment/lifecycle.md#2-跨重启的恢复边界).
 
 #### Status and discovery
 
-Keep group-level status and `scale`. `replicas` includes groups with remaining Pods; `availableReplicas` counts complete serviceable groups. A mixed group can be available without counting toward either full-version count. Select at most one non-exiting entry per group for the Hash scale selector, not ordinal zero.
+Keep group-level status and `scale`, and add `status.roleCurrentRevisions` (map of Role name to `ControllerRevision`) so that under `RoleRollingUpdate`, a Role that completes an update independently records its own stable rollback baseline before the whole ModelServing promotes `status.currentRevision`. `replicas` includes groups with remaining Pods; `availableReplicas` counts complete serviceable groups. A mixed group can be available without counting toward either full-version count.
+
+Because Hash copies do not share an ordinal like `role-0`, a plain `role` + `entry` label selector would match every copy in a group and distort HPA/KEDA scaling. Instead, the controller marks at most one non-exiting entry Pod per ServingGroup with `modelserving.volcano.sh/scale-owner: <msUID>` and publishes `status.labelSelector` matching `modelserving.volcano.sh/name`, `modelserving.volcano.sh/scale-owner` and `modelserving.volcano.sh/entry=true`. Keep an existing valid representative unchanged; when switching representatives (for example, as the current one exits), remove the label from the old Pod before labeling the replacement so a group does not expose duplicate scale targets. After a controller restart, reconcile existing labels to repair missing or duplicate representatives.
 
 Hash mode reports `Progressing`, `UpdateInProgress` or `Available` for the observed goal. A completed partition or scale-to-zero can be `Available`; check `observedGeneration`, `availableReplicas` and endpoints before routing traffic. Report coordination blockers with the affected group, Role and limit. Additional [Role and version summaries](https://github.com/VanderChen/kthena/blob/e90d07c4811f30a8eda6bbadf29f0aa3d5e9fc1c/docs/proposal/modelserving-deployment/states.md#status-options) remain separate API discussions.
 
