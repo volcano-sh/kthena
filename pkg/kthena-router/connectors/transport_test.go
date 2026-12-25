@@ -525,6 +525,7 @@ func TestBuildDecodeRequest(t *testing.T) {
 
 			// Create a test HTTP request
 			originalReq := httptest.NewRequest("POST", "/test", nil)
+			originalReq.Header.Set("Accept-Encoding", "gzip")
 
 			result, err := BuildDecodeRequest(c, originalReq, tt.modelRequest)
 			require.NoError(t, err)
@@ -559,6 +560,10 @@ func TestBuildDecodeRequest(t *testing.T) {
 
 			// URL scheme should be http
 			assert.Equal(t, "http", result.URL.Scheme)
+
+			// Accept-Encoding should not reach the model server
+			assert.Empty(t, result.Header.Get("Accept-Encoding"))
+			assert.Equal(t, "gzip", originalReq.Header.Get("Accept-Encoding"))
 		})
 	}
 }
