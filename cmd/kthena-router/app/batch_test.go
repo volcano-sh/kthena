@@ -323,7 +323,9 @@ func TestBatchCreateIsRefusedInGatewayAPIMode(t *testing.T) {
 
 	assert.Equal(t, http.StatusBadRequest, created.Code, created.Body.String())
 	assert.Contains(t, created.Body.String(), "Gateway API mode")
-	assert.False(t, redisServer.Exists("kthena:batch:{b}:queue"), "nothing is queued")
+	for _, key := range redisServer.Keys() {
+		assert.NotContains(t, key, ":queue", "nothing is queued")
+	}
 }
 
 func TestBatchUploadLimitComesFromTheEnvironment(t *testing.T) {

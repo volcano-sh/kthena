@@ -3,6 +3,11 @@ local claimed = redis.call('GET', KEYS[2])
 if claimed then
   return claimed
 end
+-- What a build without checkpoints queued in KEYS[5] moves over first, to the same place.
+if redis.call('EXISTS', KEYS[5]) == 1 then
+  redis.call('ZUNIONSTORE', KEYS[1], 2, KEYS[1], KEYS[5], 'AGGREGATE', 'MIN')
+  redis.call('DEL', KEYS[5])
+end
 local time = redis.call('TIME')
 local now = time[1]
 for _ = 1, tonumber(ARGV[4]) do

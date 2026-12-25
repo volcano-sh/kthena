@@ -432,7 +432,7 @@ a custom prefix must keep a hash tag, or they fail on Redis Cluster.
 | --- | --- |
 | `job:<id>` | the batch object, plus owner, fence, attempts and per-status timestamps |
 | `file:<id>` | file record: tenant, filename, purpose, status, bytes, expiry |
-| `queue` | claimable batches, scored by enqueue time |
+| `queue:v2` | claimable batches, scored by enqueue time |
 | `active` | claimed batches, scored by when their lease ends, for takeover |
 | `unstarted` | queued batches that never ran, scored by when their window ends, for the expiry scan |
 | `ckpt:<id>` | resumable progress: valid bytes per segment, done lines, counts, usage |
@@ -818,11 +818,10 @@ as they do today. Existing deployments are unaffected.
 
 Job, file and checkpoint records carry a format version, starting at 1. Old and new routers
 run side by side during a rolling update, so a later release that changes a record's format
-has to keep reading the version before it. They also take batches from one queue, so a later
-release must not put a batch there that the version before it cannot continue. Both rules
-start with the first release that has the batch API. The workers of a build of main from
-before leases and checkpoints must stop before newer ones start, see
-[Upgrading from an older build](../../pkg/kthena-router/batch/README.md#upgrading-from-an-older-build).
+has to keep reading the version before it. The queue has a version in its name for the same
+reason. A release whose batches the workers before it cannot continue queues them under a
+new name, and its own workers also take what is left under the old one. `queue:v2` is the
+first case: the workers of builds of main from before leases and checkpoints read only `queue`.
 
 #### Test Plan
 

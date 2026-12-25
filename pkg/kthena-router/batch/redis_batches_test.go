@@ -278,7 +278,7 @@ func TestARetriedClaimReturnsTheSameBatch(t *testing.T) {
 	queueJob(t, store, "batch_1", 1000)
 	queueJob(t, store, "batch_2", 2000)
 	claim := func() any {
-		res, err := claimJobScript.Run(ctx, store.client, []string{store.queueKey(), store.claimedKey("f00d"), store.activeKey(), store.unstartedKey()}, store.prefix, "pod-a", "f00d", claimScan, testLease.Milliseconds()).Result()
+		res, err := claimJobScript.Run(ctx, store.client, []string{store.queueKey(), store.claimedKey("f00d"), store.activeKey(), store.unstartedKey(), store.oldQueueKey()}, store.prefix, "pod-a", "f00d", claimScan, testLease.Milliseconds()).Result()
 		require.NoError(t, err)
 		return res
 	}
@@ -289,6 +289,71 @@ func TestARetriedClaimReturnsTheSameBatch(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"batch_2"}, members, "the retry did not take a second batch")
 	assert.Positive(t, mini.TTL(store.claimedKey("f00d")), "the note of a claim goes away by itself")
+}
+
+// olderQueue is the queue of builds from before leases and checkpoints, the only one their workers read.
+const olderQueue = DefaultKeyPrefix + "queue"
+
+func TestNoBatchIsQueuedWhereOlderWorkersLook(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name  string
+		queue func(t *testing.T, mini *miniredis.Miniredis, store *RedisStore)
+	}{
+		{name: "created", queue: func(t *testing.T, _ *miniredis.Miniredis, store *RedisStore) {
+			queueJob(t, store, "batch_1", 1000)
+		}},
+		{name: "handed back", queue: func(t *testing.T, mini *miniredis.Miniredis, store *RedisStore) {
+			require.NoError(t, store.Release(ctx, claimAt(t, mini, store, time.Unix(3000, 0))))
+		}},
+		{name: "taken over", queue: func(t *testing.T, mini *miniredis.Miniredis, store *RedisStore) {
+			claimAt(t, mini, store, time.Unix(3000, 0))
+			mini.SetTime(time.Unix(3031, 0))
+			_, err := store.Takeover(ctx)
+			require.NoError(t, err)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mini, store := newTestStore(t)
+			tt.queue(t, mini, store)
+
+			assert.False(t, mini.Exists(olderQueue), "an older worker reads no checkpoint and drops a finalizing batch")
+			lease, err := store.Claim(ctx, "pod-b", newFence(), testLease)
+			require.NoError(t, err)
+			require.NotNil(t, lease, "a worker of this build finds it")
+			assert.Equal(t, "batch_1", lease.JobID)
+		})
+	}
+}
+
+func TestClaimAlsoTakesWhatAnOlderBuildQueued(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	queueJob(t, store, "batch_2", 2000)
+	for id, createdAt := range map[string]int64{"batch_0": 500, "batch_1": 1000, "batch_3": 3000} {
+		queueJob(t, store, id, createdAt)
+		// An older build has its own queue and no expiry index.
+		for _, key := range []string{store.queueKey(), store.unstartedKey()} {
+			_, err := mini.ZRem(key, id)
+			require.NoError(t, err)
+		}
+		_, err := mini.ZAdd(olderQueue, float64(createdAt), id)
+		require.NoError(t, err)
+	}
+	_, err := store.CancelJob(ctx, "alice", "batch_0")
+	require.NoError(t, err)
+
+	var claimed []string
+	for range 5 {
+		lease, err := store.Claim(ctx, "pod-a", newFence(), testLease)
+		require.NoError(t, err)
+		if lease != nil {
+			claimed = append(claimed, lease.JobID)
+		}
+	}
+	assert.Equal(t, []string{"batch_1", "batch_2", "batch_3"}, claimed, "each once, oldest first, without the cancelled one")
+	assert.False(t, mini.Exists(olderQueue), "nothing is left for an older worker to run a second time")
 }
 
 func TestCheckpointIsWrittenOnlyByTheOwner(t *testing.T) {
@@ -1354,26 +1419,23 @@ func TestOneScanExpiresAtMostAHundredBatches(t *testing.T) {
 	}
 }
 
-func TestAnExpiryEntryOfABatchThatStartedIsDropped(t *testing.T) {
+func TestABatchThatAnOlderReplicaCancelledStaysCancelled(t *testing.T) {
 	mini, store := newTestStore(t)
 	ctx := context.Background()
 	mini.SetTime(time.Unix(4000, 0))
 	queueJobEnding(t, store, "batch_1", 1000, 5000)
-	lease, err := store.Claim(ctx, "pod-a", newFence(), time.Hour)
-	require.NoError(t, err)
-	require.NotNil(t, lease)
-	// A replica of an older build started it and left it in the expiry index.
-	_, err = mini.ZAdd(store.unstartedKey(), 5000, "batch_1")
-	require.NoError(t, err)
+	// An older replica knows neither this queue nor the expiry index, so its cancel leaves both entries.
+	mini.HSet(store.jobKey("batch_1"), "status", string(StatusCancelled))
 	mini.SetTime(time.Unix(5000, 0))
 
-	_, err = store.Takeover(ctx)
+	_, err := store.Takeover(ctx)
 	require.NoError(t, err)
-	job, err := store.GetJob(ctx, "batch_1")
-	require.NoError(t, err)
-	assert.Equal(t, StatusInProgress, job.Status, "only its run may end a batch that started")
-	assert.Equal(t, lease.Fence, job.Fence)
+	assert.Equal(t, StatusCancelled, statusOf(t, store, "batch_1"), "a batch that ended does not expire")
 	assert.False(t, mini.Exists(store.unstartedKey()), "the stale entry is gone")
+	lease, err := store.Claim(ctx, "pod-a", newFence(), testLease)
+	require.NoError(t, err)
+	assert.Nil(t, lease, "and no worker runs it")
+	assert.False(t, mini.Exists(store.queueKey()))
 }
 
 func TestABatchThatStartsOrEndsLeavesTheExpiryIndex(t *testing.T) {

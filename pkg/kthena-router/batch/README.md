@@ -117,7 +117,7 @@ Gateway get.
 ## Where the data lives
 
 - Records are in Redis under the prefix `kthena:batch:{b}:`: files under `file:`, batches under `job:`, the
-  queue of waiting batches under `queue`, the running batches under `active`, each with the time its
+  queue of waiting batches under `queue:v2`, the running batches under `active`, each with the time its
   lease ends, the queued batches that never ran under `unstarted`, each with the end of its window, and
   the checkpoint of a batch under `ckpt:`. Each tenant has an index for listing its files and one for its
   batches.
@@ -141,35 +141,14 @@ cleanup in a later PR. Redis or the volume being down answers 503.
 ## Upgrading from an older build
 
 No release has the batch API yet, but builds of main have run batches since
-[#2154](https://github.com/volcano-sh/kthena/pull/2154). The workers of a build from before
-[#2366](https://github.com/volcano-sh/kthena/pull/2366) must stop before the first newer worker starts.
-Both take batches from the same queue, and an old worker cannot continue what a newer one left there:
+[#2154](https://github.com/volcano-sh/kthena/pull/2154). A build from before
+[#2366](https://github.com/volcano-sh/kthena/pull/2366) has no leases and no checkpoints, so its workers
+cannot continue a batch that a newer router ran. Both can still run side by side during a rolling update,
+because each has its own queue. Newer routers queue their batches under `queue:v2`, which an older worker
+never reads. Newer workers also take what an older router left under `queue`, and such a batch begins again
+at its first line.
 
-- It drops a **finalizing** batch, and a build from before
-  [#2339](https://github.com/volcano-sh/kthena/pull/2339) drops a **cancelling** one too: it takes the
-  batch out of the queue and does nothing with it. No worker finds that batch again, so it keeps that
-  status forever, also after the upgrade.
-- It does not read the checkpoint of any other batch. A running batch starts again at its first line, and
-  one that is being cancelled or is past its window can end without the answers it already had.
-
-An old worker also takes no lease. When its router is killed, or cannot reach Redis while it stops, no
-worker finds its batch again. That batch never ends, also after the upgrade, and must be created again.
-
-Two rollouts stop the old workers first, while model requests go on:
-
-1. Turn **networking.kthenaRouter.batch.enabled** off on the old build, and wait until every pod that ran
-   with it on has exited. The old workers put their batches back in the queue when they stop. Until the
-   next step every request to the batch API fails, and the 24 hours of each batch go on.
-2. Upgrade to the new build with it on. The new workers take the waiting batches. An old build saves no
-   answers, so a batch that had started begins again at its first line. One that was being cancelled, or
-   is past its window, ends without sending a line once a runner reaches it, and one with more than 50,000
-   lines fails.
-
-One rollout is enough when **networking.kthenaRouter.strategy.type** is **Recreate**, because then
-[the old pods are gone before the new ones start](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#recreate-deployment).
-No router answers model requests in between.
-If that rollout also switches the strategy to **Recreate**, Helm 4 needs **--server-side=false**. Without
-it the default **rollingUpdate** stays in the Deployment, and Kubernetes refuses the change.
-
-Before going back to an old build, stop creating batches and wait until every batch has ended, because an
-old worker cannot continue them.
+A batch that an older worker is running has only the guarantees of that build. When its router is killed,
+the batch never ends and must be created again. In a build from before
+[#2339](https://github.com/volcano-sh/kthena/pull/2339) the same goes for a batch that is cancelled while it
+runs. After going back to an older build, the batches under `queue:v2` wait until a newer one runs again.

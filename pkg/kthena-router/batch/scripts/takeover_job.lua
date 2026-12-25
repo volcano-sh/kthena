@@ -20,7 +20,7 @@ for _, id in ipairs(redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', time[1], 'LIMIT
   redis.call('ZREM', KEYS[3], id)
   local job = ARGV[1] .. 'job:' .. id
   local found = redis.call('HMGET', job, 'status', 'input_file_id')
-  -- An older replica may have started or ended it, so only a batch that never ran expires here.
+  -- An older replica that cancels a batch leaves it here, so only one that still waits expires.
   if found[1] == 'validating' then
     redis.call('ZREM', KEYS[2], id)
     redis.call('HSET', job, 'status', 'expired', 'expired_at', time[1])

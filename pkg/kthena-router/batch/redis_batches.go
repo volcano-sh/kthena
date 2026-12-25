@@ -44,11 +44,14 @@ var (
 const claimScan = 100
 
 func (s *RedisStore) jobKey(id string) string        { return s.prefix + "job:" + id }
-func (s *RedisStore) queueKey() string               { return s.prefix + "queue" }
+func (s *RedisStore) queueKey() string               { return s.prefix + "queue:v2" }
 func (s *RedisStore) activeKey() string              { return s.prefix + "active" }
 func (s *RedisStore) unstartedKey() string           { return s.prefix + "unstarted" }
 func (s *RedisStore) checkpointKey(id string) string { return s.prefix + "ckpt:" + id }
 func (s *RedisStore) claimedKey(fence string) string { return s.prefix + "claimed:" + fence }
+
+// oldQueueKey is the queue of builds without checkpoints, whose workers cannot continue our batches.
+func (s *RedisStore) oldQueueKey() string { return s.prefix + "queue" }
 
 func (s *RedisStore) batchIndexKey(tenant string) string { return s.prefix + "idx:batches:" + tenant }
 
@@ -63,7 +66,7 @@ func newFence() string {
 
 // Claim takes the oldest queued batch; a call with the same fence, also a retry, returns the batch that fence already took.
 func (s *RedisStore) Claim(ctx context.Context, holder, fence string, ttl time.Duration) (*Lease, error) {
-	id, err := claimJobScript.Run(ctx, s.client, []string{s.queueKey(), s.claimedKey(fence), s.activeKey(), s.unstartedKey()}, s.prefix, holder, fence, claimScan, ttl.Milliseconds()).Text()
+	id, err := claimJobScript.Run(ctx, s.client, []string{s.queueKey(), s.claimedKey(fence), s.activeKey(), s.unstartedKey(), s.oldQueueKey()}, s.prefix, holder, fence, claimScan, ttl.Milliseconds()).Text()
 	if errors.Is(err, redis.Nil) {
 		return nil, nil
 	}
