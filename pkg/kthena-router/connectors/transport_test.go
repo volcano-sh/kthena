@@ -1438,3 +1438,49 @@ func TestBuildDecodeRequestContextPreservation(t *testing.T) {
 	assert.Equal(t, "sentinel", result.Context().Value(contextKey{}),
 		"request context must be preserved by BuildDecodeRequest")
 }
+
+func TestMessagesAPITokenUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	body := `{"type":"message","usage":{"input_tokens":11,"output_tokens":7}}`
+	// SGLang reports input_tokens only in message_start.
+	stream := "event: message_start\n" +
+		`data: {"type":"message_start","message":{"usage":{"input_tokens":11,"output_tokens":0}}}` + "\n\n" +
+		"event: message_delta\n" +
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}` + "\n\n" +
+		"event: message_stop\n" +
+		`data: {"type":"message_stop"}` + "\n\n"
+
+	tests := []struct {
+		name         string
+		originalPath string
+		contentType  string
+		response     string
+	}{
+		{"non-streaming", "/v1/messages", "application/json", body},
+		{"streaming", "/v1/messages", "text/event-stream", stream},
+		{"streaming after rewrite to canonical path", "/llm/v1/messages", "text/event-stream", stream},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tt.contentType)
+				_, _ = w.Write([]byte(tt.response))
+			}))
+			defer server.Close()
+			w := CreateTestResponseRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, server.URL+"/v1/messages", nil)
+			c.Set(accesslog.AccessLogContextKey, accesslog.NewAccessLogContext("req-1", http.MethodPost, tt.originalPath, "HTTP/1.1", ""))
+
+			out := AddTokenUsage(c, map[string]interface{}{"model": "m", "stream": true})
+			assert.NotContains(t, out, "stream_options")
+			_, injected := c.Get(common.TokenUsageKey)
+			assert.False(t, injected)
+
+			outputTokens, err := decoderProxy(c, c.Request, 0, upstreamTransport)
+			require.NoError(t, err)
+			assert.Equal(t, 7, outputTokens)
+			assert.Equal(t, tt.response, w.Body.String())
+		})
+	}
+}
