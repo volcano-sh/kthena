@@ -18,13 +18,17 @@ package connectors
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/common"
 )
@@ -536,4 +540,77 @@ func TestHTTPConnectorProxy(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestConnectorsReadGzipResponses(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const (
+		prefillResponse = `{"kv_transfer_params":{},"choices":[{"index":0,"finish_reason":"length","disaggregated_params":{"ctx_request_id":1}}]}`
+		usage           = `"usage":{"prompt_tokens":10,"completion_tokens":60,"total_tokens":70}`
+	)
+	// Compresses only when asked to, like a real server.
+	gzipServer := func(contentType, body string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", contentType)
+			if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+				_, _ = io.WriteString(w, body)
+				return
+			}
+			w.Header().Set("Content-Encoding", "gzip")
+			gz := gzip.NewWriter(w)
+			_, _ = io.WriteString(gz, body)
+			_ = gz.Close()
+		}))
+	}
+
+	connectors := []struct {
+		name string
+		new  func() KVConnector
+	}{
+		{name: "http", new: NewHTTPConnector},
+		{name: "nixl", new: NewNIXLConnector},
+		{name: "sglang", new: NewSGLangConnector},
+		{name: "tensorrtllm", new: NewTensorRTLLMConnector},
+	}
+	responses := []struct {
+		name        string
+		stream      bool
+		contentType string
+		body        string
+	}{
+		{name: "non-streaming", contentType: "application/json", body: `{"choices":[],` + usage + `}`},
+		{name: "streaming", stream: true, contentType: "text/event-stream", body: `data: {"choices":[],` + usage + "}\n\ndata: [DONE]\n\n"},
+	}
+
+	for _, conn := range connectors {
+		for _, resp := range responses {
+			t.Run(conn.name+"/"+resp.name, func(t *testing.T) {
+				prefill := gzipServer("application/json", prefillResponse)
+				defer prefill.Close()
+				decode := gzipServer(resp.contentType, resp.body)
+				defer decode.Close()
+
+				w := CreateTestResponseRecorder()
+				c, _ := gin.CreateTestContext(w)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				c.Request.Header.Set("Accept-Encoding", "gzip, deflate")
+				reqBody := map[string]interface{}{
+					"model":    "test-model",
+					"messages": []interface{}{map[string]interface{}{"role": "user", "content": "hi"}},
+				}
+				if resp.stream {
+					reqBody["stream"] = true
+					reqBody["stream_options"] = map[string]interface{}{"include_usage": true}
+				}
+
+				tokens, err := conn.new().Proxy(c, reqBody, prefill.Listener.Addr().String(), decode.Listener.Addr().String(), 0, nil)
+
+				require.NoError(t, err)
+				assert.Equal(t, 60, tokens)
+				assert.Empty(t, w.Header().Get("Content-Encoding"))
+				assert.Contains(t, w.Body.String(), usage)
+			})
+		}
+	}
 }
