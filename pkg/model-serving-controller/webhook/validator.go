@@ -17,6 +17,7 @@ limitations under the License.
 package webhook
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -26,11 +27,13 @@ import (
 	"strings"
 
 	admissionv1 "k8s.io/api/admission/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 
@@ -40,10 +43,15 @@ import (
 
 // ModelServingValidator handles validation of ModelServing resources.
 type ModelServingValidator struct {
+	kubeClient kubernetes.Interface
 }
 
-func NewModelServingValidator() *ModelServingValidator {
-	return &ModelServingValidator{}
+func NewModelServingValidator(kubeClients ...kubernetes.Interface) *ModelServingValidator {
+	validator := &ModelServingValidator{}
+	if len(kubeClients) > 0 {
+		validator.kubeClient = kubeClients[0]
+	}
+	return validator
 }
 
 // Handle handles admission requests for ModelServing resources
@@ -67,6 +75,10 @@ func (v *ModelServingValidator) Handle(w http.ResponseWriter, r *http.Request) {
 		allowed, reason = v.validateModelServingUpdate(oldModelServing, modelServing)
 	} else {
 		allowed, reason = v.validateModelServing(modelServing)
+	}
+
+	if allowed {
+		allowed, reason = validationResult(v.validatePriorityClassExists(r.Context(), oldModelServing, modelServing))
 	}
 
 	// Create the admission response
@@ -127,6 +139,22 @@ func (v *ModelServingValidator) validateModelServingUpdate(
 	allErrs = append(allErrs, validateRoleCoordinationImmutable(oldModelServing, modelServing)...)
 	allErrs = append(allErrs, validateCoordinatedPartitions(oldModelServing, modelServing)...)
 	return validationResult(allErrs)
+}
+
+func (v *ModelServingValidator) validatePriorityClassExists(ctx context.Context, old, current *workloadv1alpha1.ModelServing) field.ErrorList {
+	name := current.Spec.PriorityClassName
+	if name == "" || v.kubeClient == nil || (old != nil && old.Spec.PriorityClassName == name) {
+		return nil
+	}
+	path := field.NewPath("spec", "priorityClassName")
+	_, err := v.kubeClient.SchedulingV1().PriorityClasses().Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return field.ErrorList{field.NotFound(path, name)}
+	}
+	if err != nil {
+		return field.ErrorList{field.InternalError(path, err)}
+	}
+	return nil
 }
 
 func modelServingValidationErrors(modelServing *workloadv1alpha1.ModelServing) field.ErrorList {

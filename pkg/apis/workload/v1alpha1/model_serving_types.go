@@ -47,6 +47,15 @@ type ModelServingSpec struct {
 	// +kubebuilder:default=volcano
 	SchedulerName string `json:"schedulerName,omitempty"`
 
+	// PriorityClassName is the priority class applied to the Volcano PodGroup of
+	// every ServingGroup in this ModelServing. A PodGroup carries a single
+	// priority class for its whole gang, so all ServingGroups share this value.
+	// When empty the PodGroup is created without a priority class. The class
+	// must exist in the cluster; the webhook rejects unknown names instead of
+	// letting the scheduler silently fall back to the default priority.
+	// +optional
+	PriorityClassName string `json:"priorityClassName,omitempty"`
+
 	// Plugins defines optional plugins that customize serving pods or manage
 	// auxiliary resources through controller lifecycle hooks.
 	// +optional
