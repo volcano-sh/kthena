@@ -50,4 +50,9 @@ const (
 	// for up to the configured time after in-flight drains (inside the shared preStop
 	// budget) so paired decodes can pull the last KV (PD prefill Pods).
 	DrainKVBufferAnnotationKey = "modelserving.volcano.sh/drain-kv-buffer"
+
+	// PrometheusAuthSecretLabelKey marks Secrets that AutoscalingPolicy prometheus auth may read.
+	PrometheusAuthSecretLabelKey = "workload.serving.volcano.sh/prometheus-auth-credential"
+	// PrometheusAuthSecretLabelValue is the required value of PrometheusAuthSecretLabelKey.
+	PrometheusAuthSecretLabelValue = "true"
 )
