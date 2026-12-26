@@ -14,6 +14,8 @@
 
 import subprocess
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
 from kthena.downloader.base import get_downloader
@@ -160,6 +162,24 @@ class TestDownloadModel(unittest.TestCase):
 
         with self.assertRaises(subprocess.SubprocessError):
             PVCDownloader._copy_from_pvc("/fake/source", "/fake/dest")
+
+    @patch("subprocess.Popen")
+    def test_download_rejects_destination_inside_source(self, mock_popen):
+        mock_popen.return_value.stdout.readline.return_value = ""
+        mock_popen.return_value.wait.return_value = 0
+        with TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "model"
+            source.mkdir()
+            alias = Path(temp_dir) / "alias"
+            alias.symlink_to(source, target_is_directory=True)
+
+            downloader = PVCDownloader(source_path=f"pvc://{source}")
+            with self.assertRaisesRegex(ValueError, "inside the PVC source directory"):
+                downloader.download_model(str(alias / "cache"))
+
+            self.assertFalse((source / "cache").exists())
+
+        mock_popen.assert_not_called()
 
     @patch("os.path.exists")
     @patch("pathlib.Path.exists")
