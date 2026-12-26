@@ -1375,10 +1375,7 @@ func (c *ModelServingController) scaleUpRoles(
 		if err != nil {
 			return err
 		}
-		if roleCoordination(ms) != nil && ordinal >= roleReplicas(targetRole) {
-			createCtx = context.WithValue(createCtx, coordinatedSurgeKey{}, true)
-		}
-		if independentRoleRollout(ms) && ordinal >= roleReplicas(targetRole) {
+		if !servingGroupRollout(ms) && ordinal >= roleReplicas(targetRole) {
 			createCtx = withSurgeScope(createCtx, surgeRole)
 		}
 		appliedHash, err := c.createPodsByRole(createCtx, *roleToApply.DeepCopy(), ms, ordinal, servingGroupOrdinal, revision, roleTemplateHash)
@@ -3420,9 +3417,9 @@ func (c *ModelServingController) createPod(
 		}
 	}
 
+	scope, temporary := ctx.Value(surgeScopeKey{}).(string)
 	if roleCoordination(ms) != nil {
 		delete(pod.Annotations, surgeAnnotation)
-		temporary, _ := ctx.Value(coordinatedSurgeKey{}).(bool)
 		if !temporary && c.podsInformer != nil {
 			existing, err := c.getPodsByIndex(RoleIDKey, fmt.Sprintf("%s/%s/%s/%s", ms.Namespace, servingGroupName, roleName, roleID))
 			if err != nil {
@@ -3430,14 +3427,12 @@ func (c *ModelServingController) createPod(
 			}
 			for _, sibling := range existing {
 				if utils.IsOwnedByModelServingWithUID(sibling, ms.UID) && sibling.Annotations[surgeAnnotation] == surgeRole {
-					temporary = true
+					scope, temporary = surgeRole, true
 				}
 			}
 		}
-		if temporary {
-			setSurgeScope(pod, surgeRole)
-		}
-	} else if scope, ok := ctx.Value(surgeScopeKey{}).(string); ok {
+	}
+	if temporary {
 		setSurgeScope(pod, scope)
 	}
 	_, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Create(ctx, pod, metav1.CreateOptions{})

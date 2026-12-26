@@ -428,3 +428,35 @@ func TestCoordinatedSurgeCleanupRechecksHealthyCapacityAfterPlanning(t *testing.
 		})
 	}
 }
+
+// A Pod created again in a coordinated surge Role instance takes the surge
+// marker from the other Pods of that instance.
+func TestCoordinatedRecreatedPodKeepsSurgeMarker(t *testing.T) {
+	for _, marked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sibling-marked-%t", marked), func(t *testing.T) {
+			c, ms, role, group, revision := newCoordinatedCreationFixture(t)
+			id, hash := utils.GenerateRoleID(role.Name, 1), utils.CalRoleTemplateHash(role)
+			pods := addMergeReadyInstance(t, c, ms, group, role, 1, revision, revision, hash)
+			entry, worker := pods[0], pods[1]
+			if marked {
+				setSurgeScope(entry, surgeRole)
+				_, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Update(context.Background(), entry, metav1.UpdateOptions{})
+				require.NoError(t, err)
+				require.NoError(t, c.podsInformer.GetIndexer().Update(entry))
+			}
+			require.NoError(t, c.kubeClientSet.CoreV1().Pods(ms.Namespace).Delete(context.Background(), worker.Name, metav1.DeleteOptions{}))
+			require.NoError(t, c.podsInformer.GetIndexer().Delete(worker))
+
+			// The context has no surge scope, as when a lost worker is created again.
+			pod := utils.GenerateWorkerPod(*role.DeepCopy(), ms, group, id, 1, revision, hash)
+			require.NoError(t, c.createPod(context.Background(), ms, group, role.Name, id, role.DeepCopy(), pod, false, nil, "worker"))
+			actual, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Get(context.Background(), worker.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			if marked {
+				require.Equal(t, surgeRole, actual.Annotations[surgeAnnotation])
+			} else {
+				require.NotContains(t, actual.Annotations, surgeAnnotation)
+			}
+		})
+	}
+}
