@@ -98,9 +98,6 @@ func TestSessionBoostAdvancedShared(t *testing.T, testCtx *routercontext.RouterT
 
 	modelServer := utils.LoadYAMLFromFile[networkingv1alpha1.ModelServer](filepath.Join(routercontext.TestDataDir, "ModelServer-session-boost.yaml"))
 	modelServer.Namespace = testNamespace
-	// The previous test may have just restarted the router, and its cleanup only probes the ModelRoute webhook.
-	require.NoError(t, utils.WaitForKthenaRouterModelServerValidatingWebhook(ctx, testCtx.KthenaClient, modelServer, 3*time.Second, 4*time.Minute, t.Logf),
-		"kthena-router ModelServer validating webhook did not become ready")
 	_, err = testCtx.KthenaClient.NetworkingV1alpha1().ModelServers(testNamespace).Create(ctx, modelServer, metav1.CreateOptions{})
 	require.NoError(t, err, "Failed to create session boost ModelServer")
 	t.Cleanup(func() {
