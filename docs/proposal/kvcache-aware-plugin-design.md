@@ -157,7 +157,7 @@ In Redis mode (`KV_EVENT_SYNC_MODE=redis` on the sidecar), Redis acts as the sha
 - **Read Path (Router)**:
   - `queryRedisForBlocks` executes a single Redis pipeline of `HGETALL` commands for all prompt block hashes with a `5s` timeout.
 - **Stale Field GC (Router)**:
-  - A background goroutine runs every `1h` (`kvCacheGCInterval`) and executes a single `SCAN` with `COUNT 100` per tick (advancing a persistent cursor across `matrix:kv:block:*`), pipelining `HDEL` for any pod field whose timestamp is older than `24h` (`kvCacheFieldFreshDuration`). **Known limitation**: matrix keys themselves carry no Redis TTL, and because GC scans only ~100 keys per hour, stale fields from deleted pods can persist far longer than `24h` once the keyspace grows large.
+  - A background goroutine runs every `1h` (`kvCacheGCInterval`) and walks `matrix:kv:block:*` with `SCAN` (`COUNT 100`) until the cursor wraps or a 30s budget runs out (the next tick resumes from the saved cursor), pipelining `HDEL` for any pod field whose timestamp is older than `24h` (`kvCacheFieldFreshDuration`). **Known limitation**: matrix keys themselves carry no Redis TTL, and because a keyspace too large for the budget needs several hourly ticks per pass, stale fields from deleted pods can persist longer than `24h` there.
 
 ---
 
@@ -224,7 +224,7 @@ sequenceDiagram
 | **Scheduling Lookup Latency** | 1 pipelined Redis network RTT (5s timeout) | Sub-millisecond local Go map read (`RLock`) |
 | **Multi-Router Scaling** | Shared central index; sidecar writes once | Each router holds its own index; sidecar fans out up to 128 streams |
 | **Router Memory Footprint** | Minimal (index lives in Redis) | Bounded by `pods × maxBlocksPerPod` (default cap 1Mi blocks/pod) |
-| **Pod / Sidecar Disconnect** | Entries persist until `BlockRemoved`, restart freshness filter, or incremental hourly `SCAN` GC (~100 matrix keys/hour; matrix keys have no TTL) | Blocks dropped immediately on stream close; resynced via full snapshot on reconnect |
+| **Pod / Sidecar Disconnect** | Entries persist until `BlockRemoved`, restart freshness filter, or hourly `SCAN` GC (a full pass within a 30s budget; matrix keys have no TTL) | Blocks dropped immediately on stream close; resynced via full snapshot on reconnect |
 | **Sidecar State** | Stateless cache + Redis mapping keys (24h TTL) | Authoritative `_blocks` + `_std_refs` in sidecar memory |
 | **Best Fit** | Large router fleets, memory-constrained routers, or existing shared Redis | Low-latency routing, simpler operations without Redis |
 
