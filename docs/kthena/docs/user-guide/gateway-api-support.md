@@ -242,7 +242,7 @@ metadata:
   namespace: kthena-system
 spec:
   selector:
-    app: kthena-router
+    app.kubernetes.io/component: kthena-router
   ports:
   - name: http-8081
     port: 8081
@@ -293,18 +293,19 @@ Now you have two independent routing configurations:
    - ModelName: `deepseek-r1` (same modelName)
    - Backend: `deepseek-r1-7b` (DeepSeek-R1-Distill-Qwen-7B)
 
-Test the default Gateway (port 8080):
+Test the default Gateway (port 8080, which the `kthena-router` Service exposes as port 80):
 
 ```bash
 # Get the kthena-router IP or hostname
 ROUTER_IP=$(kubectl get service kthena-router -n kthena-system -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+ROUTER_PORT=80
 
 # If LoadBalancer is not available, use NodePort or port-forward
 # kubectl port-forward -n kthena-system service/kthena-router 8080:80 8081:8081
-# and then set ROUTER_IP=localhost
+# and then set ROUTER_IP=localhost ROUTER_PORT=8080
 
 # Test the default port
-curl http://${ROUTER_IP}:8080/v1/completions \
+curl http://${ROUTER_IP}:${ROUTER_PORT}/v1/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "deepseek-r1",
