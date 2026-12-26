@@ -80,6 +80,35 @@ graph TD
 - Within a ServingGroup, multiple **Roles** represent different functional components.
 - Each **Role** contains one or more **Pods** (the actual Kubernetes workloads).
 
+### Entry Pod readiness
+
+When ModelServing creates an entry Pod for a Role with `workerReplicas > 0`, it adds
+the `modelserving.volcano.sh/role-ready` readiness gate to that Pod. The entry Pod
+becomes Ready once its own containers are ready and all required workers in the
+same Role instance are Running, Ready, and not terminating. If a required worker
+later loses readiness, the gate becomes false again.
+
+When the ModelServing enables the `headless-service` plugin, workers can still
+connect to the entry Pod before it is Ready. The plugin creates a headless entry
+Service that publishes the Pod's address before readiness and injects
+`ENTRY_ADDRESS` for worker discovery. See the
+[ModelServing Plugin Framework](./modelserving-plugin-framework.md) for configuration.
+
+If the entry containers are ready but the Pod is still unready, inspect its
+conditions. These commands use the entry and worker names and namespace from the
+example:
+
+```bash
+kubectl -n default describe pod llama-multinode-0-llama-405b-0-0
+kubectl -n default describe pod llama-multinode-0-llama-405b-0-1
+```
+
+On the entry Pod, look for `modelserving.volcano.sh/role-ready`. The controller
+reports `WorkersNotReady` with the ready/expected worker count, or `WorkersReady`
+once all required workers are ready. If the condition has yet to appear, Kubernetes
+treats the gate as false. Check any missing or unready worker for scheduling events,
+container startup errors, or failing readiness probes.
+
 ## Preparation
 
 ### Prerequisites
