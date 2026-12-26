@@ -14,6 +14,7 @@ The E2E tests use helm to install kthena into a Kind cluster and verify core fun
 | `router` | ModelRoute without Gateway API and router scheduler plugins | `make test-e2e-router` |
 | `gateway-api` | ModelRoute with Gateway API | `make test-e2e-gateway-api` |
 | `gateway-inference-extension` | HTTPRoute, InferencePool | `make test-e2e-gateway-inference-extension` |
+| `tokenizer` | Tokenizer service in standalone and sidecar modes with the kvcache-aware plugin | `make test-e2e-tokenizer` |
 
 ### Router Scheduler Plugin Coverage
 
@@ -68,6 +69,7 @@ The GitHub Actions E2E workflow runs the same category targets in parallel by us
 | `E2E (router)` | `make test-e2e-router` | `kthena-router` |
 | `E2E (gateway-api)` | `make test-e2e-gateway-api` | `kthena-gateway-api` |
 | `E2E (gateway-inference-extension)` | `make test-e2e-gateway-inference-extension` | `kthena-gateway-inference-extension` |
+| `E2E (tokenizer)` | `make test-e2e-tokenizer` | `kthena-tokenizer` |
 
 The KV-cache-aware tests remain part of the Router package, so the existing `E2E (router)` job runs them without another matrix entry. The focused target is for local development.
 
@@ -91,6 +93,7 @@ Each category installs only the external CRDs it needs:
 | `router` | None |
 | `gateway-api` | Gateway API |
 | `gateway-inference-extension` | Gateway API and Gateway API Inference Extension |
+| `tokenizer` | None |
 | `all` | Gateway API, Gateway API Inference Extension, and LeaderWorkerSet |
 
 ### Router External Provider Mock
@@ -100,6 +103,10 @@ The Router category builds `kthena-external-provider-mock` from the repository a
 These tests use fixed fake credentials and do not call real model-provider APIs. They verify protocol and opaque payload passthrough, model rewriting, streaming usage extraction, destination-specific metrics, structured access logs, upstream 429 handling, active-request gauges, and text-only local input-token accounting. In particular, non-text image and file content is forwarded but does not contribute to Router input-token estimates, rate limiting, or related scheduling observations.
 
 `make test-e2e-router` supplies `E2E_EXTERNAL_PROVIDER_MOCK_IMAGE` to the Go E2E package after building and loading that exact image. This is an internal image-reference variable, not a provider credential; users normally do not need to set it.
+
+### Tokenizer Service Image
+
+The tokenizer category builds `test/e2e/tokenizer-renderer-stub/Dockerfile` and loads it into Kind as `kthena-tokenizer`. The image runs the real `kthena-tokenizer` binary, but launches a small renderer stub instead of `vllm launch render`, so the tests do not pull the vLLM CPU image or download tokenizer files. The stub returns one token per word, so these tests cover deployment, model discovery, proxying, and router integration, not tokenization accuracy.
 
 ## Running the Tests
 
@@ -127,6 +134,9 @@ make test-e2e-gateway-api
 
 # Gateway Inference Extension tests
 make test-e2e-gateway-inference-extension
+
+# Tokenizer service tests (standalone and sidecar modes)
+make test-e2e-tokenizer
 
 # Cleanup after any test
 make test-e2e-cleanup

@@ -55,6 +55,22 @@ func TestKthenaDeployments(t *testing.T) {
 			},
 			expected: []string{"kthena-controller-manager", "kthena-router"},
 		},
+		{
+			name: "standalone tokenizer",
+			config: &KthenaConfig{
+				NetworkingEnabled: true,
+				TokenizerMode:     "standalone",
+			},
+			expected: []string{"kthena-router", "kthena-tokenizer"},
+		},
+		{
+			name: "sidecar tokenizer",
+			config: &KthenaConfig{
+				NetworkingEnabled: true,
+				TokenizerMode:     "sidecar",
+			},
+			expected: []string{"kthena-router"},
+		},
 	}
 
 	for _, tt := range tests {

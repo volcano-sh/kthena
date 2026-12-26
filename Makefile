@@ -127,6 +127,13 @@ test-e2e-gateway-api: ## Run gateway-api e2e tests.
 	@TEST_CATEGORY=gateway-api ./test/e2e/setup.sh
 	@KUBECONFIG=/tmp/kubeconfig-e2e go test -v -timeout=10m ./test/e2e/router/gateway-api/...
 
+.PHONY: test-e2e-tokenizer
+test-e2e-tokenizer: ## Run tokenizer service e2e tests.
+	@command -v kind >/dev/null 2>&1 || { echo "Kind is not installed."; exit 1; }
+	@go test ./test/e2e/framework/
+	@TEST_CATEGORY=tokenizer ./test/e2e/setup.sh
+	@KUBECONFIG=/tmp/kubeconfig-e2e go test -p 1 -v -timeout=20m ./test/e2e/router/tokenizer/...
+
 .PHONY: test-e2e-gateway-inference-extension
 test-e2e-gateway-inference-extension: ## Run gateway-inference-extension e2e tests.
 	@command -v kind >/dev/null 2>&1 || { echo "Kind is not installed."; exit 1; }
@@ -196,6 +203,10 @@ docker-build-tokenizer:
 .PHONY: docker-build-e2e-external-provider-mock
 docker-build-e2e-external-provider-mock:
 	$(CONTAINER_TOOL) build -t ${IMG_E2E_EXTERNAL_PROVIDER_MOCK} -f test/e2e/external-provider-mock/Dockerfile .
+
+.PHONY: docker-build-e2e-tokenizer
+docker-build-e2e-tokenizer:
+	$(CONTAINER_TOOL) build -t ${IMG_TOKENIZER} -f test/e2e/tokenizer-renderer-stub/Dockerfile .
 
 .PHONY: docker-build-all
 docker-build-all: docker-build-router docker-build-controller docker-build-downloader docker-build-runtime## Build all images.
