@@ -44,7 +44,7 @@ func newTestServer(t *testing.T, backend *httptest.Server) *Server {
 	port, err := strconv.Atoi(u.Port())
 	require.NoError(t, err)
 
-	cfg := Config{ProxyTimeout: 5 * time.Second}
+	cfg := Config{ProxyTimeout: 5 * time.Second, ModelTokenizers: map[string]string{"served": "org/served"}}
 	m := NewRendererManager(cfg)
 	m.renderers["served"] = &renderer{model: "served", port: port, status: StatusReady}
 	return NewServer(cfg, m, staticReady(true))
