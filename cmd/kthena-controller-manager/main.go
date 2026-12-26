@@ -336,10 +336,12 @@ func parseControllers(controllers []string) map[string]bool {
 
 // isControllerEnabled check if a specified controller enabled or not.
 // If the input controllers starts with a "+name" or "name", it is considered as an explicit inclusion.
-// Otherwise, it is considered as an explicit exclusion.
+// A "-name" is an explicit exclusion. An explicit inclusion wins over an exclusion
+// regardless of their order.
 func isControllerEnabled(name string, controllers []string) bool {
 	// Because controllers are enabled by default, the default return value is true.
 	hasStar := false
+	excluded := false
 	// if no explicit inclusion or exclusion, enable all controllers by default
 	if len(controllers) == 0 {
 		return true
@@ -353,14 +355,14 @@ func isControllerEnabled(name string, controllers []string) bool {
 		if ctrl == "+"+name {
 			return true
 		}
-		// if we get here, there was an explicit exclusion
+		// keep scanning: a later inclusion still enables the controller
 		if ctrl == "-"+name {
-			return false
+			excluded = true
 		}
 		if ctrl == "*" {
 			hasStar = true
 		}
 	}
-	// if we get here, there was no explicit inclusion or exclusion
-	return hasStar
+	// if we get here, there was no explicit inclusion
+	return hasStar && !excluded
 }

@@ -144,6 +144,31 @@ func TestParseControllers(t *testing.T) {
 				controller.AutoscalerController:   true,
 			},
 		},
+		{
+			name:  "wildcard_with_exclusion",
+			input: []string{"*", "-autoscaler"},
+			expected: map[string]bool{
+				controller.ModelServingController: true,
+				controller.ModelBoosterController: true,
+			},
+		},
+		{
+			name:  "inclusion_wins_over_earlier_exclusion",
+			input: []string{"modelserving", "-autoscaler", "+autoscaler"},
+			expected: map[string]bool{
+				controller.ModelServingController: true,
+				controller.AutoscalerController:   true,
+			},
+		},
+		{
+			name:  "inclusion_wins_over_earlier_exclusion_with_wildcard",
+			input: []string{"*", "-autoscaler", "+autoscaler"},
+			expected: map[string]bool{
+				controller.ModelServingController: true,
+				controller.ModelBoosterController: true,
+				controller.AutoscalerController:   true,
+			},
+		},
 	}
 
 	for _, tt := range tests {
