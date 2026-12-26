@@ -17,6 +17,7 @@ limitations under the License.
 package router
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -75,6 +77,12 @@ func TestRouter_FindHTTPRouteMatch(t *testing.T) {
 	pathRule := func(prefix, backend string) gatewayv1.HTTPRouteRule {
 		return matchRule(pathMatch(prefix), backend)
 	}
+	headerRule := func(prefix string, headers []gatewayv1.HTTPHeaderMatch, backend string) gatewayv1.HTTPRouteRule {
+		match := pathMatch(prefix)
+		match.Headers = headers
+		return matchRule(match, backend)
+	}
+	regexHeaderType := gatewayv1.HeaderMatchRegularExpression
 	route := func(name string, hostnames []gatewayv1.Hostname, rules []gatewayv1.HTTPRouteRule) *gatewayv1.HTTPRoute {
 		return &gatewayv1.HTTPRoute{
 			ObjectMeta: v1.ObjectMeta{Name: name, Namespace: "default"},
@@ -108,6 +116,7 @@ func TestRouter_FindHTTPRouteMatch(t *testing.T) {
 		path           string
 		listenerName   string
 		listenerPort   int
+		headers        map[string][]string
 		expectedRoute  string
 		expectedPool   string
 		expectedPrefix string
@@ -383,7 +392,7 @@ func TestRouter_FindHTTPRouteMatch(t *testing.T) {
 			expectedPrefix: "/",
 		},
 		{
-			name: "skips unsupported header match instead of treating it as path only",
+			name: "skips header match when the request lacks the header",
 			routes: []*gatewayv1.HTTPRoute{
 				route("route", nil, []gatewayv1.HTTPRouteRule{
 					matchRule(gatewayv1.HTTPRouteMatch{
@@ -397,6 +406,167 @@ func TestRouter_FindHTTPRouteMatch(t *testing.T) {
 			},
 			host:           "api.example.com",
 			path:           "/chat/completions",
+			expectedRoute:  "route",
+			expectedPool:   "pool-root",
+			expectedPrefix: "/",
+		},
+		{
+			name: "matches an exact header",
+			routes: []*gatewayv1.HTTPRoute{
+				route("route", nil, []gatewayv1.HTTPRouteRule{
+					headerRule("/chat", []gatewayv1.HTTPHeaderMatch{{Name: "x-model", Value: "v1"}}, "pool-header"),
+					pathRule("/", "pool-root"),
+				}),
+			},
+			host:           "api.example.com",
+			path:           "/chat/completions",
+			headers:        map[string][]string{"x-model": {"v1"}},
+			expectedRoute:  "route",
+			expectedPool:   "pool-header",
+			expectedPrefix: "/chat",
+		},
+		{
+			name: "matches header names case-insensitively",
+			routes: []*gatewayv1.HTTPRoute{
+				route("route", nil, []gatewayv1.HTTPRouteRule{
+					headerRule("/chat", []gatewayv1.HTTPHeaderMatch{{Name: "X-Model", Value: "v1"}}, "pool-header"),
+					pathRule("/", "pool-root"),
+				}),
+			},
+			host:           "api.example.com",
+			path:           "/chat/completions",
+			headers:        map[string][]string{"x-MODEL": {"v1"}},
+			expectedRoute:  "route",
+			expectedPool:   "pool-header",
+			expectedPrefix: "/chat",
+		},
+		{
+			name: "skips header match when the value differs",
+			routes: []*gatewayv1.HTTPRoute{
+				route("route", nil, []gatewayv1.HTTPRouteRule{
+					headerRule("/chat", []gatewayv1.HTTPHeaderMatch{{Name: "x-model", Value: "v1"}}, "pool-header"),
+					pathRule("/", "pool-root"),
+				}),
+			},
+			host:           "api.example.com",
+			path:           "/chat/completions",
+			headers:        map[string][]string{"x-model": {"v2"}},
+			expectedRoute:  "route",
+			expectedPool:   "pool-root",
+			expectedPrefix: "/",
+		},
+		{
+			name: "requires every header in a match",
+			routes: []*gatewayv1.HTTPRoute{
+				route("route", nil, []gatewayv1.HTTPRouteRule{
+					headerRule("/chat", []gatewayv1.HTTPHeaderMatch{
+						{Name: "x-model", Value: "v1"},
+						{Name: "x-tenant", Value: "a"},
+					}, "pool-header"),
+					pathRule("/", "pool-root"),
+				}),
+			},
+			host:           "api.example.com",
+			path:           "/chat/completions",
+			headers:        map[string][]string{"x-model": {"v1"}},
+			expectedRoute:  "route",
+			expectedPool:   "pool-root",
+			expectedPrefix: "/",
+		},
+		{
+			name: "considers only the first entry for a repeated header name",
+			routes: []*gatewayv1.HTTPRoute{
+				route("route", nil, []gatewayv1.HTTPRouteRule{
+					headerRule("/chat", []gatewayv1.HTTPHeaderMatch{
+						{Name: "x-model", Value: "v1"},
+						{Name: "X-Model", Value: "v2"},
+					}, "pool-header"),
+					pathRule("/", "pool-root"),
+				}),
+			},
+			host:           "api.example.com",
+			path:           "/chat/completions",
+			headers:        map[string][]string{"x-model": {"v1"}},
+			expectedRoute:  "route",
+			expectedPool:   "pool-header",
+			expectedPrefix: "/chat",
+		},
+		{
+			name: "ignores the match type of a repeated header name",
+			routes: []*gatewayv1.HTTPRoute{
+				route("route", nil, []gatewayv1.HTTPRouteRule{
+					headerRule("/chat", []gatewayv1.HTTPHeaderMatch{
+						{Name: "x-model", Value: "v1"},
+						{Type: &regexHeaderType, Name: "X-Model", Value: "v.*"},
+					}, "pool-header"),
+					pathRule("/", "pool-root"),
+				}),
+			},
+			host:           "api.example.com",
+			path:           "/chat/completions",
+			headers:        map[string][]string{"x-model": {"v1"}},
+			expectedRoute:  "route",
+			expectedPool:   "pool-header",
+			expectedPrefix: "/chat",
+		},
+		{
+			name: "matches the Host header against Request.Host",
+			routes: []*gatewayv1.HTTPRoute{
+				route("route", nil, []gatewayv1.HTTPRouteRule{
+					headerRule("/chat", []gatewayv1.HTTPHeaderMatch{{Name: "Host", Value: "api.example.com"}}, "pool-host"),
+					pathRule("/", "pool-root"),
+				}),
+			},
+			host:           "api.example.com",
+			path:           "/chat/completions",
+			expectedRoute:  "route",
+			expectedPool:   "pool-host",
+			expectedPrefix: "/chat",
+		},
+		{
+			name: "prefers the match with more headers when paths tie",
+			routes: []*gatewayv1.HTTPRoute{
+				route("route", nil, []gatewayv1.HTTPRouteRule{
+					headerRule("/chat", []gatewayv1.HTTPHeaderMatch{{Name: "x-model", Value: "v1"}}, "pool-one-header"),
+					headerRule("/chat", []gatewayv1.HTTPHeaderMatch{
+						{Name: "x-model", Value: "v1"},
+						{Name: "x-tenant", Value: "a"},
+					}, "pool-two-headers"),
+				}),
+			},
+			host:           "api.example.com",
+			path:           "/chat/completions",
+			headers:        map[string][]string{"x-model": {"v1"}, "x-tenant": {"a"}},
+			expectedRoute:  "route",
+			expectedPool:   "pool-two-headers",
+			expectedPrefix: "/chat",
+		},
+		{
+			name: "routes models by header like the inference extension multi-model setup",
+			routes: []*gatewayv1.HTTPRoute{
+				route("route", nil, []gatewayv1.HTTPRouteRule{
+					headerRule("/", []gatewayv1.HTTPHeaderMatch{{Name: "X-Gateway-Model-Name", Value: "model-a"}}, "pool-a"),
+					headerRule("/", []gatewayv1.HTTPHeaderMatch{{Name: "X-Gateway-Model-Name", Value: "model-b"}}, "pool-b"),
+				}),
+			},
+			host:           "api.example.com",
+			path:           "/v1/completions",
+			headers:        map[string][]string{"X-Gateway-Model-Name": {"model-b"}},
+			expectedRoute:  "route",
+			expectedPool:   "pool-b",
+			expectedPrefix: "/",
+		},
+		{
+			name: "skips regular expression header match",
+			routes: []*gatewayv1.HTTPRoute{
+				route("route", nil, []gatewayv1.HTTPRouteRule{
+					headerRule("/chat", []gatewayv1.HTTPHeaderMatch{{Type: &regexHeaderType, Name: "x-model", Value: "v.*"}}, "pool-header"),
+					pathRule("/", "pool-root"),
+				}),
+			},
+			host:           "api.example.com",
+			path:           "/chat/completions",
+			headers:        map[string][]string{"x-model": {"v1"}},
 			expectedRoute:  "route",
 			expectedPool:   "pool-root",
 			expectedPrefix: "/",
@@ -434,6 +604,11 @@ func TestRouter_FindHTTPRouteMatch(t *testing.T) {
 			c, _ := gin.CreateTestContext(w)
 			c.Request, _ = http.NewRequest(http.MethodPost, tt.path, nil)
 			c.Request.Host = tt.host
+			for name, values := range tt.headers {
+				for _, value := range values {
+					c.Request.Header.Add(name, value)
+				}
+			}
 			if tt.listenerName != "" {
 				c.Set(GatewayListenerNameKey, tt.listenerName)
 				c.Set(GatewayListenerPortKey, tt.listenerPort)
@@ -448,7 +623,7 @@ func TestRouter_FindHTTPRouteMatch(t *testing.T) {
 			assert.Equal(t, tt.expectedRoute, result.route.Name)
 			assert.Equal(t, tt.expectedPrefix, result.matchedPrefix)
 			pool, found := inferencePoolFromHTTPRouteRule(result.route, result.rule)
-			assert.True(t, found)
+			require.True(t, found)
 			assert.Equal(t, types.NamespacedName{Namespace: "default", Name: tt.expectedPool}, pool)
 		})
 	}
@@ -692,6 +867,86 @@ func TestSelectWeightedInferencePool(t *testing.T) {
 			pool, found := selectWeightedInferencePool(pools, tt.selection)
 			assert.True(t, found)
 			assert.Equal(t, tt.expected, pool.Name)
+		})
+	}
+}
+
+// BenchmarkRouter_FindHTTPRouteMatch measures HTTPRoute matching when ten
+// rules select a backend by path prefix and when they select it by an Exact
+// header, as in the Gateway API Inference Extension multi-model setup. The
+// request matches the last rule in both cases.
+func BenchmarkRouter_FindHTTPRouteMatch(b *testing.B) {
+	const ruleCount = 10
+	pathType := gatewayv1.PathMatchPathPrefix
+	kind := gatewayv1.Kind("Gateway")
+	group := inferencePoolBackendGroup
+	backendKind := inferencePoolBackendKind
+	newRouter := func(byHeader bool) *Router {
+		httpRoute := &gatewayv1.HTTPRoute{
+			ObjectMeta: v1.ObjectMeta{Name: "route", Namespace: "default"},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{
+					ParentRefs: []gatewayv1.ParentReference{{Name: "gw", Kind: &kind}},
+				},
+			},
+		}
+		for i := 0; i < ruleCount; i++ {
+			prefix := fmt.Sprintf("/model-%d", i)
+			match := gatewayv1.HTTPRouteMatch{}
+			if byHeader {
+				root := "/"
+				match.Path = &gatewayv1.HTTPPathMatch{Type: &pathType, Value: &root}
+				match.Headers = []gatewayv1.HTTPHeaderMatch{
+					{Name: "X-Gateway-Model-Name", Value: fmt.Sprintf("model-%d", i)},
+				}
+			} else {
+				match.Path = &gatewayv1.HTTPPathMatch{Type: &pathType, Value: &prefix}
+			}
+			httpRoute.Spec.Rules = append(httpRoute.Spec.Rules, gatewayv1.HTTPRouteRule{
+				Matches: []gatewayv1.HTTPRouteMatch{match},
+				BackendRefs: []gatewayv1.HTTPBackendRef{{
+					BackendRef: gatewayv1.BackendRef{
+						BackendObjectReference: gatewayv1.BackendObjectReference{
+							Group: &group,
+							Kind:  &backendKind,
+							Name:  gatewayv1.ObjectName(fmt.Sprintf("pool-%d", i)),
+						},
+					},
+				}},
+			})
+		}
+		store := datastore.New()
+		require.NoError(b, store.AddOrUpdateHTTPRoute(httpRoute))
+		return &Router{store: store}
+	}
+	newContext := func(path, modelHeader string) *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request, _ = http.NewRequest(http.MethodPost, path, nil)
+		c.Request.Host = "api.example.com"
+		if modelHeader != "" {
+			c.Request.Header.Set("X-Gateway-Model-Name", modelHeader)
+		}
+		return c
+	}
+	benchmarks := []struct {
+		name     string
+		byHeader bool
+		path     string
+		header   string
+	}{
+		{name: "path", path: "/model-9/v1/completions"},
+		{name: "exact-header", byHeader: true, path: "/v1/completions", header: "model-9"},
+	}
+	for _, bm := range benchmarks {
+		b.Run(bm.name, func(b *testing.B) {
+			router := newRouter(bm.byHeader)
+			c := newContext(bm.path, bm.header)
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, matched := router.findHTTPRouteMatch(c, "default/gw"); !matched {
+					b.Fatal("expected a match")
+				}
+			}
 		})
 	}
 }
