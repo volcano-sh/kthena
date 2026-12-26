@@ -150,7 +150,8 @@ Runtime renames key metrics from different engines to unified names prefixed wit
 Notes:
 
 1. When `engine=vllm` or `engine=sglang`, key metrics from vLLM/SGLang are renamed to the standard names above.
-2. Only metrics covered by built-in mappings are standardized, and the original metrics are preserved. You can obtain all raw engine metrics plus the standardized metrics.
+2. When `engine=tensorrtllm`, the JSON array from `trtllm-serve` `/metrics` is decoded first. The newest sample's `numQueuedRequests` is published as `kthena:num_requests_waiting`. Active requests and KV-cache usage are published as `trtllm:num_requests_running` and `trtllm:kv_cache_usage_perc`, the same fields the router parser reads, because those measurements have no `kthena:` name. An empty array is a successful scrape with no samples.
+3. Only metrics covered by built-in mappings are standardized, and the original metrics are preserved. You can obtain all raw engine metrics plus the standardized metrics.
 
 ## Dynamic Lora configuration
 
