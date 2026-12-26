@@ -25,6 +25,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,6 +39,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/klog/v2"
 
+	"github.com/volcano-sh/kthena/pkg/kthena-router/accesslog"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler/plugins/conf"
 )
 
@@ -613,6 +617,77 @@ func newRS256Key(t *testing.T, kid string) jwk.Key {
 	require.NoError(t, key.Set(jwk.KeyIDKey, kid))
 	require.NoError(t, key.Set(jwk.AlgorithmKey, jwa.RS256()))
 	return key
+}
+
+func TestAccessLogOnlyUsesVerifiedJWTClaims(t *testing.T) {
+	trusted := newRS256Key(t, "test-key")
+	publicKey, err := jwk.PublicKeyOf(trusted)
+	require.NoError(t, err)
+	keys := jwk.NewSet()
+	require.NoError(t, keys.AddKey(publicKey))
+	authenticator := &JWTAuthenticator{
+		enabled: true,
+		rotator: &JWKSRotator{jwks: &Jwks{Jwks: keys, Issuer: "iss"}},
+	}
+	extractor := accesslog.NewClaimFieldExtractor(map[string]string{"model_name": "preferred_model"}, nil)
+	token := jwt.New()
+	require.NoError(t, token.Set(jwt.IssuerKey, "iss"))
+	require.NoError(t, token.Set(jwt.SubjectKey, "unmapped-user"))
+	require.NoError(t, token.Set(jwt.ExpirationKey, time.Now().Add(time.Hour)))
+	require.NoError(t, token.Set("preferred_model", "llama3"))
+	require.NoError(t, token.Set("model_name", "unmapped-model"))
+
+	// Use identical claims and key IDs so only the signature distinguishes the requests.
+	for _, tc := range []struct {
+		name   string
+		key    jwk.Key
+		status int
+	}{
+		{"valid signature", trusted, http.StatusOK},
+		{"wrong signature", newRS256Key(t, "test-key"), http.StatusUnauthorized},
+	} {
+		signed, err := jwt.Sign(token, jwt.WithKey(jwa.RS256(), tc.key))
+		require.NoError(t, err)
+		for _, format := range []accesslog.LogFormat{accesslog.FormatJSON, accesslog.FormatText} {
+			t.Run(tc.name+"/"+string(format), func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "access.log")
+				logger, err := accesslog.NewAccessLogger(&accesslog.AccessLoggerConfig{Enabled: true, Format: format, Output: path})
+				require.NoError(t, err)
+				engine := gin.New()
+				engine.Use(accesslog.AccessLogMiddleware(logger, extractor), authenticator.Authenticate())
+				engine.POST("/", func(c *gin.Context) {
+					accesslog.SetModelName(c, "qwen3")
+					c.Status(http.StatusOK)
+				})
+				req := httptest.NewRequest(http.MethodPost, "/", nil)
+				req.Header.Set("Authorization", "Bearer "+string(signed))
+				resp := httptest.NewRecorder()
+				engine.ServeHTTP(resp, req)
+				require.NoError(t, logger.Close())
+				require.Equal(t, tc.status, resp.Code)
+
+				data, err := os.ReadFile(path)
+				require.NoError(t, err)
+				line := string(data)
+				require.Equal(t, 1, strings.Count(line, "\n"))
+				assert.NotContains(t, line, "unmapped-")
+				assert.NotContains(t, line, string(signed))
+				if tc.status == http.StatusUnauthorized {
+					assert.NotContains(t, line, "jwt_claims")
+					assert.NotContains(t, line, "llama3")
+				} else if format == accesslog.FormatJSON {
+					var record map[string]any
+					require.NoError(t, json.Unmarshal(data, &record))
+					assert.Equal(t, "qwen3", record["model_name"])
+					assert.Equal(t, map[string]any{"model_name": "llama3"}, record["jwt_claims"])
+				} else {
+					assert.Contains(t, line, " model_name=qwen3 ")
+					assert.Contains(t, line, " jwt_claims.model_name=llama3 ")
+					assert.Equal(t, 1, strings.Count(line, " jwt_claims."))
+				}
+			})
+		}
+	}
 }
 
 func TestParseAndValidateTimeClaims(t *testing.T) {

@@ -33,11 +33,6 @@ import (
 	"k8s.io/client-go/kubernetes"
 )
 
-var (
-	accessLogTextSelectedPodRE = regexp.MustCompile(`selected_pod=([^\s]+)`)
-	accessLogJSONSelectedPodRE = regexp.MustCompile(`"selected_pod"\s*:\s*"([^"]*)"`)
-)
-
 type selectedBackend struct {
 	pod         string
 	modelServer string
@@ -89,28 +84,12 @@ func selectedBackendAfterChatURLHeaders(t *testing.T, kube kubernetes.Interface,
 
 func selectedBackendFromAccessLogLine(line, requestID string) selectedBackend {
 	entry, ok := ParseRouterAccessLogLine([]byte(line))
-	if ok && entry.RequestID == requestID && entry.SelectedPod != "" {
-		return selectedBackend{pod: entry.SelectedPod, modelServer: entry.ModelServer}
+	// Only the router's top-level fields identify the request and backend.
+	// Searching the raw line would also match names inside jwt_claims.
+	if !ok || entry.RequestID != requestID || entry.SelectedPod == "" {
+		return selectedBackend{}
 	}
-	// Fallback for lines that only match the request-id + selected_pod regexes.
-	if pod := selectedPodFromAccessLogLine(line, requestID); pod != "" {
-		return selectedBackend{pod: pod}
-	}
-	return selectedBackend{}
-}
-
-func selectedPodFromAccessLogLine(line, requestID string) string {
-	if !strings.Contains(line, "request_id="+requestID) &&
-		!strings.Contains(line, `"request_id":"`+requestID+`"`) {
-		return ""
-	}
-	if m := accessLogTextSelectedPodRE.FindStringSubmatch(line); len(m) > 1 {
-		return m[1]
-	}
-	if m := accessLogJSONSelectedPodRE.FindStringSubmatch(line); len(m) > 1 {
-		return m[1]
-	}
-	return ""
+	return selectedBackend{pod: entry.SelectedPod, modelServer: entry.ModelServer}
 }
 
 // ParseRouterAccessLogLine parses either supported Router access-log format.
@@ -142,116 +121,87 @@ func parseTextRouterAccessLog(line string) (accesslog.AccessLogEntry, bool) {
 	secondQuote := firstQuote + 1 + secondQuoteOffset
 
 	requestFields := strings.Fields(line[firstQuote+1 : secondQuote])
-	remainder := strings.Fields(line[secondQuote+1:])
-	if len(requestFields) != 3 || len(remainder) == 0 {
+	status, rest, _ := strings.Cut(strings.TrimSpace(line[secondQuote+1:]), " ")
+	statusCode, err := strconv.Atoi(status)
+	if err != nil || len(requestFields) != 3 {
 		return accesslog.AccessLogEntry{}, false
 	}
-	statusCode, err := strconv.Atoi(remainder[0])
-	if err != nil {
+	fields, ok := parseTextAccessLogFields(rest)
+	if !ok {
 		return accesslog.AccessLogEntry{}, false
 	}
 	entry := accesslog.AccessLogEntry{
-		Method:     requestFields[0],
-		Path:       requestFields[1],
-		Protocol:   requestFields[2],
-		StatusCode: statusCode,
+		Method:        requestFields[0],
+		Path:          requestFields[1],
+		Protocol:      requestFields[2],
+		StatusCode:    statusCode,
+		ModelName:     fields["model_name"],
+		ModelRoute:    fields["model_route"],
+		ModelServer:   fields["model_server"],
+		SelectedPod:   fields["selected_pod"],
+		RequestID:     fields["request_id"],
+		BackendType:   fields["backend_type"],
+		BackendName:   fields["backend_name"],
+		UpstreamModel: fields["upstream_model"],
+		ErrorOrigin:   fields["error_origin"],
+		Gateway:       fields["gateway"],
+		HTTPRoute:     fields["http_route"],
+		InferencePool: fields["inference_pool"],
 	}
 	entry.Timestamp, _ = time.Parse(time.RFC3339Nano, line[1:closingBracket])
-
-	// String values may be quoted, and a quoted one can hold spaces, so read them
-	// by field name rather than by splitting the line on whitespace.
-	for name, target := range map[string]*string{
-		"model_name":     &entry.ModelName,
-		"model_route":    &entry.ModelRoute,
-		"model_server":   &entry.ModelServer,
-		"selected_pod":   &entry.SelectedPod,
-		"request_id":     &entry.RequestID,
-		"backend_type":   &entry.BackendType,
-		"backend_name":   &entry.BackendName,
-		"upstream_model": &entry.UpstreamModel,
-		"error_origin":   &entry.ErrorOrigin,
-		"gateway":        &entry.Gateway,
-		"http_route":     &entry.HTTPRoute,
-		"inference_pool": &entry.InferencePool,
-	} {
-		if value, ok := textAccessLogField(line, name); ok {
-			*target = unquoteTextAccessLogValue(value)
-		}
+	entry.UpstreamStatusCode, _ = strconv.Atoi(fields["upstream_status_code"])
+	entry.UpstreamAttempts, _ = strconv.Atoi(fields["upstream_attempts"])
+	if value, ok := fields["tokens"]; ok {
+		_, _ = fmt.Sscanf(value, "%d/%d", &entry.InputTokens, &entry.OutputTokens)
 	}
-
-	for _, field := range remainder[1:] {
-		key, value, ok := strings.Cut(field, "=")
-		if !ok {
-			continue
-		}
-		switch key {
-		case "upstream_status_code":
-			entry.UpstreamStatusCode, _ = strconv.Atoi(value)
-		case "upstream_attempts":
-			entry.UpstreamAttempts, _ = strconv.Atoi(value)
-		case "tokens":
-			_, _ = fmt.Sscanf(value, "%d/%d", &entry.InputTokens, &entry.OutputTokens)
-		case "timings":
-			_, _ = fmt.Sscanf(value, "%dms(%d+%d+%d)",
-				&entry.DurationTotal,
-				&entry.DurationRequestProcessing,
-				&entry.DurationUpstreamProcessing,
-				&entry.DurationResponseProcessing,
-			)
-		}
+	if value, ok := fields["timings"]; ok {
+		_, _ = fmt.Sscanf(value, "%dms(%d+%d+%d)",
+			&entry.DurationTotal,
+			&entry.DurationRequestProcessing,
+			&entry.DurationUpstreamProcessing,
+			&entry.DurationResponseProcessing,
+		)
 	}
-	if value, ok := textAccessLogField(line, "error"); ok {
-		errorType, message, _ := strings.Cut(unquoteTextAccessLogValue(value), ":")
+	if value, ok := fields["error"]; ok {
+		errorType, message, _ := strings.Cut(value, ":")
 		entry.Error = &accesslog.ErrorInfo{Type: errorType, Message: message}
 	}
 	return entry, isRouterAccessLogEntry(entry)
 }
 
-var textAccessLogFieldNames = []string{
-	"error",
-	"model_name",
-	"model_route",
-	"model_server",
-	"selected_pod",
-	"request_id",
-	"backend_type",
-	"backend_name",
-	"upstream_model",
-	"upstream_status_code",
-	"upstream_attempts",
-	"error_origin",
-	"gateway",
-	"http_route",
-	"inference_pool",
-	"tokens",
-	"timings",
-}
+// Older logs have unquoted error messages with spaces. Only a new key ends
+// such a value. A dotted name like jwt_claims.request_id is one complete key.
+var nextTextAccessLogField = regexp.MustCompile(` [a-z][a-z0-9_.]*=`)
 
-func unquoteTextAccessLogValue(value string) string {
-	if !strings.HasPrefix(value, `"`) {
-		return value
-	}
-	if unquoted, err := strconv.Unquote(value); err == nil {
-		return unquoted
-	}
-	return value
-}
-
-func textAccessLogField(line, name string) (string, bool) {
-	marker := " " + name + "="
-	start := strings.Index(line, marker)
-	if start < 0 {
-		return "", false
-	}
-	value := line[start+len(marker):]
-	end := len(value)
-	for _, nextName := range textAccessLogFieldNames {
-		next := strings.Index(value, " "+nextName+"=")
-		if next >= 0 && next < end {
-			end = next
+func parseTextAccessLogFields(rest string) (map[string]string, bool) {
+	fields := make(map[string]string)
+	for rest != "" {
+		key, raw, ok := strings.Cut(rest, "=")
+		if !ok {
+			return nil, false
 		}
+		// Consume the full quoted value before looking for another field.
+		// A claim may contain spaces, escaped quotes, and key=value text.
+		if strings.HasPrefix(raw, `"`) {
+			quoted, err := strconv.QuotedPrefix(raw)
+			if err != nil {
+				return nil, false
+			}
+			fields[key], err = strconv.Unquote(quoted)
+			if err != nil {
+				return nil, false
+			}
+			rest = strings.TrimLeft(raw[len(quoted):], " ")
+			continue
+		}
+		end := len(raw)
+		if next := nextTextAccessLogField.FindStringIndex(raw); next != nil {
+			end = next[0]
+		}
+		fields[key] = raw[:end]
+		rest = strings.TrimLeft(raw[end:], " ")
 	}
-	return value[:end], true
+	return fields, true
 }
 
 func isRouterAccessLogEntry(entry accesslog.AccessLogEntry) bool {

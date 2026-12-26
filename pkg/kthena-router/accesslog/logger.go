@@ -135,36 +135,24 @@ func (l *accessLoggerImpl) Close() error {
 	return nil
 }
 
-// formatJSON formats the entry as JSON
+// formatJSON uses the original entry directly when there are no usable claims.
 func (l *accessLoggerImpl) formatJSON(entry *AccessLogEntry) (string, error) {
-	data, err := json.Marshal(entry)
-	if err != nil {
-		return "", err
-	}
-	if len(entry.ClaimFields) == 0 {
-		return string(data), nil
-	}
-
-	// Append the claim fields inside the closing brace. Their names are
-	// validated not to collide with the fields marshaled above.
-	var line strings.Builder
-	line.Write(data[:len(data)-1])
-	for _, field := range entry.ClaimFields {
-		name, err := json.Marshal(field.Name)
-		if err != nil {
-			return "", err
+	var record any = entry
+	if len(entry.ClaimFields) > 0 {
+		// encoding/json sorts the keys to match the order in the text log.
+		claims := make(map[string]string, len(entry.ClaimFields))
+		for _, field := range entry.ClaimFields {
+			claims[field.Name] = field.Value
 		}
-		value, err := json.Marshal(field.Value)
-		if err != nil {
-			return "", err
-		}
-		line.WriteByte(',')
-		line.Write(name)
-		line.WriteByte(':')
-		line.Write(value)
+		// Keep JWT values in their own object even when a name matches a
+		// built-in field. The embedded entry preserves its original JSON tags.
+		record = struct {
+			*AccessLogEntry
+			JWTClaims map[string]string `json:"jwt_claims"`
+		}{AccessLogEntry: entry, JWTClaims: claims}
 	}
-	line.WriteByte('}')
-	return line.String(), nil
+	data, err := json.Marshal(record)
+	return string(data), err
 }
 
 // writeTextField appends " key=value" to line, skipping empty values. A value
@@ -243,7 +231,7 @@ func (l *accessLoggerImpl) formatText(entry *AccessLogEntry) (string, error) {
 	// Claim values come from the client's token, so they go through
 	// writeTextField like every other string value.
 	for _, field := range entry.ClaimFields {
-		writeTextField(&line, field.Name, field.Value)
+		writeTextField(&line, "jwt_claims."+field.Name, field.Value)
 	}
 
 	// Add complete timing breakdown with total and breakdown

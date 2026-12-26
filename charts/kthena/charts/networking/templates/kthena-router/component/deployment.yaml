@@ -22,7 +22,9 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/config: {{ include (print $.Template.BasePath "/kthena-router/component/configmap.yaml") . | sha256sum }}
+        {{- /* Exclude top-level comments so migration notices do not restart the router. */}}
+        {{- $configMap := include (print $.Template.BasePath "/kthena-router/component/configmap.yaml") . }}
+        checksum/config: {{ regexReplaceAll "(?m)^#.*\n" $configMap "" | sha256sum }}
       labels:
         app.kubernetes.io/component: kthena-router
         {{- include "kthena.labels" . | nindent 8 }}

@@ -103,7 +103,7 @@ kthenaRouter:
 | `kthenaRouter.accessLog.format`            | string  | `"text"`         | Access-log format: `text` or `json`                                            |
 | `kthenaRouter.accessLog.output`            | string  | `"stdout"`       | Access-log destination: `stdout`, `stderr`, or a file path                     |
 | `kthenaRouter.accessLog.includeUpstreamUsage` | boolean | `false`       | Record upstream-reported input and cached-input token counts                   |
-| `kthenaRouter.accessLog.claimFields`       | map     | `{}`             | Access-log field names mapped to top-level JWT claim names                     |
+| `kthenaRouter.accessLog.jwtClaims`         | map     | `{}`             | Map output names under `jwt_claims` to top-level claims of a validated JWT     |
 
 #### Session Boost Configuration
 

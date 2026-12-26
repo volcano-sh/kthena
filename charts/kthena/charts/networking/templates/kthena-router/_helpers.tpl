@@ -17,6 +17,19 @@ kthena-
 {{- printf "%s.%s" .Release.Namespace .Release.Name -}}
 {{- end -}}
 
+{{/* Shown in the Helm release notes and as a comment in the rendered ConfigMap. */}}
+{{- define "kthena.router.jwtClaimsNotice" -}}
+{{- if .claimFields -}}
+WARNING: networking.kthenaRouter.accessLog.claimFields is deprecated.
+{{- if .jwtClaims }}
+It is ignored because networking.kthenaRouter.accessLog.jwtClaims is non-empty. Check that jwtClaims contains all required mappings.
+{{- else }}
+Once all routers support jwtClaims, rename the key to networking.kthenaRouter.accessLog.jwtClaims and keep the mapping entries.
+{{- end }}
+Update log queries to read jwt_claims.<field>.
+{{- end -}}
+{{- end -}}
+
 {{/* Prefix chart defaults only; explicitly named Secrets are supplied by the operator. */}}
 {{- define "kthena.router.webhookSecret" -}}
 {{- $name := .Values.kthenaRouter.webhook.tls.secretName -}}

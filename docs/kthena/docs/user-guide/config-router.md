@@ -76,23 +76,23 @@ those variables; see [Router Observability](./router-observability.md#access-log
 | Parameter            | Type | Default | Description |
 | -------------------- | ---- | ------- | ----------- |
 | includeUpstreamUsage | bool | `false` | Record the input and cached-input token counts the upstream reports in its usage as `upstream_input_tokens` and `cached_input_tokens` |
-| claimFields | map[string]string | none | Map access log field names to top-level JWT claim names; each request with a validated JWT logs the mapped claims |
+| jwtClaims | map[string]string | none | Map output names under `jwt_claims` to top-level claims of a validated JWT |
 
 ```yaml
 accessLog:
   includeUpstreamUsage: true
-  claimFields:
+  jwtClaims:
     user_id: sub
     tenant: tid
 ```
 
-`claimFields` is checked at startup, and the router fails to start with the
-reason when it is invalid:
+The router validates the mapping at startup. If it is invalid, the router
+reports the configuration key and the reason, then exits without starting.
 
 - At most 8 fields.
-- Field names must match `^[a-z][a-z0-9_]*$`, are at most 64 bytes, and cannot
-  be a name the access log already writes, such as `model_name`, `tokens`,
-  `timings`, `upstream_input_tokens` or `cached_input_tokens`.
+- Output names must match `^[a-z][a-z0-9_]*$` and be at most 64 bytes. Names
+  such as `model_name`, `tokens` and `timings` are valid because the router
+  writes mapped values under `jwt_claims`. Omit the prefix in the configuration.
 - Claim names must be non-empty, at most 64 bytes, and without leading or
   trailing whitespace. They name top-level claims exactly; nested paths are not
   supported.
@@ -103,8 +103,26 @@ router logs this at startup. See
 [JWT claim fields](./router-observability.md#jwt-claim-fields) for the value rules.
 
 When installing with Helm, set `networking.kthenaRouter.accessLog.includeUpstreamUsage`
-and `networking.kthenaRouter.accessLog.claimFields` instead of editing the
+and `networking.kthenaRouter.accessLog.jwtClaims` instead of editing the
 ConfigMap by hand.
+
+:::note[Upgrading from a development build]
+Development builds after v1.1.0 named this setting `accessLog.claimFields`.
+Upgrade both the chart and the routers, then rename the key and keep its
+entries. Until then the old key still works with a warning. With either key the
+values now appear under `jwt_claims`, so update log queries, for example from
+`user_id` to `jwt_claims.user_id`.
+
+When both mappings are non-empty, Helm uses only `jwtClaims`. The router
+rejects a hand-written configuration with two non-empty mappings.
+
+With `--reuse-values`, Helm can restore a saved `claimFields` mapping even
+if you set it to `null`. An empty `jwtClaims: {}` leaves that mapping active.
+To stop logging mapped claims, remove both keys from your values file and
+run `helm upgrade` with `--reset-values -f values.yaml`. Include all other
+overrides you want to keep in that file because Helm resets omitted settings
+to the chart defaults.
+:::
 
 ### Watch Scope Configuration
 

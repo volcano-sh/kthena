@@ -63,6 +63,20 @@ func TestAccessLogMiddleware_ClaimFields(t *testing.T) {
 			wantFields:    []ClaimField{{Name: "tenant", Value: "team-search"}, {Name: "user_id", Value: "u-1024"}},
 		},
 		{
+			name:          "only explicitly mapped claims are read",
+			withExtractor: true,
+			authHeader:    `{"sub":"u-1024","tid":"team-search","tenant":"unmapped","email":"not-logged"}`,
+			wantStatus:    http.StatusOK,
+			wantFields:    []ClaimField{{Name: "tenant", Value: "team-search"}, {Name: "user_id", Value: "u-1024"}},
+		},
+		{
+			name:          "no usable mapped values",
+			withExtractor: true,
+			authHeader:    `{"sub":"  ","tid":["team-search"],"tenant":"unmapped"}`,
+			wantStatus:    http.StatusOK,
+			wantMissing:   []string{"tenant", "user_id"},
+		},
+		{
 			name:          "validated token without a mapped claim",
 			withExtractor: true,
 			authHeader:    `{"sub":"u-1024"}`,
