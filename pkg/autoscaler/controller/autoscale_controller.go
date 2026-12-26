@@ -248,6 +248,16 @@ func (ac *AutoscaleController) schedule(ctx context.Context, autoscalePolicy *wo
 }
 
 func (ac *AutoscaleController) doOptimize(ctx context.Context, autoscalePolicy *workload.AutoscalingPolicy) error {
+	params := autoscalePolicy.Spec.HeterogeneousTarget.Params
+	targets := make(sets.Set[string], len(params))
+	for _, param := range params {
+		targetKey := autoscaler.HeterogeneousTargetKey(param.Target.TargetRef, autoscalePolicy.Namespace)
+		if targets.Has(targetKey) {
+			return fmt.Errorf("autoscaling policy %s/%s has duplicate ModelServing target %s", autoscalePolicy.Namespace, autoscalePolicy.Name, targetKey)
+		}
+		targets.Insert(targetKey)
+	}
+
 	key := formatAutoscalerMapKey(autoscalePolicy.Namespace, autoscalePolicy.Name, nil)
 	optimizer, ok := ac.optimizerMap[key]
 	if !ok || optimizer.NeedUpdate(autoscalePolicy) {
