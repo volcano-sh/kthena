@@ -851,6 +851,7 @@ func (s *store) Enqueue(req *Request) error {
 			checker := s.makeBackendWaitingChecker(modelName)
 			newQueue = NewRequestPriorityQueueWithConfig(nil, s.fairnessQueueConfig, s.tokenTracker, checker)
 			newQueue.podCounter = s.makeBackendPodCounter(modelName)
+			newQueue.serverCapacity = s.sessionBoostServerCapacity
 		} else {
 			newQueue = NewRequestPriorityQueueWithConfig(nil, s.fairnessQueueConfig, s.tokenTracker, nil)
 		}
@@ -873,6 +874,36 @@ func (s *store) Enqueue(req *Request) error {
 	return nil
 }
 
+// sessionBoostServerCapacity applies both admission gates to the selected
+// destination. Resolve live pods on each check so a scrape or scale-up can
+// unblock a waiting request without changing its destination.
+func (s *store) sessionBoostServerCapacity(req *Request, perPod int) int {
+	pods, err := s.GetSchedulablePodsByModelServer(req.ModelServer)
+	if err != nil {
+		// Let dispatch report a missing server instead of timing out in the queue.
+		return perPod
+	}
+	count := 0
+	available := false
+	for _, pod := range pods {
+		if req.IsLora && !pod.Contains(req.ModelName) {
+			continue
+		}
+		count++
+		if pod.GetRequestWaitingNum() == 0 {
+			available = true
+		}
+	}
+	if count == 0 {
+		// Dispatch handles missing pods just as it does for an empty model.
+		return perPod
+	}
+	if !available {
+		return 0
+	}
+	return count * perPod
+}
+
 // sessionBoostBackendPods returns the pods the session-boost queue of modelName
 // can dispatch to: the pods of the ModelServers targeted by the ModelRoutes
 // registered for modelName. The queue is keyed by the requested model name,
@@ -880,7 +911,7 @@ func (s *store) Enqueue(req *Request) error {
 // differ from the model name the backend engine serves, so the backends are
 // resolved through the routes rather than by the models each pod reports.
 //
-// The queue is shared by all requests for modelName, so rules whose match
+// The model-wide guard counts shared pods only once, so rules whose match
 // depends on the request (headers, URI) are all included. Targets that routing
 // never selects for modelName are excluded: rules whose body model match names
 // another model, rules with invalid target weights and zero-weight targets.
@@ -929,7 +960,7 @@ func (s *store) sessionBoostBackendPods(modelName string) []*PodInfo {
 			continue
 		}
 		podInfo := value.(*PodInfo)
-		if isLora && !podInfo.Contains(modelName) {
+		if podInfo.IsDraining() || (isLora && !podInfo.Contains(modelName)) {
 			continue
 		}
 		pods = append(pods, podInfo)
@@ -1019,7 +1050,9 @@ func (s *store) GetRequestWaitingQueueStats() []QueueStat {
 		queue, _ := queueVal.(*RequestPriorityQueue)
 		length := 0
 		if queue != nil {
+			queue.mu.RLock()
 			length = queue.Len()
+			queue.mu.RUnlock()
 		}
 		if length > 0 {
 			stats = append(stats, QueueStat{Model: name, Length: length})

@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 
 	"github.com/volcano-sh/kthena/pkg/kthena-router/metrics"
@@ -143,8 +144,12 @@ func CalculateFairnessPriority(source FairnessPrioritySource, userID, modelName 
 
 // Request represents a request item in the priority queue
 type Request struct {
-	UserID       string  // User ID for fairness scheduling
-	ModelName    string  // Target model for per-model fair queuing
+	UserID    string // User ID for fairness scheduling
+	ModelName string // Target model for per-model fair queuing
+	// ModelServer is the resolved Session Boost destination. The zero value
+	// uses only the model-wide gates (e.g. external providers).
+	ModelServer  types.NamespacedName
+	IsLora       bool    // Only count pods that have loaded ModelName when it is an adapter.
 	SessionID    string  // Session identifier for multi-turn conversations
 	Priority     float64 // Priority (lower value means higher priority)
 	SessionBoost bool    // Whether this request has session priority boost (recently completed session)
@@ -232,9 +237,13 @@ type RequestPriorityQueue struct {
 	sessionTracker *SessionTracker       // Tracks recently completed sessions for boosting
 	backendChecker BackendWaitingChecker // Gates dequeue on backend capacity in session-boost mode
 	podCounter     PodCounter            // Optional; counts backend pods for inflight scaling
-	inflightCount  atomic.Int64          // In-flight requests in session-boost mode
-	releaseCh      chan struct{}         // Signals a permit release in session-boost mode
-	recheckCh      chan struct{}         // Signals refreshed backend state in session-boost mode
+	// serverCapacity returns the current inflight limit for a matched server,
+	// or zero while its pods are busy. The single dequeue loop owns admission.
+	serverCapacity func(*Request, int) int
+	serverInflight map[types.NamespacedName]int // Protected by mu. Only active destinations are retained.
+	inflightCount  atomic.Int64                 // In-flight requests in session-boost mode
+	releaseCh      chan struct{}                // Signals a permit release in session-boost mode
+	recheckCh      chan struct{}                // Signals refreshed backend state in session-boost mode
 }
 
 var _ heap.Interface = &RequestPriorityQueue{}
@@ -264,6 +273,9 @@ func NewRequestPriorityQueueWithConfig(metricsInstance *metrics.Metrics, cfg Fai
 	}
 	if cfg.SessionBoostEnabled {
 		pq.sessionBoost = true
+		if pq.config.InflightPerPod <= 0 {
+			pq.config.InflightPerPod = defaultSessionBoostInflightPerPod
+		}
 		maxSessions := cfg.SessionBoostMaxSessions
 		if maxSessions <= 0 {
 			maxSessions = defaultSessionBoostMaxSessions
@@ -272,6 +284,7 @@ func NewRequestPriorityQueueWithConfig(metricsInstance *metrics.Metrics, cfg Fai
 		pq.releaseCh = make(chan struct{}, 1)
 		pq.recheckCh = make(chan struct{}, 1)
 		pq.backendChecker = checker
+		pq.serverInflight = make(map[types.NamespacedName]int)
 	} else if cfg.MaxConcurrent > 0 {
 		pq.sem = make(chan struct{}, cfg.MaxConcurrent)
 	}
@@ -368,14 +381,24 @@ func (pq *RequestPriorityQueue) PushRequest(r *Request) error {
 	return nil
 }
 
-// popWhenAvailable blocks until an item is available or the context is done, then pops one item.
-// Cancelled/timed-out requests are skipped automatically.
+// popWhenAvailable skips cancelled requests. Fairness queues wait for an item
+// or context cancellation. Session Boost returns (nil, nil) when no request
+// can run so the caller can wait for a release, a refresh or a new arrival.
 func (pq *RequestPriorityQueue) popWhenAvailable(ctx context.Context) (*Request, error) {
 	refreshRetries := 0
 	for {
 		pq.mu.Lock()
+		index := 0
+		if pq.sessionBoost {
+			index = pq.nextSessionBoostIndexLocked()
+			if index < 0 {
+				pq.drainCancelledLocked()
+				pq.mu.Unlock()
+				return nil, nil
+			}
+		}
 		if len(pq.heap) > 0 {
-			req := heap.Pop(pq).(*Request)
+			req := heap.Remove(pq, index).(*Request)
 
 			// Skip cancelled/timed-out requests
 			if req.isCancelled() {
@@ -387,7 +410,7 @@ func (pq *RequestPriorityQueue) popWhenAvailable(ctx context.Context) (*Request,
 			}
 
 			// Bounded priority refresh: re-evaluate root priority at dequeue time
-			if pq.tokenTracker != nil && pq.config.MaxPriorityRefreshRetries > 0 {
+			if !pq.sessionBoost && pq.tokenTracker != nil && pq.config.MaxPriorityRefreshRetries > 0 {
 				newPri, err := CalculateFairnessPriority(
 					pq.tokenTracker,
 					req.UserID,

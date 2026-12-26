@@ -23,6 +23,7 @@ import (
 	"time"
 
 	lru "github.com/hashicorp/golang-lru/v2"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 )
 
@@ -152,6 +153,11 @@ func (pq *RequestPriorityQueue) admitSessionBoost(req *Request) bool {
 	// admission entirely so the inflight permit is never consumed.
 	admitted := req.commitAdmission(func() {
 		pq.inflightCount.Add(1)
+		if req.ModelServer.Name != "" {
+			pq.mu.Lock()
+			pq.serverInflight[req.ModelServer]++
+			pq.mu.Unlock()
+		}
 		// req.Release returns the inflight permit this admission consumed. The request
 		// handler invokes it (via defer) once the backend response is fully proxied or
 		// the request fails/times out. It decrements the inflight count, signals
@@ -161,6 +167,14 @@ func (pq *RequestPriorityQueue) admitSessionBoost(req *Request) bool {
 		releaseOnce := sync.Once{}
 		req.Release = func() {
 			releaseOnce.Do(func() {
+				if req.ModelServer.Name != "" {
+					pq.mu.Lock()
+					pq.serverInflight[req.ModelServer]--
+					if pq.serverInflight[req.ModelServer] == 0 {
+						delete(pq.serverInflight, req.ModelServer)
+					}
+					pq.mu.Unlock()
+				}
 				pq.inflightCount.Add(-1)
 				select {
 				case pq.releaseCh <- struct{}{}:
@@ -353,9 +367,6 @@ func (pq *RequestPriorityQueue) tryBackpressureDequeue(ctx context.Context) {
 	// In session-boost mode, the total inflight limit is InflightPerPod scaled by
 	// the number of backend pods serving the model.
 	perPod := pq.config.InflightPerPod
-	if perPod <= 0 {
-		perPod = defaultSessionBoostInflightPerPod
-	}
 	maxInflight := int64(perPod)
 	podCount := 0
 	if pq.podCounter != nil {
@@ -387,13 +398,6 @@ func (pq *RequestPriorityQueue) tryBackpressureDequeue(ctx context.Context) {
 			return
 		}
 
-		pq.mu.RLock()
-		queueLen := len(pq.heap)
-		pq.mu.RUnlock()
-		if queueLen == 0 {
-			return
-		}
-
 		req, err := pq.popWhenAvailable(ctx)
 		if err != nil || req == nil {
 			return
@@ -409,4 +413,33 @@ func (pq *RequestPriorityQueue) tryBackpressureDequeue(ctx context.Context) {
 		klog.V(4).Infof("[SessionBoost] backpressure dequeue: user=%s model=%s sessionBoost=%v inflight=%d/%d",
 			req.UserID, req.ModelName, req.SessionBoost, pq.inflightCount.Load(), maxInflight)
 	}
+}
+
+// nextSessionBoostIndexLocked returns the highest-priority runnable request.
+// A heap orders parents before children, but its siblings are unordered. When
+// the root is blocked, compare all eligible candidates with the same Less
+// function the heap uses. Check each server at most once per selection.
+func (pq *RequestPriorityQueue) nextSessionBoostIndexLocked() int {
+	best := -1
+	available := make(map[types.NamespacedName]bool)
+	for i, req := range pq.heap {
+		if req.isCancelled() || (best >= 0 && !pq.Less(i, best)) {
+			continue
+		}
+		if server := req.ModelServer; server.Name != "" && pq.serverCapacity != nil {
+			ready, checked := available[server]
+			if !checked {
+				ready = pq.serverInflight[server] < pq.serverCapacity(req, pq.config.InflightPerPod)
+				available[server] = ready
+			}
+			if !ready {
+				continue
+			}
+		}
+		if i == 0 {
+			return 0
+		}
+		best = i
+	}
+	return best
 }
