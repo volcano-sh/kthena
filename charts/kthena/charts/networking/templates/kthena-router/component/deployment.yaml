@@ -1,3 +1,4 @@
+{{- if .Values.kthenaRouter.enabled }}
 {{- $prefix := include "kthena.router.prefix" . }}
 {{- $scoped := (.Values.kthenaRouter.watchScope | default dict).namespace }}
 {{- $redis := ternary (printf "%s-redis" .Release.Name) "redis" (not (empty $scoped)) }}
@@ -271,3 +272,4 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+{{- end }}
