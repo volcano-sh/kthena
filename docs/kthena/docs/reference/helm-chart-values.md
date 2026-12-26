@@ -81,6 +81,8 @@ A Helm chart for deploying Kthena
 | workload.controllerManager.debugPort | int | `0` | Debug server port for Controller Manager (set 0 to disable). |
 | workload.controllerManager.downloaderImage.repository | string | `"ghcr.io/volcano-sh/downloader"` | Image repository for the Downloader. |
 | workload.controllerManager.downloaderImage.tag | string | `"latest"` | Image tag for the Downloader. |
+| workload.controllerManager.drainRuntimeResources.cpu | string | `"100m"` | CPU request and limit for the automatically injected drain-only Runtime. |
+| workload.controllerManager.drainRuntimeResources.memory | string | `"128Mi"` | Memory request and limit for the automatically injected drain-only Runtime. |
 | workload.controllerManager.evictionWebhook.enabled | bool | `false` | Enable pods/eviction protection webhook for ModelServing. |
 | workload.controllerManager.evictionWebhook.failurePolicy | string | `"Fail"` | Failure policy for the pods/eviction webhook. |
 | workload.controllerManager.evictionWebhook.timeoutSeconds | int | `5` | Timeout for the pods/eviction webhook. |

@@ -43,13 +43,14 @@ echo "Waiting for cluster to be ready..."
 kubectl wait --for=condition=Ready nodes --all --timeout=300s
 
 echo "Start to build Docker images"
-make docker-build-all HUB=${HUB} TAG=${TAG}
+runtime_image="${E2E_RUNTIME_IMAGE:-${HUB}/runtime:${TAG}}"
+make docker-build-all HUB=${HUB} TAG=${TAG} IMG_RUNTIME="${runtime_image}"
 
 echo "Loading Docker images into Kind cluster"
 kind load docker-image ${HUB}/kthena-router:${TAG} --name "${CLUSTER_NAME}"
 kind load docker-image ${HUB}/kthena-controller-manager:${TAG} --name "${CLUSTER_NAME}"
 kind load docker-image ${HUB}/downloader:${TAG} --name "${CLUSTER_NAME}"
-kind load docker-image ${HUB}/runtime:${TAG} --name "${CLUSTER_NAME}"
+kind load docker-image "${runtime_image}" --name "${CLUSTER_NAME}"
 
 case "${TEST_CATEGORY}" in
   router|all)

@@ -60,6 +60,10 @@ controllerManager:
     repository: ghcr.io/volcano-sh/runtime
     # node: edit by CI. No need to modify manually
     tag: latest
+  # Matching requests and limits for the automatically injected drain-only Runtime.
+  drainRuntimeResources:
+    cpu: 100m
+    memory: 128Mi
   downloader:
     # accessKey is the access key for the downloader.
     accessKey: ""

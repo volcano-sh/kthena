@@ -23,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes"
 	listerv1 "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/record"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 )
@@ -50,6 +51,8 @@ type HookRequest struct {
 	Pod           *corev1.Pod
 	KubeClient    kubernetes.Interface
 	ServiceLister listerv1.ServiceLister
+	// Recorder reports non-fatal Pod creation conflicts on the ModelServing, if available.
+	Recorder record.EventRecorder
 	// Cleanup retains auxiliary UID targets across retries of one Role deletion.
 	Cleanup *RoleCleanup
 }

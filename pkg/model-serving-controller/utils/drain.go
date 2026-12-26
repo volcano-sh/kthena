@@ -18,10 +18,14 @@ package utils
 
 import (
 	"fmt"
+	"os"
 	"strconv"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 )
@@ -31,93 +35,8 @@ const (
 	DrainMinTimeout = 60 * time.Second
 	// DrainMaxKVBuffer is the hard upper bound of the KV buffer.
 	DrainMaxKVBuffer = 30 * time.Second
+	drainPort        = 8900
 )
-
-// TODO: replace the fixed KV buffer with a precise signal (e.g. a connector
-// metric for active KV pulls) when engines expose one.
-
-// DrainHookScript is the in-Pod drain logic: poll engine metrics and exit as
-// soon as a poll reads zero running/waiting (a failed scrape keeps polling).
-// The budget, min(DRAIN_TIMEOUT, 70% * GRACE_SECONDS), covers both the
-// in-flight polling and the optional KV buffer hold, so the hook returns
-// within the grace period and SIGTERM is still delivered. A buffer that does
-// not fit in the remaining budget is truncated and reported instead of
-// silently overrunning the grace period.
-const DrainHookScript = `
-import os, re, sys, time, urllib.request
-
-poll_interval = 5
-scrape_timeout = 2
-max_buffer_s = 30  # keep in sync with DrainMaxKVBuffer
-try:
-    drain_timeout = int(os.environ.get("DRAIN_TIMEOUT", "0"))
-    grace_seconds = int(os.environ.get("GRACE_SECONDS", "0"))
-    buffer_s = int(os.environ.get("DRAIN_BUFFER_SECONDS", "0"))
-except ValueError:
-    sys.exit(0)
-if buffer_s < 0:
-    buffer_s = 0
-port = os.environ.get("DRAIN_METRICS_PORT", "")
-# The KV buffer is part of the preStop budget instead of being added on top:
-# the budget bounds both the in-flight polling and the buffer hold. Integer
-# math keeps this identical to the controller-side budget formula.
-budget = min(drain_timeout, grace_seconds * 7 // 10)
-if budget <= 0:
-    sys.exit(0)
-# Engine metrics carry labels, e.g. vllm:num_requests_running{engine="0"} 0.0;
-# the label block is optional so both forms match.
-pattern = re.compile(
-    r"^(?:vllm|sglang):(?:num_requests_running|num_running_reqs|"
-    r"num_requests_waiting|num_queue_reqs)(?:\{[^}]*\})?\s+(\S+)", re.M)
-deadline = time.time() + budget
-no_metrics_reported = False
-scrape_failed = False
-while time.time() < deadline:
-    counts = None
-    try:
-        body = urllib.request.urlopen(
-            "http://localhost:%s/metrics" % port,
-            timeout=max(0.1, min(float(scrape_timeout), deadline - time.time())),
-        ).read().decode()
-        counts = [float(v) for v in pattern.findall(body)]
-    except Exception as err:
-        # Log a failing scrape once, not on every poll.
-        if not scrape_failed:
-            scrape_failed = True
-            print("drain: metrics scrape failed: %s" % err, flush=True)
-    if counts is not None and not counts and not no_metrics_reported:
-        # Unrecognized metric names must not end the drain: keep polling and
-        # leave the residual to SIGTERM + grace.
-        no_metrics_reported = True
-        print("drain: no drain metrics matched; check the engine metric names", flush=True)
-    if counts and all(c == 0 for c in counts):
-        configured = min(buffer_s, max_buffer_s)
-        remaining = max(0.0, deadline - time.time())
-        hold = min(float(configured), remaining)
-        # 0.1s tolerance avoids flagging the float boundary as truncated.
-        if configured > 0 and configured - hold > 0.1:
-            msg = ("drain: KV buffer truncated from %ss to %.1fs "
-                   "(no time left in the %ss preStop budget)" % (configured, hold, budget))
-            print(msg, file=sys.stderr, flush=True)
-            print("drain: raise terminationGracePeriodSeconds or lower drain-timeout "
-                  "to keep the full buffer", file=sys.stderr, flush=True)
-            try:
-                with open(os.environ.get("DRAIN_TERMINATION_LOG", "/dev/termination-log"), "w") as f:
-                    f.write(msg + "\n")
-            except Exception:
-                pass
-            if hold > 0:
-                time.sleep(hold)
-            sys.exit(1)  # kubelet records a FailedPreStopHook Warning event
-        if hold > 0:
-            print("drain: in-flight drained, holding %.1fs KV buffer" % hold, flush=True)
-            time.sleep(hold)
-        else:
-            print("drain: in-flight drained", flush=True)
-        sys.exit(0)
-    time.sleep(max(0.0, min(float(poll_interval), deadline - time.time())))
-print("drain: timeout before in-flight reached zero", flush=True)
-`
 
 // DrainConfig is the parsed drain-timeout annotation of a ModelServing.
 type DrainConfig struct {
@@ -167,73 +86,158 @@ func ParseRoleBuffer(role workloadv1alpha1.Role) int {
 	return int(d.Seconds())
 }
 
-// metricsPort picks the drain metrics port: the first port named "metrics",
-// otherwise the first declared containerPort.
-func metricsPort(pod *corev1.Pod) int {
-	fallback := 0
-	for i := range pod.Spec.Containers {
-		for _, p := range pod.Spec.Containers[i].Ports {
-			if p.ContainerPort == 0 {
+// Prefer the container declaring "metrics" over the first TCP port.
+func drainTarget(containers []corev1.Container) (*corev1.Container, int32) {
+	var target *corev1.Container
+	var port int32
+	for i := range containers {
+		for _, p := range containers[i].Ports {
+			if p.ContainerPort <= 0 || (p.Protocol != "" && p.Protocol != corev1.ProtocolTCP) {
 				continue
 			}
-			if fallback == 0 {
-				fallback = int(p.ContainerPort)
-			}
 			if p.Name == "metrics" {
-				return int(p.ContainerPort)
+				return &containers[i], p.ContainerPort
+			}
+			if target == nil {
+				target, port = &containers[i], p.ContainerPort
 			}
 		}
 	}
-	return fallback
+	return target, port
 }
 
-// injectDrainHook adds the drain preStop hook and env vars to every container;
-// containers that already declare a preStop hook are left untouched.
-func injectDrainHook(pod *corev1.Pod, timeoutSeconds, bufferSeconds int) {
-	port := metricsPort(pod)
-	if port == 0 {
-		return
+func drainSecurityContext(pod *corev1.PodSecurityContext) *corev1.SecurityContext {
+	sc := &corev1.SecurityContext{
+		AllowPrivilegeEscalation: ptr.To(false),
+		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+		RunAsNonRoot:             ptr.To(true),
 	}
-	grace := 30
-	if pod.Spec.TerminationGracePeriodSeconds != nil {
-		grace = int(*pod.Spec.TerminationGracePeriodSeconds)
+	// The Runtime image defaults to root. Inherit a non-root Pod UID and any
+	// restricted Pod seccomp profile instead of overriding them.
+	if pod == nil || ptr.Deref(pod.RunAsUser, 0) == 0 {
+		sc.RunAsUser = ptr.To[int64](65532)
 	}
-	envVars := []corev1.EnvVar{
-		{Name: "DRAIN_TIMEOUT", Value: strconv.Itoa(timeoutSeconds)},
-		{Name: "GRACE_SECONDS", Value: strconv.Itoa(grace)},
-		{Name: "DRAIN_BUFFER_SECONDS", Value: strconv.Itoa(bufferSeconds)},
-		{Name: "DRAIN_METRICS_PORT", Value: strconv.Itoa(port)},
+	if pod == nil || pod.SeccompProfile == nil || pod.SeccompProfile.Type == corev1.SeccompProfileTypeUnconfined {
+		sc.SeccompProfile = &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}
 	}
-	// Only serving containers drain; initContainers do not serve traffic.
-	for i := range pod.Spec.Containers {
-		c := &pod.Spec.Containers[i]
-		// Each container reads its own termination message file so the
-		// truncation warning is visible via kubectl describe pod.
-		termLog := c.TerminationMessagePath
-		if termLog == "" {
-			termLog = "/dev/termination-log"
+	return sc
+}
+
+func drainResourceQuantity(env, defaultValue string) (resource.Quantity, error) {
+	value := os.Getenv(env)
+	if value == "" {
+		value = defaultValue
+	}
+	q, err := resource.ParseQuantity(value)
+	if err != nil {
+		return resource.Quantity{}, fmt.Errorf("invalid %s %q: %w", env, value, err)
+	}
+	if q.Sign() <= 0 {
+		return resource.Quantity{}, fmt.Errorf("%s must be positive, got %q", env, value)
+	}
+	return q, nil
+}
+
+func drainRuntime(spec *corev1.PodSpec, metricsPort int32) (*corev1.Container, error) {
+	for _, c := range spec.Containers {
+		if c.Name == "runtime" {
+			return nil, fmt.Errorf("move runtime to initContainers with restartPolicy Always before enabling drain")
 		}
-		env := append([]corev1.EnvVar{}, envVars...)
-		env = append(env, corev1.EnvVar{Name: "DRAIN_TERMINATION_LOG", Value: termLog})
-		addEnvVars(c, env...)
-		if c.Lifecycle == nil {
-			c.Lifecycle = &corev1.Lifecycle{}
-		}
-		if c.Lifecycle.PreStop != nil {
+	}
+	for i := range spec.InitContainers {
+		c := &spec.InitContainers[i]
+		if c.Name != "runtime" {
 			continue
 		}
-		c.Lifecycle.PreStop = &corev1.LifecycleHandler{
-			Exec: &corev1.ExecAction{Command: []string{"python3", "-c", DrainHookScript}},
+		if ptr.Deref(c.RestartPolicy, "") != corev1.ContainerRestartPolicyAlways || len(c.Ports) != 1 ||
+			(c.Ports[0].Protocol != "" && c.Ports[0].Protocol != corev1.ProtocolTCP) {
+			return nil, fmt.Errorf("runtime must be a native sidecar with one declared TCP port")
+		}
+		return c, nil
+	}
+	if spec.HostNetwork {
+		return nil, fmt.Errorf("hostNetwork pods require an explicit native runtime with a node-unique port")
+	}
+	for _, containers := range [][]corev1.Container{spec.Containers, spec.InitContainers} {
+		for _, c := range containers {
+			for _, p := range c.Ports {
+				if p.ContainerPort == drainPort {
+					return nil, fmt.Errorf("drain port %d already declared by %s; configure a native runtime on another port", drainPort, c.Name)
+				}
+			}
 		}
 	}
+	cpu, err := drainResourceQuantity("KTHENA_DRAIN_RUNTIME_CPU", "100m")
+	if err != nil {
+		return nil, err
+	}
+	memory, err := drainResourceQuantity("KTHENA_DRAIN_RUNTIME_MEMORY", "128Mi")
+	if err != nil {
+		return nil, err
+	}
+	// Matching requests and limits preserve Guaranteed QoS for the engine Pod.
+	resources := corev1.ResourceList{corev1.ResourceCPU: cpu, corev1.ResourceMemory: memory}
+	image := os.Getenv("KTHENA_RUNTIME_IMAGE")
+	if image == "" {
+		image = "ghcr.io/volcano-sh/runtime:latest"
+	}
+	spec.InitContainers = append(spec.InitContainers, corev1.Container{
+		Name:            "runtime",
+		Image:           image,
+		Resources:       corev1.ResourceRequirements{Requests: resources, Limits: resources.DeepCopy()},
+		SecurityContext: drainSecurityContext(spec.SecurityContext),
+		RestartPolicy:   ptr.To(corev1.ContainerRestartPolicyAlways),
+		Ports:           []corev1.ContainerPort{{ContainerPort: drainPort}},
+		Env: []corev1.EnvVar{{
+			Name: "POD_IP",
+			ValueFrom: &corev1.EnvVarSource{
+				FieldRef: &corev1.ObjectFieldSelector{FieldPath: "status.podIP"},
+			},
+		}},
+		Args: []string{
+			"--drain-only", "--host", "$(POD_IP)", "--port", strconv.Itoa(drainPort),
+			"--engine-base-url", fmt.Sprintf("http://localhost:%d", metricsPort),
+		},
+		StartupProbe: &corev1.Probe{
+			ProbeHandler:  corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/health", Port: intstr.FromInt32(drainPort)}},
+			PeriodSeconds: 2, FailureThreshold: 30,
+		},
+	})
+	return &spec.InitContainers[len(spec.InitContainers)-1], nil
 }
 
-// ApplyDrain injects the drain preStop hook when the drain-timeout annotation
-// enables it; Pods without injectable metrics ports keep the default behavior.
-func ApplyDrain(pod *corev1.Pod, role workloadv1alpha1.Role, ms *workloadv1alpha1.ModelServing) {
+// ApplyDrain installs an engine HTTP hook and configures its native Runtime.
+// A conflict leaves the Pod unchanged so the caller can report it without blocking creation.
+func ApplyDrain(pod *corev1.Pod, role workloadv1alpha1.Role, ms *workloadv1alpha1.ModelServing) error {
 	cfg := ParseDrainConfig(ms)
 	if !cfg.Enabled {
-		return
+		return nil
 	}
-	injectDrainHook(pod, cfg.TimeoutSeconds, ParseRoleBuffer(role))
+	engine, port := drainTarget(pod.Spec.Containers)
+	if engine == nil {
+		return nil
+	}
+	if engine.Lifecycle != nil && engine.Lifecycle.PreStop != nil {
+		return fmt.Errorf("container %s already has a preStop hook", engine.Name)
+	}
+	grace := ptr.Deref(pod.Spec.TerminationGracePeriodSeconds, int64(30))
+	budget := min(int64(cfg.TimeoutSeconds), grace*7/10)
+	if budget <= 0 {
+		return fmt.Errorf("terminationGracePeriodSeconds %d leaves no drain budget", grace)
+	}
+	runtime, err := drainRuntime(&pod.Spec, port)
+	if err != nil {
+		return err
+	}
+	addEnvVars(runtime,
+		corev1.EnvVar{Name: "DRAIN_BUDGET_SECONDS", Value: strconv.FormatInt(budget, 10)},
+		corev1.EnvVar{Name: "DRAIN_BUFFER_SECONDS", Value: strconv.Itoa(ParseRoleBuffer(role))},
+	)
+	if engine.Lifecycle == nil {
+		engine.Lifecycle = &corev1.Lifecycle{}
+	}
+	engine.Lifecycle.PreStop = &corev1.LifecycleHandler{
+		HTTPGet: &corev1.HTTPGetAction{Path: "/drain", Port: intstr.FromInt32(runtime.Ports[0].ContainerPort)},
+	}
+	return nil
 }
