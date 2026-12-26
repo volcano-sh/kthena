@@ -222,6 +222,21 @@ func crashRenderer(t *testing.T, m *RendererManager, model string) {
 	}
 }
 
+func TestRendererManagerDoesNotRouteToExitedRenderer(t *testing.T) {
+	// Until the monitor loop restarts it, a crashed renderer must not be
+	// handed out: the frontend answers 503 and the router falls back, instead
+	// of proxying to a closed port and answering 502.
+	m := NewRendererManager(testConfig(t, 18410, map[string]string{"served": "some/source"}))
+	defer m.shutdown()
+
+	m.SetModels(map[string]struct{}{"served": {}})
+	waitForStatus(t, m, "served", StatusReady)
+
+	crashRenderer(t, m, "served")
+	_, ok := m.EndpointFor("served")
+	assert.False(t, ok)
+}
+
 func TestRendererManagerRestartBudgetResetsAfterStableRun(t *testing.T) {
 	// A renderer that crashes, recovers and serves for a while must still be
 	// restarted the next time it dies.
