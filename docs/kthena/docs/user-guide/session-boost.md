@@ -14,7 +14,7 @@ Without session boost, a follow-up request may be queued behind unrelated reques
 
 When session boost is enabled, the router does the following:
 
-1. Extracts the session identifier from the HTTP header configured via `SESSION_BOOST_HEADER` environment variable.
+1. Checks the HTTP headers listed in `SESSION_BOOST_HEADER` in order and uses the first non-empty value as the session ID.
 2. Checks whether the same session is currently tracked as recently completed. The router keeps the most-recently-completed sessions in a bounded **LRU cache** (sized by `SESSION_BOOST_MAX_SESSIONS`); the least-recently-used session is evicted automatically when the cache is full.
 3. If yes, marks the new request as **boosted** and promotes it ahead of non-boosted requests in the queue.
 
@@ -22,7 +22,7 @@ The following diagram summarizes this flow:
 
 ```mermaid
 flowchart TD
-    A[Incoming request] --> B[Extract session ID from SESSION_BOOST_HEADER]
+    A[Incoming request] --> B[Use the first non-empty session ID in the configured header order]
     B --> C{Session recently<br/>completed? in LRU cache}
     C -- Yes --> D[Mark request as boosted<br/>promote ahead of non-boosted]
     C -- No --> E[Enqueue as normal request]
@@ -110,7 +110,7 @@ env:
 | Environment Variable             | Purpose                                                                          | Default        | Notes                                                                                                                                                                                                                                                             |
 | -------------------------------- | -------------------------------------------------------------------------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `ENABLE_SESSION_BOOST`           | Enable the session-boost scheduling strategy                                     | `false`        | Mutually exclusive with `ENABLE_FAIRNESS_SCHEDULING`                                                                                                                                                                                                              |
-| `SESSION_BOOST_HEADER`           | HTTP header used to identify conversation sessions                               | `X-Session-ID` | Must match what your clients send                                                                                                                                                                                                                                 |
+| `SESSION_BOOST_HEADER`           | Comma-separated HTTP header names in lookup order                                | `X-Session-ID` | The first non-empty value identifies the session. Include `X-Session-ID` explicitly to keep it as a fallback. |
 | `SESSION_BOOST_MAX_SESSIONS`     | Max number of recently-completed sessions kept "warm" for boosting (LRU-bounded) | `4096`         | When the cache is full, the least-recently-used session is evicted automatically. Size it by the number of concurrent conversations you want to keep boosted—no time-based tuning required                                                                        |
 | `SESSION_BOOST_INFLIGHT_PER_POD` | Inflight requests admitted per backend pod                                       | `16`           | The total inflight limit is this value multiplied by the number of backend pods. Size it from the per-pod concurrency (e.g., vLLM's `--max-num-seqs`)                                                                                                             |
 | `SESSION_BOOST_TIMEOUT`          | Maximum time a request may wait in the queue before it is rejected with 504      | `30s`          | Enabled by default. A request queued longer than this is rejected with `504 Gateway Timeout`. Set a non-positive duration (e.g. `0s`) to disable it. This is the only server-side queue-wait bound in session-boost mode; `FAIRNESS_QUEUE_TIMEOUT` does not apply |
@@ -119,7 +119,7 @@ env:
 
 ## Client Integration
 
-Clients must include the configured session header in their requests. All requests belonging to the same conversation should use the same header value:
+Send a stable session ID across turns. With the default configuration, both requests below use `X-Session-ID`.
 
 ```bash
 # Turn 1
@@ -137,21 +137,32 @@ curl -X POST http://kthena-router/v1/chat/completions \
 
 ### Custom Header
 
-If your clients already use a different header for session tracking, configure the router to match:
+For a single custom header, set `SESSION_BOOST_HEADER` to its name, for example `thread-id`. This replaces the default. To support several clients, list the headers in lookup order. Include `X-Session-ID` explicitly to keep it as a fallback.
 
 ```yaml
 env:
 - name: SESSION_BOOST_HEADER
-  value: "X-Session-ID"
+  value: "X-Claude-Code-Agent-Id,X-Claude-Code-Session-Id,thread-id,X-Session-ID"
 ```
 
-Then clients send:
+[Claude Code subagents](https://code.claude.com/docs/en/llm-gateway-protocol#request-headers) can send both their own agent ID and the parent session ID. Listing `X-Claude-Code-Agent-Id` first keeps each subagent's completion history separate. A new subagent's first request gets normal priority even if the parent just completed a turn. The main conversation falls back to `X-Claude-Code-Session-Id`. Omit `X-Claude-Code-Agent-Id` only if the whole session should share one history.
+
+Header order determines which ID the router tracks. All clients use the same boost rules. For example, a request with only `thread-id` can receive a boost as soon as that thread has a recent completion.
+
+In Helm values, `networking.kthenaRouter.sessionBoost.header` must be **one comma-separated string**. A YAML list such as `[X-Claude-Code-Session-Id, thread-id]` renders as `"[X-Claude-Code-Session-Id thread-id]"`, which the router treats as one header name. Use plain commas in the YAML string. With `--set`, escape each comma as `\,` and single-quote the argument so the shell preserves the backslashes.
 
 ```bash
-curl -X POST http://kthena-router/v1/chat/completions \
-  -H "X-Session-ID: my-conversation-42" \
-  -d '{"model": "llama-3", "messages": [...]}'
+helm upgrade --install kthena charts/kthena \
+  --namespace kthena-system --create-namespace \
+  --set networking.kthenaRouter.sessionBoost.enabled=true \
+  --set 'networking.kthenaRouter.sessionBoost.header=X-Claude-Code-Agent-Id\,X-Claude-Code-Session-Id\,thread-id\,X-Session-ID'
 ```
+
+The router reads the list at startup. It ignores spaces around names and empty entries. Header names are case-insensitive. For a repeated header, the router checks only its first value and preserves the ID exactly. Equal IDs from different headers share the same completion history for a given model on one router replica.
+
+An unset or empty setting defaults to `X-Session-ID`. A non-empty string containing only whitespace and commas, such as `" , "`, leaves no header names and triggers a startup warning. When no header supplies an ID, the request enters the queue at normal priority and creates no session record.
+
+If you deploy the image and configuration separately, update the image before setting multiple headers. Older routers interpret the entire string as a single header name.
 
 ## How It Works
 
@@ -255,7 +266,7 @@ To observe the effect, generate concurrent load with multiple simultaneous multi
 
 - Session state is **in memory** on each router instance. In multi-replica deployments, state is not shared across replicas. Combine with session sticky routing to ensure the same session hits the same router instance.
 - Session boost does not guarantee pod affinity. For maximum prefix cache benefit, combine with [session sticky routing](./session-sticky) so boosted requests reach the pod that holds the warm KV cache.
-- Requests without the configured session header are enqueued as normal (non-boosted) requests.
+- Requests with no non-empty session ID enter the queue at normal priority.
 - Session tracking does not survive router restarts.
 
 ## Troubleshooting
@@ -264,7 +275,7 @@ To observe the effect, generate concurrent load with multiple simultaneous multi
 
 Verify that:
 1. `ENABLE_SESSION_BOOST=true` is set in the router environment. Enabling both session boost and `ENABLE_FAIRNESS_SCHEDULING` is a configuration error.
-2. The client sends the configured header (set via `SESSION_BOOST_HEADER`) with a consistent value across turns.
+2. The first non-empty header in `SESSION_BOOST_HEADER` supplies the same ID across turns.
 3. The session is still tracked—that is, it has not been evicted from the LRU cache by `SESSION_BOOST_MAX_SESSIONS` newer sessions completing in the meantime.
 
 ### TTFT is not improving despite boost

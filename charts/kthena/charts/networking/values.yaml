@@ -82,7 +82,8 @@ kthenaRouter:
   sessionBoost:
     # enabled controls whether session-boost scheduling is active
     enabled: false
-    # header is the HTTP header used to identify conversation sessions
+    # header takes one comma-separated string of HTTP header names in lookup order.
+    # The first non-empty value identifies the session.
     header: "X-Session-ID"
     # maxSessions is the maximum number of recently-completed sessions kept "warm"
     # for boosting. It bounds an LRU cache: when exceeded, the least-recently-used

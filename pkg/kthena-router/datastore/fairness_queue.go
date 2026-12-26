@@ -60,9 +60,8 @@ type FairnessQueueConfig struct {
 	// maximize prefix-cache reuse on the inference backends.
 	SessionBoostEnabled bool
 
-	// SessionIDHeader is the HTTP header name used to identify conversation
-	// sessions. Only meaningful when SessionBoostEnabled is true. Defaults to
-	// defaultSessionBoostHeader ("X-Session-ID") when not set.
+	// SessionIDHeader lists comma-separated HTTP header names in priority order.
+	// Session boost uses the first non-empty value. Defaults to "X-Session-ID".
 	SessionIDHeader string
 
 	// SessionBoostMaxSessions is the maximum number of recently-completed sessions

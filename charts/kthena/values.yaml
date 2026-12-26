@@ -133,7 +133,7 @@ networking:
     sessionBoost:
       # -- Enable session-boost scheduling. Mutually exclusive with fairness.
       enabled: false
-      # -- HTTP header used to identify conversation sessions.
+      # -- Supply HTTP header names in lookup order as one comma-separated string. The first non-empty value identifies the session.
       header: "X-Session-ID"
       # -- Maximum number of recently-completed sessions kept warm for boosting.<br/>
       # Bounds an LRU cache; the least-recently-used session is evicted automatically.<br/>
