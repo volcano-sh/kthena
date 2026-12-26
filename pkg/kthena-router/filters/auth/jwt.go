@@ -29,6 +29,10 @@ import (
 
 const (
 	defaultRefreshInterval = time.Hour * 24 * 7 // 7 days
+	defaultRetryInterval   = 30 * time.Second
+	maxRetryInterval       = 10 * time.Minute
+	defaultRotationTimeout = 10 * time.Second
+	defaultAttemptDelay    = time.Second
 	maxRetryAttempts       = 3
 )
 
@@ -52,6 +56,14 @@ type JWKSRotator struct {
 	loopWG          sync.WaitGroup
 	mu              sync.RWMutex
 	jwks            *Jwks
+	// retryInterval is the wait before the next rotation after one fails. It
+	// doubles after each further failure, up to maxRetryInterval.
+	retryInterval time.Duration
+	// rotationTimeout bounds one rotation, all fetch attempts included, so a
+	// JWKS host that never answers cannot block router startup.
+	rotationTimeout time.Duration
+	// attemptDelay is the wait between fetch attempts within one rotation.
+	attemptDelay time.Duration
 	// fetch downloads the key set from the JWKS URI; tests replace it.
 	fetch func(ctx context.Context, uri string) (jwk.Set, error)
 }
@@ -61,6 +73,9 @@ func NewJWKSRotator(config conf.AuthenticationConfig) *JWKSRotator {
 	return &JWKSRotator{
 		config:          config,
 		refreshInterval: defaultRefreshInterval,
+		retryInterval:   defaultRetryInterval,
+		rotationTimeout: defaultRotationTimeout,
+		attemptDelay:    defaultAttemptDelay,
 		stopCh:          make(chan struct{}),
 		fetch:           fetchJWKS,
 	}
@@ -77,10 +92,10 @@ func (jr *JWKSRotator) Start(ctx context.Context) {
 	ctx, jr.cancel = context.WithCancel(ctx)
 
 	// Perform initial JWKS fetch
-	jr.rotateJWKS(ctx)
+	rotated := jr.rotateJWKS(ctx)
 
 	// Start the rotation goroutine
-	jr.loopWG.Go(func() { jr.rotationLoop(ctx) })
+	jr.loopWG.Go(func() { jr.rotationLoop(ctx, rotated) })
 }
 
 // Stop stops the JWKS rotation process, cancels an in-flight JWKS fetch and
@@ -103,10 +118,12 @@ func (jr *JWKSRotator) GetJwks() *Jwks {
 	return jr.jwks
 }
 
-// rotationLoop runs the periodic JWKS rotation
-func (jr *JWKSRotator) rotationLoop(ctx context.Context) {
-	ticker := time.NewTicker(jr.refreshInterval)
-	defer ticker.Stop()
+// rotationLoop rotates the JWKS every refreshInterval. After a failed rotation
+// it retries sooner, see nextWait. rotated is the result of the initial rotation.
+func (jr *JWKSRotator) rotationLoop(ctx context.Context, rotated bool) {
+	wait, retry := jr.nextWait(rotated, jr.retryInterval)
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
 
 	for {
 		select {
@@ -116,49 +133,72 @@ func (jr *JWKSRotator) rotationLoop(ctx context.Context) {
 		case <-jr.stopCh:
 			klog.V(4).Info("Stop signal received, stopping JWKS rotation")
 			return
-		case <-ticker.C:
-			jr.rotateJWKS(ctx)
+		case <-timer.C:
+			wait, retry = jr.nextWait(jr.rotateJWKS(ctx), retry)
+			timer.Reset(wait)
 		}
 	}
 }
 
-// rotateJWKS performs the actual JWKS rotation
-func (jr *JWKSRotator) rotateJWKS(ctx context.Context) {
+// nextWait returns how long to wait before the next rotation, and the retry
+// interval to use if that rotation fails. After a success it waits for
+// refreshInterval; after a failure it waits for retry and doubles it, up to
+// maxRetryInterval.
+func (jr *JWKSRotator) nextWait(rotated bool, retry time.Duration) (wait, nextRetry time.Duration) {
+	if rotated {
+		return jr.refreshInterval, jr.retryInterval
+	}
+	return retry, min(2*retry, maxRetryInterval)
+}
+
+// rotateJWKS performs the actual JWKS rotation and reports whether it succeeded.
+// On failure the previous JWKS, if any, stays in use.
+func (jr *JWKSRotator) rotateJWKS(ctx context.Context) bool {
 	klog.V(4).Infof("Rotating JWKS from URI: %s", jr.config.JwksUri)
 
-	// Fetch new JWKS
-	newJwks := rebuildJwks(ctx, jr.config, jr.fetch)
-	if newJwks != nil {
-		jr.mu.Lock()
-		jr.jwks = newJwks
-		jr.mu.Unlock()
-		klog.V(4).Info("JWKS rotation completed successfully")
-	} else {
-		klog.Error("Failed to rotate JWKS")
+	newJwks, err := jr.rebuildJwks(ctx)
+	if err != nil {
+		klog.Errorf("Failed to rotate JWKS from %s: %v", jr.config.JwksUri, err)
+		return false
 	}
+	jr.mu.Lock()
+	jr.jwks = newJwks
+	jr.mu.Unlock()
+	klog.V(4).Info("JWKS rotation completed successfully")
+	return true
 }
 
 // rebuildJwks creates a new Jwks instance by fetching from the configured URI.
-// It stops retrying once ctx is cancelled.
-func rebuildJwks(ctx context.Context, config conf.AuthenticationConfig,
-	fetch func(ctx context.Context, uri string) (jwk.Set, error)) *Jwks {
+// It makes up to maxRetryAttempts attempts, attemptDelay apart, all within
+// rotationTimeout, and stops early once ctx is cancelled. On failure it returns
+// the last fetch error.
+func (jr *JWKSRotator) rebuildJwks(ctx context.Context) (*Jwks, error) {
+	ctx, cancel := context.WithTimeout(ctx, jr.rotationTimeout)
+	defer cancel()
+
 	var keySet jwk.Set
 	var err error
-	for i := 0; i < maxRetryAttempts && ctx.Err() == nil; i++ {
-		keySet, err = fetch(ctx, config.JwksUri)
-		if err != nil {
-			klog.V(4).Infof("failed to fetch JWKS from %s: %v", config.JwksUri, err)
-		} else {
-			return &Jwks{
-				Jwks:      keySet,
-				Audiences: config.Audiences,
-				Issuer:    config.Issuer,
-				Uri:       config.JwksUri,
-				// Default expiration time is set to 7 days
-				ExpiredTime: time.Hour * 24 * 7, // Default to 7 days
+	for i := 0; i < maxRetryAttempts; i++ {
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, err
+			case <-time.After(jr.attemptDelay):
 			}
 		}
+		keySet, err = jr.fetch(ctx, jr.config.JwksUri)
+		if err == nil {
+			return &Jwks{
+				Jwks:      keySet,
+				Audiences: jr.config.Audiences,
+				Issuer:    jr.config.Issuer,
+				Uri:       jr.config.JwksUri,
+				// Default expiration time is set to 7 days
+				ExpiredTime: time.Hour * 24 * 7, // Default to 7 days
+			}, nil
+		}
+		klog.V(4).Infof("failed to fetch JWKS from %s: %v", jr.config.JwksUri, err)
 	}
 
-	return nil
+	return nil, err
 }
