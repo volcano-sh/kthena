@@ -17,5 +17,9 @@ end
 redis.call('SADD', KEYS[2], ARGV[2])
 redis.call('ZADD', KEYS[4], ARGV[3], ARGV[2])
 redis.call('ZADD', KEYS[5], 0, ARGV[4])
-redis.call('HSET', KEYS[3], unpack(ARGV, 5))
+-- KEYS[6] lists the batches that never ran by the end of their window ARGV[5], for the expiry scan.
+if tonumber(ARGV[5]) > 0 then
+  redis.call('ZADD', KEYS[6], ARGV[5], ARGV[2])
+end
+redis.call('HSET', KEYS[3], unpack(ARGV, 6))
 return 'OK'

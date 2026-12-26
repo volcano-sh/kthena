@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -31,9 +32,11 @@ import (
 var (
 	createJobScript     = mustLoadScript("create_job.lua")
 	claimJobScript      = mustLoadScript("claim_job.lua")
-	progressJobScript   = mustLoadScript("progress_job.lua")
+	checkpointJobScript = mustLoadScript("checkpoint_job.lua")
 	transitionJobScript = mustLoadScript("transition_job.lua")
 	releaseJobScript    = mustLoadScript("release_job.lua")
+	renewJobScript      = mustLoadScript("renew_job.lua")
+	takeoverJobScript   = mustLoadScript("takeover_job.lua")
 	cancelJobScript     = mustLoadScript("cancel_job.lua")
 )
 
@@ -41,8 +44,14 @@ var (
 const claimScan = 100
 
 func (s *RedisStore) jobKey(id string) string        { return s.prefix + "job:" + id }
-func (s *RedisStore) queueKey() string               { return s.prefix + "queue" }
+func (s *RedisStore) queueKey() string               { return s.prefix + "queue:v2" }
+func (s *RedisStore) activeKey() string              { return s.prefix + "active" }
+func (s *RedisStore) unstartedKey() string           { return s.prefix + "unstarted" }
+func (s *RedisStore) checkpointKey(id string) string { return s.prefix + "ckpt:" + id }
 func (s *RedisStore) claimedKey(fence string) string { return s.prefix + "claimed:" + fence }
+
+// oldQueueKey is the queue of builds without checkpoints, whose workers cannot continue our batches.
+func (s *RedisStore) oldQueueKey() string { return s.prefix + "queue" }
 
 func (s *RedisStore) batchIndexKey(tenant string) string { return s.prefix + "idx:batches:" + tenant }
 
@@ -56,8 +65,8 @@ func newFence() string {
 }
 
 // Claim takes the oldest queued batch; a call with the same fence, also a retry, returns the batch that fence already took.
-func (s *RedisStore) Claim(ctx context.Context, holder, fence string) (*Lease, error) {
-	id, err := claimJobScript.Run(ctx, s.client, []string{s.queueKey(), s.claimedKey(fence)}, s.prefix, holder, fence, claimScan).Text()
+func (s *RedisStore) Claim(ctx context.Context, holder, fence string, ttl time.Duration) (*Lease, error) {
+	id, err := claimJobScript.Run(ctx, s.client, []string{s.queueKey(), s.claimedKey(fence), s.activeKey(), s.unstartedKey(), s.oldQueueKey()}, s.prefix, holder, fence, claimScan, ttl.Milliseconds()).Text()
 	if errors.Is(err, redis.Nil) {
 		return nil, nil
 	}
@@ -67,9 +76,48 @@ func (s *RedisStore) Claim(ctx context.Context, holder, fence string) (*Lease, e
 	return &Lease{JobID: id, Holder: holder, Fence: fence}, nil
 }
 
-// Progress records the run's counts and returns the status to end the batch in now, or "" to go on.
-func (s *RedisStore) Progress(ctx context.Context, lease *Lease, total, completed, failed int64) (Status, error) {
-	res, err := progressJobScript.Run(ctx, s.client, []string{s.jobKey(lease.JobID)}, lease.Fence, total, completed, failed).Text()
+// Renew gives the run of lease another ttl before its batch can be taken over.
+func (s *RedisStore) Renew(ctx context.Context, lease *Lease, ttl time.Duration) error {
+	res, err := renewJobScript.Run(ctx, s.client, []string{s.jobKey(lease.JobID), s.activeKey()}, lease.Fence, lease.JobID, ttl.Milliseconds()).Text()
+	return fencedResult(res, err, lease.JobID)
+}
+
+// Takeover requeues the batches whose run stopped renewing, and a retry finds them queued.
+func (s *RedisStore) Takeover(ctx context.Context) (int, error) {
+	return takeoverJobScript.Run(ctx, s.client, []string{s.activeKey(), s.queueKey(), s.unstartedKey()}, s.prefix).Int()
+}
+
+// GetCheckpoint reads the last checkpoint, which is empty for a batch that never saved one.
+func (s *RedisStore) GetCheckpoint(ctx context.Context, id string) (*Checkpoint, error) {
+	raw, err := s.client.HGetAll(ctx, s.checkpointKey(id)).Result()
+	if err != nil {
+		return nil, err
+	}
+	checkpoint := &Checkpoint{Total: parseInt(raw["total"]), Completed: parseInt(raw["completed"]), Failed: parseInt(raw["failed"])}
+	if len(raw) == 0 {
+		return checkpoint, nil
+	}
+	// A done line read wrongly would be answered twice or never.
+	if raw["v"] != recordVersion {
+		return nil, fmt.Errorf("batch: the checkpoint of %s has format %q, this replica reads %q", id, raw["v"], recordVersion)
+	}
+	if err := json.Unmarshal([]byte(raw["segments"]), &checkpoint.Segments); err != nil {
+		return nil, fmt.Errorf("batch: the checkpoint of %s cannot be read: %w", id, err)
+	}
+	if done := raw["done"]; done != "" {
+		checkpoint.Done = []byte(done)
+	}
+	return checkpoint, nil
+}
+
+// Checkpoint saves how far the run got and returns the status to end the batch in now, or "" to go on.
+func (s *RedisStore) Checkpoint(ctx context.Context, lease *Lease, checkpoint *Checkpoint) (Status, error) {
+	segments, err := json.Marshal(checkpoint.Segments)
+	if err != nil {
+		return "", err
+	}
+	keys := []string{s.jobKey(lease.JobID), s.checkpointKey(lease.JobID)}
+	res, err := checkpointJobScript.Run(ctx, s.client, keys, lease.Fence, checkpoint.Total, checkpoint.Completed, checkpoint.Failed, segments, checkpoint.Done, recordVersion).Text()
 	switch {
 	case err == nil && res == "CANCELLED":
 		return StatusCancelled, nil
@@ -89,13 +137,8 @@ func (s *RedisStore) Transition(ctx context.Context, lease *Lease, from, to Stat
 	if to.terminal() {
 		release = "1"
 	}
-	stamps := to.stampField()
-	// Completing from in_progress also stamps finalizing, which means the batch ran to its end.
-	if from == StatusInProgress && to == StatusCompleted {
-		stamps = StatusFinalizing.stampField() + "," + stamps
-	}
-	keys := []string{s.jobKey(lease.JobID), s.fileRefsKey(job.InputFileID), s.fileIndexKey(job.Tenant)}
-	args := []any{lease.Fence, string(from), string(to), stamps, release, lease.JobID}
+	keys := []string{s.jobKey(lease.JobID), s.fileRefsKey(job.InputFileID), s.fileIndexKey(job.Tenant), s.activeKey()}
+	args := []any{lease.Fence, string(from), string(to), to.stampField(), release, lease.JobID}
 	for _, file := range results {
 		record := s.fileRecord(file)
 		keys = append(keys, s.fileKey(file.ID))
@@ -109,19 +152,15 @@ func (s *RedisStore) Transition(ctx context.Context, lease *Lease, from, to Stat
 	return fencedResult(res, err, lease.JobID)
 }
 
-// Release hands the running batch of lease back to the queue, at its original place or last.
-func (s *RedisStore) Release(ctx context.Context, lease *Lease, last bool) error {
-	place := "0"
-	if last {
-		place = "1"
-	}
-	res, err := releaseJobScript.Run(ctx, s.client, []string{s.jobKey(lease.JobID), s.queueKey()}, lease.Fence, lease.JobID, place).Text()
+// Release hands the running batch of lease back to the queue at its original place.
+func (s *RedisStore) Release(ctx context.Context, lease *Lease) error {
+	res, err := releaseJobScript.Run(ctx, s.client, []string{s.jobKey(lease.JobID), s.queueKey(), s.activeKey()}, lease.Fence, lease.JobID).Text()
 	return fencedResult(res, err, lease.JobID)
 }
 
 // CancelJob cancels a tenant's batch and returns its new status, and a retry changes nothing.
 func (s *RedisStore) CancelJob(ctx context.Context, tenant, id string) (Status, error) {
-	res, err := cancelJobScript.Run(ctx, s.client, []string{s.jobKey(id), s.queueKey()}, tenant, id, s.prefix).Text()
+	res, err := cancelJobScript.Run(ctx, s.client, []string{s.jobKey(id), s.queueKey(), s.unstartedKey()}, tenant, id, s.prefix).Text()
 	if err != nil {
 		return "", err
 	}
@@ -159,8 +198,8 @@ func (s *RedisStore) CreateJob(ctx context.Context, job *Job) error {
 	if err != nil {
 		return err
 	}
-	keys := []string{s.fileKey(job.InputFileID), s.fileRefsKey(job.InputFileID), s.jobKey(job.ID), s.queueKey(), s.batchIndexKey(job.Tenant)}
-	args := append([]any{job.Tenant, job.ID, job.CreatedAt, indexMember(job.IndexedAt, job.ID)}, fields...)
+	keys := []string{s.fileKey(job.InputFileID), s.fileRefsKey(job.InputFileID), s.jobKey(job.ID), s.queueKey(), s.batchIndexKey(job.Tenant), s.unstartedKey()}
+	args := append([]any{job.Tenant, job.ID, job.CreatedAt, indexMember(job.IndexedAt, job.ID), job.ExpiresAt}, fields...)
 	res, err := createJobScript.Run(ctx, s.client, keys, args...).Text()
 	if err != nil {
 		return err
@@ -295,8 +334,15 @@ func jobFromHash(raw map[string]string) (*Job, error) {
 		CancellingAt:     parseInt(raw["cancelling_at"]),
 		CancelledAt:      parseInt(raw["cancelled_at"]),
 		ExpiredAt:        parseInt(raw["expired_at"]),
+		FailedAt:         parseInt(raw["failed_at"]),
+		Attempts:         parseInt(raw["attempts"]),
 		Holder:           raw["holder"],
 		Fence:            raw["fence"],
+	}
+	if value := raw["errors"]; value != "" {
+		if err := json.Unmarshal([]byte(value), &job.Errors); err != nil {
+			return nil, fmt.Errorf("batch: the errors of %s cannot be read: %w", job.ID, err)
+		}
 	}
 	if value := raw["metadata"]; value != "" {
 		if err := json.Unmarshal([]byte(value), &job.Metadata); err != nil {
