@@ -73,7 +73,7 @@ Once the new version is fully Ready and `status.currentRevision` equals `status.
 
 For `RoleRollingUpdate`, put `partition`, `maxSurge`, and `maxUnavailable` directly on each Role in `spec.template.roles[]`. Each group applies the counts independently. A group with a mix of stable and updated instances can be available while contributing to neither whole-group version count. When one Role completes its update across all groups before another, `status.roleCurrentRevisions` records its new stable revision.
 
-After a controller restart, a missing worker can look the same as an unfinished initial creation. If no other evidence establishes a failure, the controller refills just the missing rank. Use Hash with applications that can accept a replacement worker under the surviving instance's identity.
+After a controller restart, a retained replica with missing ranks has unknown prior state and falls back to `spec.recoveryPolicy` once desired quotas and planned operations are applied: `RoleRecreate` (default) recreates the affected Role instance, `ServingGroupRecreate` recreates the degraded ServingGroup, and `None` refills only the missing ranks in place. Use `recoveryPolicy: None` only with applications that can accept a replacement worker under the surviving instance's identity.
 
 ## ModelBooster vs ModelServing Deployment Approaches
 

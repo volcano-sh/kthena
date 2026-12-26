@@ -1644,6 +1644,48 @@ func TestHashPostRestartRecoveryFallback(t *testing.T) {
 			require.NotEqual(t, victimGroup, p.Labels[api.GroupNameLabelKey])
 		}
 	})
+
+	t.Run("ready_group_with_extra_incomplete_role_not_recreated", func(t *testing.T) {
+		ctx := t.Context()
+		ms := hashTestMS("d")
+		ms.Spec.RolloutStrategy.Type = api.RoleRollingUpdate
+		ms.Spec.RecoveryPolicy = api.ServingGroupRecreate
+		ms.Spec.Template.Roles[0].Replicas = ptr.To[int32](1)
+		ms.Spec.Template.Roles[0].WorkerReplicas = 1
+		ms.Spec.Template.Roles[0].WorkerTemplate = ms.Spec.Template.Roles[0].EntryTemplate.DeepCopy()
+		c, kube, _ := newHashExecutionTest(t, ms)
+		for range 6 {
+			require.NoError(t, c.reconcileHash(ctx, ms))
+		}
+		pods := kube.CoreV1().Pods(ms.Namespace)
+		before, err := pods.List(ctx, metav1.ListOptions{})
+		require.NoError(t, err)
+		require.Len(t, before.Items, 2)
+		healthyGroup := before.Items[0].Labels[api.GroupNameLabelKey]
+		healthyRoleID := utils.GetRoleID(&before.Items[0])
+		// Add an extra incomplete Role instance (entry only, missing worker) in the same Ready ServingGroup.
+		extra := before.Items[0].DeepCopy()
+		extraRID := utils.NewInstanceID()
+		extra.Name = utils.HashPodName(healthyGroup, extraRID, 0)
+		extra.UID = "extra-incomplete"
+		extra.Labels[api.RoleIDKey] = extraRID
+		extra.Labels[api.RankLabelKey] = "0"
+		delete(extra.Labels, api.ScaleRepresentativeLabelKey)
+		_, err = pods.Create(ctx, extra, metav1.CreateOptions{})
+		require.NoError(t, err)
+		// Simulate controller restart: g.ready is still true, so ServingGroupRecreate must not tear down healthyGroup.
+		c.hashStates.Delete(ms.UID)
+		for range 10 {
+			require.NoError(t, c.reconcileHash(ctx, ms))
+		}
+		after, err := pods.List(ctx, metav1.ListOptions{})
+		require.NoError(t, err)
+		require.Len(t, after.Items, 2)
+		for _, p := range after.Items {
+			require.Equal(t, healthyGroup, p.Labels[api.GroupNameLabelKey])
+			require.Equal(t, healthyRoleID, utils.GetRoleID(&p))
+		}
+	})
 }
 
 func TestHashInTermCreatingRefillsWithoutRecreate(t *testing.T) {

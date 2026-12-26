@@ -157,13 +157,12 @@ func (r *hashRound) evaluateReplica(g *hashGroup, x *hashReplica) error {
 	}
 	// After a restart or leader change, an incomplete copy that was not created
 	// in this term has unknown prior state and falls back to recoveryPolicy once
-	// desired quotas and planned operations are applied.
+	// desired quotas and planned operations are applied. Setting x.fault lets
+	// evaluateGroup promote to g.fault only when !g.ready under ServingGroupRecreate.
 	if len(x.ranks) < 1+int(role.WorkerReplicas) && !r.state.creating[x.id] && !hasExiting && !x.updating && !g.updating && !recoveryDisabled(r.ms) {
 		switch r.ms.Spec.RecoveryPolicy {
-		case api.RoleRecreate:
+		case api.RoleRecreate, api.ServingGroupRecreate:
 			x.fault = true
-		case api.ServingGroupRecreate:
-			g.fault = true
 		}
 	}
 	_, x.unschedulable = unschedulableSince(x.pods)

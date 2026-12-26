@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -138,6 +139,9 @@ func (v *ModelServingValidator) validateModelServingUpdate(
 	allErrs = append(allErrs, validateRoleCoordinationUpdate(oldModelServing, modelServing)...)
 	allErrs = append(allErrs, validateRoleCoordinationImmutable(oldModelServing, modelServing)...)
 	allErrs = append(allErrs, validateCoordinatedPartitions(oldModelServing, modelServing)...)
+	if !reflect.DeepEqual(oldModelServing.Spec.Template.GangPolicy, modelServing.Spec.Template.GangPolicy) {
+		allErrs = append(allErrs, validateHashGangColdStart(modelServing)...)
+	}
 	return validationResult(allErrs)
 }
 

@@ -400,7 +400,14 @@ func TestHashGangColdStart(t *testing.T) {
 			require.Equal(t, tc.allowed, resp.Allowed, "%+v", resp.Result)
 			if !tc.allowed {
 				require.Contains(t, resp.Result.Message, "deadlocks cold start")
+				// Unrelated updates on an already-existing object with unchanged gangPolicy remain allowed.
 				require.True(t, admitPlugins(t, admissionv1.Update, obj, obj.DeepCopy()).Allowed)
+				// Introducing a deadlocking gangPolicy via UPDATE must be rejected.
+				validOld := obj.DeepCopy()
+				validOld.Spec.Template.GangPolicy = nil
+				updateResp := admitPlugins(t, admissionv1.Update, validOld, obj)
+				require.False(t, updateResp.Allowed)
+				require.Contains(t, updateResp.Result.Message, "deadlocks cold start")
 			}
 		})
 	}
