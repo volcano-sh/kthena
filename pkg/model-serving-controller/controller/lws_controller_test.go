@@ -459,13 +459,11 @@ func TestLWSSyncHandlerModelServingOwnership(t *testing.T) {
 		{
 			name:         "does not touch a ModelServing with no owner",
 			existing:     userMS(),
-			wantErr:      "is not controlled by LeaderWorkerSet team-llm",
 			wantReplicas: 3,
 		},
 		{
 			name:         "does not touch a ModelServing controlled by another LWS with the same name",
 			existing:     ownedBy(userMS(), "older-lws-uid"),
-			wantErr:      "is not controlled by LeaderWorkerSet team-llm",
 			wantReplicas: 3,
 		},
 	}
@@ -509,11 +507,28 @@ func TestLWSSyncHandlerModelServingOwnership(t *testing.T) {
 			got, err := kthenaClient.WorkloadV1alpha1().ModelServings("default").Get(context.Background(), "team-llm", metav1.GetOptions{})
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantReplicas, *got.Spec.Replicas)
-			if tt.wantErr != "" {
+			if len(tt.wantVerbs) == 0 {
 				assert.Equal(t, tt.existing, got, "rejected synchronization must preserve the entire stored child")
 			}
 		})
 	}
+}
+
+func TestLWSEnqueuedWhenUnownedModelServingIsDeleted(t *testing.T) {
+	lws := &lwsv1.LeaderWorkerSet{ObjectMeta: metav1.ObjectMeta{Name: "team-llm", Namespace: "default", UID: "lws-uid"}}
+	userMS := &workloadv1alpha1.ModelServing{ObjectMeta: metav1.ObjectMeta{Name: "team-llm", Namespace: "default", UID: "user-ms-uid"}}
+	var lwsClient lwsclientset.Interface
+	lwsFactory := lwsinformers.NewSharedInformerFactory(lwsClient, 0)
+	kthenaFactory := kthenainformers.NewSharedInformerFactory(kthenafake.NewSimpleClientset(), 0)
+	c, err := NewLWSController(kubefake.NewSimpleClientset(), kthenafake.NewSimpleClientset(), lwsClient, lwsFactory, kthenaFactory)
+	require.NoError(t, err)
+	t.Cleanup(c.workqueue.ShutDown)
+	require.NoError(t, lwsFactory.Leaderworkerset().V1().LeaderWorkerSets().Informer().GetIndexer().Add(lws))
+
+	c.handleModelServingDelete(&workloadv1alpha1.ModelServing{ObjectMeta: metav1.ObjectMeta{Name: "unrelated", Namespace: "default"}})
+	assert.Equal(t, 0, c.workqueue.Len(), "deleting a ModelServing without a same-name LWS must not enqueue anything")
+	c.handleModelServingDelete(cache.DeletedFinalStateUnknown{Key: "default/team-llm", Obj: userMS})
+	assert.Equal(t, 1, c.workqueue.Len(), "deleting the conflicting ModelServing must enqueue the same-name LWS")
 }
 
 func TestEnsureLWSHeadlessService(t *testing.T) {
