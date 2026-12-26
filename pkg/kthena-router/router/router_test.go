@@ -6002,3 +6002,56 @@ func TestRouter_ProxyToPDDisaggregated_ReturnsCancellationWhenLastPairFails(t *t
 	assert.Equal(t, int32(2), activeContextCalls.Load())
 	assert.Empty(t, w.Body.String())
 }
+
+func TestRouter_HandlerFunc_UsesConfiguredModelServerHTTPS(t *testing.T) {
+	previousMode := gin.Mode()
+	t.Cleanup(func() { gin.SetMode(previousMode) })
+	gin.SetMode(gin.TestMode)
+	backend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.NotNil(t, r.TLS)
+		fmt.Fprint(w, `{"id":"https-backend"}`)
+	}))
+	t.Cleanup(backend.Close)
+	backendURL, err := url.Parse(backend.URL)
+	require.NoError(t, err)
+	port, err := strconv.Atoi(backendURL.Port())
+	require.NoError(t, err)
+
+	store := datastore.New()
+	registry := common.NewTransportRegistry()
+	router := NewRouter(store, "../scheduler/testdata/configmap.yaml", registry)
+	serverKey := types.NamespacedName{Namespace: "default", Name: "secure"}
+	registry.Update(serverKey, nil)
+	t.Cleanup(func() { registry.Delete(serverKey) })
+	registry.Get(serverKey).TLSClientConfig = backend.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+
+	modelServer := &aiv1alpha1.ModelServer{
+		ObjectMeta: v1.ObjectMeta{Name: serverKey.Name, Namespace: serverKey.Namespace},
+		Spec: aiv1alpha1.ModelServerSpec{
+			InferenceEngine: "vLLM",
+			WorkloadPort:    aiv1alpha1.WorkloadPort{Port: int32(port), Protocol: "https"},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: v1.ObjectMeta{Name: "secure-pod", Namespace: serverKey.Namespace},
+		Status:     corev1.PodStatus{PodIP: backendURL.Hostname(), Phase: corev1.PodRunning},
+	}
+	store.AddOrUpdateModelServer(modelServer, sets.New(types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}))
+	store.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{modelServer})
+	store.AddOrUpdateModelRoute(&aiv1alpha1.ModelRoute{
+		ObjectMeta: v1.ObjectMeta{Name: "secure-route", Namespace: serverKey.Namespace},
+		Spec: aiv1alpha1.ModelRouteSpec{
+			ModelName: "secure-model",
+			Rules:     []*aiv1alpha1.Rule{{TargetModels: []*aiv1alpha1.TargetModel{{ModelServerName: serverKey.Name}}}},
+		},
+	})
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"secure-model","prompt":"hi"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	router.HandlerFunc()(c)
+
+	assert.Equal(t, http.StatusOK, recorder.Code)
+	assert.Contains(t, recorder.Body.String(), "https-backend")
+}

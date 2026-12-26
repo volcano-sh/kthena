@@ -153,6 +153,7 @@ type WorkloadPort struct {
 	Port int32 `json:"port"`
 
 	// The protocol of the model server. Supported values are "http" and "https".
+	// HTTPS applies only to direct inference proxying. PD traffic, metrics scraping, and model discovery use HTTP.
 	// +optional
 	// +kubebuilder:default="http"
 	// +kubebuilder:validation:Enum=http;https
