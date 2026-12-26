@@ -32,6 +32,9 @@ func TestConfigFromEnvDefaults(t *testing.T) {
 	assert.Equal(t, []string{"vllm", "launch", "render"}, cfg.RendererCommand)
 	assert.Empty(t, cfg.RendererExtraArgs)
 	assert.Equal(t, 10*time.Minute, cfg.RendererStartupTimeout)
+	assert.Equal(t, -1, cfg.RendererMaxRestarts)
+	assert.Equal(t, 10*time.Second, cfg.RendererBackoffBase)
+	assert.Equal(t, 5*time.Minute, cfg.RendererBackoffMax)
 	assert.Equal(t, 5*time.Second, cfg.ProxyTimeout)
 	assert.Equal(t, int64(10<<20), cfg.MaxRequestBodyBytes)
 }
@@ -63,6 +66,8 @@ func TestConfigFromEnvRejectsNonPositiveValues(t *testing.T) {
 			t.Setenv("MAX_TOKENIZERS", v)
 			t.Setenv("RENDERER_BASE_PORT", v)
 			t.Setenv("RENDERER_STARTUP_TIMEOUT_SECONDS", v)
+			t.Setenv("RENDERER_BACKOFF_BASE_SECONDS", v)
+			t.Setenv("RENDERER_BACKOFF_MAX_SECONDS", v)
 			t.Setenv("PROXY_TIMEOUT_SECONDS", v)
 
 			cfg := ConfigFromEnv()
@@ -70,6 +75,8 @@ func TestConfigFromEnvRejectsNonPositiveValues(t *testing.T) {
 			assert.Equal(t, 8, cfg.MaxTokenizers)
 			assert.Equal(t, 8200, cfg.RendererBasePort)
 			assert.Equal(t, 600*time.Second, cfg.RendererStartupTimeout)
+			assert.Equal(t, 10*time.Second, cfg.RendererBackoffBase)
+			assert.Equal(t, 300*time.Second, cfg.RendererBackoffMax)
 			assert.Equal(t, 5*time.Second, cfg.ProxyTimeout)
 		})
 	}
