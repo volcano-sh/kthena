@@ -96,7 +96,7 @@ webhooks:
             (request.resource.resource == 'modelservings' ?
              (has(obj.spec) && has(obj.spec.replicaIdentity) && obj.spec.replicaIdentity == 'Hash') :
              (has(obj.metadata.labels) &&
-               ['name', 'group-instance-id', 'role-instance-id', 'rank', 'scale-owner'].exists(key,
+               ['name', 'group-name', 'role-id', 'rank', 'scale-owner'].exists(key,
                  'modelserving.volcano.sh/' + key in obj.metadata.labels)) ||
              (has(obj.metadata.annotations) && 'modelserving.volcano.sh/deletion-target' in obj.metadata.annotations) ||
              (has(obj.metadata.ownerReferences) && obj.metadata.ownerReferences.exists(ref,

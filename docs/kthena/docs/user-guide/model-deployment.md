@@ -21,7 +21,7 @@ Set `spec.replicaIdentity` when creating a ModelServing. This choice applies to 
 | `Index` (default) | Existing workloads, LeaderWorkerSet integration, or clients that need fixed replica numbers | `partition` protects positions below the specified index. Temporary surge replicas can be retired to restore those positions. |
 | `Hash` | New services that can discover interchangeable replicas by label | A replacement gets a new identity. A Ready replica started with surge capacity can stay in service. Increasing `partition` during a rollout can actively restore the previous stable version. |
 
-With Hash, ModelServing manages Pods directly. It creates no Deployment or ReplicaSet. Use the `modelserving.volcano.sh/group-instance-id` and `modelserving.volcano.sh/role-instance-id` labels for identity. Pod names and DNS addresses can change on replacement. The entry Pod still has rank 0 and workers have ranks 1 through `workerReplicas`. The `/scale` selector uses one representative entry per group. During a change of representative, the group can briefly have no sample.
+With Hash, ModelServing manages Pods directly. It creates no Deployment or ReplicaSet. Use the `modelserving.volcano.sh/group-name` and `modelserving.volcano.sh/role-id` labels for identity. Pod names and DNS addresses can change on replacement. The entry Pod still has rank 0 and workers have ranks 1 through `workerReplicas`. The `/scale` selector uses one representative entry per group. During a change of representative, the group can briefly have no sample.
 
 ### Upgrade a cluster that uses Index
 
