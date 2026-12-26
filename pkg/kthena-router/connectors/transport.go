@@ -212,6 +212,18 @@ func preparePrefillBody(reqBody map[string]interface{}, path string) {
 	}
 }
 
+// newUpstreamRequest clones req for a model server and replaces its body.
+func newUpstreamRequest(req *http.Request, body []byte) *http.Request {
+	reqCopy := req.Clone(req.Context())
+	reqCopy.URL.Scheme = "http"
+	reqCopy.Body = io.NopCloser(bytes.NewBuffer(body))
+	reqCopy.ContentLength = int64(len(body))
+	// The router reads the response, and http.Transport only decompresses it
+	// when the request has no Accept-Encoding of its own.
+	reqCopy.Header.Del("Accept-Encoding")
+	return reqCopy
+}
+
 func buildPrefillRequest(c *gin.Context, req *http.Request, modelRequest map[string]interface{}) (*http.Request, error) {
 	// In PD disaggregated mode, we need to send a prefill request to the prefill pod with non stream mode.
 	preparePrefillBody(modelRequest, responsesPrefillPath(c, req))
@@ -221,13 +233,7 @@ func buildPrefillRequest(c *gin.Context, req *http.Request, modelRequest map[str
 		return nil, fmt.Errorf("failed to marshal prefill request body: %w", err)
 	}
 
-	// build request
-	reqCopy := req.Clone(req.Context())
-	reqCopy.URL.Scheme = "http"
-	reqCopy.Body = io.NopCloser(bytes.NewBuffer(body))
-	reqCopy.ContentLength = int64(len(body))
-
-	return reqCopy, nil
+	return newUpstreamRequest(req, body), nil
 }
 
 func BuildDecodeRequest(c *gin.Context, req *http.Request, modelRequest map[string]interface{}) (*http.Request, error) {
@@ -253,12 +259,7 @@ func BuildDecodeRequest(c *gin.Context, req *http.Request, modelRequest map[stri
 		body = marshaled
 	}
 
-	reqCopy := req.Clone(req.Context())
-	reqCopy.URL.Scheme = "http"
-	reqCopy.Body = io.NopCloser(bytes.NewBuffer(body))
-	reqCopy.ContentLength = int64(len(body))
-
-	return reqCopy, nil
+	return newUpstreamRequest(req, body), nil
 }
 
 // isResponsesPath reports whether p targets the OpenAI Responses API endpoint.
