@@ -20,14 +20,19 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apiextfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	kubefake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
+	volcanofake "volcano.sh/apis/pkg/client/clientset/versioned/fake"
 
+	kthenafake "github.com/volcano-sh/kthena/client-go/clientset/versioned/fake"
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/datastore"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
@@ -101,4 +106,41 @@ func TestRepeatedRoleStatusUpdateEmitsOneEvent(t *testing.T) {
 		require.NoError(t, c.updateRoleStatus(ms, "cleanup-0", "infer", "infer-0", datastore.RoleRunning))
 	}
 	require.Len(t, events.Events, 1, "only the transition is an Event, not every sync that re-asserts it")
+}
+
+// The event recorder created by NewModelServingController must resolve a
+// ModelServing without TypeMeta into an Event with the correct involvedObject.
+func TestModelServingControllerRecordsEventWithInvolvedObject(t *testing.T) {
+	ms := &workload.ModelServing{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "event-ms",
+			Namespace: "default",
+			UID:       types.UID("ms-event-uid"),
+		},
+	}
+	kubeClient := kubefake.NewSimpleClientset()
+	c, err := NewModelServingController(kubeClient, kthenafake.NewSimpleClientset(ms), volcanofake.NewSimpleClientset(), apiextfake.NewSimpleClientset())
+	require.NoError(t, err)
+
+	c.emitRoleStatusEvent(ms, corev1.EventTypeNormal, "RoleRunning", "role is running")
+
+	var recorded corev1.Event
+	require.Eventually(t, func() bool {
+		events, err := kubeClient.CoreV1().Events(ms.Namespace).List(context.Background(), metav1.ListOptions{})
+		if err != nil || len(events.Items) == 0 {
+			return false
+		}
+		recorded = events.Items[0]
+		return true
+	}, 5*time.Second, 50*time.Millisecond, "controller recorder did not record a ModelServing event")
+
+	require.Equal(t, "ModelServing", recorded.InvolvedObject.Kind)
+	require.Equal(t, workload.SchemeGroupVersion.String(), recorded.InvolvedObject.APIVersion)
+	require.Equal(t, ms.Name, recorded.InvolvedObject.Name)
+	require.Equal(t, ms.Namespace, recorded.InvolvedObject.Namespace)
+	require.Equal(t, ms.UID, recorded.InvolvedObject.UID)
+	require.Equal(t, corev1.EventTypeNormal, recorded.Type)
+	require.Equal(t, "RoleRunning", recorded.Reason)
+	require.Equal(t, "role is running", recorded.Message)
+	require.Equal(t, "modelserving-controller", recorded.Source.Component)
 }
