@@ -33,6 +33,14 @@ rules:
   - apiGroups:
       - networking.serving.volcano.sh
     resources:
+      - schedulerprofiles
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - networking.serving.volcano.sh
+    resources:
       - modelroutes/status
       - externalmodelproviders/status
       - modelservers/status

@@ -397,11 +397,6 @@ func reportedTokenCount(count int, reported bool) *int {
 	return &count
 }
 
-// PluginChainManager exposes the router's plugin chain manager for the controllers.
-func (r *Router) PluginChainManager() *scheduler.PluginChainManager {
-	return r.chainManager
-}
-
 const defaultQueueTimeout = 60 * time.Second
 
 func parseQueueTimeout() time.Duration {
