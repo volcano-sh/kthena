@@ -1,0 +1,256 @@
+/*
+Copyright The Volcano Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package webhook
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"reflect"
+	"slices"
+
+	admissionv1 "k8s.io/api/admission/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/klog/v2"
+
+	clientset "github.com/volcano-sh/kthena/client-go/clientset/versioned"
+	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
+	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
+)
+
+// HashMetadataValidator protects the evidence used to resume work after a
+// restart. It is registered independently of the optional eviction webhook.
+type HashMetadataValidator struct {
+	// client is used to look up the owning ModelServing when validating child object mutations.
+	client clientset.Interface
+	// writer is the ServiceAccount username of kthena-controller-manager permitted to write protected fields.
+	writer string
+}
+
+// NewHashMetadataValidator creates a HashMetadataValidator authorizing only the controller manager
+// ServiceAccount in namespace to mutate protected Hash metadata.
+func NewHashMetadataValidator(client clientset.Interface, namespace string) *HashMetadataValidator {
+	return &HashMetadataValidator{
+		client: client,
+		writer: "system:serviceaccount:" + namespace + ":kthena-controller-manager",
+	}
+}
+
+// managedObject is a minimal projection of Kubernetes objects (Pod, Service, ControllerRevision,
+// ConfigMap, or ModelServing) containing only the fields protected by HashMetadataValidator.
+type managedObject struct {
+	metav1.ObjectMeta `json:"metadata"`
+	Spec              struct {
+		// ReplicaIdentity is populated when validating ModelServing status subresource updates.
+		ReplicaIdentity workload.ReplicaIdentity `json:"replicaIdentity"`
+		// Selector maps label key -> label value on Service specs to guard against selector tampering.
+		Selector map[string]string `json:"selector"`
+	} `json:"spec"`
+	// Data holds ControllerRevision data or eviction tracker ConfigMap data.
+	// A missing field and a JSON null both mean no data on a Service or Pod.
+	Data *json.RawMessage `json:"data,omitempty"`
+	// Revision holds the ControllerRevision sequence number.
+	Revision int64 `json:"revision,omitempty"`
+	// Immutable holds the ConfigMap immutability flag on eviction trackers.
+	Immutable bool `json:"immutable,omitempty"`
+}
+
+// Handle serves HTTP AdmissionReview requests for protected Hash metadata validation.
+func (v *HashMetadataValidator) Handle(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Content-Type") != "application/json" {
+		http.Error(w, fmt.Sprintf("invalid Content-Type, expected application/json, got %s", r.Header.Get("Content-Type")), http.StatusBadRequest)
+		return
+	}
+	var body []byte
+	if r.Body != nil {
+		defer r.Body.Close()
+		var err error
+		body, err = io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("failed to read request body: %v", err), http.StatusBadRequest)
+			return
+		}
+	}
+	var review admissionv1.AdmissionReview
+	if err := json.Unmarshal(body, &review); err != nil || review.Request == nil {
+		http.Error(w, "failed to decode AdmissionReview request", http.StatusBadRequest)
+		return
+	}
+	var obj *managedObject
+	if review.Request.Operation != admissionv1.Delete {
+		obj = &managedObject{}
+		if err := json.Unmarshal(review.Request.Object.Raw, obj); err != nil {
+			http.Error(w, fmt.Sprintf("failed to decode object: %v", err), http.StatusBadRequest)
+			return
+		}
+	}
+	err := v.validate(r.Context(), review.Request, obj)
+	review.Response = &admissionv1.AdmissionResponse{UID: review.Request.UID, Allowed: err == nil}
+	if err != nil {
+		review.Response.Result = &metav1.Status{Reason: metav1.StatusReasonForbidden, Message: err.Error()}
+	}
+	if err := utils.SendAdmissionResponse(w, &review); err != nil {
+		klog.Errorf("failed to send Hash metadata admission response: %v", err)
+	}
+}
+
+// validate rejects unauthorized creates, updates, or tracker deletions that touch protected Hash labels,
+// annotations, ownerReferences, selectors, ControllerRevision data, eviction tracker ConfigMaps, or Hash
+// ModelServing status. Returns nil if allowed.
+func (v *HashMetadataValidator) validate(ctx context.Context, req *admissionv1.AdmissionRequest, obj *managedObject) error {
+	if req.UserInfo.Username == v.writer {
+		return nil
+	}
+	if req.Operation == admissionv1.Delete {
+		return v.validateDelete(ctx, req)
+	}
+	old := &managedObject{}
+	if req.Operation == admissionv1.Update {
+		if err := json.Unmarshal(req.OldObject.Raw, old); err != nil || old.Name == "" {
+			return fmt.Errorf("missing or invalid old object for Hash metadata validation")
+		}
+	}
+	if req.Resource.Resource == "modelservings" && req.SubResource == "status" {
+		if obj.Spec.ReplicaIdentity == workload.ReplicaIdentityHash || old.Spec.ReplicaIdentity == workload.ReplicaIdentityHash {
+			return fmt.Errorf("only the controller manager may update Hash ModelServing status")
+		}
+		return nil
+	}
+	if req.Operation == admissionv1.Update && !managedFieldsChanged(old, obj) {
+		return nil
+	}
+	if req.Operation == admissionv1.Update && v.isVerifiedOrphanUpdate(ctx, req, old, obj) {
+		return nil
+	}
+
+	// Check both sides to cover removal of labels or the controller owner.
+	// An unowned Pod must not be able to forge a /scale representative.
+	for _, candidate := range []*managedObject{old, obj} {
+		for _, key := range []string{workload.RankLabelKey, workload.ScaleRepresentativeLabelKey} {
+			if _, exists := candidate.Labels[key]; exists {
+				return fmt.Errorf("only the controller manager may write protected Hash metadata")
+			}
+		}
+		if _, exists := candidate.Annotations[workload.HashDeletionAnnotationKey]; exists {
+			return fmt.Errorf("only the controller manager may write protected Hash metadata")
+		}
+	}
+
+	// Revisions do not carry an instance ID. Also reject attempts to attach
+	// an object without the required identity labels to a Hash owner.
+	for _, candidate := range []*managedObject{old, obj} {
+		ref := metav1.GetControllerOfNoCopy(candidate)
+		if ref == nil || ref.Kind != workload.ModelServingKind.Kind || ref.APIVersion != workload.GroupVersion.String() {
+			continue
+		}
+		ms, err := v.client.WorkloadV1alpha1().ModelServings(req.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("cannot verify ModelServing owner: %w", err)
+		}
+		if ms.UID == ref.UID && ms.Spec.ReplicaIdentity == workload.ReplicaIdentityHash {
+			return fmt.Errorf("only the controller manager may write protected metadata for Hash ModelServing %s", ms.Name)
+		}
+	}
+	return nil
+}
+
+// validateDelete protects active Hash eviction tracker ConfigMaps from unauthorized deletion
+// while allowing garbage collection once the owning ModelServing is deleting or gone.
+func (v *HashMetadataValidator) validateDelete(ctx context.Context, req *admissionv1.AdmissionRequest) error {
+	if req.Resource.Resource != "configmaps" || req.SubResource != "" {
+		return nil
+	}
+	old := &managedObject{}
+	if err := json.Unmarshal(req.OldObject.Raw, old); err != nil || old.Name == "" {
+		return fmt.Errorf("missing or invalid old object for Hash tracker deletion validation")
+	}
+	ref := metav1.GetControllerOfNoCopy(old)
+	if ref == nil || ref.Kind != workload.ModelServingKind.Kind || ref.APIVersion != workload.GroupVersion.String() {
+		return nil
+	}
+	if old.Name != utils.HashTrackerName(ref.Name) {
+		return nil
+	}
+	ms, err := v.client.WorkloadV1alpha1().ModelServings(req.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("cannot verify ModelServing owner: %w", err)
+	}
+	if ms.UID == ref.UID && ms.Spec.ReplicaIdentity == workload.ReplicaIdentityHash && ms.DeletionTimestamp == nil {
+		return fmt.Errorf("only the controller manager may delete eviction tracker ConfigMap for Hash ModelServing %s", ms.Name)
+	}
+	return nil
+}
+
+// isVerifiedOrphanUpdate allows the garbage collector to strip the controller OwnerReference
+// from children of a ModelServing being deleted with --cascade=orphan, provided no other
+// protected metadata fields are modified.
+func (v *HashMetadataValidator) isVerifiedOrphanUpdate(ctx context.Context, req *admissionv1.AdmissionRequest, old, obj *managedObject) bool {
+	if managedNonOwnerFieldsChanged(old, obj) {
+		return false
+	}
+	oldRef := metav1.GetControllerOfNoCopy(old)
+	if oldRef == nil || oldRef.Kind != workload.ModelServingKind.Kind || oldRef.APIVersion != workload.GroupVersion.String() {
+		return false
+	}
+	if metav1.GetControllerOfNoCopy(obj) != nil {
+		return false
+	}
+	if v.client == nil {
+		return false
+	}
+	ms, err := v.client.WorkloadV1alpha1().ModelServings(req.Namespace).Get(ctx, oldRef.Name, metav1.GetOptions{})
+	if err != nil {
+		return false
+	}
+	return ms.UID == oldRef.UID &&
+		ms.DeletionTimestamp != nil &&
+		slices.Contains(ms.Finalizers, metav1.FinalizerOrphanDependents)
+}
+
+// managedFieldsChanged reports whether any controller-protected field differs between old and obj.
+func managedFieldsChanged(old, obj *managedObject) bool {
+	a, b := metav1.GetControllerOfNoCopy(old), metav1.GetControllerOfNoCopy(obj)
+	if (a == nil) != (b == nil) || a != nil && (a.Name != b.Name || a.UID != b.UID || a.Kind != b.Kind || a.APIVersion != b.APIVersion) {
+		return true
+	}
+	return managedNonOwnerFieldsChanged(old, obj)
+}
+
+func managedNonOwnerFieldsChanged(old, obj *managedObject) bool {
+	return managedKeysChanged(old.Labels, obj.Labels, hashManagedLabels) ||
+		managedKeysChanged(old.Annotations, obj.Annotations, hashManagedAnnotations) ||
+		!maps.Equal(old.Spec.Selector, obj.Spec.Selector) ||
+		old.Revision != obj.Revision || old.Immutable != obj.Immutable || !reflect.DeepEqual(old.Data, obj.Data)
+}
+
+func managedKeysChanged(old, current map[string]string, keys []string) bool {
+	for _, key := range keys {
+		a, wasSet := old[key]
+		b, isSet := current[key]
+		if a != b || wasSet != isSet {
+			return true
+		}
+	}
+	return false
+}

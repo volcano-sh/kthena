@@ -165,7 +165,26 @@ func (a *Admitter) AdmitGroup(workload *workloadv1alpha1.ModelServing) bool {
 	if a == nil || workload == nil {
 		return true
 	}
-	touched := a.touchedPools(workload)
+	return a.AdmitPools(a.touchedPools(workload))
+}
+
+// AdmitPools reserves each actual Role/template pool once for the whole
+// group. Check every cold pool before charging any of them.
+func (a *Admitter) AdmitPools(pools []PoolKey) bool {
+	if a == nil {
+		return true
+	}
+	seen := make(map[PoolKey]bool, len(pools))
+	touched := make([]PoolKey, 0, len(pools))
+	for _, key := range pools {
+		if key.Role == "" || key.TemplateHash == "" {
+			return false
+		}
+		if !seen[key] {
+			seen[key] = true
+			touched = append(touched, key)
+		}
+	}
 	if len(touched) == 0 {
 		return true
 	}

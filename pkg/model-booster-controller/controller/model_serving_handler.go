@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/model-booster-controller/convert"
@@ -50,11 +51,16 @@ func (mc *ModelBoosterController) createOrUpdateModelServing(ctx context.Context
 			return err
 		}
 		// resource not found need create
+		if err := mc.checkLiveModel(ctx, model); err != nil {
+			return err
+		}
 		klog.V(4).Infof("Create ModelServing %s", modelServing.Name)
 		if _, err := mc.client.WorkloadV1alpha1().ModelServings(model.Namespace).Create(ctx, modelServing, metav1.CreateOptions{}); err != nil {
 			klog.Errorf("failed to create ModelServing %s: %v", klog.KObj(modelServing), err)
 			return err
 		}
+	} else if err := checkModelServingOwner(model, oldModelServing); err != nil {
+		return err
 	} else if oldModelServing.Labels[utils.RevisionLabelKey] == modelServing.Labels[utils.RevisionLabelKey] {
 		// The revision label is derived from the ModelBooster, so an equal label
 		// means the user changed nothing. Skip the legacy-child check here: the
@@ -62,6 +68,10 @@ func (mc *ModelBoosterController) createOrUpdateModelServing(ctx context.Context
 		// difference is not a change the user asked for.
 		klog.Infof("ModelServing %s of model %s does not need to update", modelServing.Name, model.Name)
 	} else {
+		oldModelServing, err = mc.liveChild(ctx, model, oldModelServing)
+		if err != nil {
+			return err
+		}
 		preserveLegacyTemplateRevision(oldModelServing, modelServing)
 		if err := msplugins.PreserveChildPluginConfiguration(oldModelServing, modelServing); err != nil {
 			return err
@@ -86,12 +96,54 @@ func (mc *ModelBoosterController) createOrUpdateModelServing(ctx context.Context
 		if existingModelServing.Name == modelServing.Name {
 			continue
 		}
-		if err := mc.client.WorkloadV1alpha1().ModelServings(model.Namespace).Delete(ctx, existingModelServing.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		child, err := mc.liveChild(ctx, model, existingModelServing)
+		if err != nil {
+			return err
+		}
+		options := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &child.UID, ResourceVersion: &child.ResourceVersion}}
+		if err := mc.client.WorkloadV1alpha1().ModelServings(model.Namespace).Delete(ctx, child.Name, options); err != nil && !apierrors.IsNotFound(err) {
 			return err
 		}
 		klog.V(4).Infof("Delete ModelServing %s", existingModelServing.Name)
 	}
 	return nil
+}
+
+func checkModelServingOwner(model *workload.ModelBooster, ms *workload.ModelServing) error {
+	owner := metav1.GetControllerOfNoCopy(ms)
+	if owner == nil || owner.UID != model.UID || owner.Name != model.Name ||
+		owner.APIVersion != workload.GroupVersion.String() || owner.Kind != workload.ModelKind.Kind ||
+		ms.Spec.ReplicaIdentity.Effective() != workload.ReplicaIdentityIndex {
+		return fmt.Errorf("ModelServing %s/%s is not an Index child of ModelBooster %s (%s)", ms.Namespace, ms.Name, model.Name, model.UID)
+	}
+	return nil
+}
+
+func (mc *ModelBoosterController) checkLiveModel(ctx context.Context, model *workload.ModelBooster) error {
+	current, err := mc.client.WorkloadV1alpha1().ModelBoosters(model.Namespace).Get(ctx, model.Name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if current.UID != model.UID || current.Generation != model.Generation || current.DeletionTimestamp != nil {
+		return fmt.Errorf("ModelBooster %s/%s changed during reconciliation", model.Namespace, model.Name)
+	}
+	return nil
+}
+
+// A cached label match is only a candidate. Recheck both objects before a
+// write and use the live child's resourceVersion to detect later changes.
+func (mc *ModelBoosterController) liveChild(ctx context.Context, model *workload.ModelBooster, cached *workload.ModelServing) (*workload.ModelServing, error) {
+	if err := mc.checkLiveModel(ctx, model); err != nil {
+		return nil, err
+	}
+	child, err := mc.client.WorkloadV1alpha1().ModelServings(model.Namespace).Get(ctx, cached.Name, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	if child.UID != cached.UID || child.Labels[utils.OwnerUIDKey] != string(model.UID) || child.DeletionTimestamp != nil {
+		return nil, fmt.Errorf("ModelServing %s/%s changed identity or is terminating", model.Namespace, cached.Name)
+	}
+	return child, checkModelServingOwner(model, child)
 }
 
 // A backend count change also changes the converter's revision label. Retain

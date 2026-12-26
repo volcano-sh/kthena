@@ -257,10 +257,11 @@ func validateRoleCoordinationUpdate(
 		if retainOld {
 			retentionFloor = 1
 		}
+		surgeCapacity := hashRoleSurgeCapacity(newMS, newRole)
 		stableBase := min(int(oldReplicas), int(newReplicas))
 		replacementCapacity := max(stableBase-max(partition, retentionFloor), 0)
 		expansionCapacity := max(int(newReplicas)-max(int(oldReplicas), partition), 0)
-		if replacementCapacity+expansionCapacity == 0 {
+		if replacementCapacity+expansionCapacity+surgeCapacity == 0 {
 			allErrs = append(allErrs, field.Invalid(rolePath, roleName,
 				fmt.Sprintf("changed dependency Role %q cannot create target-version capacity while retaining the old request path; increase replicas or stage a scale-up before changing the Role template", roleName)))
 		}
@@ -319,7 +320,7 @@ func validateInProgressDependencyCapacity(
 		if err != nil {
 			continue
 		}
-		if max(partition, 1) < newReplicas {
+		if partition < newReplicas && max(partition, 1) < newReplicas+hashRoleSurgeCapacity(newMS, newRole) {
 			continue
 		}
 		allErrs = append(allErrs, field.Invalid(rolesPath.Index(roleIndex), newRole.Name,
@@ -328,13 +329,27 @@ func validateInProgressDependencyCapacity(
 	return allErrs
 }
 
+func hashRoleSurgeCapacity(ms *workloadv1alpha1.ModelServing, role workloadv1alpha1.Role) int {
+	if ms == nil || ms.Spec.ReplicaIdentity.Effective() != workloadv1alpha1.ReplicaIdentityHash {
+		return 0
+	}
+	surge, err := utils.GetMaxSurgeForRole(role)
+	if err != nil || surge <= 0 {
+		return 0
+	}
+	return surge
+}
+
 func roleCapacitySettingChanged(oldRole, newRole workloadv1alpha1.Role) bool {
 	if replicasOrDefault(oldRole.Replicas) != replicasOrDefault(newRole.Replicas) {
 		return true
 	}
 	oldPartition, oldErr := resolvedRolePartition(oldRole)
 	newPartition, newErr := resolvedRolePartition(newRole)
-	return oldErr == nil && newErr == nil && oldPartition != newPartition
+	if oldErr == nil && newErr == nil && oldPartition != newPartition {
+		return true
+	}
+	return !apiequality.Semantic.DeepEqual(oldRole.MaxSurge, newRole.MaxSurge)
 }
 
 func resolvedRolePartition(role workloadv1alpha1.Role) (int, error) {

@@ -1,3 +1,12 @@
+{{- $leaderFlag := false -}}
+{{- range .Values.controllerManager.image.args -}}
+  {{- if regexMatch "^--leader-elect(=|$)" . -}}
+    {{- $leaderFlag = true -}}
+    {{- if and (gt (int $.Values.controllerManager.replicas) 1) (not (regexMatch "^--leader-elect(=(1|t|true))?$" (lower .))) -}}
+      {{- fail "controllerManager.replicas > 1 requires --leader-elect=true" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -8,6 +17,12 @@ metadata:
     {{- include "kthena.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.controllerManager.replicas }}
+  {{- if le (int .Values.controllerManager.replicas) 1 }}
+  # A previous single-replica manager may not participate in leader election.
+  strategy:
+    type: Recreate
+    rollingUpdate: null
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/component: kthena-controller-manager
@@ -22,8 +37,14 @@ spec:
         - name: kthena-controller-manager
           image: "{{ .Values.controllerManager.image.repository }}:{{ .Values.controllerManager.image.tag }}"
           args:
-            {{- toYaml .Values.controllerManager.image.args | nindent 12 }}
+            {{- with .Values.controllerManager.image.args }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- if not $leaderFlag }}
+            - --leader-elect=true
+            {{- end }}
             - --enable-webhook={{ .Values.controllerManager.webhook.enabled }}
+            - --allow-hash-creation={{ .Values.controllerManager.webhook.allowHashCreation }}
             - --enable-eviction-webhook={{ .Values.controllerManager.evictionWebhook.enabled }}
             - --eviction-tracker-ttl={{ .Values.controllerManager.evictionWebhook.trackerTTLSeconds }}s
             - --cert-secret-name={{ .Values.controllerManager.webhook.tls.certSecretName }}

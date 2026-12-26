@@ -644,6 +644,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
+| `replicaIdentity` _[ReplicaIdentity](#replicaidentity)_ | ReplicaIdentity is immutable after creation. Index preserves ordinal-based<br />names. Hash assigns opaque identities to ServingGroups and Role instances<br />and keeps eligible surge replicas after an update. Worker ranks remain ordered. | Index | Enum: [Index Hash] <br /> |
 | `replicas` _integer_ | Number of ServingGroups. That is the number of instances that run serving tasks<br />Default to 1. | 1 |  |
 | `schedulerName` _string_ | SchedulerName defines the name of the scheduler used by ModelServing | volcano |  |
 | `plugins` _[PluginSpec](#pluginspec) array_ | Plugins defines optional plugins that customize serving pods or manage<br />auxiliary resources through controller lifecycle hooks. |  |  |
@@ -674,6 +675,7 @@ _Appears in:_
 | `availableReplicas` _integer_ | AvailableReplicas track the number of ServingGroup that are in ready state (updated or not). |  |  |
 | `unschedulableReplicas` _integer_ | UnschedulableReplicas is the number of ServingGroups that wait for a node: the scheduler reported<br />at least one of their Pods as unschedulable. They are never counted in AvailableReplicas. |  |  |
 | `currentRevision` _string_ | CurrentRevision, if not empty, indicates the ControllerRevision version preserved by<br />ServingGroups that have not been updated. |  |  |
+| `roleCurrentRevisions` _object (keys:string, values:string)_ | RoleCurrentRevisions records stable ControllerRevision references by Role<br />name for Hash Roles that completed an update independently of CurrentRevision. |  |  |
 | `updateRevision` _string_ | UpdateRevision, if not empty, indicates the ControllerRevision version targeted by<br />the current ModelServing spec. |  |  |
 | `collisionCount` _integer_ | CollisionCount tracks hash collisions for ControllerRevision names. |  |  |
 | `labelSelector` _string_ | LabelSelector is a label query over pods that should match the replica count. |  |  |
@@ -972,6 +974,23 @@ _Appears in:_
 | `None` | NoneRestartPolicy never deletes a failed or restarted Pod; the kubelet handles it<br />according to the Pod's restartPolicy. A Pod deleted by others is recreated on its own.<br /> |
 
 
+#### ReplicaIdentity
+
+_Underlying type:_ _string_
+
+ReplicaIdentity selects the identity of both ServingGroups and Role instances.
+
+
+
+_Appears in:_
+- [ModelServingSpec](#modelservingspec)
+
+| Field | Description |
+| --- | --- |
+| `Index` | ReplicaIdentityIndex uses ordinal identities.<br /> |
+| `Hash` | ReplicaIdentityHash uses opaque identities that change on replacement.<br /> |
+
+
 #### Role
 
 
@@ -992,7 +1011,7 @@ _Appears in:_
 | `workerTemplate` _[PodTemplateSpec](#podtemplatespec)_ | WorkerTemplate defines the template for the worker pod of a role. |  |  |
 | `maxUnavailable` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | MaxUnavailable is the maximum number of resources that may be<br />unavailable during an update. It can be an absolute number (for example,<br />5) or a percentage (for example, 10%). A percentage is calculated from<br />ModelServing replicas for ServingGroupRollingUpdate and from the<br />corresponding Role's replicas for RoleRollingUpdate, then rounded down.<br />It may resolve to 0 only when MaxSurge resolves above 0, including when all<br />replicas are partition-protected. It cannot exceed replicas. Limits that<br />depend on replicas are not checked when replicas is 0. Defaults to 1. | 1 | XIntOrString: \{\} <br /> |
 | `maxSurge` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | MaxSurge is the maximum number of resources that may be created above<br />the desired replica count during an update. It can be an absolute number<br />(for example, 1) or a percentage (for example, 25%). A percentage is<br />calculated from ModelServing replicas for ServingGroupRollingUpdate and<br />from the corresponding Role's replicas for RoleRollingUpdate, then rounded<br />up. Percentages above 100% are allowed, but replicas plus the resolved<br />MaxSurge cannot exceed 2147483647. It defaults to 0. |  | XIntOrString: \{\} <br /> |
-| `partition` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | Partition protects replicas whose absolute ordinal is in [0, Partition)<br />from template updates, including when the existing ordinal set is sparse.<br />It does not change the selection priority of explicit replica-count decreases.<br />Value can be an absolute number (ex: 5) or a percentage of total replicas (ex: 10%).<br />Absolute number is calculated from percentage by rounding up.<br />The default value is 0. |  | XIntOrString: \{\} <br /> |
+| `partition` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | With Index identity, Partition protects replicas whose absolute ordinal is in [0, Partition)<br />from template updates, including when the existing ordinal set is sparse.<br />It does not change the selection priority of explicit replica-count decreases.<br />With Hash identity, Partition specifies how many replicas retain the last<br />fully rolled out version. Increasing it during an update can roll replicas<br />back to that version. Initial creation uses the desired template for all replicas.<br />Value can be an absolute number (ex: 5) or a percentage of total replicas (ex: 10%).<br />Absolute number is calculated from percentage by rounding up.<br />The default value is 0. |  | XIntOrString: \{\} <br /> |
 
 
 #### RoleCoordination
@@ -1104,7 +1123,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `maxUnavailable` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | MaxUnavailable is the maximum number of resources that may be<br />unavailable during an update. It can be an absolute number (for example,<br />5) or a percentage (for example, 10%). A percentage is calculated from<br />ModelServing replicas for ServingGroupRollingUpdate and from the<br />corresponding Role's replicas for RoleRollingUpdate, then rounded down.<br />It may resolve to 0 only when MaxSurge resolves above 0, including when all<br />replicas are partition-protected. It cannot exceed replicas. Limits that<br />depend on replicas are not checked when replicas is 0. Defaults to 1. | 1 | XIntOrString: \{\} <br /> |
 | `maxSurge` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | MaxSurge is the maximum number of resources that may be created above<br />the desired replica count during an update. It can be an absolute number<br />(for example, 1) or a percentage (for example, 25%). A percentage is<br />calculated from ModelServing replicas for ServingGroupRollingUpdate and<br />from the corresponding Role's replicas for RoleRollingUpdate, then rounded<br />up. Percentages above 100% are allowed, but replicas plus the resolved<br />MaxSurge cannot exceed 2147483647. It defaults to 0. |  | XIntOrString: \{\} <br /> |
-| `partition` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | Partition protects replicas whose absolute ordinal is in [0, Partition)<br />from template updates, including when the existing ordinal set is sparse.<br />It does not change the selection priority of explicit replica-count decreases.<br />Value can be an absolute number (ex: 5) or a percentage of total replicas (ex: 10%).<br />Absolute number is calculated from percentage by rounding up.<br />The default value is 0. |  | XIntOrString: \{\} <br /> |
+| `partition` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | With Index identity, Partition protects replicas whose absolute ordinal is in [0, Partition)<br />from template updates, including when the existing ordinal set is sparse.<br />It does not change the selection priority of explicit replica-count decreases.<br />With Hash identity, Partition specifies how many replicas retain the last<br />fully rolled out version. Increasing it during an update can roll replicas<br />back to that version. Initial creation uses the desired template for all replicas.<br />Value can be an absolute number (ex: 5) or a percentage of total replicas (ex: 10%).<br />Absolute number is calculated from percentage by rounding up.<br />The default value is 0. |  | XIntOrString: \{\} <br /> |
 
 
 #### RolloutStrategy

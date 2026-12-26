@@ -78,6 +78,45 @@ func TestRevisionGCRetainsSourcesForLiveAndInPlaceReferences(t *testing.T) {
 	}
 }
 
+func TestHashRevisionGCRetainsServiceLayout(t *testing.T) {
+	ctx := t.Context()
+	ms := revisionTestModelServing(revisionTestRole("decode", "image"))
+	ms.ObjectMeta = metav1.ObjectMeta{Name: "ms", Namespace: "default", UID: "parent"}
+	ms.Spec.ReplicaIdentity = workload.ReplicaIdentityHash
+	ms.Status.CurrentRevision, ms.Status.UpdateRevision = "new", "new"
+	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
+		Name: "entry", Namespace: ms.Namespace, Labels: map[string]string{workload.RevisionLabelKey: "old"},
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ms, workload.ModelServingKind)},
+	}}
+	foreign := svc.DeepCopy()
+	foreign.Name, foreign.OwnerReferences[0].UID = "foreign", "other"
+	client := kubefake.NewSimpleClientset(svc, foreign)
+	cr, err := CreateControllerRevision(ctx, client, ms, "old", ms.Spec.Template.Roles)
+	require.NoError(t, err)
+	require.NoError(t, CleanupOldControllerRevisions(ctx, client, ms))
+	history := client.AppsV1().ControllerRevisions(ms.Namespace)
+	_, err = history.Get(ctx, cr.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+
+	svc.Labels[workload.RevisionLabelKey] = "new"
+	_, err = client.CoreV1().Services(ms.Namespace).Update(ctx, svc, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	fail := true
+	client.PrependReactor("list", "services", func(kt.Action) (bool, runtime.Object, error) {
+		if fail {
+			return true, nil, fmt.Errorf("injected Service observation failure")
+		}
+		return false, nil, nil
+	})
+	require.ErrorContains(t, CleanupOldControllerRevisions(ctx, client, ms), "injected Service observation failure")
+	_, err = history.Get(ctx, cr.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	fail = false
+	require.NoError(t, CleanupOldControllerRevisions(ctx, client, ms))
+	_, err = history.Get(ctx, cr.Name, metav1.GetOptions{})
+	require.True(t, apierrors.IsNotFound(err), "a foreign Service cannot pin this history")
+}
+
 func TestRevisionGCRetainsLiveOwnedPodReferences(t *testing.T) {
 	for _, state := range []string{"running", "terminating", "in-place", "missing-name-label", "missing-revision-label", "wrong-uid", "wrong-kind", "wrong-api", "wrong-name", "not-controller"} {
 		t.Run(state, func(t *testing.T) {
@@ -216,4 +255,40 @@ func TestRevisionGCObservationFailureAndForeignRevisionSafety(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHashRevisionHistoryLimitExcludesLiveAndForeign(t *testing.T) {
+	ctx := t.Context()
+	ms := revisionTestModelServing(revisionTestRole("decode", "image"))
+	ms.ObjectMeta = metav1.ObjectMeta{Name: "ms", Namespace: "default", UID: "parent"}
+	ms.Spec.ReplicaIdentity = workload.ReplicaIdentityHash
+	ms.Status.CurrentRevision, ms.Status.UpdateRevision = "current", "target"
+	limit := int32(1)
+	ms.Spec.RevisionHistoryLimit = &limit
+	client := kubefake.NewSimpleClientset()
+	revs := client.AppsV1().ControllerRevisions(ms.Namespace)
+	for i, key := range []string{"current", "z-old", "a-last", "held", "foreign", "target"} {
+		cr, err := CreateControllerRevision(ctx, client, ms, key, ms.Spec.Template.Roles)
+		require.NoError(t, err)
+		cr.Revision = int64(i + 1)
+		if key == "foreign" {
+			cr.OwnerReferences[0].UID = "other"
+		}
+		_, err = revs.Update(ctx, cr, metav1.UpdateOptions{})
+		require.NoError(t, err)
+	}
+	check := func(want ...string) {
+		t.Helper()
+		require.NoError(t, CleanupOldControllerRevisions(ctx, client, ms, "held"))
+		list, err := revs.List(ctx, metav1.ListOptions{})
+		require.NoError(t, err)
+		var got []string
+		for i := range list.Items {
+			got = append(got, ObjectRevision(&list.Items[i]))
+		}
+		require.ElementsMatch(t, want, got)
+	}
+	check("current", "a-last", "held", "foreign", "target")
+	limit = 0
+	check("current", "held", "foreign", "target")
 }

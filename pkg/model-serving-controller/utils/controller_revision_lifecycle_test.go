@@ -458,3 +458,45 @@ func revisionForLifecycleTest(
 		Data:     runtime.RawExtension{Raw: data},
 	}
 }
+
+func TestRevisionConflictRechecksIdentity(t *testing.T) {
+	ms := lifecycleTestModelServing()
+	for _, change := range []string{"uid", "controller", "data", "label", "terminating", "same"} {
+		t.Run(change, func(t *testing.T) {
+			original := &appsv1.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "test-history", Namespace: ms.Namespace, UID: "old", ResourceVersion: "1",
+				Labels: map[string]string{ControllerRevisionLabelKey: ms.Name, ControllerRevisionRevisionLabelKey: "a"}, OwnerReferences: []metav1.OwnerReference{newModelServingOwnerRef(ms)}}, Revision: 1}
+			next := original.DeepCopy()
+			next.ResourceVersion = "2"
+			switch change {
+			case "uid":
+				next.UID = "new"
+			case "controller":
+				next.OwnerReferences[0].UID = "other"
+			case "data":
+				next.Data.Raw = []byte("{}")
+			case "label":
+				next.Labels[ControllerRevisionRevisionLabelKey] = "b"
+			case "terminating":
+				now := metav1.Now()
+				next.DeletionTimestamp = &now
+			}
+			client := kubefake.NewSimpleClientset(next)
+			attempts := 0
+			client.PrependReactor("update", "controllerrevisions", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				attempts++
+				if attempts == 1 {
+					return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "controllerrevisions"}, original.Name, errors.New("changed"))
+				}
+				return false, nil, nil
+			})
+			got, err := updateControllerRevision(t.Context(), client, original, 2)
+			if change == "same" {
+				if err != nil || attempts != 2 || got.Revision != 2 {
+					t.Fatalf("unexpected retry result: %v, %d, %v", got, attempts, err)
+				}
+			} else if err == nil || attempts != 1 {
+				t.Fatalf("must stop before retrying a changed snapshot: attempts=%d err=%v", attempts, err)
+			}
+		})
+	}
+}

@@ -22,12 +22,14 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -42,13 +44,14 @@ import (
 	clientset "github.com/volcano-sh/kthena/client-go/clientset/versioned"
 	workloadlisters "github.com/volcano-sh/kthena/client-go/listers/workload/v1alpha1"
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
+	"github.com/volcano-sh/kthena/pkg/model-serving-controller/inplace"
+	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
 
 const (
 	// defaultDisruptionTTL defines how long a logical disruption unit is kept in the tracker to wait for Informer sync.
-	defaultDisruptionTTL   = 60 * time.Second
-	trackerConfigMapPrefix = "kthena-eviction-tracker-"
-	trackerEntriesKey      = "entries"
+	defaultDisruptionTTL = 60 * time.Second
+	trackerEntriesKey    = "entries"
 )
 
 type disruptionUnit struct {
@@ -171,7 +174,9 @@ func (h *EvictionHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ms, err := h.msLister.ModelServings(podNamespace).Get(msName)
-	if err != nil {
+	// A relist may expose a new Hash Pod before its same-name owner or
+	// a tightened budget has reached the ModelServing cache.
+	if err != nil || pod.Labels[workloadv1alpha1.RankLabelKey] != "" {
 		listerErr := err
 		ms, err = h.kthenaClient.WorkloadV1alpha1().ModelServings(podNamespace).Get(r.Context(), msName, metav1.GetOptions{})
 		if err != nil {
@@ -185,7 +190,9 @@ func (h *EvictionHandler) Handle(w http.ResponseWriter, r *http.Request) {
 			h.deny(&admissionReview, reason, w)
 			return
 		}
-		klog.Warningf("ModelServing %s/%s for pod %s/%s was not found in lister but was found by live API GET; continuing eviction protection evaluation: listerErr=%v", podNamespace, msName, podNamespace, podName, listerErr)
+		if listerErr != nil {
+			klog.Warningf("ModelServing %s/%s for pod %s/%s was not found in lister but was found by live API GET; continuing eviction protection evaluation: listerErr=%v", podNamespace, msName, podNamespace, podName, listerErr)
+		}
 	}
 
 	if !isOwnedByCurrentModelServing(pod, ms) {
@@ -201,7 +208,18 @@ func (h *EvictionHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	allowed, reason := h.checkEvictionWithTracker(r.Context(), ms, pod)
+	// The API server also accepts dry-run in the Eviction body. Only the
+	// create query parameter is reflected in AdmissionRequest.DryRun.
+	dryRun := ar.DryRun != nil && *ar.DryRun
+	if !dryRun && len(ar.Object.Raw) > 0 {
+		var eviction policyv1.Eviction
+		if err := json.Unmarshal(ar.Object.Raw, &eviction); err != nil {
+			h.deny(&admissionReview, "Eviction denied: invalid eviction object.", w)
+			return
+		}
+		dryRun = eviction.DeleteOptions != nil && len(eviction.DeleteOptions.DryRun) > 0
+	}
+	allowed, reason := h.checkEvictionWithTracker(r.Context(), ms, pod, dryRun)
 
 	if allowed {
 		h.allow(&admissionReview, w)
@@ -210,7 +228,7 @@ func (h *EvictionHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *EvictionHandler) checkEvictionWithTracker(ctx context.Context, ms *workloadv1alpha1.ModelServing, targetPod *corev1.Pod) (bool, string) {
+func (h *EvictionHandler) checkEvictionWithTracker(ctx context.Context, ms *workloadv1alpha1.ModelServing, targetPod *corev1.Pod, dryRun bool) (bool, string) {
 	strategy := ms.Spec.RolloutStrategy.EvictionStrategy
 	lockKey := fmt.Sprintf("%s/%s", ms.Namespace, ms.Name)
 	lockValue, _ := evictionTrackerLocks.LoadOrStore(lockKey, &sync.Mutex{})
@@ -218,22 +236,37 @@ func (h *EvictionHandler) checkEvictionWithTracker(ctx context.Context, ms *work
 	lock.Lock()
 	defer lock.Unlock()
 
-	selector := labels.SelectorFromSet(labels.Set{workloadv1alpha1.ModelServingNameLabelKey: ms.Name})
-	allPods, err := h.podLister.Pods(ms.Namespace).List(selector)
-	if err != nil {
-		klog.Errorf("Failed to list pods for ModelServing %s: %v", ms.Name, err)
-		return true, ""
+	hash := ms.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash
+	var allPods []*corev1.Pod
+	if !hash {
+		selector := labels.SelectorFromSet(labels.Set{workloadv1alpha1.ModelServingNameLabelKey: ms.Name})
+		cached, err := h.podLister.Pods(ms.Namespace).List(selector)
+		if err != nil {
+			klog.Errorf("Failed to list pods for ModelServing %s: %v", ms.Name, err)
+			return true, ""
+		}
+		allPods = filterPodsForCurrentModelServing(cached, ms)
+		allPods = includeTargetPod(allPods, targetPod)
+		allPods = h.refreshLivePodsForIncompleteObservation(ctx, ms, targetPod, strategy, allPods)
 	}
-	allPods = filterPodsForCurrentModelServing(allPods, ms)
-	allPods = includeTargetPod(allPods, targetPod)
-	allPods = h.refreshLivePodsForIncompleteObservation(ctx, ms, targetPod, strategy, allPods)
 
 	var allowed bool
 	var reason string
 	attempt := 0
-	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		attempt++
-		cm, err := h.getOrCreateTrackerConfigMap(ctx, ms)
+		// Admission may have waited behind another request for this MS.
+		// Revalidate inside the lock, including the first attempt.
+		if hash {
+			current, err := h.kthenaClient.WorkloadV1alpha1().ModelServings(ms.Namespace).Get(ctx, ms.Name, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			if current.UID != ms.UID || current.Generation != ms.Generation || current.DeletionTimestamp != nil || current.Spec.ReplicaIdentity != ms.Spec.ReplicaIdentity {
+				return fmt.Errorf("ModelServing changed during eviction, retry with the current budget")
+			}
+		}
+		cm, err := h.trackerForEviction(ctx, ms, dryRun)
 		if err != nil {
 			return err
 		}
@@ -244,18 +277,31 @@ func (h *EvictionHandler) checkEvictionWithTracker(ctx context.Context, ms *work
 		}
 		entriesBeforeCleanup := len(entries)
 		h.cleanupDisruptionEntries(entries)
-		allPods = h.cleanupRecoveredDisruptionEntries(ctx, ms, entries, allPods, targetPod)
+		var unit *disruptionUnit
+		if hash {
+			// Count complete units against the same observation used to release
+			// reservations. Re-read after a conflict, including the target UID.
+			allPods, err = h.liveModelServingPods(ctx, ms)
+			if err != nil {
+				return err
+			}
+			allowed, reason, unit, err = h.checkHashProtection(ctx, ms, targetPod, allPods, entries)
+			if err != nil {
+				return err
+			}
+		} else {
+			allPods = h.cleanupRecoveredDisruptionEntries(ctx, ms, entries, allPods, targetPod)
+			if strategy.ProtectionLevel == workloadv1alpha1.ProtectionLevelRole {
+				allowed, reason, unit = h.checkRoleProtection(ms, targetPod, strategy, allPods, entries)
+			} else {
+				allowed, reason, unit = h.checkServingGroupProtection(ms, targetPod, strategy, allPods, entries)
+			}
+		}
 		if entriesBeforeCleanup != len(entries) {
 			klog.Infof("Cleaned eviction tracker entries for ModelServing %s/%s tracker=%s entriesBefore=%d entriesAfter=%d",
 				ms.Namespace, ms.Name, cm.Name, entriesBeforeCleanup, len(entries))
 		}
 
-		var unit *disruptionUnit
-		if strategy.ProtectionLevel == workloadv1alpha1.ProtectionLevelRole {
-			allowed, reason, unit = h.checkRoleProtection(ms, targetPod, strategy, allPods, entries)
-		} else {
-			allowed, reason, unit = h.checkServingGroupProtection(ms, targetPod, strategy, allPods, entries)
-		}
 		unitKey := disruptionUnitKey(unit)
 		klog.Infof("Eviction tracker decision attempt=%d modelServing=%s/%s pod=%s/%s node=%q group=%q role=%q roleID=%q protectionLevel=%s allowed=%t reason=%q tracker=%s resourceVersion=%s trackerEntries=%d trackerKeys=%v allPods=%d disruptionUnit=%q",
 			attempt, ms.Namespace, ms.Name, targetPod.Namespace, targetPod.Name, targetPod.Spec.NodeName,
@@ -264,7 +310,7 @@ func (h *EvictionHandler) checkEvictionWithTracker(ctx context.Context, ms *work
 			targetPod.Labels[workloadv1alpha1.RoleIDKey],
 			strategy.ProtectionLevel, allowed, reason, cm.Name, cm.ResourceVersion,
 			len(entries), disruptionEntryKeys(entries), len(allPods), unitKey)
-		if !allowed || unit == nil {
+		if !allowed || unit == nil || dryRun {
 			return nil
 		}
 
@@ -738,6 +784,12 @@ func filterPodsForCurrentModelServing(pods []*corev1.Pod, ms *workloadv1alpha1.M
 }
 
 func isOwnedByCurrentModelServing(obj metav1.Object, ms *workloadv1alpha1.ModelServing) bool {
+	if ms.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash {
+		ref := metav1.GetControllerOfNoCopy(obj)
+		return ms.UID != "" && obj.GetNamespace() == ms.Namespace && ref != nil &&
+			ref.APIVersion == workloadv1alpha1.SchemeGroupVersion.String() && ref.Kind == workloadv1alpha1.ModelServingKind.Kind &&
+			ref.Name == ms.Name && ref.UID == ms.UID
+	}
 	if ms.UID == "" {
 		return true
 	}
@@ -753,6 +805,9 @@ func isOwnedByCurrentModelServing(obj metav1.Object, ms *workloadv1alpha1.ModelS
 }
 
 func modelServingOwnerReference(ms *workloadv1alpha1.ModelServing) metav1.OwnerReference {
+	if ms.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash {
+		return *metav1.NewControllerRef(ms, workloadv1alpha1.ModelServingKind)
+	}
 	return metav1.OwnerReference{
 		APIVersion: workloadv1alpha1.SchemeGroupVersion.String(),
 		Kind:       "ModelServing",
@@ -761,20 +816,28 @@ func modelServingOwnerReference(ms *workloadv1alpha1.ModelServing) metav1.OwnerR
 	}
 }
 
-func (h *EvictionHandler) getOrCreateTrackerConfigMap(ctx context.Context, ms *workloadv1alpha1.ModelServing) (*corev1.ConfigMap, error) {
+func (h *EvictionHandler) trackerForEviction(ctx context.Context, ms *workloadv1alpha1.ModelServing, dryRun bool) (*corev1.ConfigMap, error) {
 	name := trackerConfigMapName(ms.Name)
 	cm, err := h.kubeClient.CoreV1().ConfigMaps(ms.Namespace).Get(ctx, name, metav1.GetOptions{})
 	if err == nil {
-		if !isOwnedByCurrentModelServing(cm, ms) {
+		if ms.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash {
+			return cm, validateHashTracker(cm, ms)
+		}
+		if isOwnedByCurrentModelServing(cm, ms) {
+			return cm, nil
+		}
+		if metav1.GetControllerOfNoCopy(cm) != nil {
+			return nil, fmt.Errorf("eviction tracker %s/%s has a different controller", cm.Namespace, cm.Name)
+		}
+		if !dryRun {
 			klog.Warningf("Resetting stale eviction tracker ConfigMap %s/%s because owner does not match current ModelServing uid=%s",
 				cm.Namespace, cm.Name, ms.UID)
 			return h.resetTrackerConfigMap(ctx, ms, cm)
 		}
-		return cm, nil
-	}
-	if !apierrors.IsNotFound(err) {
+	} else if !apierrors.IsNotFound(err) {
 		return nil, err
 	}
+	// Simulate both initial creation and an Index tracker reset in memory.
 
 	cm = &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
@@ -790,6 +853,9 @@ func (h *EvictionHandler) getOrCreateTrackerConfigMap(ctx context.Context, ms *w
 	}
 	if ms.UID != "" {
 		cm.OwnerReferences = []metav1.OwnerReference{modelServingOwnerReference(ms)}
+	}
+	if dryRun {
+		return cm, nil
 	}
 	cm, err = h.kubeClient.CoreV1().ConfigMaps(ms.Namespace).Create(ctx, cm, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
@@ -830,7 +896,7 @@ func disruptionUnitKey(unit *disruptionUnit) string {
 }
 
 func trackerConfigMapName(modelServingName string) string {
-	return trackerConfigMapPrefix + modelServingName
+	return utils.HashTrackerName(modelServingName)
 }
 
 func decodeDisruptionEntries(cm *corev1.ConfigMap) (disruptionEntries, error) {
@@ -1027,4 +1093,200 @@ func (h *EvictionHandler) sendResponse(review *admissionv1.AdmissionReview, w ht
 	if _, err := w.Write(response); err != nil {
 		klog.Errorf("Failed to write admission response: %v", err)
 	}
+}
+
+func validateHashTracker(cm *corev1.ConfigMap, ms *workloadv1alpha1.ModelServing) error {
+	if cm.DeletionTimestamp != nil || !isOwnedByCurrentModelServing(cm, ms) ||
+		cm.Labels[workloadv1alpha1.ModelServingNameLabelKey] != ms.Name {
+		return fmt.Errorf("eviction tracker %s/%s is terminating or has a conflicting owner", cm.Namespace, cm.Name)
+	}
+	return nil
+}
+
+func hashPodUnits(ms *workloadv1alpha1.ModelServing, pod *corev1.Pod) (disruptionUnit, disruptionUnit) {
+	group := pod.Labels[workloadv1alpha1.GroupNameLabelKey]
+	return servingGroupUnit(ms, group), roleUnit(ms, group, utils.GetRoleName(pod), utils.GetRoleID(pod))
+}
+
+// HashReservations returns a read-only snapshot for one reconcile. A
+// reservation covers the whole unit, even if the triggering Pod is gone.
+// A missing tracker is normal until an eviction has been requested.
+func HashReservations(ctx context.Context, client kubernetes.Interface, ms *workloadv1alpha1.ModelServing) (func(*corev1.Pod) bool, error) {
+	cm, err := client.CoreV1().ConfigMaps(ms.Namespace).Get(ctx, trackerConfigMapName(ms.Name), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return func(*corev1.Pod) bool { return false }, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	reserved, _, err := HashReservationSnapshot(ms, cm, time.Now())
+	return reserved, err
+}
+
+// HashReservationSnapshot projects an informer object and the earliest
+// expiration. Expiration by itself generates no ConfigMap watch event.
+func HashReservationSnapshot(ms *workloadv1alpha1.ModelServing, cm *corev1.ConfigMap, now time.Time) (func(*corev1.Pod) bool, time.Time, error) {
+	var earliest time.Time
+	if err := validateHashTracker(cm, ms); err != nil {
+		return nil, earliest, err
+	}
+	entries, err := decodeDisruptionEntries(cm)
+	if err != nil {
+		return nil, earliest, err
+	}
+	for _, e := range entries {
+		if now.Before(e.expiresAt) && (earliest.IsZero() || e.expiresAt.Before(earliest)) {
+			earliest = e.expiresAt
+		}
+	}
+	return func(pod *corev1.Pod) bool {
+		if !isOwnedByCurrentModelServing(pod, ms) {
+			return false
+		}
+		group, role := hashPodUnits(ms, pod)
+		return now.Before(entries[group.key()].expiresAt) || now.Before(entries[role.key()].expiresAt)
+	}, earliest, nil
+}
+
+// Count Role instances using each instance's applied layout. A new template
+// can already request fewer workers while an older replica still needs them.
+func (h *EvictionHandler) hashAvailability(ctx context.Context, ms *workloadv1alpha1.ModelServing, pods []*corev1.Pod, entries disruptionEntries) (map[disruptionUnit]bool, error) {
+	instances := map[disruptionUnit][]*corev1.Pod{}
+	readyByRole := map[string]map[string]int{}
+	liveUIDs := map[string]bool{}
+	for _, pod := range pods {
+		group, role := hashPodUnits(ms, pod)
+		if readyByRole[group.groupName] == nil {
+			readyByRole[group.groupName] = map[string]int{}
+		}
+		instances[role] = append(instances[role], pod)
+		liveUIDs[string(pod.UID)] = true
+	}
+	ready := map[disruptionUnit]bool{}
+	layouts := map[string]map[string]int{}
+	for unit, members := range instances {
+		revision := utils.ObjectRevision(members[0])
+		if layouts[revision] == nil {
+			cr, err := utils.GetControllerRevision(ctx, h.kubeClient, ms, revision)
+			if err != nil {
+				return nil, err
+			}
+			if revision == "" || cr == nil || cr.DeletionTimestamp != nil || utils.ObjectRevision(cr) != revision {
+				return nil, fmt.Errorf("missing or conflicting applied revision %q", revision)
+			}
+			applied, err := utils.ModelServingForControllerRevision(ms, cr)
+			if err != nil {
+				return nil, err
+			}
+			layouts[revision] = map[string]int{}
+			for _, role := range applied.Spec.Template.Roles {
+				layouts[revision][role.Name] = int(role.WorkerReplicas) + 1
+			}
+		}
+		ready[unit] = hashInstanceReady(ms, unit, members, layouts[revision][unit.role])
+		if ready[unit] {
+			releaseRecoveredHashUnit(unit, entries, liveUIDs)
+			if !h.isUnitDisrupted(entries, unit) {
+				readyByRole[unit.groupName][unit.role]++
+			}
+		}
+	}
+	for name, counts := range readyByRole {
+		group := servingGroupUnit(ms, name)
+		ready[group] = true
+		for _, role := range ms.Spec.Template.Roles {
+			if counts[role.Name] < int(replicasOrDefault(role.Replicas)) {
+				ready[group] = false
+				break
+			}
+		}
+		if ready[group] {
+			releaseRecoveredHashUnit(group, entries, liveUIDs)
+		}
+	}
+	return ready, nil
+}
+
+func releaseRecoveredHashUnit(unit disruptionUnit, entries disruptionEntries, liveUIDs map[string]bool) {
+	key := unit.key()
+	if e, ok := entries[key]; ok && e.triggerPodUID != "" && !liveUIDs[e.triggerPodUID] {
+		delete(entries, key)
+	}
+}
+
+func hashInstanceReady(ms *workloadv1alpha1.ModelServing, unit disruptionUnit, pods []*corev1.Pod, expected int) bool {
+	if expected == 0 || len(pods) != expected {
+		return false
+	}
+	first := pods[0]
+	gid, ok := utils.HashGroupID(ms.Name, first.Labels[workloadv1alpha1.GroupNameLabelKey])
+	rid := utils.GetRoleID(first)
+	if !ok || !utils.ValidInstanceID(rid) || unit.roleID != rid {
+		return false
+	}
+	seen := make(map[int]bool, len(pods))
+	for _, pod := range pods {
+		rank, err := strconv.Atoi(pod.Labels[workloadv1alpha1.RankLabelKey])
+		if err != nil || rank < 0 || rank >= expected || seen[rank] || strconv.Itoa(rank) != pod.Labels[workloadv1alpha1.RankLabelKey] ||
+			(rank == 0) != (pod.Labels[workloadv1alpha1.EntryLabelKey] == utils.Entry) ||
+			!utils.HasHashGroupIdentity(pod, ms, gid) || utils.GetRoleID(pod) != rid ||
+			pod.Name != utils.HashPodName(unit.groupName, unit.roleID, rank) || utils.ObjectRevision(pod) != utils.ObjectRevision(first) ||
+			pod.DeletionTimestamp != nil || pod.Annotations[workloadv1alpha1.HashDeletionAnnotationKey] != "" ||
+			inplace.InProgress(pod) || !utils.IsPodRunningAndReady(pod) {
+			return false
+		}
+		seen[rank] = true
+	}
+	return true
+}
+
+func (h *EvictionHandler) checkHashProtection(ctx context.Context, ms *workloadv1alpha1.ModelServing, target *corev1.Pod, pods []*corev1.Pod, entries disruptionEntries) (bool, string, *disruptionUnit, error) {
+	var live *corev1.Pod
+	for _, p := range pods {
+		if p.UID == target.UID && p.Name == target.Name {
+			live = p
+			break
+		}
+	}
+	if live == nil {
+		return false, "Eviction denied: target Pod identity changed.", nil, nil
+	}
+	group, instance := hashPodUnits(ms, live)
+	if group.groupName == "" || instance.role == "" || instance.roleID == "" {
+		return false, "Eviction denied: incomplete Hash identity.", nil, nil
+	}
+	strategy := ms.Spec.RolloutStrategy.EvictionStrategy
+	unit := group
+	total := int(replicasOrDefault(ms.Spec.Replicas))
+	minimum := servingGroupMinAvailable(strategy, total)
+	if strategy.ProtectionLevel == workloadv1alpha1.ProtectionLevelRole {
+		unit = instance
+		total = expectedRoleInstancesInServingGroup(ms, unit.role, 0)
+		minimum = roleMinAvailable(strategy, unit.role, total)
+	}
+	if total == 0 || !isPodReady(live) {
+		return true, "", nil, nil
+	}
+
+	ready, err := h.hashAvailability(ctx, ms, pods, entries)
+	if err != nil {
+		return false, "", nil, err
+	}
+	if h.isUnitDisrupted(entries, unit) || !ready[unit] {
+		return true, "", nil, nil
+	}
+	available := 0
+	for candidate, healthy := range ready {
+		if !healthy || candidate.level != unit.level || h.isUnitDisrupted(entries, candidate) {
+			continue
+		}
+		if unit.level == workloadv1alpha1.ProtectionLevelRole && (candidate.groupName != unit.groupName || candidate.role != unit.role || h.isUnitDisrupted(entries, group)) {
+			continue
+		}
+		available++
+	}
+	if available <= minimum {
+		return false, fmt.Sprintf("Eviction denied: ModelServing %s has %d ready %s units, minAvailable is %d.", ms.Name, available, unit.level, minimum), nil, nil
+	}
+	return true, "", &unit, nil
 }

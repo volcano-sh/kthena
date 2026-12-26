@@ -32,6 +32,8 @@ workload:
     webhook:
       # -- Enable webhook for the Controller Manager.
       enabled: true
+      # -- Allow new Hash ModelServings. Disable during upgrades until all possible writers support Hash.
+      allowHashCreation: true
       tls:
         # -- Secret name for storing webhook certificates.
         certSecretName: kthena-controller-manager-webhook-certs

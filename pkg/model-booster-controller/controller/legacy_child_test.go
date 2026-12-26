@@ -29,6 +29,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 )
 
 func TestModelBoosterLegacyChildUpdates(t *testing.T) {
@@ -59,6 +60,7 @@ func TestModelBoosterLegacyChildUpdates(t *testing.T) {
 			old, err := convert.BuildModelServing(model)
 			require.NoError(t, err)
 			old.Spec.Plugins = nil
+			old.Spec.ReplicaIdentity = workload.ReplicaIdentityIndex
 			// The real ModelServing CRD defaults the generated runtime port.
 			// The converter omits protocol, including during unchanged sync.
 			require.NotEmpty(t, old.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Ports)
@@ -66,10 +68,10 @@ func TestModelBoosterLegacyChildUpdates(t *testing.T) {
 			old.UID = "legacy-child"
 			old.ResourceVersion = "1"
 			original := old.DeepCopy()
-			client := kthenafake.NewSimpleClientset(old)
+			tc.change(model)
+			client := kthenafake.NewSimpleClientset(old, model)
 			controller := NewModelBoosterController(fake.NewClientset(), client)
 			require.NoError(t, controller.modelServingInformer.GetIndexer().Add(old))
-			tc.change(model)
 			err = controller.createOrUpdateModelServing(context.Background(), model)
 			if tc.allowed {
 				require.NoError(t, err)
@@ -79,6 +81,7 @@ func TestModelBoosterLegacyChildUpdates(t *testing.T) {
 			current, err := client.WorkloadV1alpha1().ModelServings(old.Namespace).Get(context.Background(), old.Name, metav1.GetOptions{})
 			require.NoError(t, err)
 			assert.Equal(t, old.UID, current.UID)
+			assert.Equal(t, workload.ReplicaIdentityIndex, current.Spec.ReplicaIdentity)
 			assert.Empty(t, current.Spec.Plugins)
 			assert.Equal(t, original, old, "cached child must not be mutated")
 			updates := 0
@@ -101,6 +104,57 @@ func TestModelBoosterLegacyChildUpdates(t *testing.T) {
 				assert.Zero(t, updates)
 				assert.Equal(t, original.Spec, current.Spec)
 			}
+		})
+	}
+}
+
+func TestModelBoosterVerifiesChildBeforeCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*workload.ModelBooster, *workload.ModelServing)
+	}{
+		{"valid Index", nil},
+		{"copied label", func(_ *workload.ModelBooster, child *workload.ModelServing) { child.OwnerReferences = nil }},
+		{"old controller owner", func(_ *workload.ModelBooster, child *workload.ModelServing) { child.OwnerReferences[0].UID = "old" }},
+		{"Hash child", func(_ *workload.ModelBooster, child *workload.ModelServing) {
+			child.Spec.ReplicaIdentity = workload.ReplicaIdentityHash
+		}},
+		{"same name new child", func(_ *workload.ModelBooster, child *workload.ModelServing) { child.UID = "new" }},
+		{"same name new parent", func(model *workload.ModelBooster, _ *workload.ModelServing) { model.UID = "new" }},
+		{"parent changed back", func(model *workload.ModelBooster, _ *workload.ModelServing) { model.Generation++ }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := loadYaml[workload.ModelBooster](t, "../convert/testdata/input/model.yaml")
+			current, err := convert.BuildModelServing(model)
+			require.NoError(t, err)
+			current.UID = "current"
+			old := current.DeepCopy()
+			old.Name, old.UID, old.ResourceVersion = "previous-backend", "previous", "7"
+			actualParent, actualChild := model.DeepCopy(), old.DeepCopy()
+			if tc.mutate != nil {
+				tc.mutate(actualParent, actualChild)
+			}
+			client := kthenafake.NewSimpleClientset(actualParent, current, actualChild)
+			controller := NewModelBoosterController(fake.NewClientset(), client)
+			require.NoError(t, controller.modelServingInformer.GetIndexer().Add(current))
+			require.NoError(t, controller.modelServingInformer.GetIndexer().Add(old))
+			err = controller.createOrUpdateModelServing(t.Context(), model)
+			if tc.mutate == nil {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+			deleted := false
+			for _, action := range client.Actions() {
+				require.NotContains(t, []string{"create", "update", "patch"}, action.GetVerb())
+				if action.GetVerb() == "delete" {
+					deleted = true
+					del := action.(clienttesting.DeleteAction)
+					require.Equal(t, old.Name, del.GetName())
+					require.Equal(t, &metav1.Preconditions{UID: &old.UID, ResourceVersion: &old.ResourceVersion}, del.GetDeleteOptions().Preconditions)
+				}
+			}
+			require.Equal(t, tc.mutate == nil, deleted)
 		})
 	}
 }

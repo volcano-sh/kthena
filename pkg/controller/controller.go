@@ -29,6 +29,7 @@ import (
 	modelbooster "github.com/volcano-sh/kthena/pkg/model-booster-controller/controller"
 	"github.com/volcano-sh/kthena/pkg/model-booster-controller/utils"
 	modelserving "github.com/volcano-sh/kthena/pkg/model-serving-controller/controller"
+	mswebhook "github.com/volcano-sh/kthena/pkg/model-serving-controller/webhook"
 	apiextclient "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
@@ -86,6 +87,9 @@ func SetupController(ctx context.Context, cc Config) {
 				mc = modelbooster.NewModelBoosterController(kubeClient, client)
 			case ModelServingController:
 				msc, err = modelserving.NewModelServingController(kubeClient, client, volcanoClient, apiextClient,
+					modelserving.WithHashProtection(cc.HashProtectionEnabled, mswebhook.ValidateHashReconcile),
+					modelserving.WithEvictionTracking(cc.EvictionEnabled, mswebhook.HashReservations),
+					modelserving.WithEvictionTrackerCache(mswebhook.HashReservationSnapshot),
 					modelserving.WithModelExpressServerAddress(cc.ModelExpressServerAddress))
 				if err != nil {
 					klog.Fatalf("failed to create ModelServing controller: %v", err)

@@ -42,8 +42,10 @@ import (
 // partition remains the rollout target; effective partitions only limit how
 // far the current reconcile may advance.
 type coordinatedRoleState struct {
-	roleName         string
-	stablePopulation *roleStablePopulation
+	roleName string
+	// Hash verifies each direction against concrete histories separately.
+	hashDirection, netGrowth bool
+	stablePopulation         *roleStablePopulation
 
 	userPartition int
 	totalToUpdate int
@@ -260,6 +262,37 @@ func (p *roleRolloutPolicy) addGroup(
 		blocker := *groupPolicy.blocker
 		blocker.servingGroupName = groupName
 		p.blocker = &blocker
+	}
+}
+
+// addHashDirection keeps forward and rollback limits distinct. Only the
+// message at the highest priority across all groups is published.
+func (p *roleRolloutPolicy) addHashDirection(group string, direction hashVersion, policy roleRolloutGroupPolicy) {
+	if p == nil || !p.enabled {
+		return
+	}
+	if p.groups == nil {
+		p.groups = map[string]*roleRolloutGroupPolicy{}
+	}
+	p.groups[fmt.Sprintf("%s/%d", group, direction)] = &policy
+	p.inProgress = p.inProgress || policy.inProgress
+	if policy.blocker == nil {
+		return
+	}
+	priority := func(reason string) int {
+		switch reason {
+		case coordinatedRoleDependencyNotReady:
+			return 0
+		case coordinatedRoleOldVersionDependencyPresent:
+			return 1
+		default:
+			return 2
+		}
+	}
+	if p.blocker == nil || priority(policy.blocker.reason) < priority(p.blocker.reason) {
+		b := *policy.blocker
+		b.servingGroupName = group
+		p.blocker = &b
 	}
 }
 
@@ -941,7 +974,7 @@ func calculateRoleRolloutLimits(
 		// Only rollout roots wait for the dependency closure on their first
 		// target-version start. Internal Roles may start together, allowing the
 		// target-version dependency chain to become Ready from the bottom up.
-		if state.targetState == targetNotStarted && len(dependents[state.roleName]) == 0 {
+		if !state.hashDirection && state.targetState == targetNotStarted && len(dependents[state.roleName]) == 0 {
 			unready := unreadyDependencyClosure(state.roleName, stateByName, dependencies)
 			if len(unready) > 0 {
 				limits.allowTargetStart = false
@@ -972,7 +1005,7 @@ func calculateRoleRolloutLimits(
 			}
 			allowedEligible := min(state.totalToUpdate, state.startedCount+limits.remainingDeletions)
 			limits.effectivePartition = state.userPartition + state.totalToUpdate - allowedEligible
-			if limits.remainingDeletions == 0 && state.startedCount < state.totalToUpdate {
+			if !state.netGrowth && limits.remainingDeletions == 0 && state.startedCount < state.totalToUpdate {
 				skewBlocker = &coordinatedRoleBlocker{
 					reason: coordinatedRoleMaxSkewLimitReached,
 					message: fmt.Sprintf("Role %s has started %d of %d formal target replicas and reached the current maxSkew allowance of %d",
@@ -984,7 +1017,7 @@ func calculateRoleRolloutLimits(
 		// Keep one old dependency while a direct old-version caller remains.
 		// A user partition of at least one already provides this boundary.
 		oldDependents := oldDirectDependents(state.roleName, stateByName, dependents)
-		if state.hasOldVersion && state.userPartition == 0 && len(oldDependents) > 0 {
+		if !state.hashDirection && state.hasOldVersion && state.userPartition == 0 && len(oldDependents) > 0 {
 			limits.retainOldReplica = true
 			retentionIsBinding := limits.effectivePartition == 0
 			limits.effectivePartition = max(limits.effectivePartition, 1)

@@ -12,6 +12,69 @@ ModelBooster remains available and its controller remains enabled by default in 
 
 The earliest removal version is a lower bound, not a scheduled removal date. Follow [the deprecation tracking issue](https://github.com/volcano-sh/kthena/issues/1706) for migration work and future disabling and removal milestones; see [the original discussion](https://github.com/volcano-sh/kthena/issues/1679) for the rationale.
 
+## Choose a ModelServing replica identity
+
+Set `spec.replicaIdentity` when creating a ModelServing. This choice applies to ServingGroups and to Role instances within each group. It stays fixed across upgrades, template changes, and scaling to zero.
+
+| Choice | When to use it | What happens during a rollout |
+| --- | --- | --- |
+| `Index` (default) | Existing workloads, LeaderWorkerSet integration, or clients that need fixed replica numbers | `partition` protects positions below the specified index. Temporary surge replicas can be retired to restore those positions. |
+| `Hash` | New services that can discover interchangeable replicas by label | A replacement gets a new identity. A Ready replica started with surge capacity can stay in service. Increasing `partition` during a rollout can actively restore the previous stable version. |
+
+With Hash, ModelServing manages Pods directly. It creates no Deployment or ReplicaSet. Use the `modelserving.volcano.sh/group-name` and `modelserving.volcano.sh/role-id` labels for identity. Pod names and DNS addresses can change on replacement. The entry Pod still has rank 0 and workers have ranks 1 through `workerReplicas`. The `/scale` selector uses one representative entry per group. During a change of representative, the group can briefly have no sample.
+
+### Upgrade a cluster that uses Index
+
+1. Keep clients from requesting Hash during the upgrade. An older CRD can discard the field, and the old webhook cannot enforce the new creation setting. Install the new controller manager and validating webhooks with `workload.controllerManager.webhook.enabled=true` and `workload.controllerManager.webhook.allowHashCreation=false`. This pauses new Hash objects once the new webhook is serving. Existing objects continue to reconcile.
+2. Confirm that every old writer has stopped. The chart enables leader election by default. Check the holder of the `lease.kthena.controller-manager` Lease in the release namespace. The manager ServiceAccount needs `get`, `create`, and `update` on Leases. If the previous deployment ran without election, complete the upgrade with one manager before adding replicas. A single-replica deployment uses `Recreate` to stop the previous writer first. Expect a brief pause in webhook admission and reconciliation during that handoff. Running multiple managers requires leader election. An explicit `--leader-elect=false` in `workload.controllerManager.image.args` is supported only with one manager.
+3. Review the live ModelServing CRD and the new definition in `charts/kthena/charts/workload/crds/`. Helm can own `.spec.versions` on an existing installation. Resolve any ownership conflicts with the CRD maintainer before applying the update. Verify that the server reports Index for an existing service, that its Pod UIDs are unchanged after the upgrade, and that a Hash creation dry run is rejected by the creation gate. Then set `workload.controllerManager.webhook.allowHashCreation=true`.
+
+Keep the CRD, controller managers and validating webhooks at a compatible version while Hash objects exist, including services scaled to zero. With the manager webhook disabled, the controller leaves Hash workloads untouched because it cannot trust their recovery metadata. Keep the webhook enabled even when eviction protection is off. Restrict use of the `kthena-controller-manager` ServiceAccount in the release namespace to the manager. Its identity authorizes writes to Hash status, child identities, revision history, eviction reservations, and deletion markers.
+
+The manager checks its webhook configuration flag at startup. If the validating webhook configuration is removed or bypassed, stop reconciliation and check managed objects against a trusted snapshot before resuming. A matching UID alone cannot authenticate changes made during an admission outage.
+
+Verify that the server returns `Hash` on a dry run and after creation. When updating a Hash object, preserve `spec.replicaIdentity` in any full-object replacement. Leave the identity, rank, revision, and scale representative labels to the controller.
+
+### Try a partitioned Hash rollout
+
+Run this [three-group example](https://github.com/volcano-sh/kthena/blob/main/examples/model-serving/hash-rollout.yaml) from the repository root in a test namespace. It uses nginx and the default Kubernetes scheduler. For a model server, configure the readiness probe to succeed only when the model can handle requests.
+
+```bash
+kubectl create --dry-run=server -f examples/model-serving/hash-rollout.yaml -o jsonpath='{.spec.replicaIdentity}{"\n"}'
+kubectl create -f examples/model-serving/hash-rollout.yaml -o jsonpath='{.spec.replicaIdentity}{"\n"}'
+kubectl wait --for=condition=Available modelserving/hash-rollout --timeout=2m
+```
+
+All three groups start with the initial image, even with `partition: 1`, because there is no previous stable version. Change the image to start the rollout.
+
+```bash
+kubectl patch modelserving hash-rollout --type=json -p='[{"op":"replace","path":"/spec/template/roles/0/entryTemplate/spec/containers/0/image","value":"nginx:alpine"}]'
+kubectl wait --for=jsonpath='{.status.updatedReplicas}'=2 modelserving/hash-rollout --timeout=2m
+kubectl wait --for=condition=Available modelserving/hash-rollout --timeout=2m
+kubectl get pods -l modelserving.volcano.sh/name=hash-rollout -o 'custom-columns=NAME:.metadata.name,UID:.metadata.uid,IMAGE:.spec.containers[0].image'
+```
+
+At the partition stop, one group runs the stable image and two run the new image. Check for `UpdateInProgress=False` with reason `PartitionReached`. The controller can start one extra group and waits for a replacement to become Ready before retiring an old group. A terminating group still uses capacity.
+
+Raise the partition to two to roll one group back. Check the images again, then lower the partition to zero to finish the rollout.
+
+```bash
+kubectl patch modelserving hash-rollout --type=merge -p='{"spec":{"rolloutStrategy":{"rollingUpdateConfiguration":{"partition":2}}}}'
+kubectl wait --for=jsonpath='{.status.updatedReplicas}'=1 modelserving/hash-rollout --timeout=2m
+kubectl wait --for=condition=Available modelserving/hash-rollout --timeout=2m
+kubectl get pods -l modelserving.volcano.sh/name=hash-rollout -o 'custom-columns=NAME:.metadata.name,UID:.metadata.uid,IMAGE:.spec.containers[0].image'
+kubectl patch modelserving hash-rollout --type=merge -p='{"spec":{"rolloutStrategy":{"rollingUpdateConfiguration":{"partition":0}}}}'
+kubectl wait --for=jsonpath='{.status.updatedReplicas}'=3 modelserving/hash-rollout --timeout=2m
+kubectl wait --for=condition=Available modelserving/hash-rollout --timeout=2m
+kubectl get modelserving hash-rollout -o yaml
+```
+
+Once the new version is fully Ready and `status.currentRevision` equals `status.updateRevision`, it becomes the stable version. Raising the partition then keeps that version. To restore an older version, submit its template again with partition zero. Scaling to zero preserves the last stable revision. Delete the example with `kubectl delete modelserving hash-rollout` when finished.
+
+For `RoleRollingUpdate`, put `partition`, `maxSurge`, and `maxUnavailable` directly on each Role in `spec.template.roles[]`. Each group applies the counts independently. A group with a mix of stable and updated instances can be available while contributing to neither whole-group version count. When one Role completes its update across all groups before another, `status.roleCurrentRevisions` records its new stable revision.
+
+After a controller restart, a retained replica with missing ranks has unknown prior state and falls back to `spec.recoveryPolicy` once desired quotas and planned operations are applied: `RoleRecreate` (default) recreates the affected Role instance, `ServingGroupRecreate` recreates the degraded ServingGroup, and `None` refills only the missing ranks in place. Use `recoveryPolicy: None` only with applications that can accept a replacement worker under the surviving instance's identity.
+
 ## ModelBooster vs ModelServing Deployment Approaches
 
 Kthena recommends the **ModelServing approach** for new LLM inference workloads. The **ModelBooster approach** is deprecated and remains documented for existing users.
