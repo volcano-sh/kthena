@@ -26,6 +26,7 @@ import (
 	"strings"
 
 	admissionv1 "k8s.io/api/admission/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -119,7 +120,7 @@ func (v *ModelServingValidator) validateModelServing(modelServing *workloadv1alp
 func (v *ModelServingValidator) validateModelServingUpdate(
 	oldModelServing, modelServing *workloadv1alpha1.ModelServing,
 ) (bool, string) {
-	allErrs := modelServingValidationErrors(modelServing)
+	allErrs := modelServingValidationErrors(modelServing, oldModelServing)
 	allErrs = append(allErrs, validatePluginsImmutable(oldModelServing, modelServing)...)
 	allErrs = append(allErrs, validateSchedulerNameUpdate(oldModelServing, modelServing)...)
 	allErrs = append(allErrs, apivalidation.ValidateImmutableField(roleNameSet(modelServing), roleNameSet(oldModelServing), field.NewPath("spec", "template", "roles"))...)
@@ -129,7 +130,7 @@ func (v *ModelServingValidator) validateModelServingUpdate(
 	return validationResult(allErrs)
 }
 
-func modelServingValidationErrors(modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
+func modelServingValidationErrors(modelServing *workloadv1alpha1.ModelServing, oldModelServing ...*workloadv1alpha1.ModelServing) field.ErrorList {
 	var allErrs field.ErrorList
 	allErrs = append(allErrs, validGeneratedNameLength(modelServing)...)
 	allErrs = append(allErrs, validateRoleNames(modelServing)...)
@@ -142,7 +143,7 @@ func modelServingValidationErrors(modelServing *workloadv1alpha1.ModelServing) f
 	allErrs = append(allErrs, validateGangPolicy(modelServing)...)
 	allErrs = append(allErrs, validateWorkerReplicas(modelServing)...)
 	allErrs = append(allErrs, validateRecoveryPolicyAndRolloutStrategy(modelServing)...)
-	allErrs = append(allErrs, validateEvictionStrategy(modelServing)...)
+	allErrs = append(allErrs, validateEvictionStrategy(modelServing, oldModelServing...)...)
 	allErrs = append(allErrs, validateBootstrapAccelerateStrategy(modelServing)...)
 
 	return allErrs
@@ -544,7 +545,7 @@ func validateRecoveryPolicyAndRolloutStrategy(ms *workloadv1alpha1.ModelServing)
 	return allErrs
 }
 
-func validateEvictionStrategy(ms *workloadv1alpha1.ModelServing) field.ErrorList {
+func validateEvictionStrategy(ms *workloadv1alpha1.ModelServing, oldMS ...*workloadv1alpha1.ModelServing) field.ErrorList {
 	var allErrs field.ErrorList
 	if ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.EvictionStrategy == nil {
 		return allErrs
@@ -558,10 +559,42 @@ func validateEvictionStrategy(ms *workloadv1alpha1.ModelServing) field.ErrorList
 		protectionLevel = workloadv1alpha1.ProtectionLevelServingGroup
 	}
 
+	// Preserve previously admitted mixed-level budgets for unrelated updates.
+	// All existing budget checks still run against the requested replica counts.
+	checkLevel := true
+	if len(oldMS) > 0 && oldMS[0] != nil && oldMS[0].Spec.RolloutStrategy != nil {
+		oldStrategy := oldMS[0].Spec.RolloutStrategy.EvictionStrategy
+		if oldStrategy != nil {
+			oldValue, newValue := *oldStrategy, *strategy
+			if oldValue.ProtectionLevel == "" {
+				oldValue.ProtectionLevel = workloadv1alpha1.ProtectionLevelServingGroup
+			}
+			if newValue.ProtectionLevel == "" {
+				newValue.ProtectionLevel = workloadv1alpha1.ProtectionLevelServingGroup
+			}
+			checkLevel = !apiequality.Semantic.DeepEqual(oldValue, newValue)
+		}
+	}
 	switch protectionLevel {
 	case workloadv1alpha1.ProtectionLevelServingGroup:
+		if checkLevel {
+			if len(strategy.RoleMinAvailable) > 0 {
+				allErrs = append(allErrs, field.Invalid(fldPath.Child("roleMinAvailable"), strategy.RoleMinAvailable, "roleMinAvailable requires protectionLevel Role"))
+			}
+			if len(strategy.RoleMaxUnavailable) > 0 {
+				allErrs = append(allErrs, field.Invalid(fldPath.Child("roleMaxUnavailable"), strategy.RoleMaxUnavailable, "roleMaxUnavailable requires protectionLevel Role"))
+			}
+		}
 		allErrs = append(allErrs, validateServingGroupEvictionBudget(ms, strategy, fldPath)...)
 	case workloadv1alpha1.ProtectionLevelRole:
+		if checkLevel {
+			if strategy.MinAvailable != nil {
+				allErrs = append(allErrs, field.Invalid(fldPath.Child("minAvailable"), strategy.MinAvailable, "minAvailable requires protectionLevel ServingGroup"))
+			}
+			if strategy.MaxUnavailable != nil {
+				allErrs = append(allErrs, field.Invalid(fldPath.Child("maxUnavailable"), strategy.MaxUnavailable, "maxUnavailable requires protectionLevel ServingGroup"))
+			}
+		}
 		allErrs = append(allErrs, validateRoleEvictionBudget(ms, strategy, fldPath)...)
 	default:
 		allErrs = append(allErrs, field.NotSupported(
@@ -576,6 +609,7 @@ func validateEvictionStrategy(ms *workloadv1alpha1.ModelServing) field.ErrorList
 
 func validateServingGroupEvictionBudget(ms *workloadv1alpha1.ModelServing, strategy *workloadv1alpha1.EvictionStrategySpec, fldPath *field.Path) field.ErrorList {
 	var allErrs field.ErrorList
+
 	if strategy.MinAvailable == nil && strategy.MaxUnavailable == nil {
 		return append(allErrs, field.Required(fldPath, "one of minAvailable or maxUnavailable is required when evictionStrategy.protectionLevel is ServingGroup"))
 	}
@@ -615,6 +649,7 @@ func validateServingGroupEvictionBudget(ms *workloadv1alpha1.ModelServing, strat
 
 func validateRoleEvictionBudget(ms *workloadv1alpha1.ModelServing, strategy *workloadv1alpha1.EvictionStrategySpec, fldPath *field.Path) field.ErrorList {
 	var allErrs field.ErrorList
+
 	if len(strategy.RoleMinAvailable) == 0 && len(strategy.RoleMaxUnavailable) == 0 {
 		return append(allErrs, field.Required(fldPath, "one of roleMinAvailable or roleMaxUnavailable is required when evictionStrategy.protectionLevel is Role"))
 	}

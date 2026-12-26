@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	admissionv1 "k8s.io/api/admission/v1"
+	corev1 "k8s.io/api/core/v1"
 
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -1645,6 +1646,12 @@ func TestValidateEvictionStrategyBudget(t *testing.T) {
 		useEmptyRoleMap   bool
 		omitProtectionVal bool
 	}{
+		{name: "reject ServingGroup roleMinAvail", protection: workloadv1alpha1.ProtectionLevelServingGroup, wantAllowed: false, minAvailable: intstrPtr(intstr.FromInt(1)), roleMinAvail: map[string]intstr.IntOrString{"decode": intstr.FromInt(1)}, wantMessage: "roleMinAvailable requires protectionLevel Role"},
+		{name: "reject ServingGroup roleMinAvail zero", protection: workloadv1alpha1.ProtectionLevelServingGroup, wantAllowed: false, minAvailable: intstrPtr(intstr.FromInt(1)), roleMinAvail: map[string]intstr.IntOrString{"decode": intstr.FromInt(0)}, wantMessage: "roleMinAvailable requires protectionLevel Role"},
+		{name: "reject ServingGroup roleMaxUnavail", protection: workloadv1alpha1.ProtectionLevelServingGroup, wantAllowed: false, minAvailable: intstrPtr(intstr.FromInt(1)), roleMaxUnavail: map[string]intstr.IntOrString{"decode": intstr.FromInt(1)}, wantMessage: "roleMaxUnavailable requires protectionLevel Role"},
+		{name: "reject Role maxUnavailable", protection: workloadv1alpha1.ProtectionLevelRole, wantAllowed: false, roleMinAvail: map[string]intstr.IntOrString{"decode": intstr.FromInt(1)}, maxUnavailable: intstrPtr(intstr.FromInt(1)), wantMessage: "maxUnavailable requires protectionLevel ServingGroup"},
+		{name: "reject Role minAvailable", protection: workloadv1alpha1.ProtectionLevelRole, wantAllowed: false, roleMinAvail: map[string]intstr.IntOrString{"decode": intstr.FromInt(1)}, minAvailable: intstrPtr(intstr.FromInt(1)), wantMessage: "minAvailable requires protectionLevel ServingGroup"},
+		{name: "reject Role minAvailable zero", protection: workloadv1alpha1.ProtectionLevelRole, wantAllowed: false, roleMinAvail: map[string]intstr.IntOrString{"decode": intstr.FromInt(1)}, minAvailable: intstrPtr(intstr.FromInt(0)), wantMessage: "minAvailable requires protectionLevel ServingGroup"},
 		{
 			name:        "reject servingGroup without minAvailable",
 			protection:  workloadv1alpha1.ProtectionLevelServingGroup,
@@ -1813,13 +1820,14 @@ func TestValidateEvictionStrategyBudget(t *testing.T) {
 			wantAllowed: true,
 		},
 		{
-			name:         "role ignores global minAvailable",
+			name:         "reject role with servingGroup minAvailable",
 			protection:   workloadv1alpha1.ProtectionLevelRole,
 			minAvailable: intstrPtr(intstr.FromInt(4)),
 			roleMinAvail: map[string]intstr.IntOrString{
 				"decode": intstr.FromInt(1),
 			},
-			wantAllowed: true,
+			wantAllowed: false,
+			wantMessage: "minAvailable requires protectionLevel ServingGroup",
 		},
 		{
 			name:              "empty protectionLevel defaults to servingGroup and requires minAvailable",
@@ -1937,4 +1945,71 @@ func TestValidGeneratedNameLengthCountsSurgeOrdinals(t *testing.T) {
 	roleSurgeFits := roleSurge.DeepCopy()
 	roleSurgeFits.Spec.Template.Roles[0].Replicas = ptr.To[int32](8)
 	assert.Empty(t, validGeneratedNameLength(roleSurgeFits), "the last surge Role is prefill-9")
+}
+
+func TestValidateEvictionStrategyMixedLevelErrors(t *testing.T) {
+	ms := &workloadv1alpha1.ModelServing{
+		Spec: workloadv1alpha1.ModelServingSpec{
+			RolloutStrategy: &workloadv1alpha1.RolloutStrategy{
+				EvictionStrategy: &workloadv1alpha1.EvictionStrategySpec{
+					RoleMinAvailable: map[string]intstr.IntOrString{"decode": intstr.FromInt(0)},
+				},
+			},
+		},
+	}
+	errs := validateEvictionStrategy(ms)
+	assert.Len(t, errs, 2)
+	assert.Contains(t, errs.ToAggregate().Error(), "roleMinAvailable requires protectionLevel Role")
+	assert.Contains(t, errs.ToAggregate().Error(), "one of minAvailable or maxUnavailable is required")
+	ms.Spec.RolloutStrategy.EvictionStrategy.MinAvailable = intstrPtr(intstr.FromInt(0))
+	ms.Spec.RolloutStrategy.EvictionStrategy.RoleMinAvailable = map[string]intstr.IntOrString{}
+	assert.Empty(t, validateEvictionStrategy(ms))
+}
+
+func TestValidateEvictionStrategyUpdateRejectsMixedLevels(t *testing.T) {
+	old := &workloadv1alpha1.ModelServing{
+		ObjectMeta: v1.ObjectMeta{Name: "eviction-test"},
+		Spec: workloadv1alpha1.ModelServingSpec{
+			Replicas: ptr.To[int32](2),
+			Template: workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{{Name: "decode", Replicas: ptr.To[int32](2)}}},
+			RolloutStrategy: &workloadv1alpha1.RolloutStrategy{EvictionStrategy: &workloadv1alpha1.EvictionStrategySpec{
+				ProtectionLevel:  workloadv1alpha1.ProtectionLevelRole,
+				RoleMinAvailable: map[string]intstr.IntOrString{"decode": intstr.FromInt(1)},
+			}},
+		},
+	}
+	old.Spec.Template.Roles[0].EntryTemplate.Spec.Containers = []corev1.Container{{Name: "engine", Image: "test:latest"}}
+	validator := NewModelServingValidator()
+	current := old.DeepCopy()
+	allowed, reason := validator.validateModelServingUpdate(old, current)
+	assert.True(t, allowed, reason)
+	current.Spec.RolloutStrategy.EvictionStrategy.MinAvailable = intstrPtr(intstr.FromInt(0))
+	allowed, reason = validator.validateModelServingUpdate(old, current)
+	assert.False(t, allowed)
+	assert.Contains(t, reason, "minAvailable requires protectionLevel ServingGroup")
+	// Simulate an object admitted before cross-level validation was introduced.
+	old = current.DeepCopy()
+	for _, tc := range []struct {
+		name    string
+		change  func(*workloadv1alpha1.ModelServing)
+		allowed bool
+	}{
+		{"scale", func(ms *workloadv1alpha1.ModelServing) { ms.Spec.Replicas = ptr.To[int32](3) }, true},
+		{"image", func(ms *workloadv1alpha1.ModelServing) {
+			ms.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "test:next"
+		}, true},
+		{"budget changed", func(ms *workloadv1alpha1.ModelServing) {
+			ms.Spec.RolloutStrategy.EvictionStrategy.RoleMinAvailable["decode"] = intstr.FromInt(0)
+		}, false},
+		{"correct mixed budget", func(ms *workloadv1alpha1.ModelServing) { ms.Spec.RolloutStrategy.EvictionStrategy.MinAvailable = nil }, true},
+		{"original validation retained", func(ms *workloadv1alpha1.ModelServing) { ms.Spec.Template.Roles[0].Replicas = ptr.To[int32](0) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			updated := old.DeepCopy()
+			tc.change(updated)
+			allowed, reason := validator.validateModelServingUpdate(old, updated)
+			assert.Equal(t, tc.allowed, allowed, reason)
+		})
+	}
+
 }
