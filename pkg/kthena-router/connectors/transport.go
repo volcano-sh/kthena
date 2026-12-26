@@ -151,8 +151,13 @@ func decoderProxy(c *gin.Context, req *http.Request, timeout time.Duration, rt h
 	// (input_tokens/output_tokens) and streaming terminal events
 	// (response.completed/incomplete/failed, no `data: [DONE]`). Route it through
 	// the shared provider response parser instead of the Chat Completions helpers.
-	if isResponsesRequest(c, req) {
-		parser := providers.DefaultAdapter().ResponseParser(c, "/v1/responses")
+	// The Anthropic Messages API has its own usage shape and events as well.
+	if isResponsesRequest(c, req) || isMessagesRequest(c, req) {
+		path := "/v1/messages"
+		if isResponsesRequest(c, req) {
+			path = "/v1/responses"
+		}
+		parser := providers.DefaultAdapter().ResponseParser(c, path)
 		if stream {
 			outputTokens, err := providers.ForwardStream(c, resp.Body, parser, nil)
 			if err != nil {
@@ -278,6 +283,12 @@ func isResponsesRequest(c *gin.Context, req *http.Request) bool {
 	return isResponsesPath(originalRequestPath(c, req)) || isResponsesPath(req.URL.Path)
 }
 
+// isMessagesRequest reports whether req targets the Anthropic Messages API. Like
+// isResponsesRequest, it checks both the original and the current request path.
+func isMessagesRequest(c *gin.Context, req *http.Request) bool {
+	return originalRequestPath(c, req) == "/v1/messages" || req.URL.Path == "/v1/messages"
+}
+
 // responsesPrefillPath resolves the path preparePrefillBody uses to choose between
 // Responses (max_output_tokens) and Chat Completions (max_tokens) prefill-body
 // shaping. It defers to isResponsesRequest so every prefill-body call site — the
@@ -324,8 +335,8 @@ func AddTokenUsage(c *gin.Context, reqBody map[string]interface{}) map[string]in
 	// API has no equivalent request-side flag and always returns usage in the
 	// response body or terminal stream event, so neither field must be injected
 	// here. This guard covers the nixl/sglang PD decode paths, which call
-	// AddTokenUsage directly.
-	if c != nil && c.Request != nil && isResponsesRequest(c, c.Request) {
+	// AddTokenUsage directly. The same holds for the Anthropic Messages API.
+	if c != nil && c.Request != nil && (isResponsesRequest(c, c.Request) || isMessagesRequest(c, c.Request)) {
 		return reqBody
 	}
 	// Check if streaming is enabled

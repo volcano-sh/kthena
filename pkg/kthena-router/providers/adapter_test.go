@@ -1229,3 +1229,20 @@ func TestForwardStreamKeepsUsageReadBeforeDisconnect(t *testing.T) {
 		})
 	}
 }
+
+func TestDefaultAdapterResponseParser(t *testing.T) {
+	tests := []struct {
+		path string
+		want ResponseUsageParser
+	}{
+		{"/v1/messages", &anthropicUsageParser{}},
+		{"/v1/responses", &openAIResponsesUsageParser{}},
+		{"/v1/chat/completions", &openAIUsageParser{}},
+		{"/v1/messages/count_tokens", &openAIUsageParser{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.path, func(t *testing.T) {
+			assert.IsType(t, tt.want, DefaultAdapter().ResponseParser(nil, tt.path))
+		})
+	}
+}

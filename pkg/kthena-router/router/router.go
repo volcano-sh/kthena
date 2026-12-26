@@ -1566,6 +1566,9 @@ func proxyRequest(
 	path := originalRequestPath(c, req)
 	if isResponsesRequest(c, req) {
 		path = "/v1/responses"
+	} else if req.URL.Path == "/v1/messages" {
+		// The path may have been rewritten to the Messages API.
+		path = "/v1/messages"
 	}
 	parser := providers.DefaultAdapter().ResponseParser(c, path)
 	return forwardResponseWithUsageParser(c, resp, stream, parser, onUsage)

@@ -162,7 +162,7 @@ func withMetricsEndpoint(handler http.Handler) http.Handler {
 			fmt.Fprint(w, `{"data":[]}`)
 			return
 		}
-		if r.URL.Path != "/v1/chat/completions" && r.URL.Path != "/v1/responses" {
+		if r.URL.Path != "/v1/chat/completions" && r.URL.Path != "/v1/responses" && r.URL.Path != "/v1/messages" {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
@@ -6001,4 +6001,107 @@ func TestRouter_ProxyToPDDisaggregated_ReturnsCancellationWhenLastPairFails(t *t
 	assert.Equal(t, int32(2), mockConnector.calls.Load())
 	assert.Equal(t, int32(2), activeContextCalls.Load())
 	assert.Empty(t, w.Body.String())
+}
+
+func TestProxyRequest_MessagesUsageAfterURLRewrite(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"type":"message","usage":{"input_tokens":11,"output_tokens":7}}`)
+	}))
+	defer backend.Close()
+	backendURL, err := url.Parse(backend.URL)
+	require.NoError(t, err)
+	port, err := strconv.Atoi(backendURL.Port())
+	require.NoError(t, err)
+	c, _ := gin.CreateTestContext(connectors.CreateTestResponseRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, backend.URL+"/v1/messages", nil)
+	c.Set(accesslog.AccessLogContextKey, accesslog.NewAccessLogContext("req-1", http.MethodPost, "/llm/v1/messages", "HTTP/1.1", ""))
+
+	var got providers.TokenUsage
+	err = proxyRequest(c, c.Request, backendURL.Hostname(), int32(port), false, 0, http.DefaultTransport, func(u providers.TokenUsage) { got = u })
+	require.NoError(t, err)
+	assert.Equal(t, providers.TokenUsage{PromptTokens: 11, CompletionTokens: 7, TotalTokens: 18}, got)
+}
+
+// Engines such as vLLM and SGLang serve the Anthropic Messages API next to the
+// OpenAI APIs. Its output tokens must count like those of the other APIs.
+func TestRouter_HandlerFunc_InClusterOutputTokensByAPI(t *testing.T) {
+	chatBody := `{"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}`
+	chatStream := `data: {"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}` + "\n\ndata: [DONE]\n\n"
+	messagesBody := `{"type":"message","usage":{"input_tokens":11,"output_tokens":7}}`
+	// SGLang reports input_tokens only in message_start.
+	messagesStream := "event: message_start\n" +
+		`data: {"type":"message_start","message":{"usage":{"input_tokens":11,"output_tokens":0}}}` + "\n\n" +
+		"event: message_delta\n" +
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}` + "\n\n" +
+		"event: message_stop\n" +
+		`data: {"type":"message_stop"}` + "\n\n"
+
+	tests := []struct {
+		name     string
+		path     string
+		stream   bool
+		response string
+	}{
+		{"chat completions", "/v1/chat/completions", false, chatBody},
+		{"chat completions stream", "/v1/chat/completions", true, chatStream},
+		{"messages", "/v1/messages", false, messagesBody},
+		{"messages stream", "/v1/messages", true, messagesStream},
+	}
+	for _, disaggregated := range []bool{false, true} {
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("%s/disaggregated=%t", tt.name, disaggregated), func(t *testing.T) {
+				var lastBody map[string]interface{}
+				router, store, backend := setupTestRouter(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					lastBody = nil
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&lastBody))
+					if tt.stream {
+						w.Header().Set("Content-Type", "text/event-stream")
+					}
+					fmt.Fprint(w, tt.response)
+				}))
+				defer backend.Close()
+				backendURL, err := url.Parse(backend.URL)
+				require.NoError(t, err)
+				const model = "tokens-by-api"
+				registerResponsesModelServer(t, store, backendURL, model, "")
+				if disaggregated {
+					ms := store.GetModelServer(types.NamespacedName{Namespace: "default", Name: "resp-ms"}).DeepCopy()
+					ms.Spec.WorkloadSelector = &aiv1alpha1.WorkloadSelector{PDGroup: &aiv1alpha1.PDGroup{
+						GroupKey:      "group",
+						DecodeLabels:  map[string]string{"app": "decode"},
+						PrefillLabels: map[string]string{"app": "prefill"},
+					}}
+					require.NoError(t, store.AddOrUpdateModelServer(ms, nil))
+					for _, role := range []string{"decode", "prefill"} {
+						require.NoError(t, store.AddOrUpdatePod(&corev1.Pod{
+							ObjectMeta: v1.ObjectMeta{Name: role, Namespace: "default", Labels: map[string]string{"app": role, "group": "g"}},
+							Status:     corev1.PodStatus{PodIP: backendURL.Hostname(), Phase: corev1.PodRunning},
+						}, []*aiv1alpha1.ModelServer{ms}))
+					}
+				}
+				limit := uint32(7)
+				require.NoError(t, router.loadRateLimiter.AddOrUpdateLimiter(model, &aiv1alpha1.RateLimit{
+					OutputTokensPerUnit: &limit, Unit: aiv1alpha1.Hour,
+				}))
+				send := func() *connectors.TestResponseRecorder {
+					w := connectors.CreateTestResponseRecorder()
+					c, _ := gin.CreateTestContext(w)
+					c.Request = httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(fmt.Sprintf(
+						`{"model":%q,"max_tokens":64,"stream":%t,"messages":[{"role":"user","content":"hi"}]}`, model, tt.stream)))
+					router.HandlerFunc()(c)
+					return w
+				}
+
+				before := outputTokenMetricValue(t, router, model, tt.path)
+				w := send()
+				assert.Equal(t, http.StatusOK, w.Code)
+				if tt.path == "/v1/messages" {
+					assert.Equal(t, tt.response, w.Body.String())
+					assert.NotContains(t, lastBody, "stream_options")
+				}
+				assert.Equal(t, float64(7), outputTokenMetricValue(t, router, model, tt.path)-before)
+				assert.Equal(t, http.StatusTooManyRequests, send().Code, "the first response used up the output token limit")
+			})
+		}
+	}
 }
