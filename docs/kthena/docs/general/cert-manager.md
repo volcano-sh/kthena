@@ -80,6 +80,10 @@ rules:
     verbs: [ "create", "get", "list", "watch" ]
 ```
 
+The service account also needs `get` and `update` on the admission webhook
+configurations it manages. The router updates its validating configuration.
+The controller-manager updates its validating and mutating configurations.
+
 ## Mode 2: CertManager Integration (For Production)
 
 Kthena supports integration with [cert-manager](https://cert-manager.io/) for production-grade certificate management. cert-manager handles certificate lifecycle management including issuance, renewal, and rotation.
@@ -214,6 +218,45 @@ Error: connection refused when calling webhook
 kubectl get certificates -n <namespace>
 kubectl describe secret <webhook-secret-name> -n <namespace>
 ```
+
+#### Empty Webhook CA Bundle in Auto Mode
+
+With `global.certManagementMode: auto`, Kthena fills each webhook's
+`clientConfig.caBundle` during startup. It waits for the webhook configuration
+to appear and retries update conflicts within a five-minute window per
+configuration. Backfill runs in the background while the component starts.
+If the retry window expires or a non-retryable API error occurs, the component
+exits. An empty bundle can lead to an `x509: certificate signed by unknown
+authority` error when the API server calls the webhook.
+
+Check the bundle on each webhook entry without printing the certificate.
+The commands below check the default configuration names. For a
+namespace-scoped router, use the name shown in the startup log:
+
+```bash
+kubectl get validatingwebhookconfiguration kthena-router-validating-webhook -o json \
+  | jq -r '.webhooks[] | [.name, (if (.clientConfig.caBundle // "") == "" then "missing" else "set" end)] | @tsv'
+
+kubectl get validatingwebhookconfiguration kthena-controller-manager-validating-webhook -o json \
+  | jq -r '.webhooks[] | [.name, (if (.clientConfig.caBundle // "") == "" then "missing" else "set" end)] | @tsv'
+
+kubectl get mutatingwebhookconfiguration kthena-controller-manager-mutating-webhook -o json \
+  | jq -r '.webhooks[] | [.name, (if (.clientConfig.caBundle // "") == "" then "missing" else "set" end)] | @tsv'
+```
+
+If the configuration is missing, check that Helm rendered and installed it
+with the component's webhook enabled. If the bundle is missing, check the
+affected component's startup logs for the configuration name and API error:
+
+```bash
+kubectl logs -n kthena-system deployment/kthena-router
+kubectl logs -n kthena-system deployment/kthena-controller-manager
+```
+
+A `forbidden` error on the configuration points to the component's service
+account permissions. Check that it can get and update that webhook
+configuration. If the container is restarting, use `kubectl logs --previous`
+to see the error from the last container.
 
 #### DNS Resolution Issues
 
