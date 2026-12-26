@@ -352,6 +352,7 @@ func TestRouterConfigUpdate(t *testing.T) {
 
 func TestSessionSticky(t *testing.T) {
 	router.TestSessionStickyShared(t, testCtx, testNamespace, true, kthenaNamespace)
+	router.TestSessionAffinityModeShared(t, testCtx, testNamespace, true, kthenaNamespace)
 }
 
 // TestSessionBoost verifies the basic session boost scheduling behavior.

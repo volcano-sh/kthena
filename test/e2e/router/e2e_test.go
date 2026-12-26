@@ -213,6 +213,7 @@ func TestRouterConfigUpdate(t *testing.T) {
 // TestSessionSticky runs session affinity e2e (random scheduler + debug pod header).
 func TestSessionSticky(t *testing.T) {
 	TestSessionStickyShared(t, testCtx, testNamespace, false, kthenaNamespace)
+	TestSessionAffinityModeShared(t, testCtx, testNamespace, false, kthenaNamespace)
 }
 
 // TestSessionBoost verifies the basic session boost scheduling behavior.

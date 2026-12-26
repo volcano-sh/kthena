@@ -18,6 +18,10 @@ limitations under the License.
 
 package v1alpha1
 
+import (
+	networkingv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
+)
+
 // SessionStickyApplyConfiguration represents a declarative configuration of the SessionSticky type for use
 // with apply.
 //
@@ -30,6 +34,14 @@ type SessionStickyApplyConfiguration struct {
 	SessionAffinitySeconds *int32 `json:"sessionAffinitySeconds,omitempty"`
 	// Sources are evaluated in order; the first non-empty extracted value is the session key.
 	Sources []SessionKeySourceApplyConfiguration `json:"sources,omitempty"`
+	// Mode is Hard or Soft. Omitted or Hard keeps the current pin-and-skip-score
+	// behavior. Soft keeps scoring and adds a weighted affinity bonus to the
+	// bound backend.
+	Mode *networkingv1alpha1.SessionAffinityMode `json:"mode,omitempty"`
+	// Weight is the Soft affinity score multiplier. The bound backend receives
+	// 100 * weight extra score. Valid only when mode is Soft. When unset, Soft
+	// uses 2.
+	Weight *int32 `json:"weight,omitempty"`
 }
 
 // SessionStickyApplyConfiguration constructs a declarative configuration of the SessionSticky type for use with
@@ -56,5 +68,21 @@ func (b *SessionStickyApplyConfiguration) WithSources(values ...*SessionKeySourc
 		}
 		b.Sources = append(b.Sources, *values[i])
 	}
+	return b
+}
+
+// WithMode sets the Mode field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Mode field is set to the value of the last call.
+func (b *SessionStickyApplyConfiguration) WithMode(value networkingv1alpha1.SessionAffinityMode) *SessionStickyApplyConfiguration {
+	b.Mode = &value
+	return b
+}
+
+// WithWeight sets the Weight field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Weight field is set to the value of the last call.
+func (b *SessionStickyApplyConfiguration) WithWeight(value int32) *SessionStickyApplyConfiguration {
+	b.Weight = &value
 	return b
 }

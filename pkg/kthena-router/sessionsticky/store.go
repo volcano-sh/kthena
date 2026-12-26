@@ -36,6 +36,10 @@ type Store interface {
 	// Commit sets or refreshes binding; returns the canonical binding
 	// (may differ when another replica wins under Redis).
 	Commit(ctx context.Context, key string, binding Binding, ttl time.Duration) (Binding, error)
+	// Rebind replaces expected with next when the stored binding is still
+	// expected, or writes next when the key is missing. A newer binding
+	// written by another request is left unchanged and returned.
+	Rebind(ctx context.Context, key string, expected, next Binding, ttl time.Duration) (Binding, error)
 	Close() error
 }
 
@@ -158,6 +162,27 @@ func (s *MemoryStore) Commit(_ context.Context, key string, binding Binding, ttl
 	return binding, nil
 }
 
+func (s *MemoryStore) Rebind(_ context.Context, key string, expected, next Binding, ttl time.Duration) (Binding, error) {
+	if !next.Valid() {
+		return Binding{}, fmt.Errorf("invalid session sticky binding")
+	}
+	if ttl <= 0 {
+		ttl = time.Second
+	}
+	now := time.Now()
+	until := now.Add(ttl)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cur, ok := s.m[key]
+	if ok && cur.until.After(now) && cur.binding.Valid() && !cur.binding.Equal(expected) {
+		return cur.binding, nil
+	}
+	s.m[key] = memoryEntry{binding: next, until: until}
+	return next, nil
+}
+
 func (s *MemoryStore) Close() error {
 	s.stopOnce.Do(func() { close(s.stopCh) })
 	s.wg.Wait()
@@ -185,6 +210,20 @@ elseif ms == ARGV[1] and pod == ARGV[2] and (prefill or '') == ARGV[3] then
 else
   return {ms, pod, prefill or ''}
 end
+`
+
+// stickyRebindScript: write next if the key is missing or still holds expected;
+// otherwise return the newer stored binding.
+const stickyRebindScript = `
+local ms = redis.call('HGET', KEYS[1], 'modelServer')
+local pod = redis.call('HGET', KEYS[1], 'pod')
+local prefill = redis.call('HGET', KEYS[1], 'prefillPod')
+if (not ms) or (not pod) or (ms == ARGV[1] and pod == ARGV[2] and (prefill or '') == ARGV[3]) then
+  redis.call('HSET', KEYS[1], 'modelServer', ARGV[4], 'pod', ARGV[5], 'prefillPod', ARGV[6])
+  redis.call('EXPIRE', KEYS[1], tonumber(ARGV[7]))
+  return {ARGV[4], ARGV[5], ARGV[6]}
+end
+return {ms, pod, prefill or ''}
 `
 
 func NewRedisStore(addr string) (*RedisStore, error) {
@@ -237,6 +276,27 @@ func (s *RedisStore) Commit(ctx context.Context, key string, binding Binding, tt
 	out, ok := bindingFromLuaResult(res)
 	if !ok {
 		return binding, nil
+	}
+	return out, nil
+}
+
+func (s *RedisStore) Rebind(ctx context.Context, key string, expected, next Binding, ttl time.Duration) (Binding, error) {
+	if !next.Valid() {
+		return Binding{}, fmt.Errorf("invalid session sticky binding")
+	}
+	sec := int(ttl / time.Second)
+	if sec < 1 {
+		sec = 1
+	}
+	res, err := s.rdb.Eval(ctx, stickyRebindScript, []string{key},
+		expected.ModelServer, expected.Pod, expected.PrefillPod,
+		next.ModelServer, next.Pod, next.PrefillPod, sec).Result()
+	if err != nil {
+		return next, err
+	}
+	out, ok := bindingFromLuaResult(res)
+	if !ok {
+		return next, nil
 	}
 	return out, nil
 }

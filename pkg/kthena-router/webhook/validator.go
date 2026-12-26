@@ -295,6 +295,22 @@ func validateSessionSticky(ss *networkingv1alpha1.SessionSticky, ssField *field.
 	if ss.SessionAffinitySeconds != nil && *ss.SessionAffinitySeconds < 1 {
 		allErrs = append(allErrs, field.Invalid(ssField.Child("sessionAffinitySeconds"), *ss.SessionAffinitySeconds, "must be >= 1"))
 	}
+	switch ss.Mode {
+	case "", networkingv1alpha1.SessionAffinityModeHard, networkingv1alpha1.SessionAffinityModeSoft:
+	default:
+		allErrs = append(allErrs, field.NotSupported(ssField.Child("mode"), ss.Mode, []string{
+			string(networkingv1alpha1.SessionAffinityModeHard),
+			string(networkingv1alpha1.SessionAffinityModeSoft),
+		}))
+	}
+	if ss.Weight != nil {
+		if *ss.Weight < 1 {
+			allErrs = append(allErrs, field.Invalid(ssField.Child("weight"), *ss.Weight, "must be >= 1"))
+		}
+		if ss.Mode != networkingv1alpha1.SessionAffinityModeSoft {
+			allErrs = append(allErrs, field.Forbidden(ssField.Child("weight"), "weight is only valid when mode is Soft"))
+		}
+	}
 	for i := range ss.Sources {
 		src := ss.Sources[i]
 		sf := ssField.Child("sources").Index(i)
