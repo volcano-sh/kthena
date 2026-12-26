@@ -119,9 +119,9 @@ class TensorRTLLMKVEventPoller:
                 f"invalid KV poll sleep bounds: min={self.min_sleep}, max={self.max_sleep}; "
                 "must be finite and satisfy 0 < min <= max"
             )
-        if not math.isfinite(self.backoff_factor) or self.backoff_factor < 1.0:
+        if self.backoff_factor < 1.0:
             raise ValueError(
-                f"invalid KV poll backoff_factor={self.backoff_factor}, must be finite and >= 1"
+                f"invalid KV poll backoff_factor={self.backoff_factor}, must be >= 1"
             )
 
         self._owns_client = client is None

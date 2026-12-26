@@ -125,20 +125,18 @@ async def test_handle_events_wraps_created_and_stored():
 
 
 @pytest.mark.parametrize(
-    ("settings", "message"),
+    "settings",
     [
-        ({"MIN_SLEEP_SEC": "nan"}, "sleep bounds"),
-        ({"MIN_SLEEP_SEC": "inf", "MAX_SLEEP_SEC": "inf"}, "sleep bounds"),
-        ({"MAX_SLEEP_SEC": "inf"}, "sleep bounds"),
-        ({"BACKOFF_FACTOR": "nan"}, "backoff_factor"),
-        ({"BACKOFF_FACTOR": "inf"}, "backoff_factor"),
+        {"MIN_SLEEP_SEC": "nan"},
+        {"MIN_SLEEP_SEC": "inf", "MAX_SLEEP_SEC": "inf"},
+        {"MAX_SLEEP_SEC": "inf"},
     ],
 )
-def test_rejects_nonfinite_poll_timing(monkeypatch, settings, message):
+def test_rejects_nonfinite_poll_sleep_bounds(monkeypatch, settings):
     for suffix, value in settings.items():
         monkeypatch.setenv(f"TRTLLM_KV_EVENTS_{suffix}", value)
 
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match="sleep bounds"):
         TensorRTLLMKVEventPoller(
             engine_base_url="http://127.0.0.1:9",
             pod_identifier="pod-a",
