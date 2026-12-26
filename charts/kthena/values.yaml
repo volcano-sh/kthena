@@ -114,6 +114,8 @@ networking:
         keyFile: /etc/tls/tls.key
         # -- Secret name for storing webhook certificates.
         secretName: kthena-router-webhook-certs
+        # -- Service name used by router admission webhooks and their certificates when watchScope.namespace is unset.
+        serviceName: kthena-router-webhook
     # fairness configures the per-model user-fairness queue, which orders requests
     # by each user's recent token usage. It is mutually exclusive with sessionBoost.
     fairness:
