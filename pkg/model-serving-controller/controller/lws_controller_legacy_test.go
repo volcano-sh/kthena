@@ -63,6 +63,7 @@ func TestLWSLegacyChildUpdates(t *testing.T) {
 			lws := &lwsv1.LeaderWorkerSet{ObjectMeta: metav1.ObjectMeta{Name: "legacy", Namespace: "default", UID: "parent"}, Spec: lwsv1.LeaderWorkerSetSpec{Replicas: ptr.To[int32](3), LeaderWorkerTemplate: lwsv1.LeaderWorkerTemplate{Size: ptr.To[int32](2), WorkerTemplate: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "engine", Image: "old"}}}}}}}
 			c := &LWSController{kubeClient: kubefake.NewSimpleClientset()}
 			lws.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers[0].Ports = []corev1.ContainerPort{{ContainerPort: 8100}}
+			lws.Status.HPAPodSelector = "leaderworkerset.sigs.k8s.io/name=legacy,leaderworkerset.sigs.k8s.io/worker-index=0"
 			old := c.constructModelServing(lws).DeepCopy()
 			old.Spec.Plugins = []workload.PluginSpec{{Name: msplugins.LWSLabelsPluginName, Type: workload.PluginTypeBuiltIn}}
 			old.UID = "legacy-child"
