@@ -967,6 +967,9 @@ func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error 
 
 		klog.Errorf("request failed reqID: %s: %v", c.Request.Header.Get("x-request-id"), err)
 		accesslog.SetError(c, "proxy", "request processing failed")
+		// The response may already be partly written, for example when the
+		// backend failed mid-stream, so its status code can still be 200.
+		c.Set("finishReason", "proxy")
 
 		if !c.Writer.Written() {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, "request processing failed")

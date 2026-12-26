@@ -864,6 +864,94 @@ func TestRouter_HandlerFunc_AggregatedMode(t *testing.T) {
 	assert.Equal(t, float64(1), requestCounterValue(t, router, "test-model", "/v1/chat/completions", "200", "successful_request")-requestsBefore)
 }
 
+// TestRouter_HandlerFunc_UpstreamFailureAfterHeaders verifies that a request
+// whose backend fails after the response headers were forwarded is counted as
+// a proxy failure, not as a successful request. The status code stays 200
+// because it has already been sent to the client.
+func TestRouter_HandlerFunc_UpstreamFailureAfterHeaders(t *testing.T) {
+	tests := []struct {
+		name    string
+		body    string
+		backend http.HandlerFunc
+	}{
+		{
+			name: "non-streaming body shorter than Content-Length",
+			body: `{"model": "test-model", "messages": [{"role": "user", "content": "hello"}]}`,
+			backend: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", "1024")
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprint(w, `{"id":"partial"`)
+			},
+		},
+		{
+			name: "streaming response cut after the first chunk",
+			body: `{"model": "test-model", "messages": [{"role": "user", "content": "hello"}], "stream": true}`,
+			backend: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hel\"}}]}\n\n")
+				w.(http.Flusher).Flush()
+				// Drop the connection without the terminating chunk.
+				panic(http.ErrAbortHandler)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			router, store, backend := setupTestRouter(t, tt.backend)
+			t.Cleanup(backend.Close)
+
+			backendURL, err := url.Parse(backend.URL)
+			require.NoError(t, err)
+			backendPort, err := strconv.Atoi(backendURL.Port())
+			require.NoError(t, err)
+
+			modelServer := &aiv1alpha1.ModelServer{
+				ObjectMeta: v1.ObjectMeta{Name: "ms-1", Namespace: "default"},
+				Spec: aiv1alpha1.ModelServerSpec{
+					WorkloadPort:    aiv1alpha1.WorkloadPort{Port: int32(backendPort)},
+					InferenceEngine: "vLLM",
+				},
+			}
+			pod := &corev1.Pod{
+				ObjectMeta: v1.ObjectMeta{Name: "pod-1", Namespace: "default"},
+				Status:     corev1.PodStatus{PodIP: backendURL.Hostname(), Phase: corev1.PodRunning},
+			}
+			modelRoute := &aiv1alpha1.ModelRoute{
+				ObjectMeta: v1.ObjectMeta{Name: "mr-1", Namespace: "default"},
+				Spec: aiv1alpha1.ModelRouteSpec{
+					ModelName: "test-model",
+					Rules: []*aiv1alpha1.Rule{
+						{TargetModels: []*aiv1alpha1.TargetModel{{ModelServerName: "ms-1"}}},
+					},
+				},
+			}
+			require.NoError(t, store.AddOrUpdateModelServer(modelServer, sets.New(types.NamespacedName{Name: "pod-1", Namespace: "default"})))
+			require.NoError(t, store.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{modelServer}))
+			require.NoError(t, store.AddOrUpdateModelRoute(modelRoute))
+
+			w := &closeNotifyRecorder{ResponseRecorder: httptest.NewRecorder(), closeCh: make(chan bool)}
+			c, _ := gin.CreateTestContext(w)
+			c.Request, err = http.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(tt.body))
+			require.NoError(t, err)
+			c.Request.Header.Set("Content-Type", "application/json")
+			successBefore := requestCounterValue(t, router, "test-model", "/v1/chat/completions", "200", "successful_request")
+			proxyBefore := requestCounterValue(t, router, "test-model", "/v1/chat/completions", "200", "proxy")
+
+			router.HandlerFunc()(c)
+
+			assert.Equal(t, http.StatusOK, w.Code)
+			reason, ok := c.Get("finishReason")
+			assert.True(t, ok)
+			assert.Equal(t, "proxy", reason)
+			assert.Equal(t, float64(1), requestCounterValue(t, router, "test-model", "/v1/chat/completions", "200", "proxy")-proxyBefore)
+			assert.Equal(t, float64(0), requestCounterValue(t, router, "test-model", "/v1/chat/completions", "200", "successful_request")-successBefore)
+		})
+	}
+}
+
 // TestRouter_HandlerFunc_MultiModalChat verifies that a chat request carrying
 // media reaches the model server with its content parts unchanged.
 func TestRouter_HandlerFunc_MultiModalChat(t *testing.T) {
