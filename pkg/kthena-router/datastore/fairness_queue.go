@@ -368,70 +368,84 @@ func (pq *RequestPriorityQueue) PushRequest(r *Request) error {
 	return nil
 }
 
-// popWhenAvailable blocks until an item is available or the context is done, then pops one item.
-// Cancelled/timed-out requests are skipped automatically.
-func (pq *RequestPriorityQueue) popWhenAvailable(ctx context.Context) (*Request, error) {
+// popNonBlocking pops and returns the next live (non-cancelled) request without
+// blocking. When the heap is empty or contains only cancelled requests, it MUST
+// strictly return nil instead of waiting on notifyCh so callers like
+// tryBackpressureDequeue return to their outer loop and re-check admission gates
+// before admitting future arrivals.
+func (pq *RequestPriorityQueue) popNonBlocking() *Request {
 	refreshRetries := 0
 	for {
 		pq.mu.Lock()
-		if len(pq.heap) > 0 {
-			req := heap.Pop(pq).(*Request)
+		if len(pq.heap) == 0 {
+			pq.mu.Unlock()
+			return nil
+		}
+		req := heap.Pop(pq).(*Request)
 
-			// Skip cancelled/timed-out requests
-			if req.isCancelled() {
-				pq.metricDecSize(req.ModelName, req.UserID)
-				pq.metricRecordDuration(req.ModelName, req.UserID, time.Since(req.RequestTime))
-				pq.metricIncCancelled(req.ModelName, req.UserID)
-				pq.mu.Unlock()
-				continue
-			}
+		// Skip cancelled/timed-out requests
+		if req.isCancelled() {
+			pq.metricDecSize(req.ModelName, req.UserID)
+			pq.metricRecordDuration(req.ModelName, req.UserID, time.Since(req.RequestTime))
+			pq.metricIncCancelled(req.ModelName, req.UserID)
+			pq.mu.Unlock()
+			continue
+		}
 
-			// Bounded priority refresh: re-evaluate root priority at dequeue time
-			if pq.tokenTracker != nil && pq.config.MaxPriorityRefreshRetries > 0 {
-				newPri, err := CalculateFairnessPriority(
-					pq.tokenTracker,
-					req.UserID,
-					req.ModelName,
-					pq.config.TokenWeight,
-					pq.config.RequestNumWeight,
-				)
-				if err == nil && newPri != req.Priority {
-					req.Priority = newPri
-					// Check if this request should still be dequeued
-					if len(pq.heap) > 0 && newPri > pq.heap[0].Priority {
-						refreshRetries++
-						if pq.metrics != nil {
-							pq.metrics.IncFairnessQueuePriorityRefresh(req.ModelName)
-						}
-						if refreshRetries >= pq.config.MaxPriorityRefreshRetries {
-							heap.Push(pq, req)
-							if pq.shouldRebuildLocked() {
-								pq.rebuildHeap()
-								if pq.metrics != nil {
-									pq.metrics.IncFairnessQueueHeapRebuild(req.ModelName)
-								}
-							}
-							refreshRetries = 0
-							pq.mu.Unlock()
-							continue
-						}
-						// Reinsert with updated priority and retry
+		// Bounded priority refresh: re-evaluate root priority at dequeue time
+		if pq.tokenTracker != nil && pq.config.MaxPriorityRefreshRetries > 0 {
+			newPri, err := CalculateFairnessPriority(
+				pq.tokenTracker,
+				req.UserID,
+				req.ModelName,
+				pq.config.TokenWeight,
+				pq.config.RequestNumWeight,
+			)
+			if err == nil && newPri != req.Priority {
+				req.Priority = newPri
+				// Check if this request should still be dequeued
+				if len(pq.heap) > 0 && newPri > pq.heap[0].Priority {
+					refreshRetries++
+					if pq.metrics != nil {
+						pq.metrics.IncFairnessQueuePriorityRefresh(req.ModelName)
+					}
+					if refreshRetries >= pq.config.MaxPriorityRefreshRetries {
 						heap.Push(pq, req)
+						if pq.shouldRebuildLocked() {
+							pq.rebuildHeap()
+							if pq.metrics != nil {
+								pq.metrics.IncFairnessQueueHeapRebuild(req.ModelName)
+							}
+						}
+						refreshRetries = 0
 						pq.mu.Unlock()
 						continue
 					}
+					// Reinsert with updated priority and retry
+					heap.Push(pq, req)
+					pq.mu.Unlock()
+					continue
 				}
 			}
+		}
 
-			// Update fairness queue size metrics and record queue duration
-			pq.metricDecSize(req.ModelName, req.UserID)
-			pq.metricRecordDuration(req.ModelName, req.UserID, time.Since(req.RequestTime))
-			pq.metricIncDequeue(req.ModelName, req.UserID)
+		// Update fairness queue size metrics and record queue duration
+		pq.metricDecSize(req.ModelName, req.UserID)
+		pq.metricRecordDuration(req.ModelName, req.UserID, time.Since(req.RequestTime))
+		pq.metricIncDequeue(req.ModelName, req.UserID)
 
-			pq.mu.Unlock()
+		pq.mu.Unlock()
+		return req
+	}
+}
+
+// popWhenAvailable blocks until an item is available or the context is done, then pops one item.
+// Cancelled/timed-out requests are skipped automatically.
+func (pq *RequestPriorityQueue) popWhenAvailable(ctx context.Context) (*Request, error) {
+	for {
+		if req := pq.popNonBlocking(); req != nil {
 			return req, nil
 		}
-		pq.mu.Unlock()
 
 		// Wait for notification or cancellation
 		select {
