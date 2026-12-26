@@ -93,6 +93,40 @@ def _make_args():
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base_url", "metrics_path", "expected_path"),
+    [
+        ("http://engine.local:8000", "/metrics", "/metrics"),
+        ("http://engine.local:8000/", "/metrics", "/metrics"),
+        ("http://engine.local:8000/inference/", "metrics", "/inference/metrics"),
+        ("http://engine.local:8000/inference", "metrics", "/inference/metrics"),
+        ("http://engine.local:8000/inference", "", "/inference"),
+        ("http://engine.local:8000/inference/", "", "/inference"),
+    ],
+)
+async def test_metrics_joins_engine_url(base_url, metrics_path, expected_path):
+    args = _make_args()
+    args.engine_base_url = base_url
+    args.engine_metrics_path = metrics_path
+    app = create_application(args)
+
+    def engine_metrics(request):
+        if request.url.path != expected_path:
+            return httpx.Response(404, text=f"Unexpected path: {request.url.path}")
+        return httpx.Response(200, text="# TYPE vllm:num_requests_waiting gauge\nvllm:num_requests_waiting 2\n")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(engine_metrics)) as engine:
+        get_app_state(app).client = engine
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://runtime.local"
+        ) as client:
+            response = await client.get("/metrics")
+
+    assert response.status_code == 200, response.text
+    assert "kthena:num_requests_waiting 2.0" in response.text
+
+
 def test_load_lora_adapter_success(monkeypatch):
     # Arrange: create app and inject fake async client and downloader
     app = create_application(_make_args())
@@ -121,6 +155,32 @@ def test_load_lora_adapter_success(monkeypatch):
         assert resp.status_code == 200
         data = resp.json()
         assert data
+
+
+@pytest.mark.asyncio
+async def test_load_lora_adapter_joins_engine_url(monkeypatch):
+    args = _make_args()
+    args.engine_base_url = "http://engine.local:8000/inference/"
+    app = create_application(args)
+    monkeypatch.setattr(runtime_app, "download_model", lambda *args: None)
+
+    def load_adapter(request):
+        assert request.method == "POST"
+        assert request.url.path == "/inference/v1/load_lora_adapter"
+        return httpx.Response(200, json={"status": "loaded"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(load_adapter)) as engine:
+        get_app_state(app).client = engine
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://runtime.local"
+        ) as client:
+            response = await client.post(
+                "/v1/load_lora_adapter",
+                json={"lora_name": "adapter", "source": "s3://models/adapter", "output_dir": "/models/adapter"},
+            )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "loaded"}
 
 
 def test_unload_lora_adapter_success(monkeypatch):
