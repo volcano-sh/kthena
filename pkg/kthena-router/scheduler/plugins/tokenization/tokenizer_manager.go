@@ -65,6 +65,9 @@ type TokenizerManager struct {
 	// client owns the connection pool shared by the short-lived tokenizer
 	// wrappers created for individual scheduling requests.
 	client *retryablehttp.Client
+	// serviceClient is used for calls to the tokenizer service, which must
+	// not retry 503s.
+	serviceClient *retryablehttp.Client
 
 	// mu guards serviceTokenizers. Service-backed tokenizers are created once
 	// per model and then reused for every prompt.
@@ -76,6 +79,7 @@ func NewTokenizerManager(config TokenizerManagerConfig) *TokenizerManager {
 	return &TokenizerManager{
 		config:            config,
 		client:            newRetryableHTTPClient(),
+		serviceClient:     newServiceTokenizerHTTPClient(),
 		serviceTokenizers: make(map[string]Tokenizer),
 	}
 }
@@ -100,7 +104,7 @@ func (m *TokenizerManager) serviceTokenizerFor(model string) Tokenizer {
 
 	// newHTTPClient (remote_client.go) wraps the shared retryable client with
 	// the per-endpoint base URL.
-	client := newHTTPClient(m.config.Service.Endpoint, m.client)
+	client := newHTTPClient(m.config.Service.Endpoint, m.serviceClient)
 	tok, err := newRemoteTokenizer(config, client, false)
 	if err != nil {
 		klog.Warningf("TokenizerManager: failed to create service tokenizer for model %s at %s: %v",

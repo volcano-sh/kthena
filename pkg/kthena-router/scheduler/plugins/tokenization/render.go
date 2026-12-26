@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hashicorp/go-retryablehttp"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/common"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/datastore"
 	"k8s.io/klog/v2"
@@ -232,7 +233,7 @@ func (m *TokenizerManager) RenderPrompt(
 				return nil, fmt.Errorf("prompt for model %s holds media passed by URL, which the tokenizer service does not render", model)
 			}
 		} else {
-			result, err := m.renderWith(ctx, m.config.Service.Endpoint, path, request)
+			result, err := renderWith(ctx, m.serviceClient, m.config.Service.Endpoint, path, request)
 			if err == nil {
 				return result, nil
 			}
@@ -247,7 +248,7 @@ func (m *TokenizerManager) RenderPrompt(
 	if !ok {
 		return nil, fmt.Errorf("no vLLM pod to render prompt for model %s", model)
 	}
-	return m.renderWith(ctx, endpoint, path, request)
+	return renderWith(ctx, m.client, endpoint, path, request)
 }
 
 // mediaURLFields are the content part fields vLLM fetches media from. vLLM
@@ -351,10 +352,10 @@ func isDataURL(url string) bool {
 	return len(url) >= len("data:") && strings.EqualFold(url[:len("data:")], "data:")
 }
 
-func (m *TokenizerManager) renderWith(ctx context.Context, endpoint, path string, request interface{}) (*RenderResult, error) {
+func renderWith(ctx context.Context, client *retryablehttp.Client, endpoint, path string, request interface{}) (*RenderResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, renderTimeout)
 	defer cancel()
-	data, err := newHTTPClient(endpoint, m.client).Post(ctx, path, request)
+	data, err := newHTTPClient(endpoint, client).Post(ctx, path, request)
 	if err != nil {
 		return nil, fmt.Errorf("render request to %s failed: %w", endpoint, err)
 	}

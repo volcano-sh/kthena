@@ -129,6 +129,7 @@ Service environment variables (advanced, set via `extraEnv`):
 | `RENDERER_MAX_RESTARTS`            | `3`        | Consecutive restarts allowed for a crashed renderer                            |
 | `RENDERER_STABLE_WINDOW_SECONDS`   | `600`      | How long a renderer must run while ready before its budget is restored         |
 | `MAX_REQUEST_BODY_BYTES`           | `10485760` | Max proxied request body; raise it for larger inline media. Larger requests get `413` and the router falls back to engine rendering (unless fallback is disabled) |
+| `RENDERER_MAX_IN_FLIGHT`           | `0`        | Max concurrent requests proxied to one renderer; `0` = unlimited               |
 | `HF_TOKEN`                         | —          | Hugging Face token for gated models                                            |
 | `HF_ENDPOINT`                      | —          | Alternative Hugging Face endpoint, e.g. a private mirror                       |
 
@@ -153,7 +154,7 @@ Service environment variables (advanced, set via `extraEnv`):
    Look for `"status": "ready"` for the model you want to test. For the `qwen3` mapping above, the response looks like this:
 
    ```json
-   {"models": [{"model": "qwen3", "source": "/models/qwen3", "status": "ready", "port": 8200, "restarts": 0, "lastError": ""}]}
+   {"models": [{"model": "qwen3", "source": "/models/qwen3", "status": "ready", "port": 8200, "restarts": 0, "inFlight": 0, "lastError": ""}]}
    ```
 
 3. Tokenize directly against the service. Substitute a model name listed as ready in the previous step:

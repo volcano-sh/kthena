@@ -25,6 +25,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -55,6 +56,7 @@ type RendererInfo struct {
 	Status    string `json:"status"`
 	Port      int    `json:"port"`
 	Restarts  int    `json:"restarts"`
+	InFlight  int64  `json:"inFlight"`
 	LastError string `json:"lastError"`
 }
 
@@ -75,6 +77,11 @@ type renderer struct {
 	// readyAt would not do: it keeps growing while the process is dead.
 	readyAt  time.Time
 	exitedAt time.Time
+
+	// inFlight counts requests currently being proxied to this renderer. It
+	// is atomic because releases happen without m.mu, possibly after the
+	// renderer was removed.
+	inFlight atomic.Int64
 
 	cmd    *exec.Cmd
 	cancel context.CancelFunc
@@ -200,6 +207,7 @@ func (m *RendererManager) Snapshot() []RendererInfo {
 			Status:    string(r.status),
 			Port:      r.port,
 			Restarts:  r.restarts,
+			InFlight:  r.inFlight.Load(),
 			LastError: r.lastErr,
 		})
 	}
@@ -410,4 +418,28 @@ func (m *RendererManager) restartCrashed() {
 			r.model, r.budgetUsed, m.config.RendererMaxRestarts)
 		go m.launch(r)
 	}
+}
+
+// AcquireEndpoint returns the endpoint of the ready renderer for model and
+// reserves one of its in-flight slots. The returned release func frees that
+// slot on the same renderer, even if SetModels has since removed or replaced
+// it; calling it more than once has no further effect. ok is false when the
+// model has no ready renderer or, with atCapacity set, when the renderer
+// already has Config.RendererMaxInFlight requests in flight.
+func (m *RendererManager) AcquireEndpoint(model string) (endpoint string, release func(), ok bool, atCapacity bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, exists := m.renderers[model]
+	if !exists || r.status != StatusReady {
+		return "", nil, false, false
+	}
+	// Acquires are serialized by m.mu and releases only decrement, so the
+	// check and the increment cannot overshoot the limit.
+	if limit := int64(m.config.RendererMaxInFlight); limit > 0 && r.inFlight.Load() >= limit {
+		klog.V(4).Infof("Renderer for model %s at capacity (%d in flight)", model, limit)
+		return "", nil, false, true
+	}
+	r.inFlight.Add(1)
+	var once sync.Once
+	return r.endpoint(), func() { once.Do(func() { r.inFlight.Add(-1) }) }, true, false
 }
