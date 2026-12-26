@@ -1078,6 +1078,10 @@ func (c *ModelServingController) scaleUpServingGroups(ctx context.Context, ms *w
 	if err != nil {
 		return err
 	}
+	joinRoleRollout, err := c.newServingGroupJoinsRoleRollout(ms, newRevision)
+	if err != nil {
+		return err
+	}
 	existingOrdinals := make([]int, 0, len(servingGroupList))
 	for _, group := range servingGroupList {
 		_, ordinal := utils.GetParentNameAndOrdinal(group.Name)
@@ -1088,7 +1092,8 @@ func (c *ModelServingController) scaleUpServingGroups(ctx context.Context, ms *w
 	var scaleUpErr error
 	forEachMissingOrdinal(expectedCount, existingOrdinals, max(0, expectedCount-len(servingGroupList)), func(ordinal int) bool {
 		revision := newRevision
-		if ordinal < partition && ms.Status.CurrentRevision != "" {
+		// A new group joins an unfinished partitioned Role rollout from CurrentRevision.
+		if (ordinal < partition || joinRoleRollout) && ms.Status.CurrentRevision != "" {
 			revision = ms.Status.CurrentRevision
 		}
 		// Persistence happens before reconciliation. Both desired and protected
@@ -3090,6 +3095,24 @@ func rolePartition(ms *workloadv1alpha1.ModelServing, role workloadv1alpha1.Role
 		return nil
 	}
 	return role.Partition
+}
+
+// newServingGroupJoinsRoleRollout reports whether a partitioned Role rollout is unfinished.
+func (c *ModelServingController) newServingGroupJoinsRoleRollout(ms *workloadv1alpha1.ModelServing, newRevision string) (bool, error) {
+	if servingGroupRollout(ms) || ms.Status.CurrentRevision == "" || ms.Status.CurrentRevision == newRevision {
+		return false, nil
+	}
+	// Coordination alone does not count: a new group has no old instances for its gate to protect.
+	for _, role := range ms.Spec.Template.Roles {
+		partition, _, err := c.getPartition(rolePartition(ms, role), roleReplicas(role))
+		if err != nil {
+			return false, err
+		}
+		if partition > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func modelServingReplicas(ms *workloadv1alpha1.ModelServing) int {
