@@ -24,6 +24,7 @@ import (
 
 	dto "github.com/prometheus/client_model/go"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/klog/v2"
 
 	"github.com/volcano-sh/kthena/pkg/kthena-router/backend/metrics"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/backend/vllm"
@@ -38,7 +39,27 @@ var (
 	RequestRunningNum = "trtllm:num_requests_running"
 )
 
+// Latency histograms that trtllm-serve exposes on /prometheus/metrics when
+// return_perf_metrics is enabled. v1.2.0 added the trtllm_ prefix, and v1.1.0
+// serves the same histograms without it.
 var (
+	TTFT       = "trtllm_time_to_first_token_seconds"
+	TPOT       = "trtllm_time_per_output_token_seconds"
+	LegacyTTFT = "time_to_first_token_seconds"
+	LegacyTPOT = "time_per_output_token_seconds"
+)
+
+var (
+	// HistogramMetrics lists, for each router metric, the names it is read
+	// from, in order of preference.
+	HistogramMetrics = []struct {
+		Name    string
+		Sources []string
+	}{
+		{Name: utils.TTFT, Sources: []string{TTFT, LegacyTTFT}},
+		{Name: utils.TPOT, Sources: []string{TPOT, LegacyTPOT}},
+	}
+
 	CounterAndGaugeMetrics = []string{
 		KVCacheUsage,
 		RequestWaitingNum,
@@ -77,7 +98,27 @@ func (engine *tensorrtllmEngine) GetPodMetrics(pod *corev1.Pod, port uint32) (ma
 		port = 8000
 	}
 	url := metrics.PodEndpointURL(pod.Status.PodIP, port, "/metrics")
-	return fetchJSONMetrics(url)
+	allMetrics, err := fetchJSONMetrics(url)
+	if err != nil {
+		return nil, err
+	}
+
+	// The latency histograms are only served with return_perf_metrics enabled,
+	// and not at all before v1.1.0. Without them the pod keeps the gauges.
+	promURL := metrics.PodEndpointURL(pod.Status.PodIP, port, "/prometheus/metrics")
+	promMetrics, err := metrics.ParseMetricsURL(promURL)
+	if err != nil {
+		klog.V(4).Infof("no TensorRT-LLM latency histograms for pod %s/%s: %v", pod.Namespace, pod.Name, err)
+		return allMetrics, nil
+	}
+	for _, metric := range HistogramMetrics {
+		for _, source := range metric.Sources {
+			if family, ok := promMetrics[source]; ok {
+				allMetrics[source] = family
+			}
+		}
+	}
+	return allMetrics, nil
 }
 
 func fetchJSONMetrics(url string) (map[string]*dto.MetricFamily, error) {
@@ -167,11 +208,40 @@ func (engine *tensorrtllmEngine) GetCountMetricsInfo(allMetrics map[string]*dto.
 }
 
 func (engine *tensorrtllmEngine) GetHistogramPodMetrics(
-	_ map[string]*dto.MetricFamily,
-	_ map[string]*dto.Histogram,
+	allMetrics map[string]*dto.MetricFamily,
+	previousHistogram map[string]*dto.Histogram,
 ) (map[string]float64, map[string]*dto.Histogram) {
-	// trtllm-serve iteration JSON does not expose TTFT/TPOT histograms.
-	return map[string]float64{}, map[string]*dto.Histogram{}
+	wantMetrics := make(map[string]float64)
+	histogramMetrics := make(map[string]*dto.Histogram)
+	for _, metric := range HistogramMetrics {
+		var metricInfo *dto.MetricFamily
+		for _, source := range metric.Sources {
+			if family, ok := allMetrics[source]; ok && len(family.Metric) > 0 {
+				metricInfo = family
+				break
+			}
+		}
+		if metricInfo == nil {
+			continue
+		}
+		name := metric.Name
+		histogramMetrics[name] = metrics.MergeHistograms(metricInfo.Metric)
+		for _, m := range metricInfo.Metric {
+			histogramMetrics[metrics.SeriesKey(name, m)] = m.GetHistogram()
+		}
+		if previousHistogram[name] == nil {
+			// Ignore the effects of history and give each pod a fair chance at the initial.
+			wantMetrics[name] = float64(0.0)
+		} else {
+			wantMetrics[name] = metrics.SeriesPeriodAvg(name, metricInfo.Metric, previousHistogram)
+		}
+	}
+	if len(histogramMetrics) == 0 {
+		// /prometheus/metrics failed or is off. Return nil so the store keeps
+		// the last histograms as the baseline for the next good scrape.
+		return wantMetrics, nil
+	}
+	return wantMetrics, histogramMetrics
 }
 
 func (engine *tensorrtllmEngine) GetPodModels(pod *corev1.Pod, port uint32) ([]string, error) {
