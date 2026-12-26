@@ -18,7 +18,7 @@ webhooks:
     timeoutSeconds: 30
     clientConfig:
       service:
-        name: kthena-controller-manager-webhook
+        name: {{ .Values.controllerManager.webhook.tls.serviceName | toYaml }}
         namespace: {{ .Release.Namespace }}
         path: "/mutate/leaderworkerset"
         port: 443
@@ -39,7 +39,7 @@ webhooks:
     timeoutSeconds: 30
     clientConfig:
       service:
-        name: kthena-controller-manager-webhook
+        name: {{ .Values.controllerManager.webhook.tls.serviceName | toYaml }}
         namespace: {{ .Release.Namespace }}
         path: "/mutate/modelbooster"
         port: 443
@@ -61,7 +61,7 @@ webhooks:
     timeoutSeconds: 30
     clientConfig:
       service:
-        name: kthena-controller-manager-webhook
+        name: {{ .Values.controllerManager.webhook.tls.serviceName | toYaml }}
         namespace: {{ .Release.Namespace }}
         path: "/mutate/autoscalingpolicy"
         port: 443
