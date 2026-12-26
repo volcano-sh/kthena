@@ -2069,6 +2069,13 @@ func TestSessionStickyShared(t *testing.T, testCtx *routercontext.RouterTestCont
 	messages := []utils.ChatMessage{utils.NewChatMessage("user", "Hi")}
 	utils.WaitForChatModelReady(t, routerConn.URL, created.Spec.ModelName, messages, 5*time.Minute)
 
+	t.Run("NativeHarnessSessions", func(t *testing.T) {
+		// 1. Launch the real harness against the router through the test proxy.
+		// 2. Drop tools/tool_choice and keep only requests with a native session header.
+		// 3. Same-session requests must stick to one selected pod.
+		testNativeHarnessSessions(t, testCtx, kthenaNamespace, routerConn.URL, created.Spec.ModelName)
+	})
+
 	t.Run("SourceStickiness", func(t *testing.T) {
 		cases := []struct {
 			name      string

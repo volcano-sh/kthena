@@ -172,7 +172,7 @@ func TestLookupBinding(t *testing.T) {
 		_, err := store.Commit(c.Request.Context(), key, bound, time.Minute)
 		require.NoError(t, err)
 
-		sessionKey, storeKey, binding, ok := LookupBinding(c, owner, headerSpec("X-Session"), store)
+		sessionKey, storeKey, binding, ok := LookupBinding(c, owner, headerSpec("X-Session"), store, nil)
 		require.True(t, ok)
 		require.Equal(t, "abc", sessionKey)
 		require.Equal(t, key, storeKey)
@@ -184,7 +184,7 @@ func TestLookupBinding(t *testing.T) {
 		defer func() { require.NoError(t, store.Close()) }()
 		c := lookupContext(t, "X-Session", "abc")
 
-		sessionKey, storeKey, binding, ok := LookupBinding(c, owner, headerSpec("X-Session"), store)
+		sessionKey, storeKey, binding, ok := LookupBinding(c, owner, headerSpec("X-Session"), store, nil)
 		require.False(t, ok)
 		require.Equal(t, "abc", sessionKey)
 		require.Equal(t, MappingKey(owner, "abc"), storeKey)
@@ -196,7 +196,7 @@ func TestLookupBinding(t *testing.T) {
 		defer func() { require.NoError(t, store.Close()) }()
 		c := lookupContext(t, "", "")
 
-		sessionKey, storeKey, _, ok := LookupBinding(c, owner, headerSpec("X-Session"), store)
+		sessionKey, storeKey, _, ok := LookupBinding(c, owner, headerSpec("X-Session"), store, nil)
 		require.False(t, ok)
 		require.Empty(t, sessionKey)
 		require.Empty(t, storeKey)
@@ -207,11 +207,11 @@ func TestLookupBinding(t *testing.T) {
 		defer func() { require.NoError(t, store.Close()) }()
 		c := lookupContext(t, "X-Session", "abc")
 
-		_, _, _, ok := LookupBinding(c, owner, nil, store)
+		_, _, _, ok := LookupBinding(c, owner, nil, store, nil)
 		require.False(t, ok)
-		_, _, _, ok = LookupBinding(c, owner, headerSpec("X-Session"), nil)
+		_, _, _, ok = LookupBinding(c, owner, headerSpec("X-Session"), nil, nil)
 		require.False(t, ok)
-		_, _, _, ok = LookupBinding(nil, owner, headerSpec("X-Session"), store)
+		_, _, _, ok = LookupBinding(nil, owner, headerSpec("X-Session"), store, nil)
 		require.False(t, ok)
 	})
 }
