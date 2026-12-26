@@ -37,14 +37,14 @@ func hashHeadlessRequest(t *testing.T) (*HookRequest, *fake.Clientset) {
 	client := fake.NewSimpleClientset()
 	req := headlessTestRequest()
 	ms := req.ModelServing
-	ms.Name = strings.Repeat("m", 40)
+	ms.Name = strings.Repeat("m", 46)
 	ms.Spec.ReplicaIdentity = workload.ReplicaIdentityHash
 	ms.Spec.Plugins = []workload.PluginSpec{{Name: HeadlessServicePluginName, Type: workload.PluginTypeBuiltIn}}
 	ms.Spec.Template.Roles = []workload.Role{*req.Role}
 	req.KubeClient = client
-	req.GroupInstanceID, req.RoleInstanceID = utils.NewInstanceID(), utils.NewInstanceID()
-	req.ServingGroup = utils.HashGroupName(ms.Name, req.GroupInstanceID)
-	req.RoleID = utils.HashRoleID(req.RoleName, req.RoleInstanceID)
+	gid, rid := utils.NewInstanceID(), utils.NewInstanceID()
+	req.ServingGroup = utils.HashGroupName(ms.Name, gid)
+	req.RoleID = utils.HashRoleID(rid)
 	data, err := utils.BuildRevisionData(ms)
 	require.NoError(t, err)
 	cr, _, err := utils.RecordModelServingRevision(t.Context(), client, ms, data)
@@ -80,8 +80,8 @@ func TestHashHeadlessAddressesAndSelectors(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, s.Spec.PublishNotReadyAddresses)
 		require.Equal(t, name == entry, s.Spec.Selector[workload.EntryLabelKey] == utils.Entry)
-		require.Equal(t, req.GroupInstanceID, s.Spec.Selector[workload.GroupInstanceIDLabelKey])
-		require.Equal(t, req.RoleInstanceID, s.Spec.Selector[workload.RoleInstanceIDLabelKey])
+		require.Equal(t, req.ServingGroup, s.Spec.Selector[workload.GroupNameLabelKey])
+		require.Equal(t, req.RoleID, s.Spec.Selector[workload.RoleIDKey])
 		require.Equal(t, req.Revision, utils.ObjectRevision(s))
 		require.Equal(t, req.RoleTemplateHash, utils.ObjectRoleTemplateHash(s))
 		_, _, _, managed := ManagedHeadlessServiceIdentity(s, ms)
@@ -99,12 +99,12 @@ func TestHashHeadlessAddressesAndSelectors(t *testing.T) {
 	for _, action := range client.Actions() {
 		require.Equal(t, "get", action.GetVerb())
 	}
-	// The displayed short name alone cannot authorize a write.
-	if req.RoleInstanceID[12] == 'a' {
-		req.RoleInstanceID = req.RoleInstanceID[:12] + "b" + req.RoleInstanceID[13:]
-	} else {
-		req.RoleInstanceID = req.RoleInstanceID[:12] + "a" + req.RoleInstanceID[13:]
-	}
+	// A mismatched owner or label cannot authorize overwriting an occupied Service.
+	s, err := services.Get(ctx, entry, metav1.GetOptions{})
+	require.NoError(t, err)
+	s.Labels[workload.RoleIDKey] = utils.NewInstanceID()
+	_, err = services.Update(ctx, s, metav1.UpdateOptions{})
+	require.NoError(t, err)
 	require.ErrorContains(t, plugin.OnRoleSync(ctx, req), "occupied")
 }
 
@@ -115,7 +115,7 @@ func TestHashHeadlessCleanup(t *testing.T) {
 	services := client.CoreV1().Services(ms.Namespace)
 	pods := client.CoreV1().Pods(ms.Namespace)
 	entry := utils.HashPodName(req.ServingGroup, req.RoleID, 0)
-	pending, err := CleanupHashServices(ctx, client, ms, map[string]bool{req.RoleInstanceID: true})
+	pending, err := CleanupHashServices(ctx, client, ms, map[string]bool{req.RoleID: true})
 	require.NoError(t, err)
 	require.False(t, pending)
 
@@ -165,9 +165,9 @@ func TestHashHeadlessCleanup(t *testing.T) {
 
 func TestHashHeadlessRejectsAmbiguousCleanup(t *testing.T) {
 	for name, change := range map[string]func(*corev1.Service){
-		"selector": func(s *corev1.Service) { delete(s.Spec.Selector, workload.GroupInstanceIDLabelKey) },
+		"selector": func(s *corev1.Service) { delete(s.Spec.Selector, workload.RoleIDKey) },
 		"layout":   func(s *corev1.Service) { s.Labels[workload.RoleTemplateHashLabelKey] = "other" },
-		"group":    func(s *corev1.Service) { s.Labels[workload.GroupInstanceIDLabelKey] = "invalid" },
+		"group":    func(s *corev1.Service) { s.Labels[workload.GroupNameLabelKey] = "invalid" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			req, client := hashHeadlessRequest(t)

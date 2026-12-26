@@ -63,18 +63,16 @@ func hashEvictionFixture(t *testing.T, level workload.ProtectionLevelType) (*wor
 	rev := utils.ObjectRevision(cr)
 	var pods []*corev1.Pod
 	for i := range 2 {
-		gid := strings.Repeat("a", 26)
+		gid := strings.Repeat("a", 8)
 		if i == 1 && groups == 2 {
 			gid = "b" + gid[1:]
 		}
-		rid := []string{"c", "d"}[i] + strings.Repeat("a", 25)
-		group, id := utils.HashGroupName(ms.Name, gid), utils.HashRoleID(role.Name, rid)
+		rid := []string{"c", "d"}[i] + strings.Repeat("a", 7)
+		group, id := utils.HashGroupName(ms.Name, gid), utils.HashRoleID(rid)
 		entry := utils.GenerateEntryPod(role, ms, group, id, rev, "")
 		worker := utils.GenerateWorkerPod(role, ms, group, id, 1, rev, "")
 		for rank, pod := range []*corev1.Pod{entry, worker} {
 			pod.UID = types.UID("uid-" + pod.Name)
-			pod.Labels[workload.GroupInstanceIDLabelKey] = gid
-			pod.Labels[workload.RoleInstanceIDLabelKey] = rid
 			pod.Labels[workload.RankLabelKey] = strconv.Itoa(rank)
 			pod.Status.Phase = corev1.PodRunning
 			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
@@ -147,7 +145,7 @@ func TestHashEvictionRejectsUnverifiedCapacity(t *testing.T) {
 		change func(*corev1.Pod)
 	}{
 		{"duplicate rank", func(p *corev1.Pod) { p.Labels[workload.RankLabelKey] = "0" }},
-		{"different instance", func(p *corev1.Pod) { p.Labels[workload.RoleInstanceIDLabelKey] = strings.Repeat("a", 26) }},
+		{"different instance", func(p *corev1.Pod) { p.Labels[workload.RoleIDKey] = strings.Repeat("a", 8) }},
 		{"marked for deletion", func(p *corev1.Pod) { p.Annotations = map[string]string{workload.HashDeletionAnnotationKey: "pending"} }},
 		{"terminating", func(p *corev1.Pod) { now := metav1.Now(); p.DeletionTimestamp = &now }},
 	} {

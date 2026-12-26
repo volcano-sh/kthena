@@ -32,22 +32,23 @@ import (
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
 
+// validHashRoleRequest checks that req carries a valid, non-deleting Hash ModelServing,
+// Role metadata, revision/template hashes, and single-ID group/role identifiers.
 func validHashRoleRequest(req *HookRequest) bool {
 	ms := req.ModelServing
+	_, ok := utils.HashGroupID(ms.Name, req.ServingGroup)
 	return ms.UID != "" && ms.DeletionTimestamp == nil &&
 		req.RoleName != "" && req.RoleName == req.Role.Name &&
 		req.Revision != "" && req.RoleTemplateHash != "" &&
-		utils.ValidInstanceID(req.GroupInstanceID) && utils.ValidInstanceID(req.RoleInstanceID) &&
-		req.ServingGroup == utils.HashGroupName(ms.Name, req.GroupInstanceID) &&
-		req.RoleID == utils.HashRoleID(req.RoleName, req.RoleInstanceID)
+		ok && utils.ValidInstanceID(req.RoleID)
 }
 
 func managedHashService(s *corev1.Service, ms *workload.ModelServing, group, role, id string) bool {
-	gid, rid := s.Labels[workload.GroupInstanceIDLabelKey], s.Labels[workload.RoleInstanceIDLabelKey]
+	gid, ok := utils.HashGroupID(ms.Name, group)
 	entry := utils.HashPodName(group, id, 0)
-	return utils.HasHashGroupIdentity(s, ms, gid) && utils.ValidInstanceID(rid) &&
+	return ok && utils.HasHashGroupIdentity(s, ms, gid) && utils.ValidInstanceID(id) &&
 		s.Labels[workload.GroupNameLabelKey] == group && s.Labels[workload.RoleLabelKey] == role &&
-		s.Labels[workload.RoleIDKey] == id && id == utils.HashRoleID(role, rid) &&
+		s.Labels[workload.RoleIDKey] == id &&
 		s.Labels[HeadlessServicePluginLabelKey] == HeadlessServicePluginName &&
 		utils.ObjectRevision(s) != "" && utils.ObjectRoleTemplateHash(s) != "" &&
 		s.Spec.ClusterIP == corev1.ClusterIPNone &&
@@ -79,13 +80,12 @@ func CleanupHashServices(ctx context.Context, client kubernetes.Interface, ms *w
 		if !ok {
 			return false, fmt.Errorf("Headless Service %s/%s has invalid Hash identity", ms.Namespace, s.Name)
 		}
-		rid := s.Labels[workload.RoleInstanceIDLabelKey]
+		rid := id
 		if keepRoles[rid] {
 			continue
 		}
 		selector := roleSelector(&HookRequest{
 			ModelServing: ms, ServingGroup: group, RoleName: role, RoleID: id,
-			GroupInstanceID: s.Labels[workload.GroupInstanceIDLabelKey], RoleInstanceID: rid,
 		})
 		if s.Name == utils.HashPodName(group, id, 0) {
 			selector[workload.EntryLabelKey] = utils.Entry
@@ -108,9 +108,10 @@ func CleanupHashServices(ctx context.Context, client kubernetes.Interface, ms *w
 	deleted := 0
 	for _, s := range candidates {
 		group := s.Labels[workload.GroupNameLabelKey]
-		entry := utils.HashPodName(group, utils.GetRoleID(s), 0)
-		if s.DeletionTimestamp != nil || refs[s.Labels[workload.RoleInstanceIDLabelKey]] ||
-			refs[group+"/"+utils.GetRoleID(s)] || refs[entry] || refs[DiscoveryServiceName(entry)] {
+		roleID := utils.GetRoleID(s)
+		entry := utils.HashPodName(group, roleID, 0)
+		if s.DeletionTimestamp != nil || refs[roleID] ||
+			refs[group+"/"+roleID] || refs[entry] || refs[DiscoveryServiceName(entry)] {
 			continue
 		}
 		key := [2]string{utils.ObjectRevision(s), utils.GetRoleName(s)}
@@ -150,8 +151,8 @@ func CleanupHashServices(ctx context.Context, client kubernetes.Interface, ms *w
 	return true, nil
 }
 
-// Check all namespace Pods, including terminating, failed and foreign members.
-// An address or subdomain can reference a Service even without selector labels.
+// hashServiceReferences scans all Pods in namespace (including terminating, failed, and foreign Pods)
+// and returns a set (key -> true) of referenced role IDs, "group/roleID" keys, subdomains, and entry Service names.
 func hashServiceReferences(ctx context.Context, client kubernetes.Interface, namespace string) (map[string]bool, error) {
 	if err := utils.HashRequest(ctx, false, nil); err != nil {
 		return nil, err
@@ -163,8 +164,11 @@ func hashServiceReferences(ctx context.Context, client kubernetes.Interface, nam
 	refs := map[string]bool{}
 	for i := range list.Items {
 		pod := &list.Items[i]
-		refs[pod.Labels[workload.RoleInstanceIDLabelKey]] = true
-		refs[pod.Labels[workload.GroupNameLabelKey]+"/"+utils.GetRoleID(pod)] = true
+		roleID := utils.GetRoleID(pod)
+		if roleID != "" {
+			refs[roleID] = true
+		}
+		refs[pod.Labels[workload.GroupNameLabelKey]+"/"+roleID] = true
 		refs[pod.Spec.Subdomain] = true
 		for _, containers := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
 			for _, c := range containers {
@@ -183,8 +187,9 @@ func hashServiceReferences(ctx context.Context, client kubernetes.Interface, nam
 	return refs, nil
 }
 
-// InspectHashServices checks the two addresses of a single applied Role
-// without calling OnRoleSync. Missing or drifted Services need repair.
+// InspectHashServices checks the entry and discovery Headless Services for a single applied Role
+// against the cached services map (Service name -> *Service) without calling OnRoleSync.
+// Returns true if no Services are required or all required Services exist and match the expected selector and hashes.
 func InspectHashServices(req *HookRequest, services map[string]*corev1.Service) bool {
 	if !requiresHeadlessService(req.Role) {
 		return true

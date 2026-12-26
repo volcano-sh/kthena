@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/base32"
 	"strconv"
+	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -28,27 +29,36 @@ import (
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 )
 
+const hashInstanceIDLength = 8
+
 var instanceEncoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
 
-// NewInstanceID allocates a random identity independently of the template revision.
+// NewInstanceID allocates a random DNS-safe Hash identity independently of the template revision.
+// The first character is always a lowercase letter so the ID is a valid DNS-1035 label on its own.
 func NewInstanceID() string {
-	var id [16]byte
-	_, _ = rand.Read(id[:])
-	return instanceEncoding.EncodeToString(id[:])
+	var buf [6]byte
+	_, _ = rand.Read(buf[:])
+	encoded := instanceEncoding.EncodeToString(buf[:])
+	first := 'a' + (buf[0] % 26)
+	return string(first) + encoded[1:hashInstanceIDLength]
 }
 
-// ValidInstanceID requires a canonical encoding, including the unused low bits
-// of the last character. A short name alone does not identify an instance.
+// ValidInstanceID checks that id is a valid single-ID Hash replica identifier.
 func ValidInstanceID(id string) bool {
-	if len(id) != instanceEncoding.EncodedLen(16) {
+	if len(id) != hashInstanceIDLength || id[0] < 'a' || id[0] > 'z' {
 		return false
 	}
-	raw, err := instanceEncoding.DecodeString(id)
-	return err == nil && instanceEncoding.EncodeToString(raw) == id
+	for i := 1; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '2' && c <= '7')) {
+			return false
+		}
+	}
+	return true
 }
 
-// HasHashGroupIdentity checks both the controller generation and the complete
-// group identity. Never adopt an object based on its name or selector.
+// HasHashGroupIdentity checks both the controller ownership and the group-name label.
+// Never adopt an object based on its name or selector alone.
 func HasHashGroupIdentity(obj metav1.Object, ms *workload.ModelServing, gid string) bool {
 	if ms.Spec.ReplicaIdentity != workload.ReplicaIdentityHash || ms.UID == "" ||
 		!controlledByModelServing(obj, ms) || !ValidInstanceID(gid) {
@@ -56,30 +66,35 @@ func HasHashGroupIdentity(obj metav1.Object, ms *workload.ModelServing, gid stri
 	}
 	l := obj.GetLabels()
 	return l[workload.ModelServingNameLabelKey] == ms.Name &&
-		l[workload.GroupInstanceIDLabelKey] == gid &&
 		l[workload.GroupNameLabelKey] == HashGroupName(ms.Name, gid)
 }
 
-func hashInstanceName(parent, prefix, id string) string {
-	// Short names are only for discovery. Always compare the full ID label.
-	name := parent + "-" + prefix + id[:min(12, len(id))]
+// HashGroupName formats msName-servinggroupHash and also names the group's PodGroup, when enabled.
+func HashGroupName(msName, gid string) string {
+	name := msName + "-" + gid
 	if len(validation.IsDNS1035Label(name)) > 0 {
-		return prefix + "-" + id
+		return "g-" + gid
 	}
 	return name
 }
 
-// HashGroupName also names the group's PodGroup, when enabled.
-func HashGroupName(msName, gid string) string {
-	return hashInstanceName(msName, "g", gid)
+// HashGroupID extracts and validates servinggroupHash from a group-name label value.
+func HashGroupID(msName, groupName string) (string, bool) {
+	if gid, ok := strings.CutPrefix(groupName, msName+"-"); ok && ValidInstanceID(gid) && HashGroupName(msName, gid) == groupName {
+		return gid, true
+	}
+	if gid, ok := strings.CutPrefix(groupName, "g-"); ok && ValidInstanceID(gid) && HashGroupName(msName, gid) == groupName {
+		return gid, true
+	}
+	return "", false
 }
 
-// HashRoleID is shared by all members of the same Volcano task.
-func HashRoleID(roleName, rid string) string {
-	return hashInstanceName(roleName, "r", rid)
+// HashRoleID returns roleHash directly; it is stored in role-id and shared by all members of the same Volcano task.
+func HashRoleID(rid string) string {
+	return rid
 }
 
-// HashPodName is also used for the entry Service and per-Pod hostname.
+// HashPodName formats msName-servinggroupHash-roleHash-roleindex, and is also used for the entry Service and per-Pod hostname.
 func HashPodName(groupName, roleID string, rank int) string {
 	name := GeneratePodName(groupName, roleID, rank)
 	if len(name) <= validation.DNS1035LabelMaxLength {

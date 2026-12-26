@@ -31,14 +31,21 @@ import (
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
 
-// HashManager manages group-scoped resources separately from ordinal cleanup.
+// HashManager manages group-scoped PodGroup resources for Hash-identity ModelServings
+// separately from ordinal-based cleanup.
 type HashManager interface {
+	// ListHashPodGroups lists all PodGroups labeled for ms and returns a map of PodGroup name -> *PodGroup.
 	ListHashPodGroups(ctx context.Context, ms *workload.ModelServing) (map[string]*scheduling.PodGroup, error)
+	// GetHashPodGroup fetches a single PodGroup by namespace and name under the Hash request budget.
 	GetHashPodGroup(ctx context.Context, namespace, name string) (*scheduling.PodGroup, error)
+	// EnsureHashPodGroup creates or updates the PodGroup for the Hash ServingGroup identified by gid.
 	EnsureHashPodGroup(ctx context.Context, ms *workload.ModelServing, gid string) error
+	// CleanupHashPodGroups deletes unreferenced PodGroups not present in keepGroups (map of gid -> keep).
+	// Returns true when any cleanup candidate was found and the caller should reobserve resources.
 	CleanupHashPodGroups(ctx context.Context, ms *workload.ModelServing, keepGroups map[string]bool) (bool, error)
 }
 
+// matchesHashPodGroup verifies that pg belongs to ms and gid and has consistent name, label, and annotation.
 func matchesHashPodGroup(pg *scheduling.PodGroup, ms *workload.ModelServing, gid string) bool {
 	return utils.HasHashGroupIdentity(pg, ms, gid) &&
 		pg.Name == pg.Labels[workload.GroupNameLabelKey] &&
@@ -92,7 +99,6 @@ func (m *Manager) EnsureHashPodGroup(ctx context.Context, ms *workload.ModelServ
 			return err
 		}
 		desired := m.newPodGroup(ms, name)
-		desired.Labels[workload.GroupInstanceIDLabelKey] = gid
 		if err := utils.HashRequest(ctx, true, nil); err != nil {
 			return err
 		}
@@ -123,9 +129,13 @@ func (m *Manager) EnsureHashPodGroup(ctx context.Context, ms *workload.ModelServ
 
 type memberIndexKey struct{}
 
+// hashMemberIndex caches a single namespace-wide Pod list within one reconcile batch
+// so multiple PodGroup creations avoid redundant API LIST calls.
 type hashMemberIndex struct {
+	// namespace is the namespace from which byRef was populated.
 	namespace string
-	byRef     map[string][]*corev1.Pod
+	// byRef maps PodGroup name (from pod annotation or group-name label) -> Pods referencing that group.
+	byRef map[string][]*corev1.Pod
 }
 
 // WithHashMemberSnapshot shares one live namespace check across the serial
@@ -151,21 +161,18 @@ func (m *Manager) checkHashGroupMembers(ctx context.Context, ms *workload.ModelS
 		index.byRef = make(map[string][]*corev1.Pod)
 		for i := range pods.Items {
 			p := &pods.Items[i]
-			for _, ref := range []string{p.Annotations[scheduling.KubeGroupNameAnnotationKey], p.Labels[workload.GroupNameLabelKey], p.Labels[workload.GroupInstanceIDLabelKey]} {
+			for _, ref := range []string{p.Annotations[scheduling.KubeGroupNameAnnotationKey], p.Labels[workload.GroupNameLabelKey]} {
 				if ref != "" {
 					index.byRef[ref] = append(index.byRef[ref], p)
 				}
 			}
 		}
 	}
-	for _, ref := range []string{name, gid} {
-		for _, p := range index.byRef[ref] {
-			rid := p.Labels[workload.RoleInstanceIDLabelKey]
-			if p.Annotations[scheduling.KubeGroupNameAnnotationKey] != name || !utils.HasHashGroupIdentity(p, ms, gid) || !utils.ValidInstanceID(rid) ||
-				utils.GetRoleName(p) == "" || utils.HashRoleID(utils.GetRoleName(p), rid) != utils.GetRoleID(p) ||
-				p.Annotations[batch.TaskSpecKey] != utils.GetRoleID(p) {
-				return fmt.Errorf("Pod %s/%s has a conflicting reference to PodGroup %s", ms.Namespace, p.Name, name)
-			}
+	for _, p := range index.byRef[name] {
+		rid := utils.GetRoleID(p)
+		if p.Annotations[scheduling.KubeGroupNameAnnotationKey] != name || !utils.HasHashGroupIdentity(p, ms, gid) || !utils.ValidInstanceID(rid) ||
+			utils.GetRoleName(p) == "" || p.Annotations[batch.TaskSpecKey] != rid {
+			return fmt.Errorf("Pod %s/%s has a conflicting reference to PodGroup %s", ms.Namespace, p.Name, name)
 		}
 	}
 	return nil
@@ -201,8 +208,8 @@ func (m *Manager) CleanupHashPodGroups(ctx context.Context, ms *workload.ModelSe
 		if !metav1.IsControlledBy(pg, ms) {
 			continue
 		}
-		gid := pg.Labels[workload.GroupInstanceIDLabelKey]
-		if pg.UID == "" || !matchesHashPodGroup(pg, ms, gid) {
+		gid, ok := utils.HashGroupID(ms.Name, pg.Labels[workload.GroupNameLabelKey])
+		if pg.UID == "" || !ok || !matchesHashPodGroup(pg, ms, gid) {
 			return false, fmt.Errorf("PodGroup %s/%s has invalid Hash identity", ms.Namespace, pg.Name)
 		}
 		if !keepGroups[gid] {
@@ -218,7 +225,7 @@ func (m *Manager) CleanupHashPodGroups(ctx context.Context, ms *workload.ModelSe
 	}
 	deleted := 0
 	for _, pg := range candidates {
-		if pg.DeletionTimestamp != nil || references[pg.Name] || references[pg.Labels[workload.GroupInstanceIDLabelKey]] {
+		if pg.DeletionTimestamp != nil || references[pg.Name] {
 			continue
 		}
 		opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pg.UID, ResourceVersion: &pg.ResourceVersion}}
@@ -250,9 +257,7 @@ func (m *Manager) hashGroupReferences(ctx context.Context, namespace string) (ma
 	for i := range services.Items {
 		s := &services.Items[i]
 		refs[s.Labels[workload.GroupNameLabelKey]] = true
-		refs[s.Labels[workload.GroupInstanceIDLabelKey]] = true
 		refs[s.Spec.Selector[workload.GroupNameLabelKey]] = true
-		refs[s.Spec.Selector[workload.GroupInstanceIDLabelKey]] = true
 	}
 	if err := utils.HashRequest(ctx, false, nil); err != nil {
 		return nil, err
@@ -265,7 +270,6 @@ func (m *Manager) hashGroupReferences(ctx context.Context, namespace string) (ma
 		p := &pods.Items[i]
 		refs[p.Annotations[scheduling.KubeGroupNameAnnotationKey]] = true
 		refs[p.Labels[workload.GroupNameLabelKey]] = true
-		refs[p.Labels[workload.GroupInstanceIDLabelKey]] = true
 	}
 	return refs, nil
 }

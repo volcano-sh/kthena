@@ -36,10 +36,14 @@ import (
 // HashMetadataValidator protects the evidence used to resume work after a
 // restart. It is registered independently of the optional eviction webhook.
 type HashMetadataValidator struct {
+	// client is used to look up the owning ModelServing when validating child object mutations.
 	client clientset.Interface
+	// writer is the ServiceAccount username of kthena-controller-manager permitted to write protected fields.
 	writer string
 }
 
+// NewHashMetadataValidator creates a HashMetadataValidator authorizing only the controller manager
+// ServiceAccount in namespace to mutate protected Hash metadata.
 func NewHashMetadataValidator(client clientset.Interface, namespace string) *HashMetadataValidator {
 	return &HashMetadataValidator{
 		client: client,
@@ -47,19 +51,26 @@ func NewHashMetadataValidator(client clientset.Interface, namespace string) *Has
 	}
 }
 
+// managedObject is a minimal projection of Kubernetes objects (Pod, Service, ControllerRevision,
+// ConfigMap, or ModelServing) containing only the fields protected by HashMetadataValidator.
 type managedObject struct {
 	metav1.ObjectMeta `json:"metadata"`
 	Spec              struct {
+		// ReplicaIdentity is populated when validating ModelServing status subresource updates.
 		ReplicaIdentity workload.ReplicaIdentity `json:"replicaIdentity"`
-		Selector        map[string]string        `json:"selector"`
+		// Selector maps label key -> label value on Service specs to guard against selector tampering.
+		Selector map[string]string `json:"selector"`
 	} `json:"spec"`
-	// ControllerRevision data and sequence number, or eviction tracker data.
+	// Data holds ControllerRevision data or eviction tracker ConfigMap data.
 	// A missing field and a JSON null both mean no data on a Service or Pod.
-	Data      *json.RawMessage `json:"data,omitempty"`
-	Revision  int64            `json:"revision,omitempty"`
-	Immutable bool             `json:"immutable,omitempty"`
+	Data *json.RawMessage `json:"data,omitempty"`
+	// Revision holds the ControllerRevision sequence number.
+	Revision int64 `json:"revision,omitempty"`
+	// Immutable holds the ConfigMap immutability flag on eviction trackers.
+	Immutable bool `json:"immutable,omitempty"`
 }
 
+// Handle serves HTTP AdmissionReview requests for protected Hash metadata validation.
 func (v *HashMetadataValidator) Handle(w http.ResponseWriter, r *http.Request) {
 	review, obj, err := utils.ParseAdmissionRequest[managedObject](r)
 	if err != nil {
@@ -76,6 +87,8 @@ func (v *HashMetadataValidator) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// validate rejects unauthorized creates or updates that touch protected Hash labels, annotations,
+// ownerReferences, selectors, ControllerRevision data, or Hash ModelServing status. Returns nil if allowed.
 func (v *HashMetadataValidator) validate(ctx context.Context, req *admissionv1.AdmissionRequest, obj *managedObject) error {
 	if req.UserInfo.Username == v.writer {
 		return nil
@@ -99,7 +112,7 @@ func (v *HashMetadataValidator) validate(ctx context.Context, req *admissionv1.A
 	// Check both sides to cover removal of labels or the controller owner.
 	// An unowned Pod must not be able to forge a /scale representative.
 	for _, candidate := range []*managedObject{old, obj} {
-		for _, key := range []string{workload.GroupInstanceIDLabelKey, workload.RoleInstanceIDLabelKey, workload.RankLabelKey, workload.ScaleRepresentativeLabelKey} {
+		for _, key := range []string{workload.RankLabelKey, workload.ScaleRepresentativeLabelKey} {
 			if _, exists := candidate.Labels[key]; exists {
 				return fmt.Errorf("only the controller manager may write protected Hash metadata")
 			}
@@ -127,6 +140,7 @@ func (v *HashMetadataValidator) validate(ctx context.Context, req *admissionv1.A
 	return nil
 }
 
+// managedFieldsChanged reports whether any controller-protected field differs between old and obj.
 func managedFieldsChanged(old, obj *managedObject) bool {
 	a, b := metav1.GetControllerOfNoCopy(old), metav1.GetControllerOfNoCopy(obj)
 	if (a == nil) != (b == nil) || a != nil && (a.Name != b.Name || a.UID != b.UID || a.Kind != b.Kind || a.APIVersion != b.APIVersion) {

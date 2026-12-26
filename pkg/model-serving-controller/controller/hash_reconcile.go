@@ -70,11 +70,14 @@ func WithEvictionTracking(enabled bool, read hashReservationReader) Option {
 	}
 }
 
+// reconcileHash is the top-level reconciliation entry point for a Hash-identity ModelServing.
+// It initializes or loads per-UID hashState, fetches the live ModelServing, validates it,
+// runs a single bounded hashRound, and schedules any required wakeup. Returns a retryable error on failure.
 func (c *ModelServingController) reconcileHash(ctx context.Context, cached *api.ModelServing) error {
 	// Install the UID state before the read. A concurrent Delete callback
 	// can then invalidate it without a later LoadOrStore reviving the UID.
 	value, loaded := c.hashStates.LoadOrStore(cached.UID, &hashState{
-		failures: map[types.UID]time.Time{}, losses: map[string]hashMember{}, sealed: map[types.UID]string{}, anchors: map[string]string{},
+		failures: map[types.UID]time.Time{}, losses: map[string]hashMember{}, sealed: map[types.UID]string{}, anchors: map[string]string{}, creating: map[string]bool{},
 	})
 	state := value.(*hashState)
 	ownerVersion := state.ownerChanges.Load()

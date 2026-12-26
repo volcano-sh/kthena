@@ -63,27 +63,40 @@ const (
 	finishImages
 )
 
-// A grant reserves the next start only after a successful retire-first
-// decision. It is revalidated against generation, deficit and dependencies.
+// hashGrant reserves permission for the next replacement start after a retire-first decision.
+// It is revalidated against generation, deficit, and Role dependencies before use.
 type hashGrant struct {
+	// generation is the ModelServing generation under which the grant was issued.
 	generation int64
-	revision   string
+	// revision is the target ControllerRevision name authorized by this grant.
+	revision string
 }
 
-// A candidate is a proposal for one logical action. A group-level action
-// has no parent. Members of one pool form an ordered, simulated prefix.
+// hashCandidate represents one proposed logical action collected in Phase 2 of a hashRound.
+// Group-level actions leave parent nil; members of one pool form an ordered, simulated prefix.
 type hashCandidate struct {
-	class               hashRootClass
-	op                  hashOperation
-	parent              *hashGroup
-	x                   *hashReplica
-	unit                *hashUnit
-	pod                 *corev1.Pod
-	value               any
-	birth               *hashBirth
+	// class is the root priority class (rootBind, rootResume, rootScale, rootRepair, rootRoll, etc.).
+	class hashRootClass
+	// op is the concrete operation to execute (createReplica, retireUnit, ensurePG, startImages, etc.).
+	op hashOperation
+	// parent is the owning *hashGroup for Role-level actions (nil for group-level actions).
+	parent *hashGroup
+	// x is the target *hashReplica for replica-scoped operations (ensureReplica, in-place patch).
+	x *hashReplica
+	// unit is the target *hashUnit for retirement or repair actions.
+	unit *hashUnit
+	// pod is the specific *corev1.Pod for Pod-level operations (resumeExit, setRepresentative).
+	pod *corev1.Pod
+	// value carries operation-specific payload (e.g., representative label value or patch details).
+	value any
+	// birth holds the pre-allocated deterministic identity for createReplica actions.
+	birth *hashBirth
+	// role is the Role name, rev is the target revision, and grantKey is the pool key for retire-first grants.
 	role, rev, grantKey string
-	pool                *hashPool
-	urgent, fallback    bool
+	// pool points to the owning *hashPool for budget and quota accounting.
+	pool *hashPool
+	// urgent prioritizes completing missing deletion marks; fallback marks non-preferred recovery actions.
+	urgent, fallback bool
 }
 
 func (r *hashRound) block(reason, detail string) {
@@ -99,6 +112,8 @@ func (r *hashRound) offer(a hashCandidate) {
 	r.candidates = append(r.candidates, a)
 }
 
+// collectCandidates inspects all observed groups, replicas, and auxiliary tails to populate
+// r.candidates with eligible actions for this round without performing any API writes.
 func (r *hashRound) collectCandidates() error {
 	// Finish all still-missing marks in a cohort before deleting any of it.
 	for _, g := range r.groups {

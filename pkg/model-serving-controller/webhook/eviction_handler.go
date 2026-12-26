@@ -176,7 +176,7 @@ func (h *EvictionHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	ms, err := h.msLister.ModelServings(podNamespace).Get(msName)
 	// A relist may expose a new Hash Pod before its same-name owner or
 	// a tightened budget has reached the ModelServing cache.
-	if err != nil || pod.Labels[workloadv1alpha1.GroupInstanceIDLabelKey] != "" {
+	if err != nil || pod.Labels[workloadv1alpha1.RankLabelKey] != "" {
 		listerErr := err
 		ms, err = h.kthenaClient.WorkloadV1alpha1().ModelServings(podNamespace).Get(r.Context(), msName, metav1.GetOptions{})
 		if err != nil {
@@ -1219,9 +1219,9 @@ func hashInstanceReady(ms *workloadv1alpha1.ModelServing, unit disruptionUnit, p
 		return false
 	}
 	first := pods[0]
-	gid := first.Labels[workloadv1alpha1.GroupInstanceIDLabelKey]
-	rid := first.Labels[workloadv1alpha1.RoleInstanceIDLabelKey]
-	if !utils.ValidInstanceID(rid) || unit.roleID != utils.HashRoleID(unit.role, rid) {
+	gid, ok := utils.HashGroupID(ms.Name, first.Labels[workloadv1alpha1.GroupNameLabelKey])
+	rid := utils.GetRoleID(first)
+	if !ok || !utils.ValidInstanceID(rid) || unit.roleID != rid {
 		return false
 	}
 	seen := make(map[int]bool, len(pods))
@@ -1229,7 +1229,7 @@ func hashInstanceReady(ms *workloadv1alpha1.ModelServing, unit disruptionUnit, p
 		rank, err := strconv.Atoi(pod.Labels[workloadv1alpha1.RankLabelKey])
 		if err != nil || rank < 0 || rank >= expected || seen[rank] || strconv.Itoa(rank) != pod.Labels[workloadv1alpha1.RankLabelKey] ||
 			(rank == 0) != (pod.Labels[workloadv1alpha1.EntryLabelKey] == utils.Entry) ||
-			!utils.HasHashGroupIdentity(pod, ms, gid) || pod.Labels[workloadv1alpha1.RoleInstanceIDLabelKey] != rid ||
+			!utils.HasHashGroupIdentity(pod, ms, gid) || utils.GetRoleID(pod) != rid ||
 			pod.Name != utils.HashPodName(unit.groupName, unit.roleID, rank) || utils.ObjectRevision(pod) != utils.ObjectRevision(first) ||
 			pod.DeletionTimestamp != nil || pod.Annotations[workloadv1alpha1.HashDeletionAnnotationKey] != "" ||
 			inplace.InProgress(pod) || !utils.IsPodRunningAndReady(pod) {

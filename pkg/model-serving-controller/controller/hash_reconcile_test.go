@@ -117,11 +117,11 @@ func TestHashResumeCommittedImages(t *testing.T) {
 	old.Spec.Template.Roles[0].WorkerTemplate.Spec.Containers[0].Image = "old"
 	role := old.Spec.Template.Roles[0]
 	gid, rid := utils.NewInstanceID(), utils.NewInstanceID()
-	group, instance := utils.HashGroupName(ms.Name, gid), utils.HashRoleID(role.Name, rid)
+	group, instance := utils.HashGroupName(ms.Name, gid), utils.HashRoleID(rid)
 	entry := utils.GenerateEntryPod(role, old, group, instance, "A", "a")
 	worker := utils.GenerateWorkerPod(role, old, group, instance, 1, "A", "a")
 	for rank, p := range []*corev1.Pod{entry, worker} {
-		p.Labels[api.GroupInstanceIDLabelKey], p.Labels[api.RoleInstanceIDLabelKey], p.Labels[api.RankLabelKey] = gid, rid, fmt.Sprint(rank)
+		p.Labels[api.RankLabelKey] = fmt.Sprint(rank)
 	}
 	entry.Labels[api.ScaleRepresentativeLabelKey] = string(ms.UID)
 	entry.UID, worker.UID = "entry", "worker"
@@ -190,8 +190,8 @@ func TestHashGroupUpdateRepairsMissingRoleAtCommittedVersion(t *testing.T) {
 					EntryTemplate: api.PodTemplateSpec{Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyAlways, Containers: []corev1.Container{{Name: "model", Image: "old"}}}}})
 			}
 			gid, rid, missing := utils.NewInstanceID(), utils.NewInstanceID(), utils.NewInstanceID()
-			entry := utils.GenerateEntryPod(ms.Spec.Template.Roles[0], ms, utils.HashGroupName(ms.Name, gid), utils.HashRoleID("decode", rid), "A", "a")
-			entry.Labels[api.GroupInstanceIDLabelKey], entry.Labels[api.RoleInstanceIDLabelKey], entry.Labels[api.RankLabelKey] = gid, rid, "0"
+			entry := utils.GenerateEntryPod(ms.Spec.Template.Roles[0], ms, utils.HashGroupName(ms.Name, gid), utils.HashRoleID(rid), "A", "a")
+			entry.Labels[api.RankLabelKey] = "0"
 			entry.UID = "entry"
 			kube := kubefake.NewSimpleClientset(entry)
 			_, err := inplace.StartScoped(ctx, kube, entry, map[string]string{"model": "new"}, "B", time.Now(), true)
@@ -235,7 +235,7 @@ func TestHashGroupUpdateRepairsMissingRoleAtCommittedVersion(t *testing.T) {
 				}
 				require.Equal(t, "new", pod.Spec.Containers[0].Image)
 				require.Equal(t, "B", utils.ObjectRevision(pod))
-				require.Equal(t, policy == api.NoneRestartPolicy, missing == pod.Labels[api.RoleInstanceIDLabelKey])
+				require.Equal(t, policy == api.NoneRestartPolicy, missing == utils.GetRoleID(pod))
 			}
 			g.pods = observed
 			g.instances = nil

@@ -26,13 +26,15 @@ import (
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
 
-// closures maps each caller to every transitive dependency. called includes
-// internal DAG nodes, which can start in parallel with the leaves.
+// hashDependencies holds the precomputed roleCoordination dependency DAG for a ModelServing.
 type hashDependencies struct {
+	// closures maps caller Role name -> sorted slice of all transitive dependency Role names.
 	closures map[string][]string
-	called   map[string]bool
+	// called maps dependency Role name -> true if any other Role depends on it (includes internal DAG nodes).
+	called map[string]bool
 }
 
+// dependenciesOf computes the transitive dependency closures and called set from a RoleCoordination spec.
 func dependenciesOf(coord *api.RoleCoordination) hashDependencies {
 	d := hashDependencies{closures: map[string][]string{}, called: map[string]bool{}}
 	edges := map[string][]string{}
@@ -88,6 +90,8 @@ func (r *hashRound) pathReady(g *hashGroup, caller, rev string, remove *hashRepl
 	return true, nil
 }
 
+// checkReverseClosureInHPrime protects ready dependency Role instances in group g from deletion
+// whenever a live, pending, or granted caller Role still relies on them under a shared revision history.
 func (r *hashRound) checkReverseClosureInHPrime(g *hashGroup) error {
 	g.dependencies = dependenciesOf(roleCoordination(r.ms))
 	if len(g.dependencies.closures) == 0 {

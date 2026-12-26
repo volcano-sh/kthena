@@ -165,7 +165,7 @@ func TestHashMetadataAdmission(t *testing.T) {
 	child := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{
 		Name: "child", Namespace: ms.Namespace, UID: "child",
 		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ms, workload.ModelServingKind)},
-		Labels:          map[string]string{workload.ModelServingNameLabelKey: ms.Name, workload.GroupInstanceIDLabelKey: "gid"},
+		Labels:          map[string]string{workload.ModelServingNameLabelKey: ms.Name, workload.RankLabelKey: "0"},
 		Annotations:     map[string]string{workload.HashDeletionAnnotationKey: "target"},
 	}}
 	validator := NewHashMetadataValidator(kthenafake.NewSimpleClientset(ms), "system")
@@ -192,14 +192,14 @@ func TestHashMetadataAdmission(t *testing.T) {
 		{"unowned scale label", false, func(req *admissionv1.AdmissionRequest, obj *metav1.PartialObjectMetadata) {
 			req.Operation = admissionv1.Create
 			obj.OwnerReferences = nil
-			delete(obj.Labels, workload.GroupInstanceIDLabelKey)
+			delete(obj.Labels, workload.RankLabelKey)
 			obj.Labels[workload.ScaleRepresentativeLabelKey] = string(ms.UID)
 		}},
 		{"forged history", false, func(req *admissionv1.AdmissionRequest, obj *metav1.PartialObjectMetadata) {
 			req.Operation = admissionv1.Create
 			req.Resource.Resource = "controllerrevisions"
 			obj.Annotations = nil
-			delete(obj.Labels, workload.GroupInstanceIDLabelKey)
+			delete(obj.Labels, workload.RankLabelKey)
 		}},
 		{"missing old metadata", false, func(req *admissionv1.AdmissionRequest, _ *metav1.PartialObjectMetadata) { req.OldObject.Raw = nil }},
 		{"forged status", false, func(req *admissionv1.AdmissionRequest, _ *metav1.PartialObjectMetadata) {
@@ -240,9 +240,9 @@ func TestHashMetadataAdmission(t *testing.T) {
 func TestHashServiceSelectorProtection(t *testing.T) {
 	protector := NewHashMetadataValidator(nil, "system")
 	old := &managedObject{ObjectMeta: metav1.ObjectMeta{
-		Name: "entry", Labels: map[string]string{workload.GroupInstanceIDLabelKey: "group"},
+		Name: "entry", Labels: map[string]string{workload.RankLabelKey: "0"},
 	}}
-	old.Spec.Selector = map[string]string{workload.RoleInstanceIDLabelKey: "instance"}
+	old.Spec.Selector = map[string]string{workload.RoleIDKey: "instance"}
 	raw, err := json.Marshal(old)
 	require.NoError(t, err)
 	req := &admissionv1.AdmissionRequest{Operation: admissionv1.Update, OldObject: runtime.RawExtension{Raw: raw}}
@@ -253,7 +253,7 @@ func TestHashServiceSelectorProtection(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(`{"data":null}`), &withNull))
 	require.False(t, managedFieldsChanged(&managedObject{}, &withNull))
 	obj := *old
-	obj.Spec.Selector = map[string]string{workload.RoleInstanceIDLabelKey: "other"}
+	obj.Spec.Selector = map[string]string{workload.RoleIDKey: "other"}
 	require.ErrorContains(t, protector.validate(t.Context(), req, &obj), "protected Hash metadata")
 }
 

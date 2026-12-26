@@ -427,15 +427,14 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 		return
 	}
 	klog.V(4).Infof("updatePod: %s/%s, %v", newPod.Namespace, newPod.Name, newPod.Status.Phase)
+	if oldPod, _ := oldObj.(*corev1.Pod); shouldSyncReadinessGateOnPodUpdate(oldPod, newPod) {
+		c.enqueueEntryReadinessGate(newPod)
+	}
 	if old, ok := oldObj.(*corev1.Pod); ok && old.UID != newPod.UID {
 		c.enqueueHashChild(old)
 	}
 	if c.enqueueHashChild(newPod) {
 		return
-	}
-
-	if oldPod, _ := oldObj.(*corev1.Pod); shouldSyncReadinessGateOnPodUpdate(oldPod, newPod) {
-		c.enqueueEntryReadinessGate(newPod)
 	}
 
 	if newPod.DeletionTimestamp != nil {

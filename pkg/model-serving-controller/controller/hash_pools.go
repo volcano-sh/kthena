@@ -26,6 +26,8 @@ import (
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
 
+// groupPool populates r.pool with ServingGroup-level desired replicas, target/stable revisions,
+// partition, and resolved maxSurge/maxUnavailable rollout budgets.
 func (r *hashRound) groupPool() error {
 	p := &r.pool
 	p.n, p.target, p.stable = modelServingReplicas(r.ms), r.target, r.ms.Status.CurrentRevision
@@ -66,6 +68,8 @@ func (r *hashRound) groupPool() error {
 	return err
 }
 
+// rolePool constructs the per-Role hashPool for role under revision rev, resolving Role-level
+// target/stable revisions, partition, maxSurge, maxUnavailable, and rollout budget errors.
 func (r *hashRound) rolePool(role api.Role, rev string) (*hashPool, error) {
 	p := &hashPool{n: roleReplicas(role), target: rev}
 	if !r.roleMode || p.n == 0 {
@@ -113,6 +117,8 @@ func (r *hashRound) rolePool(role api.Role, rev string) (*hashPool, error) {
 	return p, nil
 }
 
+// evaluateReplica projects readiness, completeness, deletion cost, fault status (including post-restart
+// recoveryPolicy fallback for incomplete copies not created in this term), and lifecycle state for replica x.
 func (r *hashRound) evaluateReplica(g *hashGroup, x *hashReplica) error {
 	applied, err := r.workload(x.revision)
 	if err != nil {
@@ -125,12 +131,14 @@ func (r *hashRound) evaluateReplica(g *hashGroup, x *hashReplica) error {
 	x.complete = len(x.ranks) == 1+int(role.WorkerReplicas)
 	x.ready = x.complete
 	_, x.fault = r.state.losses[x.id]
+	hasExiting := false
 	for rank, pod := range x.ranks {
 		if rank > int(role.WorkerReplicas) {
 			return fmt.Errorf("rank outside applied layout on %s", pod.Name)
 		}
 		if pod.DeletionTimestamp != nil || r.state.sealed[pod.UID] != "" {
 			x.complete = false
+			hasExiting = true
 		}
 		if inplace.InProgress(pod) && !g.updating {
 			x.updating = true
@@ -143,6 +151,20 @@ func (r *hashRound) evaluateReplica(g *hashGroup, x *hashReplica) error {
 			x.ready = false
 		}
 		x.cost += r.getPodDeletionCost(pod)
+	}
+	if x.complete {
+		delete(r.state.creating, x.id)
+	}
+	// After a restart or leader change, an incomplete copy that was not created
+	// in this term has unknown prior state and falls back to recoveryPolicy once
+	// desired quotas and planned operations are applied.
+	if len(x.ranks) < 1+int(role.WorkerReplicas) && !r.state.creating[x.id] && !hasExiting && !x.updating && !g.updating && !recoveryDisabled(r.ms) {
+		switch r.ms.Spec.RecoveryPolicy {
+		case api.RoleRecreate:
+			x.fault = true
+		case api.ServingGroupRecreate:
+			g.fault = true
+		}
 	}
 	_, x.unschedulable = unschedulableSince(x.pods)
 	r.projectUnit(roleScope(g.id, x.id), "role", &x.hashUnit, unitSignals{

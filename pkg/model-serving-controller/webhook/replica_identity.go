@@ -33,8 +33,8 @@ import (
 // These keys select instances, identify applied revisions, or authorize work.
 // They must come from the controller even when the Pod has a user template.
 var hashManagedLabels = []string{
-	workload.ModelServingNameLabelKey, workload.GroupNameLabelKey, workload.GroupInstanceIDLabelKey,
-	workload.RoleLabelKey, workload.RoleIDKey, workload.RoleInstanceIDLabelKey, workload.RankLabelKey,
+	workload.ModelServingNameLabelKey, workload.GroupNameLabelKey,
+	workload.RoleLabelKey, workload.RoleIDKey, workload.RankLabelKey,
 	workload.EntryLabelKey, workload.RevisionLabelKey, workload.RoleTemplateHashLabelKey, workload.ScaleRepresentativeLabelKey,
 	workload.GroupName + "/model-uid", plugins.HeadlessServicePluginLabelKey,
 }

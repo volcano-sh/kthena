@@ -43,30 +43,45 @@ const (
 	patchPending
 )
 
+// hashPatchScope freezes the observed Role counts and start time of a ServingGroup in-place update.
 // A scope only exists while an unfinished annotation proves the commitment.
 // Revision data deliberately excludes replica counts. Freeze observed demand
 // at the first patch instead of rereading a later scaling request.
 type hashPatchScope struct {
+	// revision is the destination ControllerRevision name of the in-place update.
 	revision string
-	counts   map[string]int
-	started  time.Time
+	// counts maps Role name -> frozen Role instance count observed when the group patch started.
+	counts map[string]int
+	// started is the earliest in-place update start timestamp observed across the group's Pods.
+	started time.Time
 }
 
+// hashPatch holds the projected in-place update decision for one hashGroup or hashReplica in this round.
 type hashPatch struct {
-	rule           patchRule
+	// rule is the selected patchRule action (e.g., patchFinish, patchPatchNext, patchFault, patchExitObsolete).
+	rule patchRule
+	// revision is the destination revision; role is the Role name when scoped to a single Role instance.
 	revision, role string
-	started        time.Time
+	// started is the in-place update start timestamp used for progress-deadline evaluation.
+	started time.Time
+	// fault points to a failed member replica requiring recovery; missing points to an incomplete replica needing refill.
 	fault, missing *hashReplica
-	missingRole    string
+	// missingRole names a Role whose entire instance was lost during a group patch and must be recreated at revision.
+	missingRole string
 }
 
+// hashPatchContext summarizes the boolean predicates used by evaluatePatch to pick a patchRule.
 // Only unpatched original ranks and a proven hole in the frozen layout can
 // request continuation. A Pending replacement carries no original deadline.
 type hashPatchContext struct {
-	inFlight, ready, clearOrParentExit, bDesired                            bool
+	// inFlight: write receipt pending; ready: all patched Pods completed; clearOrParentExit: parent exiting/cleared; bDesired: destination revision still desired.
+	inFlight, ready, clearOrParentExit, bDesired bool
+	// gateA/gateB: disruption gates for abandoning obsolete patch; faultDue: member faulted; recoveryEnabled: recoveryPolicy active;
+	// unpatchedOrig: original Pod still awaits image patch; deadlineExpired: progressDeadlineSeconds elapsed.
 	gateA, gateB, faultDue, recoveryEnabled, unpatchedOrig, deadlineExpired bool
 }
 
+// evaluatePatch maps a hashPatchContext to the deterministic patchRule action for this round.
 func evaluatePatch(c hashPatchContext) patchRule {
 	switch {
 	case c.inFlight:

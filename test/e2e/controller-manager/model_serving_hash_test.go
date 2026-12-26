@@ -213,13 +213,15 @@ func checkHashReplacements(t *testing.T, ctx context.Context, client *clientset.
 		require.Empty(t, pod.Annotations[scheduling.KubeGroupNameAnnotationKey])
 		require.Empty(t, pod.Annotations[surgeAnnotationKey])
 		require.Equal(t, "0", pod.Labels[workload.RankLabelKey])
-		group, instance := pod.Labels[workload.GroupInstanceIDLabelKey], pod.Labels[workload.RoleInstanceIDLabelKey]
+		group, instance := pod.Labels[workload.GroupNameLabelKey], pod.Labels[workload.RoleIDKey]
 		require.NotEmpty(t, group)
 		require.NotEmpty(t, instance)
+		require.True(t, strings.HasPrefix(group, ms.Name+"-"))
+		require.Equal(t, group+"-"+instance+"-0", pod.Name)
 		groups.Insert(group)
 		instances.Insert(instance)
 		if ms.Spec.RolloutStrategy.Type == workload.RoleRollingUpdate {
-			require.Equal(t, before.Items[0].Labels[workload.GroupInstanceIDLabelKey], group)
+			require.Equal(t, before.Items[0].Labels[workload.GroupNameLabelKey], group)
 		}
 	}
 	require.Len(t, groups, int(*ms.Spec.Replicas))
@@ -257,7 +259,7 @@ func TestModelServingHashRollout(t *testing.T) {
 			for _, pod := range selected.Items {
 				require.True(t, metav1.IsControlledBy(&pod, final))
 				require.Equal(t, "0", pod.Labels[workload.RankLabelKey])
-				groups.Insert(pod.Labels[workload.GroupInstanceIDLabelKey])
+				groups.Insert(pod.Labels[workload.GroupNameLabelKey])
 			}
 			require.Len(t, groups, int(scale.Status.Replicas))
 		})
@@ -335,8 +337,8 @@ func TestModelServingHashLastPodLoss(t *testing.T) {
 			}, 2*time.Minute, time.Second)
 			require.True(t, metav1.IsControlledBy(&next, initial))
 			for key, keep := range map[string]bool{
-				workload.GroupInstanceIDLabelKey: policy != workload.ServingGroupRecreate,
-				workload.RoleInstanceIDLabelKey:  policy == workload.NoneRestartPolicy,
+				workload.GroupNameLabelKey: policy != workload.ServingGroupRecreate,
+				workload.RoleIDKey:         policy == workload.NoneRestartPolicy,
 			} {
 				require.NotEmpty(t, next.Labels[key])
 				require.Equal(t, keep, old.Labels[key] == next.Labels[key], "identity %s with policy %s", key, policy)
@@ -377,8 +379,7 @@ func TestModelServingHashGangRecovery(t *testing.T) {
 			require.Equal(t, "1", worker.Labels[workload.RankLabelKey])
 			groupName := entry.Labels[workload.GroupNameLabelKey]
 			require.NotEmpty(t, groupName)
-			require.NotEmpty(t, entry.Labels[workload.GroupInstanceIDLabelKey])
-			require.NotEmpty(t, entry.Labels[workload.RoleInstanceIDLabelKey])
+			require.NotEmpty(t, entry.Labels[workload.RoleIDKey])
 			for _, pod := range list.Items {
 				require.True(t, metav1.IsControlledBy(&pod, initial))
 				require.Equal(t, scheduler, pod.Spec.SchedulerName)
@@ -409,8 +410,8 @@ func TestModelServingHashGangRecovery(t *testing.T) {
 			require.Eventually(t, func() bool {
 				repaired, err := pods.Get(ctx, worker.Name, metav1.GetOptions{})
 				return err == nil && repaired.UID != worker.UID && utils.IsPodReady(*repaired) && metav1.IsControlledBy(repaired, initial) &&
-					repaired.Labels[workload.RankLabelKey] == "1" && repaired.Labels[workload.GroupInstanceIDLabelKey] == entry.Labels[workload.GroupInstanceIDLabelKey] &&
-					repaired.Labels[workload.RoleInstanceIDLabelKey] == entry.Labels[workload.RoleInstanceIDLabelKey]
+					repaired.Labels[workload.RankLabelKey] == "1" && repaired.Labels[workload.GroupNameLabelKey] == entry.Labels[workload.GroupNameLabelKey] &&
+					repaired.Labels[workload.RoleIDKey] == entry.Labels[workload.RoleIDKey]
 			}, 2*time.Minute, time.Second, "missing rank should be refilled under its existing identity")
 			survivor, err := pods.Get(ctx, entry.Name, metav1.GetOptions{})
 			require.NoError(t, err)
@@ -487,7 +488,7 @@ func TestModelServingHashIndependentRolePromotion(t *testing.T) {
 		require.True(t, metav1.IsControlledBy(&pod, expanded))
 		require.True(t, utils.IsPodReady(pod))
 		ids.Insert(pod.UID)
-		group := pod.Labels[workload.GroupInstanceIDLabelKey]
+		group := pod.Labels[workload.GroupNameLabelKey]
 		require.NotEmpty(t, group)
 		images[group] = append(images[group], pod.Labels[workload.RoleLabelKey]+"/"+pod.Spec.Containers[0].Image)
 	}
@@ -628,7 +629,7 @@ func TestModelServingHashMetricSelectors(t *testing.T) {
 	samples, err := pods.List(ctx, metav1.ListOptions{LabelSelector: scale.Status.Selector})
 	require.NoError(t, err)
 	require.Len(t, samples.Items, 2)
-	require.NotEqual(t, samples.Items[0].Labels[workload.GroupInstanceIDLabelKey], samples.Items[1].Labels[workload.GroupInstanceIDLabelKey])
+	require.NotEqual(t, samples.Items[0].Labels[workload.GroupNameLabelKey], samples.Items[1].Labels[workload.GroupNameLabelKey])
 	live, err := pods.List(ctx, metav1.ListOptions{LabelSelector: modelServingLabelSelector(ms.Name)})
 	require.NoError(t, err)
 	index := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})

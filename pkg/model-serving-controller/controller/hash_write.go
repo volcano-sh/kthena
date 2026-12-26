@@ -71,15 +71,22 @@ func (r *hashRound) commitSeal(id string, targets map[types.UID]string) {
 	r.state.seal(id, targets)
 }
 
-// Save just the original identity and authorization, never the candidate's
-// mutable round. A delayed acknowledgement has the same effect as a 200.
+// hashRetirement captures the immutable cohort identity and grant authorization for a
+// retiring ServingGroup or Role instance. A delayed acknowledgement has the same effect as a 200.
 type hashRetirement struct {
+	// scope is the retiring epoch key ("g:<gid>" or "r:<gid>/<rid>"); unitID is the retiring gid or rid;
+	// parentID and parentRevision identify the parent group when retiring a Role instance.
 	scope, unitID, parentID, parentRevision string
-	targets                                 map[types.UID]string
-	grantKey                                string
-	grant                                   hashGrant
+	// targets maps Pod UID -> verified HashDeletionAnnotationKey marker value for every Pod in the retiring cohort.
+	targets map[types.UID]string
+	// grantKey is the pool key to credit with grant upon commitment (empty if no retire-first grant applies).
+	grantKey string
+	// grant holds the generation and revision authorized for the replacement after this retirement seals.
+	grant hashGrant
 }
 
+// commitRetirement records a sealed retiring epoch, anchors the parent group if retiring a Role instance,
+// clears loss records for the retiring unit, and registers any retire-first replacement grant.
 func (r *hashRound) commitRetirement(m *hashRetirement) {
 	r.commitSeal(m.scope, m.targets)
 	if m.parentID != "" {
@@ -97,8 +104,9 @@ func (r *hashRound) commitRetirement(m *hashRetirement) {
 	}
 }
 
-// The first successful marker commits the original cohort. An uncertain
-// result retains the same pending authorization for readback.
+// retire seals the first unmarked Pod in candidate a's unit with HashDeletionAnnotationKey.
+// The first successful marker commits the original cohort; an uncertain result retains
+// the pending hashRetirement on the write receipt for readback verification.
 func (r *hashRound) retire(a hashCandidate) error {
 	g, u := a.parent, a.unit
 	scope := "group"
@@ -190,8 +198,8 @@ func (r *hashRound) stillCurrent() error {
 	return nil
 }
 
-// Refresh the budget inputs immediately before committing the first mark
-// or image patch. The API cannot atomically update independent objects.
+// verifyDisruption re-reads the live ModelServing and Pod list immediately before committing
+// a disruptive mutation (first deletion mark or image patch) to ensure budget inputs have not drifted.
 func (r *hashRound) verifyDisruption() error {
 	if err := r.stillCurrent(); err != nil {
 		return err
@@ -433,10 +441,14 @@ func (r *hashRound) birth(b *hashBirth) error {
 	if r.state.pending == nil {
 		r.state.pending = map[string]*hashBirth{}
 	}
+	if r.state.creating == nil {
+		r.state.creating = map[string]bool{}
+	}
 	// Do not retain a previous round's object graph.
 	identity := *b
 	identity.group, identity.pools = nil, nil
 	r.state.pending[b.rid] = &identity
+	r.state.creating[b.rid] = true
 	if err := r.ensureGroup(b.group); err != nil {
 		return err
 	}
@@ -463,9 +475,9 @@ func (r *hashRound) ensureMembers(g *hashGroup, x *hashReplica) error {
 	if err != nil {
 		return err
 	}
-	id := utils.HashRoleID(x.role, x.id)
+	id := utils.HashRoleID(x.id)
 	req := plugins.HookRequest{ModelServing: ms, ServingGroup: g.name, RoleName: x.role, RoleID: id,
-		Role: role.DeepCopy(), KubeClient: r.kubeClientSet, GroupInstanceID: g.id, RoleInstanceID: x.id, Revision: x.revision, RoleTemplateHash: hash}
+		Role: role.DeepCopy(), KubeClient: r.kubeClientSet, Revision: x.revision, RoleTemplateHash: hash}
 	if chain != nil {
 		if err := chain.OnRoleSync(r.ctx, &req); err != nil {
 			return err
@@ -488,8 +500,6 @@ func (r *hashRound) ensureMembers(g *hashGroup, x *hashReplica) error {
 		if p == nil {
 			return fmt.Errorf("cannot render rank %d of %s", rank, id)
 		}
-		p.Labels[api.GroupInstanceIDLabelKey] = g.id
-		p.Labels[api.RoleInstanceIDLabelKey] = x.id
 		p.Labels[api.RankLabelKey] = strconv.Itoa(rank)
 		r.podGroupManager.AnnotatePodWithPodGroup(p, ms, g.name, id)
 		if chain != nil {
@@ -498,8 +508,7 @@ func (r *hashRound) ensureMembers(g *hashGroup, x *hashReplica) error {
 				return err
 			}
 		}
-		if p.Labels[api.GroupInstanceIDLabelKey] != g.id || p.Labels[api.RoleInstanceIDLabelKey] != x.id ||
-			p.Labels[api.RankLabelKey] != strconv.Itoa(rank) || !utils.HasHashGroupIdentity(p, ms, g.id) ||
+		if p.Labels[api.RankLabelKey] != strconv.Itoa(rank) || !utils.HasHashGroupIdentity(p, ms, g.id) ||
 			utils.GetRoleID(p) != id || utils.GetRoleName(p) != x.role || utils.ObjectRevision(p) != x.revision ||
 			utils.ObjectRoleTemplateHash(p) != hash || p.Annotations[api.HashDeletionAnnotationKey] != "" {
 			return fmt.Errorf("plugin changed reserved identity of Pod %s", p.Name)

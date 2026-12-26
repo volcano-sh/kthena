@@ -94,7 +94,7 @@ func TestHashPodGroupIdentityAndTask(t *testing.T) {
 	require.Equal(t, types.UID("original"), pg.UID)
 	require.Equal(t, int32(2), pg.Spec.MinMember)
 	require.Equal(t, "server-default", pg.Spec.Queue)
-	id := utils.HashRoleID("decode", utils.NewInstanceID())
+	id := utils.HashRoleID(utils.NewInstanceID())
 	pod := utils.GenerateEntryPod(ms.Spec.Template.Roles[0], ms, name, id, "rev", "hash")
 	m.AnnotatePodWithPodGroup(pod, ms, name, "decode-0")
 	require.Equal(t, name, pod.Annotations[scheduling.KubeGroupNameAnnotationKey])
@@ -108,7 +108,6 @@ func TestHashPodGroupRejectsCreateRace(t *testing.T) {
 	name := utils.HashGroupName(ms.Name, gid)
 	foreign := m.newPodGroup(ms, name)
 	foreign.OwnerReferences[0].UID = "foreign"
-	foreign.Labels[workload.GroupInstanceIDLabelKey] = gid
 	require.NoError(t, v.Tracker().Add(foreign))
 	// Miss the concurrent PG once. After AlreadyExists a live read must
 	// reject that PG rather than allow any Pod to join the wrong gang.
@@ -135,10 +134,8 @@ func TestHashPodGroupRepairChecksMemberTask(t *testing.T) {
 	ctx := t.Context()
 	gid, rid := utils.NewInstanceID(), utils.NewInstanceID()
 	name := utils.HashGroupName(ms.Name, gid)
-	id := utils.HashRoleID("decode", rid)
+	id := utils.HashRoleID(rid)
 	pod := utils.GenerateEntryPod(ms.Spec.Template.Roles[0], ms, name, id, "rev", "hash")
-	pod.Labels[workload.GroupInstanceIDLabelKey] = gid
-	pod.Labels[workload.RoleInstanceIDLabelKey] = rid
 	m.AnnotatePodWithPodGroup(pod, ms, name, id)
 	pod.Annotations[batch.TaskSpecKey] = "decode-0"
 	pods := m.kubeClient.CoreV1().Pods(ms.Namespace)
@@ -161,10 +158,9 @@ func TestHashPodGroupCleanupSkipsBlockedCandidates(t *testing.T) {
 	// The first 16 PGs have pending finalizers. They must not consume the
 	// deletion budget before the 17th, unreferenced PG can be considered.
 	for i := 0; i < 17; i++ {
-		gid := string(rune('a'+i)) + strings.Repeat("a", 25)
+		gid := string(rune('a'+i)) + strings.Repeat("a", 7)
 		last = utils.HashGroupName(ms.Name, gid)
 		pg := m.newPodGroup(ms, last)
-		pg.Labels[workload.GroupInstanceIDLabelKey] = gid
 		pg.UID = types.UID(fmt.Sprintf("pg-%d", i))
 		if i < 16 {
 			pg.Finalizers = []string{"example.org/retain"}
@@ -185,7 +181,6 @@ func TestHashPodGroupCleanupFences(t *testing.T) {
 	gid := utils.NewInstanceID()
 	name := utils.HashGroupName(ms.Name, gid)
 	pg := m.newPodGroup(ms, name)
-	pg.Labels[workload.GroupInstanceIDLabelKey] = gid
 	pg.UID, pg.ResourceVersion = "pg-uid", "11"
 	require.NoError(t, v.Tracker().Add(pg))
 	pending, err := m.CleanupHashPodGroups(ctx, ms, map[string]bool{gid: true})
@@ -201,7 +196,7 @@ func TestHashPodGroupCleanupFences(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, pending)
 	require.NoError(t, pods.Delete(ctx, pod.Name, metav1.DeleteOptions{}))
-	service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "discovery", Namespace: ms.Namespace}, Spec: corev1.ServiceSpec{Selector: map[string]string{workload.GroupInstanceIDLabelKey: gid}}}
+	service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "discovery", Namespace: ms.Namespace}, Spec: corev1.ServiceSpec{Selector: map[string]string{workload.GroupNameLabelKey: name}}}
 	_, err = services.Create(ctx, service, metav1.CreateOptions{})
 	require.NoError(t, err)
 	pending, err = m.CleanupHashPodGroups(ctx, ms, nil)

@@ -38,19 +38,32 @@ import (
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
 
-// hashAuxiliary belongs to the snapshot. Cleanup may only delete an original
-// UID from this set, even if a live LIST discovers another orphan later.
+// hashAuxiliary holds the auxiliary resource snapshot (ControllerRevisions, Services, and PodGroups)
+// observed in one reconcile round. Cleanup may only delete an original UID from allowed,
+// even if a live LIST discovers another orphan later.
 type hashAuxiliary struct {
-	history                          []*appsv1.ControllerRevision
-	references                       map[string]bool
-	groups, roles                    map[string]bool
-	allowed                          map[types.UID]string
+	// history lists all ControllerRevisions observed for the ModelServing in this round.
+	history []*appsv1.ControllerRevision
+	// references maps ControllerRevision name -> true when referenced by any live Pod, status pointer, or pending birth.
+	references map[string]bool
+	// groups maps ServingGroup ID (gid) -> true for ServingGroups still referenced by live Pods or anchors.
+	groups map[string]bool
+	// roles maps "<gid>/<rid>" -> true for Role instances still referenced by live Pods or pending births.
+	roles map[string]bool
+	// allowed maps auxiliary object UID (Service or PodGroup) -> object name authorized for tail deletion in this round.
+	allowed map[types.UID]string
+	// serviceTail, pgTail, and historyTail indicate whether orphan Services, PodGroups, or old revisions remain.
 	serviceTail, pgTail, historyTail bool
-	serviceWork, pgWork              bool
+	// serviceWork and pgWork indicate whether immediate tail cleanup work can be dispatched in this round.
+	serviceWork, pgWork bool
 }
 
+// pending reports whether any Service or PodGroup tail cleanup is still outstanding.
 func (a *hashAuxiliary) pending() bool { return a.serviceTail || a.pgTail }
 
+// inspectRevisions lists ControllerRevisions for r.ms (using live API fallback when refreshHistory is set),
+// decodes historical revision snapshots, and sets r.target.
+// Returns (needsBind=true, nil) when a new ControllerRevision must be created before reconciling.
 func (r *hashRound) inspectRevisions() (bool, error) {
 	data, err := utils.BuildRevisionData(r.ms)
 	if err != nil {
@@ -113,6 +126,8 @@ func (r *hashRound) inspectRevisions() (bool, error) {
 	return false, nil
 }
 
+// observeReservations reads the eviction tracker ConfigMap for r.ms (with live API fallback when
+// refreshReservations is set) and returns a predicate reporting whether a Pod is currently reserved.
 func (r *hashRound) observeReservations() (func(*corev1.Pod) bool, error) {
 	if r.trackersInformer == nil || !r.initialSync.Load() || r.ms.Spec.RolloutStrategy == nil || r.ms.Spec.RolloutStrategy.EvictionStrategy == nil {
 		return r.readReservations()
@@ -155,6 +170,9 @@ func sameAuxiliary[T metav1.Object](a, b map[string]T) bool {
 	})
 }
 
+// readAuxiliary lists Headless Services and Volcano PodGroups belonging to r.ms, falling back to live
+// API LISTs when initialSync is false or state.refreshAux is set.
+// Returns maps of Service name -> *corev1.Service and PodGroup name -> *scheduling.PodGroup.
 func (r *hashRound) readAuxiliary() (map[string]*corev1.Service, map[string]*scheduling.PodGroup, error) {
 	selector := labels.SelectorFromSet(labels.Set{api.ModelServingNameLabelKey: r.ms.Name})
 	services := map[string]*corev1.Service{}
@@ -271,10 +289,11 @@ func (r *hashRound) observeAuxiliary() error {
 			continue
 		}
 		used[utils.ObjectRevision(s)] = true
-		rid := s.Labels[api.RoleInstanceIDLabelKey]
+		rid := utils.GetRoleID(s)
+		gid, _ := utils.HashGroupID(r.ms.Name, s.Labels[api.GroupNameLabelKey])
 		if s.Labels[plugins.HeadlessServicePluginLabelKey] == plugins.HeadlessServicePluginName && !a.roles[rid] {
 			a.serviceTail = true
-			a.allowed[s.UID] = roleScope(s.Labels[api.GroupInstanceIDLabelKey], rid)
+			a.allowed[s.UID] = roleScope(gid, rid)
 			_, pending := r.state.cleaning[s.UID]
 			if pending {
 				a.roles[rid] = true // do not resend while the UID is unsettled
@@ -284,7 +303,7 @@ func (r *hashRound) observeAuxiliary() error {
 		}
 	}
 	for _, pg := range groups {
-		gid := pg.Labels[api.GroupInstanceIDLabelKey]
+		gid, _ := utils.HashGroupID(r.ms.Name, pg.Labels[api.GroupNameLabelKey])
 		if metav1.IsControlledBy(pg, r.ms) && !a.groups[gid] {
 			a.pgTail = true
 			a.allowed[pg.UID] = groupScope(gid)
@@ -339,8 +358,8 @@ func (r *hashRound) observeAuxiliary() error {
 			if err != nil {
 				return err
 			}
-			req := &plugins.HookRequest{ModelServing: ms, ServingGroup: g.name, RoleName: x.role, RoleID: utils.HashRoleID(x.role, x.id),
-				Role: role.DeepCopy(), GroupInstanceID: g.id, RoleInstanceID: x.id, Revision: x.revision, RoleTemplateHash: hash}
+			req := &plugins.HookRequest{ModelServing: ms, ServingGroup: g.name, RoleName: x.role, RoleID: utils.HashRoleID(x.id),
+				Role: role.DeepCopy(), Revision: x.revision, RoleTemplateHash: hash}
 			if !plugins.InspectHashServices(req, services) {
 				g.serviceMissing[x.id] = true
 			}

@@ -133,7 +133,7 @@ func TestHashLostLastMemberDuringRollout(t *testing.T) {
 						p := action.(clienttesting.CreateAction).GetObject().(*corev1.Pod)
 						require.Equal(t, "b", p.Spec.Containers[0].Image)
 						require.Equal(t, strategy == api.RoleRollingUpdate,
-							p.Labels[api.GroupInstanceIDLabelKey] == before.Labels[api.GroupInstanceIDLabelKey])
+							p.Labels[api.GroupNameLabelKey] == before.Labels[api.GroupNameLabelKey])
 					}
 				}
 				require.Equal(t, 1, creates)
@@ -352,11 +352,20 @@ func TestHashDormantAndTemplateChangeInOneUpdate(t *testing.T) {
 		return current
 	}
 	ms = settle()
+	beforePods, err := kube.CoreV1().Pods(ms.Namespace).List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	prefillPods := map[string]bool{}
+	for _, p := range beforePods.Items {
+		if p.Labels[api.RoleLabelKey] == "prefill" {
+			prefillPods[p.Name] = true
+		}
+	}
+	require.NotEmpty(t, prefillPods)
 	original := ms.Status.CurrentRevision
 	ms.Spec.Template.Roles[1].Replicas = ptr.To[int32](0)
 	ms.Spec.Template.Roles[1].EntryTemplate.Spec.Containers[0].Image = "b"
 	ms.Generation++
-	_, err := owners.Update(ctx, ms, metav1.UpdateOptions{})
+	_, err = owners.Update(ctx, ms, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	kube.ClearActions()
 	ms = settle()
@@ -364,7 +373,7 @@ func TestHashDormantAndTemplateChangeInOneUpdate(t *testing.T) {
 	for _, a := range kube.Actions() {
 		require.False(t, a.Matches("create", "pods"))
 		if a.Matches("delete", "pods") {
-			require.Contains(t, a.(clienttesting.DeleteAction).GetName(), "prefill")
+			require.True(t, prefillPods[a.(clienttesting.DeleteAction).GetName()])
 		}
 	}
 	ms.Spec.Template.Roles[1].Replicas = ptr.To[int32](1)
@@ -681,7 +690,9 @@ func TestHashDoubtfulMarkHoldsParent(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, list.Items, 1)
 	p := list.Items[0].DeepCopy()
-	gid, rid := p.Labels[api.GroupInstanceIDLabelKey], p.Labels[api.RoleInstanceIDLabelKey]
+	gid, ok := utils.HashGroupID(ms.Name, p.Labels[api.GroupNameLabelKey])
+	require.True(t, ok)
+	rid := utils.GetRoleID(p)
 	ms.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "b"
 	ms.Generation++
 	_, err = roots.Update(ctx, ms, metav1.UpdateOptions{})
@@ -712,8 +723,8 @@ func TestHashDoubtfulMarkHoldsParent(t *testing.T) {
 	list, err = pods.List(ctx, metav1.ListOptions{})
 	require.NoError(t, err)
 	require.Len(t, list.Items, 1)
-	require.Equal(t, gid, list.Items[0].Labels[api.GroupInstanceIDLabelKey])
-	require.NotEqual(t, rid, list.Items[0].Labels[api.RoleInstanceIDLabelKey])
+	require.Equal(t, utils.HashGroupName(ms.Name, gid), list.Items[0].Labels[api.GroupNameLabelKey])
+	require.NotEqual(t, rid, utils.GetRoleID(&list.Items[0]))
 	require.NotEqual(t, p.UID, list.Items[0].UID)
 	require.Equal(t, "b", list.Items[0].Spec.Containers[0].Image)
 	require.Empty(t, s.grants)
@@ -1242,7 +1253,7 @@ func TestHashDoubtfulBirthSurvivesScaleToZero(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, ms.Generation, ms.Status.ObservedGeneration)
 	require.Contains(t, st.inFlight, late.Name)
-	require.Contains(t, st.pending, late.Labels[api.RoleInstanceIDLabelKey])
+	require.Contains(t, st.pending, utils.GetRoleID(late))
 	for _, cond := range ms.Status.Conditions {
 		if cond.Status == metav1.ConditionTrue {
 			require.Equal(t, "PendingWrite", cond.Reason)
@@ -1544,4 +1555,128 @@ func TestHashPendingLossUsesOnlyRequiredCapacity(t *testing.T) {
 	p.UID = "replacement"
 	ready, _ = r.confirmedGroup(g)
 	require.True(t, ready, "an old receipt cannot charge a new UID")
+}
+
+func TestHashPostRestartRecoveryFallback(t *testing.T) {
+	for _, policy := range []api.RecoveryPolicy{api.NoneRestartPolicy, api.RoleRecreate, api.ServingGroupRecreate} {
+		t.Run(string(policy), func(t *testing.T) {
+			ctx := t.Context()
+			ms := hashTestMS("d")
+			ms.Spec.RecoveryPolicy = policy
+			ms.Spec.Template.Roles[0].WorkerReplicas = 1
+			ms.Spec.Template.Roles[0].WorkerTemplate = ms.Spec.Template.Roles[0].EntryTemplate.DeepCopy()
+			c, kube, _ := newHashExecutionTest(t, ms)
+			for range 6 {
+				require.NoError(t, c.reconcileHash(ctx, ms))
+			}
+			pods := kube.CoreV1().Pods(ms.Namespace)
+			before, err := pods.List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			require.Len(t, before.Items, 2)
+			var entry, worker corev1.Pod
+			for _, p := range before.Items {
+				if p.Labels[api.RankLabelKey] == "0" {
+					entry = p
+				} else {
+					worker = p
+				}
+			}
+			require.NoError(t, pods.Delete(ctx, worker.Name, metav1.DeleteOptions{}))
+			// Simulate a controller restart / leader failover with empty in-memory state.
+			c.hashStates.Delete(ms.UID)
+			for range 12 {
+				require.NoError(t, c.reconcileHash(ctx, ms))
+			}
+			after, err := pods.List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			require.Len(t, after.Items, 2)
+			for _, p := range after.Items {
+				require.Equal(t, policy != api.ServingGroupRecreate, p.Labels[api.GroupNameLabelKey] == entry.Labels[api.GroupNameLabelKey])
+				require.Equal(t, policy == api.NoneRestartPolicy, utils.GetRoleID(&p) == utils.GetRoleID(&entry))
+			}
+		})
+	}
+
+	t.Run("surplus_incomplete_retired_on_scaledown", func(t *testing.T) {
+		ctx := t.Context()
+		ms := hashTestMS("d")
+		ms.Spec.Replicas = ptr.To[int32](2)
+		ms.Spec.RecoveryPolicy = api.RoleRecreate
+		ms.Spec.Template.Roles[0].WorkerReplicas = 1
+		ms.Spec.Template.Roles[0].WorkerTemplate = ms.Spec.Template.Roles[0].EntryTemplate.DeepCopy()
+		c, kube, owner := newHashExecutionTest(t, ms)
+		for range 8 {
+			require.NoError(t, c.reconcileHash(ctx, ms))
+		}
+		pods := kube.CoreV1().Pods(ms.Namespace)
+		before, err := pods.List(ctx, metav1.ListOptions{})
+		require.NoError(t, err)
+		require.Len(t, before.Items, 4)
+		var victimGroup string
+		for _, p := range before.Items {
+			if p.Labels[api.RankLabelKey] == "1" {
+				victimGroup = p.Labels[api.GroupNameLabelKey]
+				require.NoError(t, pods.Delete(ctx, p.Name, metav1.DeleteOptions{}))
+				break
+			}
+		}
+		require.NotEmpty(t, victimGroup)
+		roots := owner.WorkloadV1alpha1().ModelServings(ms.Namespace)
+		ms, err = roots.Get(ctx, ms.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		ms.Spec.Replicas = ptr.To[int32](1)
+		ms.Generation++
+		_, err = roots.Update(ctx, ms, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		// Restart controller and ensure the surplus incomplete group is retired without recreating it.
+		c.hashStates.Delete(ms.UID)
+		kube.ClearActions()
+		for range 10 {
+			require.NoError(t, c.reconcileHash(ctx, ms))
+		}
+		for _, a := range kube.Actions() {
+			require.False(t, a.Matches("create", "pods"), "surplus incomplete copy must be retired, not recreated")
+		}
+		after, err := pods.List(ctx, metav1.ListOptions{})
+		require.NoError(t, err)
+		require.Len(t, after.Items, 2)
+		for _, p := range after.Items {
+			require.NotEqual(t, victimGroup, p.Labels[api.GroupNameLabelKey])
+		}
+	})
+}
+
+func TestHashInTermCreatingRefillsWithoutRecreate(t *testing.T) {
+	ctx := t.Context()
+	ms := hashTestMS("d")
+	ms.Spec.RecoveryPolicy = api.ServingGroupRecreate
+	ms.Spec.Template.Roles[0].WorkerReplicas = 1
+	ms.Spec.Template.Roles[0].WorkerTemplate = ms.Spec.Template.Roles[0].EntryTemplate.DeepCopy()
+	c, kube, _ := newHashExecutionTest(t, ms)
+	failedWorkerOnce := false
+	kube.PrependReactor("create", "pods", func(a clienttesting.Action) (bool, runtime.Object, error) {
+		p := a.(clienttesting.CreateAction).GetObject().(*corev1.Pod)
+		if p.Labels[api.RankLabelKey] == "1" && !failedWorkerOnce {
+			failedWorkerOnce = true
+			return true, nil, apierrors.NewTooManyRequests("throttled", 1)
+		}
+		return false, nil, nil
+	})
+	require.NoError(t, c.reconcileHash(ctx, ms))
+	require.Error(t, c.reconcileHash(ctx, ms))
+	pods := kube.CoreV1().Pods(ms.Namespace)
+	mid, err := pods.List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, mid.Items, 1)
+	entry := mid.Items[0]
+	for range 6 {
+		require.NoError(t, c.reconcileHash(ctx, ms))
+	}
+	after, err := pods.List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, after.Items, 2)
+	for _, p := range after.Items {
+		require.Equal(t, entry.Labels[api.GroupNameLabelKey], p.Labels[api.GroupNameLabelKey])
+		require.Equal(t, utils.GetRoleID(&entry), utils.GetRoleID(&p))
+	}
 }

@@ -47,11 +47,18 @@ type podStatusPatch struct {
 	Status podStatusConditionsPatch `json:"status"`
 }
 
+func readinessGatePodName(pod *corev1.Pod, groupName, roleID string, ordinal int) string {
+	if pod.Labels[workloadv1alpha1.RankLabelKey] != "" {
+		return utils.HashPodName(groupName, roleID, ordinal)
+	}
+	return utils.GeneratePodName(groupName, roleID, ordinal)
+}
+
 // enqueueEntryReadinessGate queues the entry Pod of the Role instance that pod
 // belongs to. pod can be the entry itself or one of its workers. The entry Pod
 // always has index 0, see utils.GenerateEntryPod.
 func (c *ModelServingController) enqueueEntryReadinessGate(pod *corev1.Pod) {
-	entryName := utils.GeneratePodName(pod.Labels[workloadv1alpha1.GroupNameLabelKey], utils.GetRoleID(pod), 0)
+	entryName := readinessGatePodName(pod, pod.Labels[workloadv1alpha1.GroupNameLabelKey], utils.GetRoleID(pod), 0)
 	c.readinessGateQueue.Add(pod.Namespace + "/" + entryName)
 }
 
@@ -164,7 +171,7 @@ func evaluateRoleWorkersReady(entryPod *corev1.Pod, rolePods []*corev1.Pod, expe
 
 	readyCount := 0
 	for ordinal := 1; ordinal <= expectedWorkers; ordinal++ {
-		workerName := utils.GeneratePodName(groupName, roleID, ordinal)
+		workerName := readinessGatePodName(entryPod, groupName, roleID, ordinal)
 		if isWorkerPodReadyForEntry(podsByName[workerName]) {
 			readyCount++
 		}

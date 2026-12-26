@@ -41,21 +41,31 @@ const (
 	unitGone
 )
 
+// hashRetiringEpoch tracks a sealed retiring ServingGroup or Role instance.
 // Only the single root worker touches an epoch. Its original UID set can
 // shrink, never grow. Auxiliary writes are tracked by their own object UIDs.
 type hashRetiringEpoch struct {
-	epoch           uint64
-	markedUIDs      map[types.UID]bool
+	// epoch is the monotonically assigned local sequence number for this retirement.
+	epoch uint64
+	// markedUIDs maps Pod UID -> true for each Pod that was sealed with the deletion marker in this epoch.
+	markedUIDs map[types.UID]bool
+	// cleanupInFlight is true while auxiliary Service/PodGroup deletions for this epoch are still pending.
 	cleanupInFlight bool
 }
 
-// unitSignals describes one logical identity in one consistent observation.
+// unitSignals describes all observed boolean conditions for one logical identity in a single round.
 // A partial mark after takeover is deliberately weaker than a local seal.
 type unitSignals struct {
+	// invalid: identity/ownership violation; retiring: all members sealed; late: unmarked Pod appeared in retiring epoch;
+	// partial: only subset of members marked; changing: in-place update active; booked: reserved by eviction;
+	// lost: fault/recovery triggered; tail: auxiliary cleanup still pending.
 	invalid, retiring, late, partial, changing, booked, lost, tail bool
-	absent, incomplete, down, ready                                bool
+	// absent: zero Pods remain; incomplete: missing ranks; down: not ready; ready: all members ready.
+	absent, incomplete, down, ready bool
 }
 
+// projectUnitState transitions a unit's previous hashUnitState using the current round's unitSignals
+// and returns the next hashUnitState.
 func projectUnitState(previous hashUnitState, s unitSignals) hashUnitState {
 	switch previous {
 	case unitGone:

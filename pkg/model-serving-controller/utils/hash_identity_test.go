@@ -30,20 +30,25 @@ import (
 func TestHashInstanceNames(t *testing.T) {
 	gid, rid := NewInstanceID(), NewInstanceID()
 	for _, id := range []string{gid, rid} {
-		require.Len(t, id, 26)
+		require.Len(t, id, hashInstanceIDLength)
 		require.True(t, ValidInstanceID(id))
 	}
 	require.NotEqual(t, gid, rid)
-	for _, id := range []string{"", gid[:12], gid + "a", "A" + gid[1:], gid[:25] + "b", "0" + rid[1:]} {
+	for _, id := range []string{"", gid[:4], gid + "a", "A" + gid[1:], "0" + rid[1:], gid[:7] + "9"} {
 		require.False(t, ValidInstanceID(id), id)
 	}
-	require.Equal(t, "model-g"+gid[:12], HashGroupName("model", gid))
-	require.Equal(t, "decode-r"+rid[:12], HashRoleID("decode", rid))
-	require.Equal(t, "g-"+gid, HashGroupName(strings.Repeat("m", 55), gid))
-	require.Equal(t, "r-"+rid, HashRoleID(strings.Repeat("r", 55), rid))
-	for _, length := range []int{1, 24, 25, 49, 50, 55} {
+	require.Equal(t, "model-"+gid, HashGroupName("model", gid))
+	require.Equal(t, rid, HashRoleID(rid))
+	parsed, ok := HashGroupID("model", "model-"+gid)
+	require.True(t, ok)
+	require.Equal(t, gid, parsed)
+	require.Equal(t, "g-"+gid, HashGroupName(strings.Repeat("m", 60), gid))
+	parsed, ok = HashGroupID(strings.Repeat("m", 60), "g-"+gid)
+	require.True(t, ok)
+	require.Equal(t, gid, parsed)
+	for _, length := range []int{1, 24, 25, 49, 50, 60} {
 		group := HashGroupName(strings.Repeat("m", length), gid)
-		role := HashRoleID("decode", rid)
+		role := HashRoleID(rid)
 		entry := HashPodName(group, role, 0)
 		worker := HashPodName(group, role, 1)
 		for _, name := range []string{group, role, entry, worker, HashPodName(group, role, 2147483647)} {
@@ -56,12 +61,12 @@ func TestHashInstanceNames(t *testing.T) {
 
 func TestHashMemberLayout(t *testing.T) {
 	ms := &workload.ModelServing{}
-	ms.Name, ms.Namespace, ms.UID = strings.Repeat("m", 40), "ns", "uid"
+	ms.Name, ms.Namespace, ms.UID = strings.Repeat("m", 46), "ns", "uid"
 	ms.Spec.ReplicaIdentity = workload.ReplicaIdentityHash
 	template := workload.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main"}}}}
 	role := workload.Role{Name: "decode", EntryTemplate: template, WorkerReplicas: 2, WorkerTemplate: &template}
 	gid := NewInstanceID()
-	group, id := HashGroupName(ms.Name, gid), HashRoleID(role.Name, NewInstanceID())
+	group, id := HashGroupName(ms.Name, gid), HashRoleID(NewInstanceID())
 	entry := GenerateEntryPod(role, ms, group, id, "rev", "hash")
 	worker := GenerateWorkerPod(role, ms, group, id, 2, "rev", "hash")
 	require.Equal(t, HashPodName(group, id, 0), entry.Name)
@@ -71,8 +76,6 @@ func TestHashMemberLayout(t *testing.T) {
 	require.NotContains(t, worker.Labels, workload.EntryLabelKey)
 	require.Contains(t, worker.Spec.Containers[0].Env, corev1.EnvVar{Name: workload.WorkerIndexEnv, Value: "2"})
 	require.Contains(t, worker.Spec.Containers[0].Env, corev1.EnvVar{Name: workload.GroupSizeEnv, Value: "3"})
-	require.False(t, HasHashGroupIdentity(entry, ms, gid))
-	entry.Labels[workload.GroupInstanceIDLabelKey] = gid
 	require.True(t, HasHashGroupIdentity(entry, ms, gid))
 	ms.UID = "replacement"
 	require.False(t, HasHashGroupIdentity(entry, ms, gid))

@@ -89,102 +89,182 @@ func (c *ModelServingController) markHashDirty(ms *api.ModelServing) {
 	c.enqueueModelServing(ms)
 }
 
-// Process-local evidence is deliberately limited to observations and unfinished
-// writes. A new leader starts empty and never infers a failure from a hole.
+// hashState holds process-local reconciliation evidence for a single Hash ModelServing UID:
+// observations, in-term creations, retiring epochs, and unfinished writes. After a controller
+// restart, retained copies with verified missing ranks fall back to recoveryPolicy once
+// desired quotas and planned operations are applied.
 type hashState struct {
-	// Only these counters are touched by informer callbacks. Child events
-	// invalidate the status and the next disruptive choice. An owner change
-	// also cancels the unsent remainder of a multi-member action.
+	// dirty and ownerChanges are the only fields touched by informer callbacks.
+	// dirty increments on any child event to invalidate status and the next disruptive choice;
+	// ownerChanges increments on owner spec/UID changes to cancel unsent remainders of multi-member actions.
 	dirty, ownerChanges atomic.Uint64
-	members             map[types.UID]hashMember
-	losses              map[string]hashMember
-	failures            map[types.UID]time.Time
-	sealed              map[types.UID]string
-	// While replacing the last Role instance, hold the parent even at zero Pods.
-	anchors        map[string]string
-	pending        map[string]*hashBirth
-	epoch          uint64
+	// members maps live Pod UID -> last observed Hash identity (gid, rid, role, revision, rank, inPlace).
+	members map[types.UID]hashMember
+	// losses maps Role instance ID (rid) -> member metadata for a Pod observed to disappear in this term.
+	losses map[string]hashMember
+	// creating maps Role instance ID (rid) -> true while an instance born in this term is still refilling its initial ranks.
+	creating map[string]bool
+	// failures maps Pod UID -> timestamp when the Pod first entered a failed/restarted state for grace-period tracking.
+	failures map[types.UID]time.Time
+	// sealed maps Pod UID -> verified HashDeletionAnnotationKey marker value written or observed for that Pod.
+	sealed map[types.UID]string
+	// anchors maps ServingGroup ID (gid) -> revision holding an empty parent group alive while replacing its last Role instance.
+	anchors map[string]string
+	// pending maps Role instance ID (rid) -> deterministic birth identity awaiting observation of its first Pod.
+	pending map[string]*hashBirth
+	// epoch is a monotonically increasing local sequence assigned to each newly sealed retiring epoch.
+	epoch uint64
+	// retiringEpochs maps unit scope key ("g:<gid>" or "r:<gid>/<rid>") -> active retiring epoch tracking marked Pod UIDs.
 	retiringEpochs map[string]*hashRetiringEpoch
-	grants         map[string]hashGrant
-	patches        map[string]*hashPatchScope
-	lastClass      hashRootClass
-	nextWakeup     time.Time
-	inFlight       map[string]*hashReceipt
-	partitions     map[string]hashPartitionHold
-	cleaning       map[types.UID]hashCleanupReceipt
-	tailRetry      time.Time
-	// Retain the last live version until the informer catches up. A
-	// delayed intermediate update alone cannot settle a missed watch.
-	refreshPods         bool
+	// grants maps pool key ("" for root, "<gid>/<role>" for Role pool) -> serialized rollout/replacement grant.
+	grants map[string]hashGrant
+	// patches maps unit scope key ("g:<gid>") -> frozen layout and start time for an active ServingGroup in-place update.
+	patches map[string]*hashPatchScope
+	// lastClass records the root action class committed in the previous batch for fairness/ordering diagnostics.
+	lastClass hashRootClass
+	// nextWakeup tracks the earliest scheduled requeue timestamp to avoid redundant timer enqueues.
+	nextWakeup time.Time
+	// inFlight maps Pod name -> receipt of an outstanding or doubtful API write (create/mark/delete/start/finish).
+	inFlight map[string]*hashReceipt
+	// partitions maps pool key -> last observed partition hold state used to detect partition transitions.
+	partitions map[string]hashPartitionHold
+	// cleaning maps auxiliary object UID (Service or PodGroup) -> pending deletion receipt awaiting confirmation.
+	cleaning map[types.UID]hashCleanupReceipt
+	// tailRetry is the earliest time to retry auxiliary Service/PodGroup tail cleanup after a transient failure.
+	tailRetry time.Time
+	// refreshPods forces a live API Pod LIST on the next round instead of reading the informer cache.
+	refreshPods bool
+	// refreshReservations forces a live API read of the eviction tracker ConfigMap on the next round.
 	refreshReservations bool
-	stalePods           map[string]hashPodVersion
-	refreshHistory      bool
-	batchSequence       uint64
-	refreshAux          bool
-	fallbackGeneration  int64
+	// stalePods maps Pod name -> last known UID/ResourceVersion that the informer cache must catch up to.
+	stalePods map[string]hashPodVersion
+	// refreshHistory forces a live API ControllerRevision LIST on the next round.
+	refreshHistory bool
+	// batchSequence is a monotonically increasing counter incremented for each executed write batch.
+	batchSequence uint64
+	// refreshAux forces live API LISTs of auxiliary Services and PodGroups on the next round.
+	refreshAux bool
+	// fallbackGeneration records the ModelServing generation where a fallback condition was last surfaced.
+	fallbackGeneration int64
 }
+
+// hashMember captures the verified single-ID Hash identity of one Pod member.
 type hashMember struct {
+	// gid is the 8-char ServingGroup hash ID extracted from group-name.
+	// rid is the 8-char Role instance hash ID stored in role-id.
+	// role is the Role name and revision is the applied ControllerRevision name.
 	gid, rid, role, revision string
-	rank                     int
-	inPlace                  bool
+	// rank is the 0-based member ordinal within the Role instance (0 = entry, 1..WorkerReplicas = workers).
+	rank int
+	// inPlace records whether the Pod had an active in-place update annotation when last observed.
+	inPlace bool
 }
 
-// hashBirth stores a deterministic identity until the first Pod is observed.
-// group and pools are populated only on a per-round proposal.
+// hashBirth stores a deterministic identity allocated for a new ServingGroup or Role instance
+// until its first Pod is observed. group and pools are populated only on a per-round proposal.
 type hashBirth struct {
-	pool, desired            string
-	group                    *hashGroup
-	pools                    []bootstrap.PoolKey
-	generation               int64
+	// pool is the pool key ("" for root, "<gid>/<role>" for Role pool); desired is the target revision.
+	pool, desired string
+	// group points to the parent hashGroup when birthing a Role instance inside an existing group.
+	group *hashGroup
+	// pools lists bootstrap acceleration pool keys evaluated for this birth.
+	pools []bootstrap.PoolKey
+	// generation is the ModelServing generation under which this birth was proposed.
+	generation int64
+	// gid, rid, role, and revision identify the allocated ServingGroup, Role instance, Role name, and revision.
 	gid, rid, role, revision string
 }
 
+// hashGroup represents one observed ServingGroup in a single reconcile round.
 type hashGroup struct {
 	hashUnit
-	name, revision             string
-	instances                  []*hashReplica
-	pools                      map[string]*hashPool
+	// name is the full DNS-safe group-name label value (msName-<gid> or g-<gid>); revision is the group's applied revision.
+	name, revision string
+	// instances lists all observed Role instances belonging to this ServingGroup.
+	instances []*hashReplica
+	// pools maps Role name -> per-Role capacity and rollout hashPool within this ServingGroup.
+	pools map[string]*hashPool
+	// current, updated, and complete summarize whether the group matches stable revision, target revision, and full readiness.
 	current, updated, complete bool
-	dependencies               hashDependencies
-	guard                      error
-	auxMissing                 bool
-	serviceMissing             map[string]bool
-}
-type hashReplica struct {
-	hashUnit
-	role, revision string
-	ranks          map[int]*corev1.Pod
-	complete       bool
-}
-type hashRound struct {
-	*ModelServingController
-	ctx                    context.Context
-	ms                     *api.ModelServing
-	state                  *hashState
-	validation             utils.HashValidation
-	history                *revisionHistory
-	target                 string
-	roleMode               bool
-	groups                 []*hashGroup
-	pool                   hashPool
-	roles                  *roleRolloutPolicy
-	workloads              map[string]*api.ModelServing
-	comparisons            map[[3]string]bool
-	reserved               func(*corev1.Pod) bool
-	observed, ownerVersion uint64
-	now, wakeup            time.Time
-	writes, reads          int
-	lastRequestWrite       bool
-	doubts                 []*hashReceipt
-	retry                  *hashReceipt
-	truncated              bool
-	blocker, detail        string
-	fates                  map[string]hashFate
-	candidates             []hashCandidate
-	reused                 map[string]bool
-	aux                    hashAuxiliary
+	// dependencies stores roleCoordination dependency gates computed for this ServingGroup.
+	dependencies hashDependencies
+	// guard holds a non-nil integrity error when this group has conflicting or invalid state and must not be mutated.
+	guard error
+	// auxMissing is true when the ServingGroup's Volcano PodGroup is missing or drifted and needs repair.
+	auxMissing bool
+	// serviceMissing maps Role instance ID (rid) -> true when that instance's Headless Services are missing or drifted.
+	serviceMissing map[string]bool
 }
 
+// hashReplica represents one observed Role instance within a hashGroup.
+type hashReplica struct {
+	hashUnit
+	// role is the Role name and revision is the applied ControllerRevision name for this instance.
+	role, revision string
+	// ranks maps member rank (0 = entry, 1..WorkerReplicas = workers) -> observed *corev1.Pod.
+	ranks map[int]*corev1.Pod
+	// complete is true when all expected ranks exist, are not terminating/sealed, and are not updating.
+	complete bool
+}
+
+// hashRound holds all per-reconcile inputs, snapshots, projections, and execution state
+// for a single pass of reconcileHash.
+type hashRound struct {
+	*ModelServingController
+	// ctx carries the per-round HashRequestGuard and cancellation deadline.
+	ctx context.Context
+	// ms is the live ModelServing fetched at the start of this round.
+	ms *api.ModelServing
+	// state is the persistent process-local hashState for ms.UID.
+	state *hashState
+	// validation holds fatal spec errors and non-fatal per-Role rollout budget errors.
+	validation utils.HashValidation
+	// history provides ControllerRevision lookup and caching for ms.
+	history *revisionHistory
+	// target is the ControllerRevision name corresponding to the current ms.Spec.
+	target string
+	// roleMode is true when RolloutStrategy.Type is RoleRollingUpdate.
+	roleMode bool
+	// groups lists all ServingGroups observed in this round, sorted deterministically.
+	groups []*hashGroup
+	// pool tracks ServingGroup-level capacity, quotas, and rollout budget.
+	pool hashPool
+	// roles holds Role-level rollout coordination policy when roleCoordination is configured.
+	roles *roleRolloutPolicy
+	// workloads maps ControllerRevision name -> reconstructed historical *api.ModelServing.
+	workloads map[string]*api.ModelServing
+	// comparisons maps [revA, revB, roleName] -> cached role revision equality result.
+	comparisons map[[3]string]bool
+	// reserved reports whether a given Pod currently holds an active eviction reservation.
+	reserved func(*corev1.Pod) bool
+	// observed and ownerVersion capture state.dirty and state.ownerChanges at round start to detect concurrent mutations.
+	observed, ownerVersion uint64
+	// now is the frozen round clock; wakeup is the earliest requested requeue time for this round.
+	now, wakeup time.Time
+	// writes and reads count API write and read requests issued during this round against per-round caps.
+	writes, reads int
+	// lastRequestWrite records whether the most recent API request was a write (for budget accounting).
+	lastRequestWrite bool
+	// doubts lists unresolved doubtful write receipts that must be verified via live readback before new work.
+	doubts []*hashReceipt
+	// retry points to a single confirmed-missing write receipt eligible for immediate retry in this round.
+	retry *hashReceipt
+	// truncated is true when this round hit the read/write/action cap and must requeue to continue.
+	truncated bool
+	// blocker and detail hold the condition reason and message when progress is blocked (e.g., PendingWrite).
+	blocker, detail string
+	// fates maps ServingGroup ID (gid) -> classified hashFate (retained vs dispensable for scale-down).
+	fates map[string]hashFate
+	// candidates accumulates proposed actions collected during Phase 2 before selecting one root class to execute.
+	candidates []hashCandidate
+	// reused maps Role instance ID (rid) -> true for existing births reused in this round.
+	reused map[string]bool
+	// aux holds the auxiliary resource snapshot (Services, PodGroups, history tail) observed in this round.
+	aux hashAuxiliary
+}
+
+// workload returns the historical *api.ModelServing for rev from the round cache or revisionHistory.
+// Returns ErrHashBatchFull if a live API fetch is needed and the round read budget is exhausted.
 func (r *hashRound) workload(rev string) (*api.ModelServing, error) {
 	if ms := r.workloads[rev]; ms != nil {
 		return ms, nil
@@ -239,15 +319,18 @@ func (r *hashRound) matches(a, b, role string) (bool, error) {
 	return same, err
 }
 
+// hashIdentity extracts and strictly validates the single-ID Hash identity labels and name on Pod p.
+// Returns the populated hashMember or an error if any label, ownership, rank, or Pod name invariant fails.
 func hashIdentity(ms *api.ModelServing, p *corev1.Pod) (hashMember, error) {
 	l := p.Labels
-	m := hashMember{gid: l[api.GroupInstanceIDLabelKey], rid: l[api.RoleInstanceIDLabelKey], role: utils.GetRoleName(p), revision: utils.ObjectRevision(p)}
+	gid, ok := utils.HashGroupID(ms.Name, l[api.GroupNameLabelKey])
+	rid := utils.GetRoleID(p)
+	m := hashMember{gid: gid, rid: rid, role: utils.GetRoleName(p), revision: utils.ObjectRevision(p)}
 	rank, err := strconv.Atoi(l[api.RankLabelKey])
 	if err != nil || rank < 0 || strconv.Itoa(rank) != l[api.RankLabelKey] || p.UID == "" ||
-		!utils.HasHashGroupIdentity(p, ms, m.gid) || !utils.ValidInstanceID(m.rid) || m.role == "" || m.revision == "" ||
-		utils.HashRoleID(m.role, m.rid) != utils.GetRoleID(p) ||
+		!ok || !utils.HasHashGroupIdentity(p, ms, m.gid) || !utils.ValidInstanceID(m.rid) || m.role == "" || m.revision == "" ||
 		(rank == 0) != (l[api.EntryLabelKey] == utils.Entry) ||
-		utils.HashPodName(l[api.GroupNameLabelKey], utils.GetRoleID(p), rank) != p.Name {
+		utils.HashPodName(l[api.GroupNameLabelKey], m.rid, rank) != p.Name {
 		return m, fmt.Errorf("unverifiable Hash identity on Pod %s", p.Name)
 	}
 	m.rank = rank
@@ -355,6 +438,11 @@ func (r *hashRound) observe() error {
 	for uid := range r.state.sealed {
 		if _, ok := members[uid]; !ok {
 			delete(r.state.sealed, uid)
+		}
+	}
+	for rid := range r.state.creating {
+		if instances[rid] == nil && r.state.pending[rid] == nil {
+			delete(r.state.creating, rid)
 		}
 	}
 	for _, gid := range slices.Sorted(maps.Keys(r.state.anchors)) {

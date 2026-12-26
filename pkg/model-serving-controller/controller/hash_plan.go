@@ -34,34 +34,54 @@ const (
 	hashOther
 )
 
-// hashUnit is an immutable projection for this round. A patch occupies its
-// destination quota, but supplies neither readiness nor general exit credit.
+// hashUnit is an immutable projection of one ServingGroup or Role instance for this round.
+// A patch occupies its destination quota, but supplies neither readiness nor general exit credit.
 type hashUnit struct {
-	state                              hashUnitState
-	epoch                              uint64
+	// state is the projected lifecycle state (e.g., unitReady, unitBuild, unitPatch, unitDrain).
+	state hashUnitState
+	// epoch is the local retiring epoch number when this unit is draining (0 if not sealed).
+	epoch uint64
+	// protected is true when a child/member is already marked or leaving; reserved is true when an eviction
+	// reservation is active; unschedulable is true when any Pod has PodScheduled=False(Unschedulable).
 	protected, reserved, unschedulable bool
-	retry                              bool
-	patch                              *hashPatch
-	fault                              bool
-	id                                 string
-	version                            hashVersion
-	ready, leaving, updating           bool
-	cost                               int
-	pods                               []*corev1.Pod
+	// retry is true when an unresolved doubtful write targets this unit's scope.
+	retry bool
+	// patch holds the projected in-place update plan when state is unitPatch.
+	patch *hashPatch
+	// fault is true when a Pod failure, loss, or post-restart incomplete fallback marks this unit for recovery.
+	fault bool
+	// id is the short 8-char group ID (for hashGroup) or role ID (for hashReplica).
+	id string
+	// version classifies this unit against the pool's quotas (hashTarget, hashStable, or hashOther).
+	version hashVersion
+	// ready indicates full readiness; leaving indicates draining/sealed; updating indicates active in-place patch.
+	ready, leaving, updating bool
+	// cost is the sum of pod-deletion-cost annotations across all Pods in this unit.
+	cost int
+	// pods holds all live Pods observed for this unit in this round.
+	pods []*corev1.Pod
 }
 
-// hashPool counts physical units separately from active version quotas.
+// hashPool counts physical units separately from active version quotas for either
+// the root ServingGroup pool or a single named Role pool within a group.
 type hashPool struct {
-	// A witnessed change from a partial partition to an endpoint releases
-	// the ambiguous shrink hold without treating an ongoing surge as scaling.
-	released, distinct               bool
+	// released indicates a witnessed partition change to an endpoint that clears ambiguous shrink holds.
+	// distinct is true when target and stable revisions differ for this pool.
+	released, distinct bool
+	// n is desired replica count; partition is desired stable quota; surge/unavailable are resolved rollout budgets.
 	n, partition, surge, unavailable int
-	target, stable                   string
-	units                            []*hashUnit
-	counts                           [3]int
-	active, ready                    int
-	rollErr                          error
-	limits, reverse                  *roleRolloutLimits
+	// target and stable are the ControllerRevision names for the new and baseline versions.
+	target, stable string
+	// units lists all physical units (active and leaving) belonging to this pool.
+	units []*hashUnit
+	// counts tallies active (non-leaving) units indexed by hashVersion (0=target, 1=stable, 2=other).
+	counts [3]int
+	// active is total non-leaving units; ready is total active ready units.
+	active, ready int
+	// rollErr holds any non-fatal rollout budget error blocking rollout (but not repair) in this pool.
+	rollErr error
+	// limits and reverse hold roleCoordination rollout allowances for forward (target) and rollback (stable) directions.
+	limits, reverse *roleRolloutLimits
 }
 
 func (p *hashPool) add(u *hashUnit) {

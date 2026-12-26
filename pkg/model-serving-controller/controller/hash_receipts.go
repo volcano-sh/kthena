@@ -61,17 +61,26 @@ const (
 	writeDoubt
 )
 
-// At most one mutation per Pod name in a plan. The key survives a timeout,
+// hashReceipt tracks one in-flight or doubtful Pod API mutation keyed by Pod name.
+// At most one mutation per Pod name is permitted in a plan. The key survives a timeout,
 // and the observed UID and desired effect disambiguate a same-name arrival.
 type hashReceipt struct {
-	kind                      hashWrite
-	state                     writeState
-	uid                       types.UID
+	// kind identifies the API mutation type (create, mark, delete, start/finish in-place update, representative).
+	kind hashWrite
+	// state tracks write acknowledgement lifecycle (writeSent, writeAccepted, or writeDoubt).
+	state writeState
+	// uid is the target Pod UID (empty before create acceptance).
+	uid types.UID
+	// name is the Pod name; rv is the expected ResourceVersion; gid/rid are ServingGroup and Role instance IDs;
+	// value is the expected annotation/label/revision effect used to verify observation.
 	name, rv, gid, rid, value string
-	rank, role, template      string
-	started, recheck          time.Time
-	groupUpdate               bool
-	// The first mark freezes its original cohort only after acceptance.
+	// rank, role, and template record the Pod's expected rank, Role name, and role-template-hash for disambiguation.
+	rank, role, template string
+	// started is the in-place update start timestamp; recheck is the next wakeup time if still unobserved.
+	started, recheck time.Time
+	// groupUpdate is true when an in-place update receipt belongs to a ServingGroup-scoped patch.
+	groupUpdate bool
+	// retirement holds the pending cohort commitment for the first deletion mark until acceptance or readback.
 	retirement *hashRetirement
 }
 
@@ -112,6 +121,9 @@ func (r *hashRound) canWrite() bool {
 	return true
 }
 
+// beginPodWrite reserves a write slot and registers a hashReceipt in r.state.inFlight for Pod p.
+// Returns true if the caller may proceed with the API request, or false if the write budget is full
+// or another receipt already owns p.Name.
 func (r *hashRound) beginPodWrite(p *corev1.Pod, kind hashWrite, value string) bool {
 	if !r.canWrite() {
 		return false
@@ -134,9 +146,14 @@ func (r *hashRound) beginPodWrite(p *corev1.Pod, kind hashWrite, value string) b
 		if q != nil {
 			return false
 		}
+		var msName string
+		if r.ms != nil {
+			msName = r.ms.Name
+		}
+		gid, _ := utils.HashGroupID(msName, p.Labels[api.GroupNameLabelKey])
 		r.state.inFlight[p.Name] = &hashReceipt{kind: kind, state: writeSent, name: p.Name, uid: p.UID, rv: p.ResourceVersion, value: value,
 			role: utils.GetRoleName(p), rank: p.Labels[api.RankLabelKey], template: utils.ObjectRoleTemplateHash(p),
-			gid: p.Labels[api.GroupInstanceIDLabelKey], rid: p.Labels[api.RoleInstanceIDLabelKey], recheck: r.now.Add(hashWatchFallback)}
+			gid: gid, rid: utils.GetRoleID(p), recheck: r.now.Add(hashWatchFallback)}
 	}
 	r.lastRequestWrite = true
 	r.writes++
@@ -148,6 +165,9 @@ func rejectedHashWrite(err error) bool {
 		apierrors.IsAlreadyExists(err) || apierrors.IsBadRequest(err) || apierrors.IsUnauthorized(err) || apierrors.IsTooManyRequests(err)
 }
 
+// endPodWrite updates the hashReceipt for Pod p after an API call completes: marks writeAccepted on
+// success, deletes the receipt on definite API rejection (triggering Pod refresh on conflict/not-found),
+// or transitions to writeDoubt for readback verification on uncertain errors.
 func (r *hashRound) endPodWrite(p *corev1.Pod, err error) error {
 	q := r.state.inFlight[p.Name]
 	switch {
@@ -169,7 +189,7 @@ func (r *hashRound) endPodWrite(p *corev1.Pod, err error) error {
 }
 
 func (q *hashReceipt) sameMember(p *corev1.Pod) bool {
-	return p.Name == q.name && p.Labels[api.GroupInstanceIDLabelKey] == q.gid && p.Labels[api.RoleInstanceIDLabelKey] == q.rid &&
+	return p.Name == q.name && utils.GetRoleID(p) == q.rid &&
 		p.Labels[api.RankLabelKey] == q.rank && utils.GetRoleName(p) == q.role && utils.ObjectRoleTemplateHash(p) == q.template
 }
 

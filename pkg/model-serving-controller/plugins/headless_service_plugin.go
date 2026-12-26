@@ -106,8 +106,6 @@ func roleSelector(req *HookRequest) map[string]string {
 	}
 	if req.ModelServing.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash {
 		selector[workloadv1alpha1.ModelServingNameLabelKey] = req.ModelServing.Name
-		selector[workloadv1alpha1.GroupInstanceIDLabelKey] = req.GroupInstanceID
-		selector[workloadv1alpha1.RoleInstanceIDLabelKey] = req.RoleInstanceID
 	}
 	return selector
 }
@@ -250,9 +248,7 @@ func (p *HeadlessServicePlugin) ensureService(ctx context.Context, req *HookRequ
 		if err != nil {
 			return fmt.Errorf("ensure Headless Service %s/%s: %w", ms.Namespace, name, err)
 		}
-		if !isManagedHeadlessService(service, ms, req.ServingGroup, req.RoleName, req.RoleID) ||
-			(hash && (service.Labels[workloadv1alpha1.GroupInstanceIDLabelKey] != req.GroupInstanceID ||
-				service.Labels[workloadv1alpha1.RoleInstanceIDLabelKey] != req.RoleInstanceID)) {
+		if !isManagedHeadlessService(service, ms, req.ServingGroup, req.RoleName, req.RoleID) {
 			return fmt.Errorf("Headless Service name %s/%s is occupied by an object not managed by plugin %s", ms.Namespace, name, HeadlessServicePluginName)
 		}
 		if service.DeletionTimestamp != nil {
