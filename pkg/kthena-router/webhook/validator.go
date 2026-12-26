@@ -302,12 +302,32 @@ func validateSessionSticky(ss *networkingv1alpha1.SessionSticky, ssField *field.
 			allErrs = append(allErrs, field.Required(sf.Child("name"), "name must not be empty"))
 		}
 		switch src.Type {
-		case networkingv1alpha1.SessionKeySourceHeader,
-			networkingv1alpha1.SessionKeySourceQuery,
-			networkingv1alpha1.SessionKeySourceCookie,
+		case networkingv1alpha1.SessionKeySourceHeader:
+			if src.Name != "" && !httpguts.ValidHeaderFieldName(src.Name) {
+				allErrs = append(allErrs, field.Invalid(
+					sf.Child("name"),
+					src.Name,
+					"must be a valid HTTP header field name",
+				))
+			}
+
+		case networkingv1alpha1.SessionKeySourceCookie:
+			if src.Name != "" && !httpguts.ValidHeaderFieldName(src.Name) {
+				allErrs = append(allErrs, field.Invalid(
+					sf.Child("name"),
+					src.Name,
+					"must be a valid cookie name",
+				))
+			}
+
+		case networkingv1alpha1.SessionKeySourceQuery,
 			networkingv1alpha1.SessionKeySourceJWTClaim:
 		default:
-			allErrs = append(allErrs, field.Invalid(sf.Child("type"), src.Type, "must be Header, Query, Cookie, or JWTClaim"))
+			allErrs = append(allErrs, field.Invalid(
+				sf.Child("type"),
+				src.Type,
+				"must be Header, Query, Cookie, or JWTClaim",
+			))
 		}
 	}
 	return allErrs
