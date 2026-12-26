@@ -79,6 +79,7 @@ func (s *SchedulerImpl) Schedule(ctx *framework.Context, pods []*datastore.PodIn
 		// The initial pod list contains both prefill and decode roles. Filter the
 		// role-specific list after retrieving it from the store so overloaded
 		// decode pods cannot bypass filters in the optimized PD path.
+		ctx.PDRole = framework.PDRoleDecode
 		decodePods, err = s.RunFilterPlugins(chain.Filters(), decodePods, ctx)
 		if err != nil {
 			return err
@@ -100,6 +101,7 @@ func (s *SchedulerImpl) Schedule(ctx *framework.Context, pods []*datastore.PodIn
 				stickyPrefillPods, stickyErr := s.store.GetPrefillPodsForDecodeGroup(
 					ctx.ModelServerName, stickyDecode.GetPodNamespacedName())
 				if stickyErr == nil {
+					ctx.PDRole = framework.PDRolePrefill
 					stickyPrefillPods, stickyErr = s.RunFilterPlugins(chain.Filters(), stickyPrefillPods, ctx)
 				}
 				// 4. Sticky prefill must still be selectable in that group.
@@ -120,9 +122,11 @@ func (s *SchedulerImpl) Schedule(ctx *framework.Context, pods []*datastore.PodIn
 		}
 
 		klog.V(4).Info("Running score plugins for decode pod")
+		ctx.PDRole = framework.PDRoleDecode
 		scores := s.RunScorePlugins(chain.Scores(), decodePods, ctx)
 		topNDecodePods := TopNPodInfos(scores, topN)
 
+		ctx.PDRole = framework.PDRolePrefill
 		for _, decodePod := range topNDecodePods {
 			decodePodName := decodePod.GetPodNamespacedName()
 			if decodePodName.Name == "" {
