@@ -41,6 +41,7 @@ def load_config(config_str: str = None) -> dict:
         "ms_revision": os.getenv("MS_REVISION"),
         "access_key": os.getenv("ACCESS_KEY"),
         "secret_key": os.getenv("SECRET_KEY"),
+        "session_token": os.getenv("SESSION_TOKEN"),
         "endpoint": os.getenv("ENDPOINT"),
     }
     for key, value in env_config.items():
@@ -88,6 +89,7 @@ def parse_arguments() -> argparse.Namespace:
              "- ms_token: Authentication token for ModelScope\n"
              "- ms_revision: Specific model revision/branch to download from ModelScope\n"
              "- access_key/secret_key: Cloud provider credentials\n"
+             "- session_token: Session token for temporary S3 credentials\n"
              "- endpoint:  obs endpoint URL, for s3, not a required config but a private bucket \n"
              "Example: '{\"hf_token\": \"your_huggingface_token\", \"hf_endpoint\": \"custom_endpoint\", "
              "\"hf_revision\": \"main\", \"ms_token\": \"your_modelscope_token\", \"ms_revision\": \"master\", "
