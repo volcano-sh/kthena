@@ -766,6 +766,37 @@ func (c *ModelServingController) terminatingRoleReplicas(
 	return result
 }
 
+// outdatedCoordinatedRoles returns the coordinated Roles of a ServingGroup that
+// still have an instance, including one being deleted, from a Role template
+// known to differ from the target. After a revert the target can equal the
+// baseline while such instances still run. The stored revision is used because
+// compareRoleTemplate does not classify a terminating Pod.
+func (c *ModelServingController) outdatedCoordinatedRoles(
+	ctx context.Context,
+	ms *workloadv1alpha1.ModelServing,
+	servingGroup datastore.ServingGroup,
+	coordinatedNames map[string]struct{},
+) (sets.Set[string], error) {
+	outdated := sets.New[string]()
+	for roleName := range coordinatedNames {
+		roleList, err := c.store.GetRoleList(utils.GetNamespaceName(ms), servingGroup.Name, roleName)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get roles for ServingGroup %s, role %s: %w", servingGroup.Name, roleName, err)
+		}
+		for _, instance := range roleList {
+			revision := instance.Revision
+			if revision == "" {
+				revision = servingGroup.Revision
+			}
+			if c.compareRoleRevision(ctx, ms, roleName, revision) == templateDifferent {
+				outdated.Insert(roleName)
+				break
+			}
+		}
+	}
+	return outdated, nil
+}
+
 func (c *ModelServingController) resolveRoleRolloutPolicy(
 	ctx context.Context,
 	ms *workloadv1alpha1.ModelServing,
@@ -823,7 +854,11 @@ func (c *ModelServingController) resolveRoleRolloutPolicy(
 		if err != nil {
 			return nil, err
 		}
-		if equal {
+		outdatedRoles, err := c.outdatedCoordinatedRoles(ctx, ms, servingGroup, coordinatedNames)
+		if err != nil {
+			return nil, err
+		}
+		if equal && outdatedRoles.Len() == 0 {
 			continue
 		}
 		terminatingByRole := c.terminatingRoleReplicas(ctx, ms, servingGroup)
@@ -863,7 +898,7 @@ func (c *ModelServingController) resolveRoleRolloutPolicy(
 				previousDesired,
 				roleList,
 				partition,
-				existed && !roleEqual,
+				(existed && !roleEqual) || outdatedRoles.Has(roleSpec.Name),
 				terminatingByRole[roleSpec.Name],
 				stablePopulation,
 			))
