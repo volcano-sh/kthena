@@ -359,6 +359,63 @@ func TestTokenizerServiceTokenizePrompt(t *testing.T) {
 	})
 }
 
+func TestTokenizePromptSendsChatCompletionsTools(t *testing.T) {
+	chatTools := []interface{}{map[string]interface{}{
+		"type": "function", "function": map[string]interface{}{"name": "get_weather"},
+	}}
+	tests := []struct {
+		name      string
+		api       common.API
+		request   map[string]interface{}
+		wantTools interface{}
+	}{
+		{
+			name:      "chat completions tools are sent",
+			api:       common.APIChatCompletions,
+			request:   map[string]interface{}{"tools": chatTools},
+			wantTools: chatTools,
+		},
+		{
+			// Responses tools have no function object, so /tokenize would
+			// reject them.
+			name: "responses tools are not sent",
+			api:  common.APIResponses,
+			request: map[string]interface{}{"tools": []interface{}{map[string]interface{}{
+				"type": "function", "name": "get_weather",
+			}}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bodies := make(chan map[string]interface{}, 1)
+			engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]interface{}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				bodies <- body
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{"count": 1, "tokens": []int{1}})
+			}))
+			defer engine.Close()
+			addr := engine.Listener.Addr().(*net.TCPAddr)
+			manager := NewTokenizerManager(TokenizerManagerConfig{
+				EndpointPorts: map[string]int{EngineVLLM: addr.Port},
+			})
+			pod := testutil.PodInfoWithEngine("pod-vllm", "default", addr.IP.String(), EngineVLLM)
+			prompt := &common.ChatMessage{
+				Messages: []common.Message{{Role: "user", Content: "Weather in Paris?"}},
+				Request:  tt.request,
+				API:      tt.api,
+			}
+
+			if _, err := manager.TokenizePrompt("test-model", prompt, []*datastore.PodInfo{pod}); err != nil {
+				t.Fatalf("TokenizePrompt failed: %v", err)
+			}
+			if got := (<-bodies)["tools"]; !reflect.DeepEqual(got, tt.wantTools) {
+				t.Fatalf("tools sent to /tokenize = %v, want %v", got, tt.wantTools)
+			}
+		})
+	}
+}
+
 func TestTokenizerManagerReusesHTTPConnections(t *testing.T) {
 	const requests = 20
 
