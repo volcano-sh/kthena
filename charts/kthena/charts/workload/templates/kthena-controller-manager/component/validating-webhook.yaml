@@ -85,8 +85,9 @@ webhooks:
       {{- if eq .Values.global.certManagementMode "manual" }}
       caBundle: {{ required "A caBundle is required for the kthena-controller-manager validating webhook when certManagementMode is set to 'manual' (global.webhook.caBundle)" .Values.global.webhook.caBundle | quote }}
       {{- end }}
-    # Never intercept unrelated workloads, DELETE, or the manager's own writes.
-    # Match either side of an UPDATE so dropping a protected label cannot bypass validation.
+    # Never intercept unrelated workloads, Pod deletions, or the manager's own writes.
+    # Match either side of an UPDATE so dropping a protected label cannot bypass validation,
+    # and skip status-only updates that leave protected metadata unchanged.
     matchConditions:
       - name: external-writer
         expression: "request.userInfo.username != 'system:serviceaccount:{{ .Release.Namespace }}:kthena-controller-manager'"
@@ -101,11 +102,27 @@ webhooks:
              (has(obj.metadata.annotations) && 'modelserving.volcano.sh/deletion-target' in obj.metadata.annotations) ||
              (has(obj.metadata.ownerReferences) && obj.metadata.ownerReferences.exists(ref,
                ref.apiVersion == 'workload.serving.volcano.sh/v1alpha1' && ref.kind == 'ModelServing'))))
+      - name: protected-change
+        expression: >-
+          request.operation != 'UPDATE' ||
+          request.resource.resource == 'modelservings' ||
+          request.resource.resource == 'controllerrevisions' ||
+          oldObject == null || object == null ||
+          (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) != (has(object.metadata.labels) ? object.metadata.labels : {}) ||
+          (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}) != (has(object.metadata.annotations) ? object.metadata.annotations : {}) ||
+          (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : []) != (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) ||
+          (request.resource.resource == 'services' && (has(oldObject.spec.selector) ? oldObject.spec.selector : {}) != (has(object.spec.selector) ? object.spec.selector : {})) ||
+          (request.resource.resource == 'configmaps' && ((has(oldObject.immutable) ? oldObject.immutable : false) != (has(object.immutable) ? object.immutable : false) || (has(oldObject.data) ? oldObject.data : {}) != (has(object.data) ? object.data : {})))
     rules:
       - apiGroups: [ "" ]
         apiVersions: [ "v1" ]
-        resources: [ "pods", "services", "configmaps" ]
+        resources: [ "pods", "pods/status", "services", "services/status", "configmaps" ]
         operations: [ "CREATE", "UPDATE" ]
+        scope: "Namespaced"
+      - apiGroups: [ "" ]
+        apiVersions: [ "v1" ]
+        resources: [ "configmaps" ]
+        operations: [ "DELETE" ]
         scope: "Namespaced"
       - apiGroups: [ "scheduling.volcano.sh" ]
         apiVersions: [ "v1beta1" ]

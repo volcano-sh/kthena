@@ -138,6 +138,26 @@ func TestHashEvictionRequiresAppliedRanks(t *testing.T) {
 	}
 }
 
+func TestHashEvictionAllowsPodInUnreadyUnitAtMinimum(t *testing.T) {
+	for _, level := range []workload.ProtectionLevelType{workload.ProtectionLevelServingGroup, workload.ProtectionLevelRole} {
+		t.Run(string(level), func(t *testing.T) {
+			ms, pods, cr := hashEvictionFixture(t, level)
+			// Mark worker of unit 0 NotReady so unit 0 is unready while its entry pod (pods[0]) is Ready.
+			// Unit 1 remains Ready, so available == minimum == 1.
+			pods[1].Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
+			h, _ := newTestEvictionHandlerWithLivePods(ms, pods, pods, cr)
+
+			// Evicting a Ready pod in an already-unready unit does not reduce available units.
+			resp := handleEvictionRequest(h, pods[0].Name)
+			require.True(t, resp.Allowed, "%+v", resp.Result)
+			// Evicting a pod in the only Ready unit is still denied.
+			resp = handleEvictionRequest(h, pods[2].Name)
+			require.False(t, resp.Allowed)
+			require.Contains(t, resp.Result.Message, "minAvailable")
+		})
+	}
+}
+
 func TestHashEvictionRejectsUnverifiedCapacity(t *testing.T) {
 	ms, pods, cr := hashEvictionFixture(t, workload.ProtectionLevelServingGroup)
 	for _, tc := range []struct {

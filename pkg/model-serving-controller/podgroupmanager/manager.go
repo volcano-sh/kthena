@@ -505,7 +505,7 @@ func (m *Manager) CleanupPodGroups(ctx context.Context, ms *workloadv1alpha1.Mod
 			continue
 		}
 		err := m.volcanoClient.SchedulingV1beta1().PodGroups(ms.Namespace).Delete(ctx, podGroup.Name, metav1.DeleteOptions{
-			Preconditions: &metav1.Preconditions{UID: &podGroup.UID, ResourceVersion: &podGroup.ResourceVersion},
+			Preconditions: &metav1.Preconditions{UID: &podGroup.UID},
 		})
 		if err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("failed to delete PodGroup %s: %v", podGroup.Name, err)

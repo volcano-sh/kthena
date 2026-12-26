@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -435,5 +436,222 @@ func TestHashValidationScope(t *testing.T) {
 	ms.Spec.Template.Roles[1].MaxSurge = nil
 	ms.Spec.Replicas = ptr.To[int32](0)
 	ms.Spec.RolloutStrategy.EvictionStrategy = &workload.EvictionStrategySpec{MinAvailable: ptr.To(intstr.FromInt(1))}
-	require.ErrorContains(t, ValidateHashReconcile(ms).Fatal, "minAvailable")
+	require.NoError(t, ValidateHashReconcile(ms).Fatal)
+	ms.Spec.RolloutStrategy.EvictionStrategy.MaxUnavailable = ptr.To(intstr.FromInt(1))
+	require.ErrorContains(t, ValidateHashReconcile(ms).Fatal, "mutually exclusive")
+}
+
+func TestHashMetadataOrphanAndTrackerDelete(t *testing.T) {
+	now := metav1.Now()
+	liveMS := &workload.ModelServing{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "hash-live", UID: "uid-live"},
+		Spec:       workload.ModelServingSpec{ReplicaIdentity: workload.ReplicaIdentityHash},
+	}
+	orphaningMS := &workload.ModelServing{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         "default",
+			Name:              "hash-orphan",
+			UID:               "uid-orphan",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{metav1.FinalizerOrphanDependents},
+		},
+		Spec: workload.ModelServingSpec{ReplicaIdentity: workload.ReplicaIdentityHash},
+	}
+	deletingMS := &workload.ModelServing{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         "default",
+			Name:              "hash-deleting",
+			UID:               "uid-deleting",
+			DeletionTimestamp: &now,
+		},
+		Spec: workload.ModelServingSpec{ReplicaIdentity: workload.ReplicaIdentityHash},
+	}
+	validator := NewHashMetadataValidator(kthenafake.NewSimpleClientset(liveMS, orphaningMS, deletingMS), "system")
+
+	makePod := func(owner *workload.ModelServing) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: owner.Namespace,
+				Name:      owner.Name + "-abcdefgh-12345678-0",
+				Labels: map[string]string{
+					workload.ModelServingNameLabelKey: owner.Name,
+					workload.GroupNameLabelKey:        owner.Name + "-abcdefgh",
+					workload.RoleIDKey:                "12345678",
+					workload.RankLabelKey:             "0",
+				},
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(owner, workload.ModelServingKind)},
+			},
+		}
+	}
+
+	orphanPodOld := makePod(orphaningMS)
+	orphanPodNew := orphanPodOld.DeepCopy()
+	orphanPodNew.OwnerReferences = nil
+
+	orphanPodTampered := orphanPodNew.DeepCopy()
+	orphanPodTampered.Labels[workload.RankLabelKey] = "1"
+
+	livePodOld := makePod(liveMS)
+	livePodNew := livePodOld.DeepCopy()
+	livePodNew.OwnerReferences = nil
+
+	deletingNoOrphanOld := makePod(deletingMS)
+	deletingNoOrphanNew := deletingNoOrphanOld.DeepCopy()
+	deletingNoOrphanNew.OwnerReferences = nil
+
+	for _, tc := range []struct {
+		name     string
+		old, cur runtime.Object
+		allowed  bool
+	}{
+		{"verified cascade orphan", orphanPodOld, orphanPodNew, true},
+		{"orphan with label tamper", orphanPodOld, orphanPodTampered, false},
+		{"strip owner on live ms", livePodOld, livePodNew, false},
+		{"strip owner without orphan finalizer", deletingNoOrphanOld, deletingNoOrphanNew, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldRaw, err := json.Marshal(tc.old)
+			require.NoError(t, err)
+			curRaw, err := json.Marshal(tc.cur)
+			require.NoError(t, err)
+			req := &admissionv1.AdmissionRequest{
+				Namespace: "default",
+				Operation: admissionv1.Update,
+				Resource:  metav1.GroupVersionResource{Resource: "pods"},
+				OldObject: runtime.RawExtension{Raw: oldRaw},
+			}
+			req.UserInfo.Username = "system:serviceaccount:kube-system:generic-garbage-collector"
+			var obj managedObject
+			require.NoError(t, json.Unmarshal(curRaw, &obj))
+			err = validator.validate(t.Context(), req, &obj)
+			if tc.allowed {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+
+	makeTracker := func(owner *workload.ModelServing) *corev1.ConfigMap {
+		return &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:       owner.Namespace,
+				Name:            utils.HashTrackerName(owner.Name),
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(owner, workload.ModelServingKind)},
+			},
+			Data: map[string]string{"entries": `{"g1":{}}`},
+		}
+	}
+	goneMS := &workload.ModelServing{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "hash-gone", UID: "uid-gone"},
+		Spec:       workload.ModelServingSpec{ReplicaIdentity: workload.ReplicaIdentityHash},
+	}
+
+	for _, tc := range []struct {
+		name       string
+		cm         *corev1.ConfigMap
+		controller bool
+		allowed    bool
+	}{
+		{"deny non-manager delete of active tracker", makeTracker(liveMS), false, false},
+		{"allow controller delete of active tracker", makeTracker(liveMS), true, true},
+		{"allow delete when owner is deleting", makeTracker(deletingMS), false, true},
+		{"allow delete when owner is gone", makeTracker(goneMS), false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldRaw, err := json.Marshal(tc.cm)
+			require.NoError(t, err)
+			review := admissionv1.AdmissionReview{
+				Request: &admissionv1.AdmissionRequest{
+					UID:       "req-del",
+					Namespace: "default",
+					Operation: admissionv1.Delete,
+					Resource:  metav1.GroupVersionResource{Resource: "configmaps"},
+					OldObject: runtime.RawExtension{Raw: oldRaw},
+				},
+			}
+			review.Request.UserInfo.Username = "user"
+			if tc.controller {
+				review.Request.UserInfo.Username = validator.writer
+			}
+			body, err := json.Marshal(review)
+			require.NoError(t, err)
+			httpReq := httptest.NewRequest(http.MethodPost, "/validate-hash-metadata", bytes.NewReader(body))
+			httpReq.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			validator.Handle(rec, httpReq)
+			require.Equal(t, http.StatusOK, rec.Code)
+			var resp admissionv1.AdmissionReview
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			require.Equal(t, tc.allowed, resp.Response.Allowed, "%+v", resp.Response.Result)
+		})
+	}
+}
+
+func TestHashCoordinatedDependencySurgeCapacity(t *testing.T) {
+	baseMS := func(identity workload.ReplicaIdentity, surge int) *workload.ModelServing {
+		ms := immutableAdmissionModelServing(workload.RoleRollingUpdate)
+		ms.Spec.ReplicaIdentity = identity
+		ms.Spec.Template.Roles[0].Replicas = ptr.To[int32](1)
+		ms.Spec.Template.Roles[1].Replicas = ptr.To[int32](1)
+		ms.Spec.Template.Roles[1].MaxSurge = ptr.To(intstr.FromInt(surge))
+		ms.Spec.RolloutStrategy.RoleCoordination = &workload.RoleCoordination{
+			MaxSkew: ptr.To(intstr.FromString("50%")),
+			Dependencies: []workload.RoleRolloutDependency{
+				{Role: "prefill", DependsOn: []string{"decode"}},
+			},
+		}
+		return ms
+	}
+
+	for _, tc := range []struct {
+		name     string
+		identity workload.ReplicaIdentity
+		surge    int
+		allowed  bool
+	}{
+		{"hash single-replica dependency with surge=1", workload.ReplicaIdentityHash, 1, true},
+		{"hash single-replica dependency with surge=0", workload.ReplicaIdentityHash, 0, false},
+		{"index single-replica dependency with surge=1", workload.ReplicaIdentityIndex, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldMS := baseMS(tc.identity, tc.surge)
+			newMS := oldMS.DeepCopy()
+			newMS.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "v2"
+			newMS.Spec.Template.Roles[1].EntryTemplate.Spec.Containers[0].Image = "v2"
+			resp := admitPlugins(t, admissionv1.Update, oldMS, newMS)
+			require.Equal(t, tc.allowed, resp.Allowed, "%+v", resp.Result)
+			if !tc.allowed {
+				require.Contains(t, resp.Result.Message, "cannot create target-version capacity")
+			}
+		})
+	}
+
+	// Dropping maxSurge from 1 to 0 while a coordinated rollout is in progress must be rejected.
+	inProgressOld := baseMS(workload.ReplicaIdentityHash, 1)
+	inProgressOld.Generation = 2
+	inProgressOld.Status.ObservedGeneration = 1
+	inProgressNew := inProgressOld.DeepCopy()
+	inProgressNew.Spec.Template.Roles[1].MaxSurge = ptr.To(intstr.FromInt(0))
+	resp := admitPlugins(t, admissionv1.Update, inProgressOld, inProgressNew)
+	require.False(t, resp.Allowed)
+	require.Contains(t, resp.Result.Message, "must retain capacity")
+}
+
+func TestHashLongModelServingName(t *testing.T) {
+	long60 := strings.Repeat("a", 60)
+	long64 := strings.Repeat("a", 64)
+
+	hashOK := immutableAdmissionModelServing(workload.ServingGroupRollingUpdate)
+	hashOK.Name = long60
+	hashOK.Spec.ReplicaIdentity = workload.ReplicaIdentityHash
+	require.True(t, admitPlugins(t, admissionv1.Create, nil, hashOK).Allowed)
+
+	indexTooLong := hashOK.DeepCopy()
+	indexTooLong.Spec.ReplicaIdentity = workload.ReplicaIdentityIndex
+	require.False(t, admitPlugins(t, admissionv1.Create, nil, indexTooLong).Allowed)
+
+	hashTooLong := hashOK.DeepCopy()
+	hashTooLong.Name = long64
+	require.False(t, admitPlugins(t, admissionv1.Create, nil, hashTooLong).Allowed)
 }

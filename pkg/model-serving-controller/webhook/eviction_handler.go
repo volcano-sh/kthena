@@ -1272,7 +1272,7 @@ func (h *EvictionHandler) checkHashProtection(ctx context.Context, ms *workloadv
 	if err != nil {
 		return false, "", nil, err
 	}
-	if h.isUnitDisrupted(entries, unit) {
+	if h.isUnitDisrupted(entries, unit) || !ready[unit] {
 		return true, "", nil, nil
 	}
 	available := 0
@@ -1287,9 +1287,6 @@ func (h *EvictionHandler) checkHashProtection(ctx context.Context, ms *workloadv
 	}
 	if available <= minimum {
 		return false, fmt.Sprintf("Eviction denied: ModelServing %s has %d ready %s units, minAvailable is %d.", ms.Name, available, unit.level, minimum), nil, nil
-	}
-	if !ready[unit] {
-		return true, "", nil, nil
 	}
 	return true, "", &unit, nil
 }

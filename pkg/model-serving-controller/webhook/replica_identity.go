@@ -67,7 +67,7 @@ func ValidateHashReconcile(ms *workload.ModelServing) utils.HashValidation {
 			roleMode, field.NewPath("spec", "template", "roles").Index(i), &result, role.Name)...)
 	}
 	errs = append(errs, validateGangPolicy(ms)...)
-	errs = append(errs, validateEvictionStrategy(ms)...)
+	errs = append(errs, validateEvictionStrategyWithBounds(ms, false)...)
 	errs = append(errs, validateRecoveryPolicyAndRolloutStrategy(ms)...)
 	errs = append(errs, validateRoleCoordination(ms)...)
 	errs = append(errs, validateCoordinatedPartitions(nil, ms)...)

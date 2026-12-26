@@ -20,11 +20,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"reflect"
+	"slices"
 
 	admissionv1 "k8s.io/api/admission/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 
@@ -72,26 +75,52 @@ type managedObject struct {
 
 // Handle serves HTTP AdmissionReview requests for protected Hash metadata validation.
 func (v *HashMetadataValidator) Handle(w http.ResponseWriter, r *http.Request) {
-	review, obj, err := utils.ParseAdmissionRequest[managedObject](r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	if r.Header.Get("Content-Type") != "application/json" {
+		http.Error(w, fmt.Sprintf("invalid Content-Type, expected application/json, got %s", r.Header.Get("Content-Type")), http.StatusBadRequest)
 		return
 	}
-	err = v.validate(r.Context(), review.Request, obj)
+	var body []byte
+	if r.Body != nil {
+		defer r.Body.Close()
+		var err error
+		body, err = io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("failed to read request body: %v", err), http.StatusBadRequest)
+			return
+		}
+	}
+	var review admissionv1.AdmissionReview
+	if err := json.Unmarshal(body, &review); err != nil || review.Request == nil {
+		http.Error(w, "failed to decode AdmissionReview request", http.StatusBadRequest)
+		return
+	}
+	var obj *managedObject
+	if review.Request.Operation != admissionv1.Delete {
+		obj = &managedObject{}
+		if err := json.Unmarshal(review.Request.Object.Raw, obj); err != nil {
+			http.Error(w, fmt.Sprintf("failed to decode object: %v", err), http.StatusBadRequest)
+			return
+		}
+	}
+	err := v.validate(r.Context(), review.Request, obj)
 	review.Response = &admissionv1.AdmissionResponse{UID: review.Request.UID, Allowed: err == nil}
 	if err != nil {
 		review.Response.Result = &metav1.Status{Reason: metav1.StatusReasonForbidden, Message: err.Error()}
 	}
-	if err := utils.SendAdmissionResponse(w, review); err != nil {
+	if err := utils.SendAdmissionResponse(w, &review); err != nil {
 		klog.Errorf("failed to send Hash metadata admission response: %v", err)
 	}
 }
 
-// validate rejects unauthorized creates or updates that touch protected Hash labels, annotations,
-// ownerReferences, selectors, ControllerRevision data, or Hash ModelServing status. Returns nil if allowed.
+// validate rejects unauthorized creates, updates, or tracker deletions that touch protected Hash labels,
+// annotations, ownerReferences, selectors, ControllerRevision data, eviction tracker ConfigMaps, or Hash
+// ModelServing status. Returns nil if allowed.
 func (v *HashMetadataValidator) validate(ctx context.Context, req *admissionv1.AdmissionRequest, obj *managedObject) error {
 	if req.UserInfo.Username == v.writer {
 		return nil
+	}
+	if req.Operation == admissionv1.Delete {
+		return v.validateDelete(ctx, req)
 	}
 	old := &managedObject{}
 	if req.Operation == admissionv1.Update {
@@ -106,6 +135,9 @@ func (v *HashMetadataValidator) validate(ctx context.Context, req *admissionv1.A
 		return nil
 	}
 	if req.Operation == admissionv1.Update && !managedFieldsChanged(old, obj) {
+		return nil
+	}
+	if req.Operation == admissionv1.Update && v.isVerifiedOrphanUpdate(ctx, req, old, obj) {
 		return nil
 	}
 
@@ -140,12 +172,72 @@ func (v *HashMetadataValidator) validate(ctx context.Context, req *admissionv1.A
 	return nil
 }
 
+// validateDelete protects active Hash eviction tracker ConfigMaps from unauthorized deletion
+// while allowing garbage collection once the owning ModelServing is deleting or gone.
+func (v *HashMetadataValidator) validateDelete(ctx context.Context, req *admissionv1.AdmissionRequest) error {
+	if req.Resource.Resource != "configmaps" || req.SubResource != "" {
+		return nil
+	}
+	old := &managedObject{}
+	if err := json.Unmarshal(req.OldObject.Raw, old); err != nil || old.Name == "" {
+		return fmt.Errorf("missing or invalid old object for Hash tracker deletion validation")
+	}
+	ref := metav1.GetControllerOfNoCopy(old)
+	if ref == nil || ref.Kind != workload.ModelServingKind.Kind || ref.APIVersion != workload.GroupVersion.String() {
+		return nil
+	}
+	if old.Name != utils.HashTrackerName(ref.Name) {
+		return nil
+	}
+	ms, err := v.client.WorkloadV1alpha1().ModelServings(req.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("cannot verify ModelServing owner: %w", err)
+	}
+	if ms.UID == ref.UID && ms.Spec.ReplicaIdentity == workload.ReplicaIdentityHash && ms.DeletionTimestamp == nil {
+		return fmt.Errorf("only the controller manager may delete eviction tracker ConfigMap for Hash ModelServing %s", ms.Name)
+	}
+	return nil
+}
+
+// isVerifiedOrphanUpdate allows the garbage collector to strip the controller OwnerReference
+// from children of a ModelServing being deleted with --cascade=orphan, provided no other
+// protected metadata fields are modified.
+func (v *HashMetadataValidator) isVerifiedOrphanUpdate(ctx context.Context, req *admissionv1.AdmissionRequest, old, obj *managedObject) bool {
+	if managedNonOwnerFieldsChanged(old, obj) {
+		return false
+	}
+	oldRef := metav1.GetControllerOfNoCopy(old)
+	if oldRef == nil || oldRef.Kind != workload.ModelServingKind.Kind || oldRef.APIVersion != workload.GroupVersion.String() {
+		return false
+	}
+	if metav1.GetControllerOfNoCopy(obj) != nil {
+		return false
+	}
+	if v.client == nil {
+		return false
+	}
+	ms, err := v.client.WorkloadV1alpha1().ModelServings(req.Namespace).Get(ctx, oldRef.Name, metav1.GetOptions{})
+	if err != nil {
+		return false
+	}
+	return ms.UID == oldRef.UID &&
+		ms.DeletionTimestamp != nil &&
+		slices.Contains(ms.Finalizers, metav1.FinalizerOrphanDependents)
+}
+
 // managedFieldsChanged reports whether any controller-protected field differs between old and obj.
 func managedFieldsChanged(old, obj *managedObject) bool {
 	a, b := metav1.GetControllerOfNoCopy(old), metav1.GetControllerOfNoCopy(obj)
 	if (a == nil) != (b == nil) || a != nil && (a.Name != b.Name || a.UID != b.UID || a.Kind != b.Kind || a.APIVersion != b.APIVersion) {
 		return true
 	}
+	return managedNonOwnerFieldsChanged(old, obj)
+}
+
+func managedNonOwnerFieldsChanged(old, obj *managedObject) bool {
 	return managedKeysChanged(old.Labels, obj.Labels, hashManagedLabels) ||
 		managedKeysChanged(old.Annotations, obj.Annotations, hashManagedAnnotations) ||
 		!maps.Equal(old.Spec.Selector, obj.Spec.Selector) ||
