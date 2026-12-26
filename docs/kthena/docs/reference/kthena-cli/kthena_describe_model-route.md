@@ -15,6 +15,13 @@ This will display the model route configuration including rules, target models, 
 kthena describe model-route [NAME] [flags]
 ```
 
+### Examples
+
+```
+  kthena describe model-route my-route
+  kthena describe mroute my-route -n production
+```
+
 ### Options
 
 ```

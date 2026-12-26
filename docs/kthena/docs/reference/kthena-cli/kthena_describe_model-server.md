@@ -15,6 +15,13 @@ This will display the model server configuration including inference engine, wor
 kthena describe model-server [NAME] [flags]
 ```
 
+### Examples
+
+```
+  kthena describe model-server my-server
+  kthena describe mserver my-server -n production
+```
+
 ### Options
 
 ```

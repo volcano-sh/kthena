@@ -9,8 +9,22 @@ List model servers
 
 List ModelServer resources in the cluster.
 
+Columns: NAME, ENGINE, PORT, AGE (plus NAMESPACE with --all-namespaces).
+ENGINE is spec.inferenceEngine. PORT is the comma-separated list of distinct
+ports used by the serving instances: each endpoint's port, or
+spec.workloadPort.port when an endpoint omits it. Without endpoints, PORT is
+spec.workloadPort.port.
+
 ```
 kthena get model-servers [flags]
+```
+
+### Examples
+
+```
+  kthena get model-servers
+  kthena get mserver -n production
+  kthena get model-servers --all-namespaces
 ```
 
 ### Options
