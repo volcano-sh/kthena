@@ -16,6 +16,7 @@ limitations under the License.
 package datastore
 
 import (
+	"fmt"
 	"math"
 	"sync"
 	"testing"
@@ -830,5 +831,102 @@ func TestGetRequestCount_Concurrent(t *testing.T) {
 	expected := numGoroutines * numOps
 	if count != expected {
 		t.Errorf("expected %d, got %d", expected, count)
+	}
+}
+
+// singleBucket returns tracking data with one bucket at timestamp ts.
+func singleBucket(ts int64, tokens float64) *userBucketData {
+	return &userBucketData{
+		buckets: []bucketNode{{timestamp: ts, tokens: tokens, cumSum: tokens, reqCount: 1, reqCumSum: 1}},
+	}
+}
+
+func TestUpdateTokenCount_RemovesIdleEntries(t *testing.T) {
+	tracker := NewInMemorySlidingWindowTokenTracker().(*InMemorySlidingWindowTokenTracker)
+	now := time.Now().Unix()
+	expired := now - int64(tracker.windowSize/time.Second) - 10
+	recent := now - 10
+
+	tracker.userBucketStore["idle-user"] = map[string]*userBucketData{"model1": singleBucket(expired, 100)}
+	tracker.userBucketStore["mixed-user"] = map[string]*userBucketData{
+		"idle-model":   singleBucket(expired, 100),
+		"active-model": singleBucket(recent, 50),
+	}
+	tracker.userBucketStore["recent-user"] = map[string]*userBucketData{"model1": singleBucket(recent, 30)}
+
+	// An idle entry already reports nothing, so dropping it must not change any result.
+	if got, _ := tracker.GetTokenCount("idle-user", "model1"); got != 0 {
+		t.Fatalf("idle entry should report 0 tokens before the sweep, got %v", got)
+	}
+
+	if err := tracker.UpdateTokenCount("new-user", "model1", 1, 1); err != nil {
+		t.Fatalf("UpdateTokenCount: %v", err)
+	}
+
+	if _, ok := tracker.userBucketStore["idle-user"]; ok {
+		t.Error("a user with no buckets in the window should be removed")
+	}
+	if _, ok := tracker.userBucketStore["mixed-user"]["idle-model"]; ok {
+		t.Error("an idle model entry should be removed")
+	}
+	if _, ok := tracker.userBucketStore["mixed-user"]["active-model"]; !ok {
+		t.Error("an entry with a bucket in the window must be kept")
+	}
+	for _, c := range []struct {
+		user, model string
+		want        float64
+	}{
+		{"idle-user", "model1", 0},
+		{"mixed-user", "idle-model", 0},
+		{"mixed-user", "active-model", 50},
+		{"recent-user", "model1", 30},
+	} {
+		if got, _ := tracker.GetTokenCount(c.user, c.model); got != c.want {
+			t.Errorf("GetTokenCount(%s, %s) = %v after the sweep, want %v", c.user, c.model, got, c.want)
+		}
+	}
+}
+
+func TestUpdateTokenCount_SweepsAtMostOncePerWindow(t *testing.T) {
+	tracker := NewInMemorySlidingWindowTokenTracker().(*InMemorySlidingWindowTokenTracker)
+	expired := time.Now().Unix() - int64(tracker.windowSize/time.Second) - 10
+
+	// The first update sweeps, which sets the time of the last sweep.
+	if err := tracker.UpdateTokenCount("user1", "model1", 1, 1); err != nil {
+		t.Fatalf("UpdateTokenCount: %v", err)
+	}
+
+	tracker.userBucketStore["idle-user"] = map[string]*userBucketData{"model1": singleBucket(expired, 100)}
+	if err := tracker.UpdateTokenCount("user1", "model1", 1, 1); err != nil {
+		t.Fatalf("UpdateTokenCount: %v", err)
+	}
+	if _, ok := tracker.userBucketStore["idle-user"]; !ok {
+		t.Fatal("a second sweep within one window should not run")
+	}
+
+	tracker.lastSweep = time.Now().Add(-tracker.windowSize)
+	if err := tracker.UpdateTokenCount("user1", "model1", 1, 1); err != nil {
+		t.Fatalf("UpdateTokenCount: %v", err)
+	}
+	if _, ok := tracker.userBucketStore["idle-user"]; ok {
+		t.Error("the sweep should run again once a window has passed")
+	}
+}
+
+func TestUpdateTokenCount_MemoryBoundedByActiveUsers(t *testing.T) {
+	tracker := NewInMemorySlidingWindowTokenTracker().(*InMemorySlidingWindowTokenTracker)
+	expired := time.Now().Unix() - int64(tracker.windowSize/time.Second) - 10
+
+	// Users who sent one request and left, as with short-lived or rotating identities.
+	for i := 0; i < 10000; i++ {
+		tracker.userBucketStore[fmt.Sprintf("gone-%d", i)] = map[string]*userBucketData{"model1": singleBucket(expired, 1)}
+	}
+	for i := 0; i < 3; i++ {
+		if err := tracker.UpdateTokenCount(fmt.Sprintf("active-%d", i), "model1", 1, 1); err != nil {
+			t.Fatalf("UpdateTokenCount: %v", err)
+		}
+	}
+	if got := len(tracker.userBucketStore); got != 3 {
+		t.Errorf("tracker holds %d users, want only the 3 active ones", got)
 	}
 }
