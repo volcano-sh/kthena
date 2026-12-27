@@ -1294,11 +1294,9 @@ func (r *Router) proxy(
 	}
 	if lastUpstreamErr != nil {
 		lastUpstreamErr.WriteTo(c)
-		c.Set("finishReason", "proxy")
 		return lastUpstreamErr
 	}
 	c.AbortWithStatusJSON(http.StatusServiceUnavailable, "request to all pods failed")
-	c.Set("finishReason", "proxy")
 	return fmt.Errorf("request to all pods failed")
 }
 
