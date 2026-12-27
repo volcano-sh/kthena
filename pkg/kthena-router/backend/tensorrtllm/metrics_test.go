@@ -17,6 +17,9 @@ limitations under the License.
 package tensorrtllm
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	dto "github.com/prometheus/client_model/go"
@@ -95,4 +98,16 @@ func TestGetHistogramPodMetrics_Empty(t *testing.T) {
 	m, h := engine.GetHistogramPodMetrics(nil, nil)
 	assert.Empty(t, m)
 	assert.Empty(t, h)
+}
+
+func TestFetchJSONMetricsRejectsOversizedBody(t *testing.T) {
+	const limit = 10 << 20
+	payload := "[" + strings.Repeat(" ", limit) + "]"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(payload))
+	}))
+	defer server.Close()
+
+	_, err := fetchJSONMetrics(server.URL)
+	require.ErrorContains(t, err, "exceeds limit")
 }

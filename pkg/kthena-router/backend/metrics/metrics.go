@@ -17,7 +17,9 @@ limitations under the License.
 package metrics
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"slices"
@@ -43,6 +45,24 @@ func PodEndpointURL(podIP string, port uint32, path string) string {
 	return "http://" + net.JoinHostPort(podIP, strconv.FormatUint(uint64(port), 10)) + path
 }
 
+// MaxResponseBodyBytes bounds how much of a backend /metrics or /v1/models
+// response the router will read so an oversized or misbehaving pod cannot
+// exhaust router memory.
+const MaxResponseBodyBytes = 10 << 20 // 10 MiB
+
+// ReadResponseBody reads up to limit bytes from r and returns an error if the
+// stream exceeds limit.
+func ReadResponseBody(r io.Reader, limit int64) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > limit {
+		return nil, fmt.Errorf("response body exceeds limit of %d bytes", limit)
+	}
+	return body, nil
+}
+
 // This function refers to aibrix(https://github.com/vllm-project/aibrix/blob/main/pkg/metrics/utils.go)
 func ParseMetricsURL(url string) (map[string]*dto.MetricFamily, error) {
 	resp, err := httpClient.Get(url)
@@ -59,8 +79,13 @@ func ParseMetricsURL(url string) (map[string]*dto.MetricFamily, error) {
 		return nil, fmt.Errorf("failed to fetch metrics from %s: HTTP %d", url, resp.StatusCode)
 	}
 
+	body, err := ReadResponseBody(resp.Body, MaxResponseBodyBytes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read metrics from %s: %w", url, err)
+	}
+
 	parser := expfmt.NewTextParser(model.UTF8Validation)
-	allMetrics, err := parser.TextToMetricFamilies(resp.Body)
+	allMetrics, err := parser.TextToMetricFamilies(bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("error parsing metric families: %v", err)
 	}

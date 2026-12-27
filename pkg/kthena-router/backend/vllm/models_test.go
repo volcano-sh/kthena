@@ -21,6 +21,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -99,5 +100,23 @@ func TestFetchPodModelsUnreachable(t *testing.T) {
 
 	models, err := FetchPodModels(u.Hostname(), uint32(port))
 	require.Error(t, err)
+	assert.Nil(t, models)
+}
+
+func TestFetchPodModelsRejectsOversizedBody(t *testing.T) {
+	const limit = 10 << 20
+	payload := `{"data":[{"id":"` + strings.Repeat("a", limit) + `"}]}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(payload))
+	}))
+	defer server.Close()
+
+	u, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	port, err := strconv.ParseUint(u.Port(), 10, 32)
+	require.NoError(t, err)
+
+	models, err := FetchPodModels(u.Hostname(), uint32(port))
+	require.ErrorContains(t, err, "exceeds limit")
 	assert.Nil(t, models)
 }

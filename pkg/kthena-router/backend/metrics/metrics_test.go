@@ -344,3 +344,18 @@ func TestSeriesPeriodAvg(t *testing.T) {
 		})
 	}
 }
+
+func TestParseMetricsURLRejectsOversizedBody(t *testing.T) {
+	// Valid Prometheus text exposition padded past 10 MiB with a comment line.
+	const limit = 10 << 20
+	payload := "# " + strings.Repeat("a", limit) + "\nmetric_a 1\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(payload))
+	}))
+	defer server.Close()
+
+	_, err := ParseMetricsURL(server.URL)
+	if err == nil || !strings.Contains(err.Error(), "exceeds limit") {
+		t.Fatalf("ParseMetricsURL() err = %v, want error containing %q", err, "exceeds limit")
+	}
+}
