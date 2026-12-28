@@ -227,3 +227,35 @@ sglang:num_queue_reqs{dp_rank="1"} 3
     }
     assert sum(sample.value for sample in families["kthena:num_requests_waiting"]) == 9
     assert len(families["sglang:num_queue_reqs"]) == 4
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
+def test_sglang_waiting_requests_count_each_pipeline_once(reverse):
+    # Stages of a pipeline can report at different times. Prefer stage zero
+    # when available, and keep independent data and attention shards.
+    rows = [
+        ('dp_rank="0",tp_rank="0",pp_rank="0"', 3),
+        ('dp_rank="0",tp_rank="0",pp_rank="1"', 4),
+        ('dp_rank="1",tp_rank="0",pp_rank="0"', 13),
+        ('dp_rank="1",tp_rank="0",pp_rank="1"', 13),
+        ('tp_rank="0",pp_rank="1"', 5),
+        ('tp_rank="0",pp_rank="2"', 6),
+        ('tp_rank="1",pp_rank="1"', 7),
+    ]
+    if reverse:
+        rows.reverse()
+    name = "sglang:num_queue_reqs"
+    lines = [f"# TYPE {name} gauge"]
+    lines.extend(f"{name}{{{labels}}} {count}" for labels, count in rows)
+    adapter = MetricAdapter("\n".join(lines), MetricStandard("sglang"))
+    raw = _standardized(adapter, name)[0].samples
+    waiting = _standardized(adapter, "kthena:num_requests_waiting")[0].samples
+
+    assert [sample.value for sample in raw] == [count for _, count in rows]
+    counts = {(s.labels.get("dp_rank"), s.labels["tp_rank"], s.labels["pp_rank"]): s.value for s in waiting}
+    assert counts == {
+        (None, "0", "1"): 5,
+        (None, "1", "1"): 7,
+        ("0", "0", "0"): 3,
+        ("1", "0", "0"): 13,
+    }
