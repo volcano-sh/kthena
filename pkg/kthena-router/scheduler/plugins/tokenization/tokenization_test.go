@@ -1241,7 +1241,9 @@ func TestTokenizerManagerSkipsPodsWithoutIP(t *testing.T) {
 	})
 
 	t.Run("TokenizePrompt succeeds via pod with IP when another pod has empty PodIP", func(t *testing.T) {
+		var requestHosts []string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requestHosts = append(requestHosts, r.Host)
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"count":         2,
@@ -1277,6 +1279,19 @@ func TestTokenizerManagerSkipsPodsWithoutIP(t *testing.T) {
 			}
 			if !reflect.DeepEqual(tokens, []uint32{101, 202}) {
 				t.Fatalf("iteration %d: tokens = %v, want [101 202]", i, tokens)
+			}
+		}
+
+		// The test server also answers requests sent to "http://:<port>", so the
+		// tokens alone do not prove the empty-IP pod was skipped. Every request
+		// must target the ready pod's address.
+		wantHost := net.JoinHostPort(host, portStr)
+		if len(requestHosts) != 10 {
+			t.Fatalf("expected 10 requests to reach the test server, got %d", len(requestHosts))
+		}
+		for i, got := range requestHosts {
+			if got != wantHost {
+				t.Errorf("request %d: Host = %q, want %q", i, got, wantHost)
 			}
 		}
 	})
