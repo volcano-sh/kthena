@@ -18,6 +18,7 @@ package autoscaler
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -329,6 +330,69 @@ request_duration_seconds_count 1
 	// All observations are in the le="1" bucket, so the SLO percentile
 	// extracted from the histogram diff resolves to that upper bound.
 	assert.InDelta(t, 1.0, got, 1e-9)
+}
+
+func TestExtractMetricFromFamilyLabeledHistograms(t *testing.T) {
+	const name = "request_duration_seconds"
+	fast := func(count int) string {
+		return fmt.Sprintf(`request_duration_seconds_bucket{model="fast",le="1"} %[1]d
+request_duration_seconds_bucket{model="fast",le="3"} %[1]d
+request_duration_seconds_bucket{model="fast",le="+Inf"} %[1]d
+request_duration_seconds_count{model="fast"} %[1]d
+request_duration_seconds_sum{model="fast"} %[1]d
+`, count)
+	}
+	const slow = `request_duration_seconds_bucket{model="slow",le="1"} 0
+request_duration_seconds_bucket{model="slow",le="3"} 1
+request_duration_seconds_bucket{model="slow",le="+Inf"} 1
+request_duration_seconds_count{model="slow"} 1
+request_duration_seconds_sum{model="slow"} 3
+`
+	parse := func(t *testing.T, samples string) *io_prometheus_client.MetricFamily {
+		t.Helper()
+		families, err := parsePrometheusFamilies("# TYPE "+name+" histogram\n"+samples, map[string][]string{name: {name}})
+		require.NoError(t, err)
+		require.Len(t, families[name].GetMetric(), 2)
+		return families[name]
+	}
+
+	for _, tt := range []struct {
+		name, samples string
+	}{
+		{"fast first", fast(1) + slow},
+		{"slow first", slow + fast(1)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, snapshot, found, err := extractMetricFromFamily(parse(t, tt.samples), nil)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.NotNil(t, snapshot)
+			// The 95th percentile of two observations falls in the second bucket.
+			assert.InDelta(t, 3.0, got, 1e-9)
+
+			// Only the fast series gains an observation in the next scrape.
+			got, _, found, err = extractMetricFromFamily(parse(t, slow+fast(2)), snapshot)
+			require.NoError(t, err)
+			require.True(t, found)
+			assert.InDelta(t, 1.0, got, 1e-9)
+		})
+	}
+
+	t.Run("weight observations by count", func(t *testing.T) {
+		// The slow series has just one of 21 observations, so p95 is in the fast bucket.
+		got, _, found, err := extractMetricFromFamily(parse(t, slow+fast(20)), nil)
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.InDelta(t, 1.0, got, 1e-9)
+	})
+
+	t.Run("different bucket boundaries", func(t *testing.T) {
+		other := strings.Replace(slow, `le="3"`, `le="4"`, 1)
+		_, snapshot, found, err := extractMetricFromFamily(parse(t, fast(1)+other), nil)
+		require.NoError(t, err)
+		assert.False(t, found)
+		assert.Nil(t, snapshot)
+	})
 }
 
 func TestParsePrometheusFamiliesReturnsErrorOnMalformedPayload(t *testing.T) {
