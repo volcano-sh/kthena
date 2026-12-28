@@ -139,6 +139,8 @@ class VLLMKVCacheRedisManager:
     def __init__(self, redis_client: Optional[RedisClient] = None):
         self.redis_client = redis_client or get_redis_client()
         self.hash_mapping: Dict[int, int] = {}
+        # engine hash -> LoRA adapter name, only for blocks of an adapter.
+        self.lora_names: Dict[int, str] = {}
 
     @staticmethod
     def _get_matrix_block_key(model_name: str, chunk_hash: int) -> str:
@@ -151,7 +153,8 @@ class VLLMKVCacheRedisManager:
     async def add_blocks(self, model_name: str, block_hashes: List[int],
                          pod_identifier: str, token_ids: Optional[List[int]] = None,
                          extra_keys: Optional[List[Any]] = None,
-                         parent_block_hash: Optional[int] = None) -> bool:
+                         parent_block_hash: Optional[int] = None,
+                         lora_name: Optional[str] = None) -> bool:
         if not block_hashes or not model_name or not pod_identifier:
             return not block_hashes
 
@@ -173,7 +176,7 @@ class VLLMKVCacheRedisManager:
 
             success = await self._process_token_blocks_with_mapping(
                 model_name, block_hashes, token_ids, pod_identifier, timestamp, pipe,
-                extra_keys, parent_std_hash=parent_std_hash)
+                extra_keys, parent_std_hash=parent_std_hash, lora_name=lora_name)
 
             if not success:
                 return False
@@ -193,16 +196,20 @@ class VLLMKVCacheRedisManager:
                                                  token_ids: List[int], pod_identifier: str,
                                                  timestamp: str, pipe,
                                                  extra_keys: Optional[List[Any]] = None,
-                                                 parent_std_hash: Optional[int] = None) -> bool:
+                                                 parent_std_hash: Optional[int] = None,
+                                                 lora_name: Optional[str] = None) -> bool:
         pairs = standardize_block_hashes(engine_hashes, token_ids, extra_keys, parent_std_hash=parent_std_hash)
         if pairs is None:
             return False
 
         for engine_hash, std_hash in pairs:
-            matrix_block_key = self._get_matrix_block_key(model_name, std_hash)
+            # The router looks up LoRA requests by adapter name.
+            matrix_block_key = self._get_matrix_block_key(lora_name or model_name, std_hash)
             self.hash_mapping[engine_hash] = std_hash
+            if lora_name:
+                self.lora_names[engine_hash] = lora_name
             mapping_key = self._get_hash_mapping_key(engine_hash, pod_identifier)
-            pipe.set(mapping_key, str(std_hash))
+            pipe.set(mapping_key, f"{std_hash}@{lora_name}" if lora_name else str(std_hash))
             pipe.expire(mapping_key, MAPPING_KEY_TTL_SECONDS)
             pipe.hset(matrix_block_key, pod_identifier, timestamp)
         return True
@@ -228,7 +235,8 @@ class VLLMKVCacheRedisManager:
                     unresolved += 1
                     continue
 
-                matrix_block_key = self._get_matrix_block_key(model_name, std_hash)
+                block_model = self.lora_names.pop(engine_hash, model_name)
+                matrix_block_key = self._get_matrix_block_key(block_model, std_hash)
                 mapping_key = self._get_hash_mapping_key(engine_hash, pod_identifier)
 
                 deletions.append((matrix_block_key, pod_identifier))
@@ -291,19 +299,16 @@ class VLLMKVCacheRedisManager:
 
         if std_hash is None:
             if pod_identifier:
-                std_hash_str = await self._get_mapping_value(
-                    self._get_hash_mapping_key(engine_hash, pod_identifier))
-                if std_hash_str:
-                    std_hash = int(std_hash_str)
-                    self.hash_mapping[engine_hash] = std_hash
+                keys = [self._get_hash_mapping_key(engine_hash, pod_identifier)]
             else:
-                pattern = f"{self.MAPPING_KEY_PREFIX}:*@{engine_hash}"
-                keys = await self.redis_client.scan_keys(pattern)
-                if keys:
-                    std_hash_str = await self._get_mapping_value(keys[0])
-                    if std_hash_str:
-                        std_hash = int(std_hash_str)
-                        self.hash_mapping[engine_hash] = std_hash
+                keys = await self.redis_client.scan_keys(f"{self.MAPPING_KEY_PREFIX}:*@{engine_hash}")
+            value = await self._get_mapping_value(keys[0]) if keys else None
+            if value:
+                std_hash_str, _, lora_name = value.partition("@")
+                std_hash = int(std_hash_str)
+                self.hash_mapping[engine_hash] = std_hash
+                if lora_name:
+                    self.lora_names[engine_hash] = lora_name
 
         return std_hash
 
@@ -343,7 +348,8 @@ class VLLMKVCacheRedisManager:
 
         try:
             pod_field = pod_identifier
-            matrix_pattern = f"{get_matrix_key_prefix()}:{model_name}@*"
+            # Every model, because blocks of LoRA adapters are under the adapter name.
+            matrix_pattern = f"{get_matrix_key_prefix()}:*"
             mapping_pattern = f"{self.MAPPING_KEY_PREFIX}:{pod_identifier}@*"
 
             matrix_keys = await self.redis_client.scan_keys(matrix_pattern)
@@ -418,6 +424,10 @@ class VLLMKVCacheEventHandler(EventHandler):
             return
 
         block_event = event_data.vllm_event
+        if block_event.lora_id is not None and not block_event.lora_name:
+            # vLLM before v0.14.0 does not send the adapter name.
+            return
+
         await self.kv_manager.add_blocks(
             model_name=event_data.model_name,
             block_hashes=block_event.block_hashes,
@@ -425,6 +435,7 @@ class VLLMKVCacheEventHandler(EventHandler):
             token_ids=block_event.token_ids,
             extra_keys=block_event.extra_keys,
             parent_block_hash=block_event.parent_block_hash,
+            lora_name=block_event.lora_name,
         )
 
     async def _handle_block_removed(self, event_data: VLLMEventData) -> None:

@@ -121,8 +121,10 @@ class MemoryKVCacheManager:
     def __init__(self):
         # engine hash -> standardized hash for continuations and removals.
         self.hash_mapping: Dict[int, int] = {}
+        # engine hash -> LoRA adapter name, only for blocks of an adapter.
+        self.lora_names: Dict[int, str] = {}
         # model name -> {std_hash: number of engine hashes currently mapped to
-        # it}. Identical prefixes under different LoRA adapters can have
+        # it}. Identical prefixes under different cache salts can have
         # distinct engine hashes yet the same standardized hash, so a
         # standardized hash may only be dropped once its last engine-hash
         # reference is removed.
@@ -235,7 +237,8 @@ class MemoryKVCacheManager:
     async def add_blocks(self, model_name: str, block_hashes: List[int],
                          pod_identifier: str, token_ids: Optional[List[int]] = None,
                          extra_keys: Optional[List[Any]] = None,
-                         parent_block_hash: Optional[int] = None) -> bool:
+                         parent_block_hash: Optional[int] = None,
+                         lora_name: Optional[str] = None) -> bool:
         if not block_hashes or not model_name or not pod_identifier:
             return not block_hashes
         if not token_ids:
@@ -252,6 +255,8 @@ class MemoryKVCacheManager:
         if pairs is None:
             return False
 
+        # The router looks up LoRA requests by adapter name.
+        model_name = lora_name or model_name
         timestamp = int(time.time())
         model_blocks = self._blocks.setdefault(model_name, {})
         model_refs = self._std_refs.setdefault(model_name, {})
@@ -263,6 +268,8 @@ class MemoryKVCacheManager:
                     self._release_std_hash(model_name, previous)
                 model_refs[std_hash] = model_refs.get(std_hash, 0) + 1
             self.hash_mapping[engine_hash] = std_hash
+            if lora_name:
+                self.lora_names[engine_hash] = lora_name
             model_blocks[std_hash] = timestamp
             if std_hash not in std_hashes:
                 std_hashes.append(std_hash)
@@ -291,7 +298,7 @@ class MemoryKVCacheManager:
             return 0
 
         removed = 0
-        std_hashes = []
+        std_hashes: Dict[str, List[int]] = {}
         for engine_hash in block_hashes:
             std_hash = self.hash_mapping.pop(engine_hash, None)
             if std_hash is None:
@@ -300,28 +307,31 @@ class MemoryKVCacheManager:
             # Only announce the removal once the last engine hash referencing
             # this standardized hash is gone; other cached blocks with the
             # same token content may still exist.
-            if self._release_std_hash(model_name, std_hash):
-                std_hashes.append(std_hash)
+            block_model = self.lora_names.pop(engine_hash, model_name)
+            if self._release_std_hash(block_model, std_hash):
+                std_hashes.setdefault(block_model, []).append(std_hash)
 
         if not removed:
             return 0
 
-        if std_hashes:
-            self._publish(model_name, KV_EVENT_REMOVED, std_hashes)
+        for block_model, hashes in std_hashes.items():
+            self._publish(block_model, KV_EVENT_REMOVED, hashes)
         logger.info(
-            f"Removed {len(std_hashes)} blocks for model {model_name}, pod {pod_identifier}")
+            f"Removed {sum(map(len, std_hashes.values()))} blocks for model {model_name}, pod {pod_identifier}")
         return removed
 
     async def clear_all_blocks(self, model_name: str, pod_identifier: str) -> int:
         if not model_name or not pod_identifier:
             return 0
 
-        cleared = len(self._blocks.get(model_name, {}))
-        self._blocks.pop(model_name, None)
+        models = {model_name, *self.lora_names.values()}
+        cleared = sum(len(self._blocks.pop(name, {})) for name in models)
         self._std_refs.clear()
         self.hash_mapping.clear()
+        self.lora_names.clear()
 
-        self._publish(model_name, KV_EVENT_CLEARED)
+        for name in models:
+            self._publish(name, KV_EVENT_CLEARED)
         logger.info(
             f"Cleared {cleared} blocks for model {model_name}, pod {pod_identifier}")
         return cleared
