@@ -131,6 +131,9 @@ func (m *TokenizerManager) newEngineTokenizer(model string, pods []*datastore.Po
 	for i := 0; i < len(pods); i++ {
 		podIdx := (startIdx + i) % len(pods)
 		podInfo := pods[podIdx]
+		if podInfo == nil {
+			continue
+		}
 		pod := podInfo.GetPod()
 		if pod == nil {
 			continue
@@ -147,7 +150,12 @@ func (m *TokenizerManager) newEngineTokenizer(model string, pods []*datastore.Po
 			klog.Warningf("TokenizerManager: no valid endpoint port for engine %q, skipping pod %s", engine, pod.Name)
 			continue
 		}
-		endpoint := buildTokenizerEndpoint(pod.Status.PodIP, port)
+		podIP := strings.TrimSpace(pod.Status.PodIP)
+		if podIP == "" {
+			klog.Warningf("TokenizerManager: empty PodIP, skipping pod %s", pod.Name)
+			continue
+		}
+		endpoint := buildTokenizerEndpoint(podIP, port)
 
 		config := RemoteTokenizerConfig{
 			Engine:             engine,

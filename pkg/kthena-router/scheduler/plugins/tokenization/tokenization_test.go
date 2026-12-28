@@ -1194,3 +1194,90 @@ func TestTokenizerManagerTokenizePrompt(t *testing.T) {
 		}
 	})
 }
+
+func TestTokenizerManagerSkipsPodsWithoutIP(t *testing.T) {
+	t.Run("all pods missing PodIP returns nil", func(t *testing.T) {
+		manager := NewTokenizerManager(TokenizerManagerConfig{
+			EndpointPorts: map[string]int{
+				EngineVLLM: 8000,
+			},
+		})
+		pods := []*datastore.PodInfo{
+			nil,
+			testutil.PodInfoWithEngine("pod-empty-ip", "default", "", EngineVLLM),
+			testutil.PodInfoWithEngine("pod-blank-ip", "default", "   ", EngineVLLM),
+		}
+		if tok := manager.newEngineTokenizer("test-model", pods); tok != nil {
+			t.Fatalf("expected nil tokenizer when no pod has a PodIP, got endpoint %q", tok.(*remoteTokenizerImpl).GetEndpoint())
+		}
+	})
+
+	t.Run("skips pods without PodIP and selects ready pod", func(t *testing.T) {
+		manager := NewTokenizerManager(TokenizerManagerConfig{
+			EndpointPorts: map[string]int{
+				EngineVLLM: 8000,
+			},
+		})
+		pods := []*datastore.PodInfo{
+			nil,
+			testutil.PodInfoWithEngine("pod-no-ip-1", "default", "", EngineVLLM),
+			testutil.PodInfoWithEngine("pod-no-ip-2", "default", "", EngineVLLM),
+			testutil.PodInfoWithEngine("pod-ready", "default", "10.0.0.20", EngineVLLM),
+		}
+		// Run multiple times so random startIdx hits both empty-IP and nil entries.
+		for i := 0; i < 20; i++ {
+			tok := manager.newEngineTokenizer("test-model", pods)
+			if tok == nil {
+				t.Fatalf("iteration %d: expected non-nil tokenizer for ready pod", i)
+			}
+			remote, ok := tok.(*remoteTokenizerImpl)
+			if !ok {
+				t.Fatalf("iteration %d: expected *remoteTokenizerImpl, got %T", i, tok)
+			}
+			if got, want := remote.GetEndpoint(), "http://10.0.0.20:8000"; got != want {
+				t.Fatalf("iteration %d: endpoint = %q, want %q", i, got, want)
+			}
+		}
+	})
+
+	t.Run("TokenizePrompt succeeds via pod with IP when another pod has empty PodIP", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"count":         2,
+				"max_model_len": 4096,
+				"tokens":        []int{101, 202},
+			})
+		}))
+		defer srv.Close()
+
+		host, portStr, err := net.SplitHostPort(srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatalf("split server address: %v", err)
+		}
+		var port int
+		if _, err := fmt.Sscanf(portStr, "%d", &port); err != nil {
+			t.Fatalf("parse server port: %v", err)
+		}
+
+		manager := NewTokenizerManager(TokenizerManagerConfig{
+			EndpointPorts: map[string]int{
+				EngineVLLM: port,
+			},
+		})
+		pods := []*datastore.PodInfo{
+			testutil.PodInfoWithEngine("pod-starting", "default", "", EngineVLLM),
+			testutil.PodInfoWithEngine("pod-ready", "default", host, EngineVLLM),
+		}
+
+		for i := 0; i < 10; i++ {
+			tokens, err := manager.TokenizePrompt("test-model", &common.ChatMessage{Text: "hello"}, pods)
+			if err != nil {
+				t.Fatalf("iteration %d: TokenizePrompt() failed: %v", i, err)
+			}
+			if !reflect.DeepEqual(tokens, []uint32{101, 202}) {
+				t.Fatalf("iteration %d: tokens = %v, want [101 202]", i, tokens)
+			}
+		}
+	})
+}
