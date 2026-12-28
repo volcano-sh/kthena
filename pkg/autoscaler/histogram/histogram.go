@@ -58,6 +58,25 @@ func NewSnapshotOfHistogram(histogram *io_prometheus_client.Histogram) *Snapshot
 	}
 }
 
+// Merge adds another series from the same scrape. Different bucket boundaries
+// make the cumulative counts incomparable, so leave s unchanged in that case.
+func (s *Snapshot) Merge(other *Snapshot) bool {
+	if len(s.buckets) != len(other.buckets) {
+		return false
+	}
+	for i, bucket := range other.buckets {
+		if s.buckets[i].leValue != bucket.leValue {
+			return false
+		}
+	}
+	for i, bucket := range other.buckets {
+		s.buckets[i].count += bucket.count
+	}
+	s.count += other.count
+	s.sum += other.sum
+	return true
+}
+
 func QuantileInDiff(percentile int32, now *Snapshot, past *Snapshot) (float64, error) {
 	if percentile < 1 || percentile > 100 {
 		return 0, fmt.Errorf("invalid percentile (%v invalid out of [1,100])", percentile)

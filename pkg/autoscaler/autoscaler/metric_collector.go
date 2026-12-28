@@ -471,14 +471,21 @@ func extractMetricFromFamily(mf *io_prometheus_client.MetricFamily, pastHistogra
 		}
 		return value, nil, validSamples > 0, nil
 	case io_prometheus_client.MetricType_HISTOGRAM:
-		// Histogram samples are cumulative bucket sets. Unlike counters/gauges,
-		// labeled histogram series cannot be safely summed after decoding here.
-		metric := mf.Metric[0]
-		hist := metric.GetHistogram()
-		if hist == nil {
-			return 0, nil, false, nil
+		// Merge matching buckets across labels before computing the percentile.
+		// A partial snapshot would bias the next scrape's diff.
+		var snapshot *histogram.Snapshot
+		for i, metric := range mf.Metric {
+			hist := metric.GetHistogram()
+			if hist == nil {
+				return 0, nil, false, nil
+			}
+			sample := histogram.NewSnapshotOfHistogram(hist)
+			if i == 0 {
+				snapshot = sample
+			} else if !snapshot.Merge(sample) {
+				return 0, nil, false, nil
+			}
 		}
-		snapshot := histogram.NewSnapshotOfHistogram(hist)
 		past := histogram.NewDefaultSnapshot()
 		if pastHistogram != nil {
 			past = pastHistogram
