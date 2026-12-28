@@ -252,10 +252,36 @@ def test_sglang_waiting_requests_count_each_pipeline_once(reverse):
     waiting = _standardized(adapter, "kthena:num_requests_waiting")[0].samples
 
     assert [sample.value for sample in raw] == [count for _, count in rows]
-    counts = {(s.labels.get("dp_rank"), s.labels["tp_rank"], s.labels["pp_rank"]): s.value for s in waiting}
+    counts = {(s.labels.get("dp_rank"), s.labels["tp_rank"]): s.value for s in waiting}
+    assert len(waiting) == len(counts)
+    assert all("pp_rank" not in sample.labels for sample in waiting)
     assert counts == {
-        (None, "0", "1"): 5,
-        (None, "1", "1"): 7,
-        ("0", "0", "0"): 3,
-        ("1", "0", "0"): 13,
+        (None, "0"): 5,
+        (None, "1"): 7,
+        ("0", "0"): 3,
+        ("1", "0"): 13,
     }
+
+
+def test_sglang_waiting_queue_keeps_its_labels_when_stage_zero_disappears():
+    import asyncio
+
+    from prometheus_client.parser import text_string_to_metric_families
+
+    from kthena.runtime.collect import process_metrics
+
+    raw_name = "sglang:num_queue_reqs"
+    standard = MetricStandard("sglang")
+    for stages, expected in [([(0, 3), (1, 4)], 3), ([(1, 5)], 5)]:
+        lines = [f"# TYPE {raw_name} gauge"]
+        lines.extend(
+            f'{raw_name}{{model_name="m",dp_rank="2",pp_rank="{rank}"}} {value}'
+            for rank, value in stages
+        )
+        output = asyncio.run(process_metrics("\n".join(lines), standard))
+        families = {f.name: f.samples for f in text_string_to_metric_families(output.decode())}
+        waiting = families["kthena:num_requests_waiting"]
+        assert [(s.labels, s.value) for s in waiting] == [({"model_name": "m", "dp_rank": "2"}, expected)]
+        assert [(s.labels["pp_rank"], s.value) for s in families[raw_name]] == [
+            (str(rank), value) for rank, value in stages
+        ]
