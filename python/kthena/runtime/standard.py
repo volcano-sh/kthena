@@ -48,7 +48,8 @@ class SGLangWaitingRequests(RenameMetric):
             # Prefer stage zero. If it is absent, still pick a stage consistently across scrapes.
             if previous is None or sample.labels.get("pp_rank", "") < previous.labels.get("pp_rank", ""):
                 queues[key] = sample
-        metric.samples = list(queues.values())
+        # A queue keeps the same series when a different pipeline stage reports it.
+        metric.samples = [sample._replace(labels=dict(labels)) for labels, sample in queues.items()]
         return metric
 
 
