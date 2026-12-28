@@ -1889,7 +1889,7 @@ func TestValidateEvictionStrategyBudget(t *testing.T) {
 				},
 			}
 
-			errs := validateEvictionStrategy(ms)
+			errs := validateEvictionStrategy(nil, ms)
 			if tt.wantAllowed {
 				assert.Empty(t, errs)
 				return
@@ -1957,13 +1957,13 @@ func TestValidateEvictionStrategyMixedLevelErrors(t *testing.T) {
 			},
 		},
 	}
-	errs := validateEvictionStrategy(ms)
+	errs := validateEvictionStrategy(nil, ms)
 	assert.Len(t, errs, 2)
 	assert.Contains(t, errs.ToAggregate().Error(), "roleMinAvailable requires protectionLevel Role")
 	assert.Contains(t, errs.ToAggregate().Error(), "one of minAvailable or maxUnavailable is required")
 	ms.Spec.RolloutStrategy.EvictionStrategy.MinAvailable = intstrPtr(intstr.FromInt(0))
 	ms.Spec.RolloutStrategy.EvictionStrategy.RoleMinAvailable = map[string]intstr.IntOrString{}
-	assert.Empty(t, validateEvictionStrategy(ms))
+	assert.Empty(t, validateEvictionStrategy(nil, ms))
 }
 
 func TestValidateEvictionStrategyUpdateRejectsMixedLevels(t *testing.T) {
@@ -1987,6 +1987,20 @@ func TestValidateEvictionStrategyUpdateRejectsMixedLevels(t *testing.T) {
 	allowed, reason = validator.validateModelServingUpdate(old, current)
 	assert.False(t, allowed)
 	assert.Contains(t, reason, "minAvailable requires protectionLevel ServingGroup")
+	for _, withoutRollout := range []bool{false, true} {
+		unconfigured := old.DeepCopy()
+		if withoutRollout {
+			unconfigured.Spec.RolloutStrategy = nil
+		} else {
+			unconfigured.Spec.RolloutStrategy.EvictionStrategy = nil
+		}
+		allowed, reason = validator.validateModelServingUpdate(unconfigured, current)
+		assert.False(t, allowed)
+		assert.Contains(t, reason, "minAvailable requires protectionLevel ServingGroup")
+		valid := old.DeepCopy()
+		allowed, reason = validator.validateModelServingUpdate(unconfigured, valid)
+		assert.True(t, allowed, reason)
+	}
 	// Simulate an object admitted before cross-level validation was introduced.
 	old = current.DeepCopy()
 	for _, tc := range []struct {
@@ -2011,5 +2025,4 @@ func TestValidateEvictionStrategyUpdateRejectsMixedLevels(t *testing.T) {
 			assert.Equal(t, tc.allowed, allowed, reason)
 		})
 	}
-
 }

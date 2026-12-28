@@ -112,7 +112,7 @@ func parseOldModelServingForUpdate(admissionReview *admissionv1.AdmissionReview)
 
 // validateModelServing validates the ModelServing resource
 func (v *ModelServingValidator) validateModelServing(modelServing *workloadv1alpha1.ModelServing) (bool, string) {
-	allErrs := modelServingValidationErrors(modelServing)
+	allErrs := modelServingValidationErrors(nil, modelServing)
 	allErrs = append(allErrs, validateCoordinatedPartitions(nil, modelServing)...)
 	return validationResult(allErrs)
 }
@@ -120,7 +120,7 @@ func (v *ModelServingValidator) validateModelServing(modelServing *workloadv1alp
 func (v *ModelServingValidator) validateModelServingUpdate(
 	oldModelServing, modelServing *workloadv1alpha1.ModelServing,
 ) (bool, string) {
-	allErrs := modelServingValidationErrors(modelServing, oldModelServing)
+	allErrs := modelServingValidationErrors(oldModelServing, modelServing)
 	allErrs = append(allErrs, validatePluginsImmutable(oldModelServing, modelServing)...)
 	allErrs = append(allErrs, validateSchedulerNameUpdate(oldModelServing, modelServing)...)
 	allErrs = append(allErrs, apivalidation.ValidateImmutableField(roleNameSet(modelServing), roleNameSet(oldModelServing), field.NewPath("spec", "template", "roles"))...)
@@ -130,7 +130,7 @@ func (v *ModelServingValidator) validateModelServingUpdate(
 	return validationResult(allErrs)
 }
 
-func modelServingValidationErrors(modelServing *workloadv1alpha1.ModelServing, oldModelServing ...*workloadv1alpha1.ModelServing) field.ErrorList {
+func modelServingValidationErrors(oldModelServing, modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
 	var allErrs field.ErrorList
 	allErrs = append(allErrs, validGeneratedNameLength(modelServing)...)
 	allErrs = append(allErrs, validateRoleNames(modelServing)...)
@@ -143,7 +143,7 @@ func modelServingValidationErrors(modelServing *workloadv1alpha1.ModelServing, o
 	allErrs = append(allErrs, validateGangPolicy(modelServing)...)
 	allErrs = append(allErrs, validateWorkerReplicas(modelServing)...)
 	allErrs = append(allErrs, validateRecoveryPolicyAndRolloutStrategy(modelServing)...)
-	allErrs = append(allErrs, validateEvictionStrategy(modelServing, oldModelServing...)...)
+	allErrs = append(allErrs, validateEvictionStrategy(oldModelServing, modelServing)...)
 	allErrs = append(allErrs, validateBootstrapAccelerateStrategy(modelServing)...)
 
 	return allErrs
@@ -545,7 +545,7 @@ func validateRecoveryPolicyAndRolloutStrategy(ms *workloadv1alpha1.ModelServing)
 	return allErrs
 }
 
-func validateEvictionStrategy(ms *workloadv1alpha1.ModelServing, oldMS ...*workloadv1alpha1.ModelServing) field.ErrorList {
+func validateEvictionStrategy(oldMS, ms *workloadv1alpha1.ModelServing) field.ErrorList {
 	var allErrs field.ErrorList
 	if ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.EvictionStrategy == nil {
 		return allErrs
@@ -562,8 +562,8 @@ func validateEvictionStrategy(ms *workloadv1alpha1.ModelServing, oldMS ...*workl
 	// Preserve previously admitted mixed-level budgets for unrelated updates.
 	// All existing budget checks still run against the requested replica counts.
 	checkLevel := true
-	if len(oldMS) > 0 && oldMS[0] != nil && oldMS[0].Spec.RolloutStrategy != nil {
-		oldStrategy := oldMS[0].Spec.RolloutStrategy.EvictionStrategy
+	if oldMS != nil && oldMS.Spec.RolloutStrategy != nil {
+		oldStrategy := oldMS.Spec.RolloutStrategy.EvictionStrategy
 		if oldStrategy != nil {
 			oldValue, newValue := *oldStrategy, *strategy
 			if oldValue.ProtectionLevel == "" {

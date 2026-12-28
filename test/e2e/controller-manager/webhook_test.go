@@ -29,6 +29,7 @@ import (
 	"github.com/volcano-sh/kthena/test/e2e/utils"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 )
 
@@ -264,17 +265,27 @@ func TestEvictionBudgetProtectionLevel(t *testing.T) {
 			t.Cleanup(func() {
 				assert.NoError(t, resources.Delete(context.Background(), ms.Name, metav1.DeleteOptions{}))
 			})
-			current, err := resources.Get(ctx, ms.Name, metav1.GetOptions{})
-			require.NoError(t, err)
-			current.Spec.RolloutStrategy.EvictionStrategy = budget
-			_, err = resources.Update(ctx, current, metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}})
+			err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				current, err := resources.Get(ctx, ms.Name, metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				current.Spec.RolloutStrategy.EvictionStrategy = budget
+				_, err = resources.Update(ctx, current, metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}})
+				return err
+			})
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.field+" requires protectionLevel")
 
-			current, err = resources.Get(ctx, ms.Name, metav1.GetOptions{})
-			require.NoError(t, err)
-			current.Spec.Replicas = ptr.To[int32](2)
-			_, err = resources.Update(ctx, current, metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}})
+			err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				current, err := resources.Get(ctx, ms.Name, metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				current.Spec.Replicas = ptr.To[int32](2)
+				_, err = resources.Update(ctx, current, metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}})
+				return err
+			})
 			require.NoError(t, err, "Scaling a valid eviction configuration should remain allowed")
 		})
 	}
