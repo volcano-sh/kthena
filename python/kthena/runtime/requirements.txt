@@ -1,6 +1,6 @@
-fastapi==0.168.3
+fastapi==0.168.5
 uvicorn[standard]==0.58.0
-starlette==1.11.0
+starlette==1.11.2
 prometheus-client==0.27.0
 httpx==0.29.0
 typing-extensions==4.16.0
