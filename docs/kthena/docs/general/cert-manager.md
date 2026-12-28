@@ -56,6 +56,8 @@ global:
   certManagementMode: auto  # Default value, can be omitted
 ```
 
+This mode only generates webhook certificates. The chart rejects `networking.kthenaRouter.tls.enabled=true` in this mode. To serve the router over HTTPS, use the `cert-manager` or `manual` mode.
+
 ### How It Works
 
 1. On startup, the webhook server checks if the certificate secret exists
@@ -152,6 +154,27 @@ To generate a CA bundle:
 ```bash
 cat /path/to/your/ca.crt | base64 | tr -d '\n'
 ```
+
+### Kthena Router TLS
+
+To serve the router over HTTPS, create a `kubernetes.io/tls` Secret in the release namespace before installing the chart:
+
+```bash
+kubectl create secret tls my-router-tls -n <namespace> \
+  --cert=/path/to/your/tls.crt --key=/path/to/your/tls.key
+```
+
+Then enable router TLS and reference the Secret:
+
+```yaml
+networking:
+  kthenaRouter:
+    tls:
+      enabled: true
+      secretName: "my-router-tls"
+```
+
+The router pods do not start until the Secret exists. The router reads the certificate at startup, so restart it after replacing the certificate.
 
 > **Note**: When using manual mode, you are responsible for providing valid certificates and ensuring they are properly configured for all Kthena components.
 

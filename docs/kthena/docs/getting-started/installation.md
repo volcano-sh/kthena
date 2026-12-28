@@ -135,8 +135,11 @@ helm install kthena oci://ghcr.io/volcano-sh/charts/kthena --version v1.1.0 \
   --namespace kthena-system \
   --create-namespace \
   --set workload.controllerManager.replicas=2 \
+  --set global.certManagementMode=cert-manager \
   --set networking.kthenaRouter.tls.enabled=true
 ```
+
+This example requires [cert-manager](https://cert-manager.io/docs/installation/) in the cluster. Router TLS is not available in the default `auto` certificate management mode. See [Certificate Management](../general/cert-manager.md).
 
 ### Common Configuration Parameters
 
@@ -146,7 +149,7 @@ helm install kthena oci://ghcr.io/volcano-sh/charts/kthena --version v1.1.0 \
 | `networking.enabled`                  | Install the Kthena Router and its CRDs                         | `true`  |
 | `workload.controllerManager.replicas` | Number of controller manager replicas                          | `1`     |
 | `networking.kthenaRouter.replicas`    | Number of router replicas                                      | `1`     |
-| `networking.kthenaRouter.tls.enabled` | Enable TLS for the router                                      | `false` |
+| `networking.kthenaRouter.tls.enabled` | Enable TLS for the router (`cert-manager` or `manual` mode)    | `false` |
 | `global.certManagementMode`           | Certificate management mode (`auto`, `cert-manager`, `manual`) | `auto`  |
 
 ### Full Values Reference
