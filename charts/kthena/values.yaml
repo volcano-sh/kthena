@@ -94,11 +94,11 @@ networking:
       #   Microsoft Entra ID: user_id: oid, tenant: tid
       #   Auth0:              user_id: sub, tenant: https://example.com/tenant
     tls:
-      # -- Enable TLS for Kthena Router server.
+      # -- Enable TLS for Kthena Router server. Requires `global.certManagementMode` to be `cert-manager` or `manual`.
       enabled: false
-      # -- DNS name to use for the certificate.
+      # -- DNS name to use for the certificate. Only used in `cert-manager` mode.
       dnsName: "your-domain.com"
-      # -- Secret name to store the certificate and key.
+      # -- Secret name to store the certificate and key. In `manual` mode, create this `kubernetes.io/tls` Secret in the release namespace.
       secretName: "kthena-router-tls"
     webhook:
       # -- Enable webhook for Kthena Router.

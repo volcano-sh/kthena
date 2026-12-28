@@ -1,4 +1,5 @@
 {{- $prefix := include "kthena.router.prefix" . }}
+{{- $tlsEnabled := include "kthena.router.tlsEnabled" . }}
 {{- $scoped := (.Values.kthenaRouter.watchScope | default dict).namespace }}
 {{- $redis := ternary (printf "%s-redis" .Release.Name) "redis" (not (empty $scoped)) }}
 apiVersion: apps/v1
@@ -57,7 +58,7 @@ spec:
           {{- if .Values.kthenaRouter.kubeAPIBurst }}
             - --kube-api-burst={{ .Values.kthenaRouter.kubeAPIBurst }}
           {{- end }}
-          {{- if and (eq .Values.global.certManagementMode "cert-manager") .Values.kthenaRouter.tls.enabled }}
+          {{- if $tlsEnabled }}
             - --tls-cert=/etc/router-tls/tls.crt
             - --tls-key=/etc/router-tls/tls.key
           {{- end }}
@@ -163,7 +164,7 @@ spec:
             httpGet:
               path: /healthz
               port: {{ .Values.kthenaRouter.port }}
-              {{- if and (eq .Values.global.certManagementMode "cert-manager") .Values.kthenaRouter.tls.enabled }}
+              {{- if $tlsEnabled }}
               scheme: HTTPS
               {{- end }}
             initialDelaySeconds: 1
@@ -172,7 +173,7 @@ spec:
             httpGet:
               path: /readyz
               port: {{ .Values.kthenaRouter.port }}
-              {{- if and (eq .Values.global.certManagementMode "cert-manager") .Values.kthenaRouter.tls.enabled }}
+              {{- if $tlsEnabled }}
               scheme: HTTPS
               {{- end }}
             initialDelaySeconds: 1
@@ -181,7 +182,7 @@ spec:
           - name: scheduler-config
             mountPath: /etc/config/routerConfiguration.yaml
             subPath: routerConfiguration
-          {{- if and (eq .Values.global.certManagementMode "cert-manager") .Values.kthenaRouter.tls.enabled }}
+          {{- if $tlsEnabled }}
           - name: router-tls-certs
             mountPath: /etc/router-tls
             readOnly: true
@@ -240,7 +241,7 @@ spec:
         - name: scheduler-config
           configMap:
             name: {{ $prefix }}router-config
-        {{- if and (eq .Values.global.certManagementMode "cert-manager") .Values.kthenaRouter.tls.enabled }}
+        {{- if $tlsEnabled }}
         - name: router-tls-certs
           secret:
             secretName: {{ include "kthena.router.tlsSecret" . }}

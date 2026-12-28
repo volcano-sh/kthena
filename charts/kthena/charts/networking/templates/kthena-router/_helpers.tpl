@@ -36,6 +36,19 @@ kthena-
 {{- end -}}
 {{- end -}}
 
+{{/*
+Non-empty when the router serves HTTPS. cert-manager mode creates the Secret, manual mode expects
+the operator to provide it, and auto mode only generates webhook certificates.
+*/}}
+{{- define "kthena.router.tlsEnabled" -}}
+{{- if (.Values.kthenaRouter.tls | default dict).enabled -}}
+{{- if eq .Values.global.certManagementMode "auto" -}}
+{{- fail "kthenaRouter.tls.enabled is not supported when certManagementMode is set to 'auto', set global.certManagementMode to 'cert-manager' or 'manual'" -}}
+{{- end -}}
+true
+{{- end -}}
+{{- end -}}
+
 {{- define "kthena.router.webhookService" -}}
 {{- if (.Values.kthenaRouter.watchScope | default dict).namespace -}}
 {{ include "kthena.router.prefix" . }}router-webhook
