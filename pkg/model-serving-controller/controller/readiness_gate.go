@@ -115,6 +115,9 @@ func (c *ModelServingController) syncEntryReadinessGate(ctx context.Context, key
 	if !utils.IsOwnedByModelServingWithUID(entryPod, ms.UID) {
 		return nil
 	}
+	if ms.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash && c.validateHash == nil {
+		return nil
+	}
 
 	selector := labels.SelectorFromSet(map[string]string{
 		workloadv1alpha1.ModelServingNameLabelKey: ms.Name,

@@ -117,8 +117,8 @@ func RecordModelServingRevision(
 			if getErr != nil {
 				return nil, nil, fmt.Errorf("get existing controller revision %s: %w", name, getErr)
 			}
-			owner := metav1.GetControllerOfNoCopy(existing)
-			if owner != nil && owner.UID == ms.UID &&
+			if controlledByModelServing(existing, ms) &&
+				existing.DeletionTimestamp == nil &&
 				existing.Annotations[ControllerRevisionDataVersionAnnotation] == ControllerRevisionDataVersionV1 &&
 				revisionDataEqual(existing.Data.Raw, data) {
 				if existing.Revision < nextRevision {
@@ -144,19 +144,21 @@ func RecordModelServingRevision(
 // live writer. An equivalent but older revision still requires a Bind.
 func FindModelServingRevision(ms *workloadv1alpha1.ModelServing, data []byte, history []*appsv1.ControllerRevision) (latest, equivalent *appsv1.ControllerRevision, maxRevision int64) {
 	for _, revision := range history {
-		owner := metav1.GetControllerOfNoCopy(revision)
-		if owner == nil || owner.UID != ms.UID {
+		if !controlledByModelServing(revision, ms) {
 			continue
 		}
 		identity := revision.Labels[ControllerRevisionRevisionLabelKey]
 		if identity == "" || revision.Name != GenerateControllerRevisionName(ms.Name, identity) {
 			continue
 		}
-		if latest == nil || controllerRevisionLess(latest, revision) {
-			latest = revision
-		}
 		if revision.Revision > maxRevision {
 			maxRevision = revision.Revision
+		}
+		if revision.DeletionTimestamp != nil {
+			continue
+		}
+		if latest == nil || controllerRevisionLess(latest, revision) {
+			latest = revision
 		}
 		comparison := revision.Data.Raw
 		if revision.Annotations[ControllerRevisionDataVersionAnnotation] == "" {

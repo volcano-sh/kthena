@@ -397,7 +397,7 @@ func (r *hashRound) planBirth(parent *hashGroup, role, rev string) (*hashBirth, 
 	g := parent
 	var pools []bootstrap.PoolKey
 	if g == nil {
-		gid := utils.NewInstanceID()
+		gid := r.newGroupID()
 		if pending != nil {
 			gid = pending.gid
 		}
@@ -426,7 +426,7 @@ func (r *hashRound) planBirth(parent *hashGroup, role, rev string) (*hashBirth, 
 			}
 		}
 	}
-	rid := utils.NewInstanceID()
+	rid := r.newRoleID()
 	if pending != nil && pending.gid == g.id && pending.revision == rev && pending.role == role {
 		rid = pending.rid
 		if r.reused == nil {
@@ -435,6 +435,57 @@ func (r *hashRound) planBirth(parent *hashGroup, role, rev string) (*hashBirth, 
 		r.reused[rid] = true
 	}
 	return &hashBirth{gid: g.id, rid: rid, role: role, revision: rev, generation: r.ms.Generation, pool: key, desired: desired, group: g, pools: pools}, nil
+}
+
+func (r *hashRound) newGroupID() string {
+	for {
+		gid := utils.NewInstanceID()
+		if r.aux.groups[gid] || r.aux.observedGroups[gid] {
+			continue
+		}
+		used := false
+		for _, g := range r.groups {
+			if g.id == gid {
+				used = true
+				break
+			}
+		}
+		if !used {
+			for _, b := range r.state.pending {
+				if b.gid == gid {
+					used = true
+					break
+				}
+			}
+		}
+		if !used {
+			return gid
+		}
+	}
+}
+
+func (r *hashRound) newRoleID() string {
+	for {
+		rid := utils.NewInstanceID()
+		if r.state.pending[rid] != nil || r.aux.roles[rid] || r.aux.observedRoles[rid] {
+			continue
+		}
+		used := false
+		for _, g := range r.groups {
+			for _, inst := range g.instances {
+				if inst.id == rid {
+					used = true
+					break
+				}
+			}
+			if used {
+				break
+			}
+		}
+		if !used {
+			return rid
+		}
+	}
 }
 
 func (r *hashRound) birth(b *hashBirth) error {
@@ -528,7 +579,7 @@ func (r *hashRound) ensureMembers(g *hashGroup, x *hashReplica) error {
 // One entry per group is selected by /scale. Remove an old representative
 // before installing its successor, even if the old entry is terminating.
 func (r *hashRound) representative(g *hashGroup) (*corev1.Pod, any) {
-	var candidate *corev1.Pod
+	var candidate, incumbent *corev1.Pod
 	bestRole, ready := len(r.ms.Spec.Template.Roles), false
 	for _, x := range g.instances {
 		p := x.ranks[0]
@@ -536,8 +587,11 @@ func (r *hashRound) representative(g *hashGroup) (*corev1.Pod, any) {
 			continue
 		}
 		if p.Labels[api.ScaleRepresentativeLabelKey] == string(r.ms.UID) {
-			candidate = p
-			break
+			if x.ready {
+				candidate, ready = p, true
+				break
+			}
+			incumbent = p
 		}
 		// Instances are sorted by immutable ID. Preserve that tie break
 		// after preferring the first nonempty Role and a ready instance.
@@ -547,6 +601,9 @@ func (r *hashRound) representative(g *hashGroup) (*corev1.Pod, any) {
 		if i >= 0 && (i < bestRole || (i == bestRole && x.ready && !ready)) {
 			candidate, bestRole, ready = p, i, x.ready
 		}
+	}
+	if !ready && incumbent != nil {
+		candidate = incumbent
 	}
 	for _, p := range g.pods {
 		if _, ok := p.Labels[api.ScaleRepresentativeLabelKey]; ok && p != candidate {

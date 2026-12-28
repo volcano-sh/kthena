@@ -54,6 +54,11 @@ func NewHashMetadataValidator(client clientset.Interface, namespace string) *Has
 	}
 }
 
+type managedContainer struct {
+	Name  string `json:"name"`
+	Image string `json:"image"`
+}
+
 // managedObject is a minimal projection of Kubernetes objects (Pod, Service, ControllerRevision,
 // ConfigMap, or ModelServing) containing only the fields protected by HashMetadataValidator.
 type managedObject struct {
@@ -63,6 +68,9 @@ type managedObject struct {
 		ReplicaIdentity workload.ReplicaIdentity `json:"replicaIdentity"`
 		// Selector maps label key -> label value on Service specs to guard against selector tampering.
 		Selector map[string]string `json:"selector"`
+		// Containers and InitContainers guard against external image-only Pod updates that drift from revision labels.
+		Containers     []managedContainer `json:"containers"`
+		InitContainers []managedContainer `json:"initContainers"`
 	} `json:"spec"`
 	// Data holds ControllerRevision data or eviction tracker ConfigMap data.
 	// A missing field and a JSON null both mean no data on a Service or Pod.
@@ -142,12 +150,11 @@ func (v *HashMetadataValidator) validate(ctx context.Context, req *admissionv1.A
 	}
 
 	// Check both sides to cover removal of labels or the controller owner.
-	// An unowned Pod must not be able to forge a /scale representative.
+	// An unowned Pod must not be able to forge a /scale representative or
+	// Hash deletion marker; rank is checked below against Hash ownership.
 	for _, candidate := range []*managedObject{old, obj} {
-		for _, key := range []string{workload.RankLabelKey, workload.ScaleRepresentativeLabelKey} {
-			if _, exists := candidate.Labels[key]; exists {
-				return fmt.Errorf("only the controller manager may write protected Hash metadata")
-			}
+		if _, exists := candidate.Labels[workload.ScaleRepresentativeLabelKey]; exists {
+			return fmt.Errorf("only the controller manager may write protected Hash metadata")
 		}
 		if _, exists := candidate.Annotations[workload.HashDeletionAnnotationKey]; exists {
 			return fmt.Errorf("only the controller manager may write protected Hash metadata")
@@ -155,38 +162,50 @@ func (v *HashMetadataValidator) validate(ctx context.Context, req *admissionv1.A
 	}
 
 	// Revisions do not carry an instance ID. Also reject attempts to attach
-	// an object without the required identity labels to a Hash owner.
+	// an object without the required identity labels to a Hash owner, or to
+	// forge an unowned object targeting a live Hash ModelServing's selector.
 	for _, candidate := range []*managedObject{old, obj} {
-		ref := metav1.GetControllerOfNoCopy(candidate)
-		if ref == nil || ref.Kind != workload.ModelServingKind.Kind || ref.APIVersion != workload.GroupVersion.String() {
-			continue
+		if ref := metav1.GetControllerOfNoCopy(candidate); ref != nil &&
+			ref.Kind == workload.ModelServingKind.Kind && ref.APIVersion == workload.GroupVersion.String() {
+			ms, err := v.client.WorkloadV1alpha1().ModelServings(req.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+			if err != nil {
+				return fmt.Errorf("cannot verify ModelServing owner: %w", err)
+			}
+			if ms.UID == ref.UID && ms.Spec.ReplicaIdentity == workload.ReplicaIdentityHash {
+				return fmt.Errorf("only the controller manager may write protected metadata for Hash ModelServing %s", ms.Name)
+			}
 		}
-		ms, err := v.client.WorkloadV1alpha1().ModelServings(req.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
-		if err != nil {
-			return fmt.Errorf("cannot verify ModelServing owner: %w", err)
-		}
-		if ms.UID == ref.UID && ms.Spec.ReplicaIdentity == workload.ReplicaIdentityHash {
-			return fmt.Errorf("only the controller manager may write protected metadata for Hash ModelServing %s", ms.Name)
+		if name := candidate.Labels[workload.ModelServingNameLabelKey]; name != "" {
+			ms, err := v.client.WorkloadV1alpha1().ModelServings(req.Namespace).Get(ctx, name, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("cannot verify ModelServing %s: %w", name, err)
+			}
+			if ms.Spec.ReplicaIdentity == workload.ReplicaIdentityHash {
+				return fmt.Errorf("only the controller manager may write protected metadata for Hash ModelServing %s", ms.Name)
+			}
 		}
 	}
 	return nil
 }
 
-// validateDelete protects active Hash eviction tracker ConfigMaps from unauthorized deletion
-// while allowing garbage collection once the owning ModelServing is deleting or gone.
+// validateDelete protects active Hash eviction tracker ConfigMaps and ControllerRevisions from
+// unauthorized deletion while allowing garbage collection once the owning ModelServing is deleting or gone.
 func (v *HashMetadataValidator) validateDelete(ctx context.Context, req *admissionv1.AdmissionRequest) error {
-	if req.Resource.Resource != "configmaps" || req.SubResource != "" {
+	if req.SubResource != "" || (req.Resource.Resource != "configmaps" && req.Resource.Resource != "controllerrevisions") {
 		return nil
 	}
 	old := &managedObject{}
 	if err := json.Unmarshal(req.OldObject.Raw, old); err != nil || old.Name == "" {
-		return fmt.Errorf("missing or invalid old object for Hash tracker deletion validation")
+		return fmt.Errorf("missing or invalid old object for Hash deletion validation")
 	}
 	ref := metav1.GetControllerOfNoCopy(old)
 	if ref == nil || ref.Kind != workload.ModelServingKind.Kind || ref.APIVersion != workload.GroupVersion.String() {
 		return nil
 	}
-	if old.Name != utils.HashTrackerName(ref.Name) {
+	if req.Resource.Resource == "configmaps" && old.Name != utils.HashTrackerName(ref.Name) {
 		return nil
 	}
 	ms, err := v.client.WorkloadV1alpha1().ModelServings(req.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
@@ -197,6 +216,9 @@ func (v *HashMetadataValidator) validateDelete(ctx context.Context, req *admissi
 		return fmt.Errorf("cannot verify ModelServing owner: %w", err)
 	}
 	if ms.UID == ref.UID && ms.Spec.ReplicaIdentity == workload.ReplicaIdentityHash && ms.DeletionTimestamp == nil {
+		if req.Resource.Resource == "controllerrevisions" {
+			return fmt.Errorf("only the controller manager may delete ControllerRevision for Hash ModelServing %s", ms.Name)
+		}
 		return fmt.Errorf("only the controller manager may delete eviction tracker ConfigMap for Hash ModelServing %s", ms.Name)
 	}
 	return nil
@@ -241,6 +263,8 @@ func managedNonOwnerFieldsChanged(old, obj *managedObject) bool {
 	return managedKeysChanged(old.Labels, obj.Labels, hashManagedLabels) ||
 		managedKeysChanged(old.Annotations, obj.Annotations, hashManagedAnnotations) ||
 		!maps.Equal(old.Spec.Selector, obj.Spec.Selector) ||
+		!slices.Equal(old.Spec.Containers, obj.Spec.Containers) ||
+		!slices.Equal(old.Spec.InitContainers, obj.Spec.InitContainers) ||
 		old.Revision != obj.Revision || old.Immutable != obj.Immutable || !reflect.DeepEqual(old.Data, obj.Data)
 }
 

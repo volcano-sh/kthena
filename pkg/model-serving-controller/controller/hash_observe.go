@@ -48,8 +48,12 @@ type hashAuxiliary struct {
 	references map[string]bool
 	// groups maps ServingGroup ID (gid) -> true for ServingGroups still referenced by live Pods or anchors.
 	groups map[string]bool
-	// roles maps "<gid>/<rid>" -> true for Role instances still referenced by live Pods or pending births.
+	// roles maps Role instance ID (rid) -> true for Role instances still referenced by live Pods or pending births.
 	roles map[string]bool
+	// observedGroups and observedRoles track all group/role IDs currently held by observed auxiliary Services/PodGroups
+	// (including terminating or orphan tail objects) so fresh ID allocation avoids collisions while cleanup runs.
+	observedGroups map[string]bool
+	observedRoles  map[string]bool
 	// allowed maps auxiliary object UID (Service or PodGroup) -> object name authorized for tail deletion in this round.
 	allowed map[types.UID]string
 	// serviceTail, pgTail, and historyTail indicate whether orphan Services, PodGroups, or old revisions remain.
@@ -232,6 +236,7 @@ func (r *hashRound) observeAuxiliary() error {
 	a := &r.aux
 	a.allowed = map[types.UID]string{}
 	a.groups, a.roles = map[string]bool{}, map[string]bool{}
+	a.observedGroups, a.observedRoles = map[string]bool{}, map[string]bool{}
 	used := map[string]bool{r.target: true, r.ms.Status.CurrentRevision: true, r.ms.Status.UpdateRevision: true}
 	a.references = used
 	for _, grant := range r.state.grants {
@@ -291,6 +296,12 @@ func (r *hashRound) observeAuxiliary() error {
 		used[utils.ObjectRevision(s)] = true
 		rid := utils.GetRoleID(s)
 		gid, _ := utils.HashGroupID(r.ms.Name, s.Labels[api.GroupNameLabelKey])
+		if gid != "" {
+			a.observedGroups[gid] = true
+		}
+		if rid != "" {
+			a.observedRoles[rid] = true
+		}
 		if s.Labels[plugins.HeadlessServicePluginLabelKey] == plugins.HeadlessServicePluginName && !a.roles[rid] {
 			a.serviceTail = true
 			a.allowed[s.UID] = roleScope(gid, rid)
@@ -304,14 +315,19 @@ func (r *hashRound) observeAuxiliary() error {
 	}
 	for _, pg := range groups {
 		gid, _ := utils.HashGroupID(r.ms.Name, pg.Labels[api.GroupNameLabelKey])
-		if metav1.IsControlledBy(pg, r.ms) && !a.groups[gid] {
-			a.pgTail = true
-			a.allowed[pg.UID] = groupScope(gid)
-			_, pending := r.state.cleaning[pg.UID]
-			if pending {
-				a.groups[gid] = true
-			} else if pg.DeletionTimestamp == nil {
-				a.pgWork = true
+		if metav1.IsControlledBy(pg, r.ms) {
+			if gid != "" {
+				a.observedGroups[gid] = true
+			}
+			if !a.groups[gid] {
+				a.pgTail = true
+				a.allowed[pg.UID] = groupScope(gid)
+				_, pending := r.state.cleaning[pg.UID]
+				if pending {
+					a.groups[gid] = true
+				} else if pg.DeletionTimestamp == nil {
+					a.pgWork = true
+				}
 			}
 		}
 	}

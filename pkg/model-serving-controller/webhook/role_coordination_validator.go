@@ -212,6 +212,22 @@ func validateRoleCoordination(ms *workloadv1alpha1.ModelServing) field.ErrorList
 func validateRoleCoordinationUpdate(
 	oldMS, newMS *workloadv1alpha1.ModelServing,
 ) field.ErrorList {
+	return validateRoleCoordinationUpdateWithSurge(oldMS, newMS,
+		newMS != nil && newMS.Spec.ReplicaIdentity.Effective() == workloadv1alpha1.ReplicaIdentityHash)
+}
+
+func validateIndexRoleCoordinationUpdate(oldMS, newMS *workloadv1alpha1.ModelServing) field.ErrorList {
+	return validateRoleCoordinationUpdateWithSurge(oldMS, newMS, false)
+}
+
+func validateHashRoleCoordinationUpdate(oldMS, newMS *workloadv1alpha1.ModelServing) field.ErrorList {
+	return validateRoleCoordinationUpdateWithSurge(oldMS, newMS, true)
+}
+
+func validateRoleCoordinationUpdateWithSurge(
+	oldMS, newMS *workloadv1alpha1.ModelServing,
+	includeHashSurge bool,
+) field.ErrorList {
 	var allErrs field.ErrorList
 	coordination := roleCoordination(newMS)
 	if oldMS == nil || coordination == nil {
@@ -223,7 +239,7 @@ func validateRoleCoordinationUpdate(
 	selected := selectedRoleNames(coordination, newRoles)
 	requirements := dependencyCapacityRequirements(coordination, selected, oldRoles, newRoles)
 	if coordinatedRoleRolloutMayBeActive(oldMS) {
-		allErrs = append(allErrs, validateInProgressDependencyCapacity(newMS, coordination, selected, oldRoles)...)
+		allErrs = append(allErrs, validateInProgressDependencyCapacity(newMS, coordination, selected, oldRoles, includeHashSurge)...)
 	}
 
 	rolesPath := field.NewPath("spec", "template", "roles")
@@ -257,7 +273,10 @@ func validateRoleCoordinationUpdate(
 		if retainOld {
 			retentionFloor = 1
 		}
-		surgeCapacity := hashRoleSurgeCapacity(newMS, newRole)
+		surgeCapacity := 0
+		if includeHashSurge {
+			surgeCapacity = roleSurgeCapacity(newRole)
+		}
 		stableBase := min(int(oldReplicas), int(newReplicas))
 		replacementCapacity := max(stableBase-max(partition, retentionFloor), 0)
 		expansionCapacity := max(int(newReplicas)-max(int(oldReplicas), partition), 0)
@@ -292,7 +311,11 @@ func validateInProgressDependencyCapacity(
 	coordination *workloadv1alpha1.RoleCoordination,
 	selected map[string]struct{},
 	oldRoles map[string]workloadv1alpha1.Role,
+	includeHashSurge bool,
 ) field.ErrorList {
+	if includeHashSurge && isFullHashRollback(newMS, selected) {
+		return nil
+	}
 	var allErrs field.ErrorList
 	dependencyRoles := make(map[string]struct{})
 	for _, dependency := range coordination.Dependencies {
@@ -312,7 +335,7 @@ func validateInProgressDependencyCapacity(
 			continue
 		}
 		oldRole, existed := oldRoles[newRole.Name]
-		if !existed || !roleCapacitySettingChanged(oldRole, newRole) {
+		if !existed || !roleCapacitySettingChanged(oldRole, newRole, includeHashSurge) {
 			continue
 		}
 		newReplicas := int(replicasOrDefault(newRole.Replicas))
@@ -320,7 +343,11 @@ func validateInProgressDependencyCapacity(
 		if err != nil {
 			continue
 		}
-		if partition < newReplicas && max(partition, 1) < newReplicas+hashRoleSurgeCapacity(newMS, newRole) {
+		surgeCapacity := 0
+		if includeHashSurge {
+			surgeCapacity = roleSurgeCapacity(newRole)
+		}
+		if partition < newReplicas && max(partition, 1) < newReplicas+surgeCapacity {
 			continue
 		}
 		allErrs = append(allErrs, field.Invalid(rolesPath.Index(roleIndex), newRole.Name,
@@ -329,10 +356,7 @@ func validateInProgressDependencyCapacity(
 	return allErrs
 }
 
-func hashRoleSurgeCapacity(ms *workloadv1alpha1.ModelServing, role workloadv1alpha1.Role) int {
-	if ms == nil || ms.Spec.ReplicaIdentity.Effective() != workloadv1alpha1.ReplicaIdentityHash {
-		return 0
-	}
+func roleSurgeCapacity(role workloadv1alpha1.Role) int {
 	surge, err := utils.GetMaxSurgeForRole(role)
 	if err != nil || surge <= 0 {
 		return 0
@@ -340,7 +364,23 @@ func hashRoleSurgeCapacity(ms *workloadv1alpha1.ModelServing, role workloadv1alp
 	return surge
 }
 
-func roleCapacitySettingChanged(oldRole, newRole workloadv1alpha1.Role) bool {
+func isFullHashRollback(ms *workloadv1alpha1.ModelServing, selected map[string]struct{}) bool {
+	if len(selected) == 0 {
+		return false
+	}
+	for _, role := range ms.Spec.Template.Roles {
+		if _, participates := selected[role.Name]; !participates {
+			continue
+		}
+		partition, err := resolvedRolePartition(role)
+		if err != nil || partition < int(replicasOrDefault(role.Replicas)) {
+			return false
+		}
+	}
+	return true
+}
+
+func roleCapacitySettingChanged(oldRole, newRole workloadv1alpha1.Role, includeHashSurge bool) bool {
 	if replicasOrDefault(oldRole.Replicas) != replicasOrDefault(newRole.Replicas) {
 		return true
 	}
@@ -349,7 +389,10 @@ func roleCapacitySettingChanged(oldRole, newRole workloadv1alpha1.Role) bool {
 	if oldErr == nil && newErr == nil && oldPartition != newPartition {
 		return true
 	}
-	return !apiequality.Semantic.DeepEqual(oldRole.MaxSurge, newRole.MaxSurge)
+	if includeHashSurge && !apiequality.Semantic.DeepEqual(oldRole.MaxSurge, newRole.MaxSurge) {
+		return true
+	}
+	return false
 }
 
 func resolvedRolePartition(role workloadv1alpha1.Role) (int, error) {

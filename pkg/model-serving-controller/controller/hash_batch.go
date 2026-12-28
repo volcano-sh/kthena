@@ -198,8 +198,10 @@ func (r *hashRound) collectCandidates() error {
 			if retiring[&x.hashUnit] {
 				continue
 			}
-			if x.fault && !recoveryDisabled(r.ms) && !x.reserved && !x.protected {
-				r.offer(hashCandidate{class: rootRepair, op: retireUnit, parent: g, unit: &x.hashUnit, role: x.role})
+			if x.fault && !recoveryDisabled(r.ms) {
+				if !x.reserved && !x.protected {
+					r.offer(hashCandidate{class: rootRepair, op: retireUnit, parent: g, unit: &x.hashUnit, role: x.role})
+				}
 			} else if len(x.ranks) < r.requiredRanks(x) || g.serviceMissing[x.id] {
 				r.offer(hashCandidate{class: rootRepair, op: ensureReplica, parent: g, x: x, unit: &x.hashUnit})
 			}
@@ -374,9 +376,6 @@ func (r *hashRound) collectPool(g *hashGroup, role string, p *hashPool) error {
 		cand := hashCandidate{class: class, parent: g, role: role, rev: action.create, unit: action.retire, pool: p}
 		switch {
 		case action.retire == nil:
-			if r.aux.pending() && len(r.groups) == 0 {
-				return nil
-			}
 			b, err := r.planBirth(g, role, action.create)
 			if err != nil || b == nil {
 				return err

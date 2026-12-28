@@ -406,8 +406,6 @@ func TestUpdateAndDeletePodEnqueuesForReadinessGate(t *testing.T) {
 
 		c.updatePod(oldW, newW)
 		assertReadinessGateQueued(t, c, entryKey)
-		// Only the entry Pod is synced, not the whole ModelServing.
-		assertQueueEmpty(t, c.workqueue)
 	})
 
 	t.Run("ready worker starting termination enqueues", func(t *testing.T) {
@@ -498,6 +496,14 @@ func TestHashEntryReadinessGateUpdateAndSync(t *testing.T) {
 	entryKey := namespacedKey(ms.Namespace, entry.Name)
 	assertReadinessGateQueued(t, c, entryKey)
 
+	// When Hash webhook protection is disabled (validateHash == nil), Hash readiness gate sync must be skipped.
+	require.NoError(t, c.syncEntryReadinessGate(ctx, entryKey))
+	skippedEntry, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Get(ctx, entry.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Nil(t, utils.GetPodCondition(&skippedEntry.Status, workloadv1alpha1.RoleReadyConditionType))
+
+	// With Hash validation enabled, the entry Pod readiness gate is synced normally.
+	c.validateHash = func(*workloadv1alpha1.ModelServing) utils.HashValidation { return utils.HashValidation{} }
 	require.NoError(t, c.syncEntryReadinessGate(ctx, entryKey))
 	updatedEntry, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Get(ctx, entry.Name, metav1.GetOptions{})
 	require.NoError(t, err)

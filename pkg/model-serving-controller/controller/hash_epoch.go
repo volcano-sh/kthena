@@ -142,7 +142,9 @@ func (r *hashRound) projectUnit(id, scope string, u *hashUnit, signals unitSigna
 	marked := make(map[types.UID]string)
 	for _, pod := range u.pods {
 		if q := r.state.inFlight[pod.Name]; q != nil && q.state == writeDoubt && q.uid == pod.UID {
-			u.retry = q.retirement != nil && q.retirement.scope == id || q.kind == writeStart && q.groupUpdate == (scope == "group")
+			if q.retirement != nil && q.retirement.scope == id || q.kind == writeStart && q.groupUpdate == (scope == "group") {
+				u.retry = true
+			}
 		}
 		if value := r.state.sealed[pod.UID]; value == hashMarker(r.ms, pod, scope) {
 			marked[pod.UID] = value

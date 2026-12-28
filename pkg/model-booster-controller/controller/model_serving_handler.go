@@ -96,7 +96,13 @@ func (mc *ModelBoosterController) createOrUpdateModelServing(ctx context.Context
 		if existingModelServing.Name == modelServing.Name {
 			continue
 		}
-		child, err := mc.liveChild(ctx, model, existingModelServing)
+		if err := mc.checkLiveModel(ctx, model); err != nil {
+			return err
+		}
+		child, err := mc.liveChildObject(ctx, model, existingModelServing)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -136,6 +142,10 @@ func (mc *ModelBoosterController) liveChild(ctx context.Context, model *workload
 	if err := mc.checkLiveModel(ctx, model); err != nil {
 		return nil, err
 	}
+	return mc.liveChildObject(ctx, model, cached)
+}
+
+func (mc *ModelBoosterController) liveChildObject(ctx context.Context, model *workload.ModelBooster, cached *workload.ModelServing) (*workload.ModelServing, error) {
 	child, err := mc.client.WorkloadV1alpha1().ModelServings(model.Namespace).Get(ctx, cached.Name, metav1.GetOptions{})
 	if err != nil {
 		return nil, err

@@ -39,7 +39,7 @@ const (
 type hashUnit struct {
 	// state is the projected lifecycle state (e.g., unitReady, unitBuild, unitPatch, unitDrain).
 	state hashUnitState
-	// epoch is the local retiring epoch number when this unit is draining (0 if not sealed).
+	// epoch is the local retiring epoch when sealed, or the prospective next epoch (hashState.epoch + 1) before sealing.
 	epoch uint64
 	// protected is true when a child/member is already marked or leaving; reserved is true when an eviction
 	// reservation is active; unschedulable is true when any Pod has PodScheduled=False(Unschedulable).

@@ -112,43 +112,42 @@ func parseOldModelServingForUpdate(admissionReview *admissionv1.AdmissionReview)
 	return oldModelServing, nil
 }
 
-// validateModelServing validates the ModelServing resource
+// validateModelServing validates a ModelServing on CREATE by running mode-agnostic
+// checks first and then dispatching to the mode-specific Index or Hash validator.
 func (v *ModelServingValidator) validateModelServing(modelServing *workloadv1alpha1.ModelServing) (bool, string) {
-	allErrs := modelServingValidationErrors(modelServing)
-	if v.PauseHashCreation && modelServing.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash {
-		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec", "replicaIdentity"), "creation of Hash ModelServings is paused"))
-	}
+	allErrs := validateCommonModelServing(modelServing)
 	allErrs = append(allErrs, validateCoordinatedPartitions(nil, modelServing)...)
-	allErrs = append(allErrs, validateHashGangColdStart(modelServing)...)
+	switch modelServing.Spec.ReplicaIdentity.Effective() {
+	case workloadv1alpha1.ReplicaIdentityIndex:
+		allErrs = append(allErrs, validateIndexModelServingCreate(modelServing)...)
+	case workloadv1alpha1.ReplicaIdentityHash:
+		allErrs = append(allErrs, v.validateHashModelServingCreate(modelServing)...)
+	default:
+		allErrs = append(allErrs, field.NotSupported(field.NewPath("spec", "replicaIdentity"), modelServing.Spec.ReplicaIdentity, []string{"Index", "Hash"}))
+	}
 	return validationResult(allErrs)
 }
 
+// validateModelServingUpdate validates a ModelServing on UPDATE by running mode-agnostic
+// checks first and then dispatching to the mode-specific Index or Hash update validator.
 func (v *ModelServingValidator) validateModelServingUpdate(
 	oldModelServing, modelServing *workloadv1alpha1.ModelServing,
 ) (bool, string) {
-	allErrs := modelServingValidationErrors(modelServing)
-	allErrs = append(allErrs, apivalidation.ValidateImmutableField(modelServing.Spec.ReplicaIdentity.Effective(),
-		oldModelServing.Spec.ReplicaIdentity.Effective(), field.NewPath("spec", "replicaIdentity"))...)
-	allErrs = append(allErrs, validatePluginsImmutable(oldModelServing, modelServing)...)
-	allErrs = append(allErrs, validateSchedulerNameUpdate(oldModelServing, modelServing)...)
-	if modelServing.Spec.ReplicaIdentity.Effective() == workloadv1alpha1.ReplicaIdentityHash &&
-		effectiveRolloutType(oldModelServing) != effectiveRolloutType(modelServing) {
-		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec", "rolloutStrategy", "type"), "rolloutStrategy.type is immutable for Hash ModelServing"))
-	}
-	allErrs = append(allErrs, apivalidation.ValidateImmutableField(roleNameSet(modelServing), roleNameSet(oldModelServing), field.NewPath("spec", "template", "roles"))...)
-	allErrs = append(allErrs, validateRoleCoordinationUpdate(oldModelServing, modelServing)...)
-	allErrs = append(allErrs, validateRoleCoordinationImmutable(oldModelServing, modelServing)...)
-	allErrs = append(allErrs, validateCoordinatedPartitions(oldModelServing, modelServing)...)
-	if !reflect.DeepEqual(oldModelServing.Spec.Template.GangPolicy, modelServing.Spec.Template.GangPolicy) {
-		allErrs = append(allErrs, validateHashGangColdStart(modelServing)...)
+	allErrs := validateCommonModelServing(modelServing)
+	allErrs = append(allErrs, validateCommonModelServingUpdate(oldModelServing, modelServing)...)
+	switch modelServing.Spec.ReplicaIdentity.Effective() {
+	case workloadv1alpha1.ReplicaIdentityIndex:
+		allErrs = append(allErrs, validateIndexModelServingUpdate(oldModelServing, modelServing)...)
+	case workloadv1alpha1.ReplicaIdentityHash:
+		allErrs = append(allErrs, validateHashModelServingUpdate(oldModelServing, modelServing)...)
+	default:
+		allErrs = append(allErrs, field.NotSupported(field.NewPath("spec", "replicaIdentity"), modelServing.Spec.ReplicaIdentity, []string{"Index", "Hash"}))
 	}
 	return validationResult(allErrs)
 }
 
-func modelServingValidationErrors(modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
+func validateCommonModelServing(modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
 	var allErrs field.ErrorList
-	allErrs = append(allErrs, validateReplicaIdentity(modelServing)...)
-	allErrs = append(allErrs, validGeneratedNameLength(modelServing)...)
 	allErrs = append(allErrs, validateRoleNames(modelServing)...)
 	allErrs = append(allErrs, validateWorkerImages(modelServing)...)
 	allErrs = append(allErrs, validatePodTemplates(modelServing)...)
@@ -161,7 +160,51 @@ func modelServingValidationErrors(modelServing *workloadv1alpha1.ModelServing) f
 	allErrs = append(allErrs, validateRecoveryPolicyAndRolloutStrategy(modelServing)...)
 	allErrs = append(allErrs, validateEvictionStrategy(modelServing)...)
 	allErrs = append(allErrs, validateBootstrapAccelerateStrategy(modelServing)...)
+	return allErrs
+}
 
+func validateCommonModelServingUpdate(oldModelServing, modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
+	var allErrs field.ErrorList
+	allErrs = append(allErrs, apivalidation.ValidateImmutableField(modelServing.Spec.ReplicaIdentity.Effective(),
+		oldModelServing.Spec.ReplicaIdentity.Effective(), field.NewPath("spec", "replicaIdentity"))...)
+	allErrs = append(allErrs, validatePluginsImmutable(oldModelServing, modelServing)...)
+	allErrs = append(allErrs, validateSchedulerNameUpdate(oldModelServing, modelServing)...)
+	allErrs = append(allErrs, apivalidation.ValidateImmutableField(roleNameSet(modelServing), roleNameSet(oldModelServing), field.NewPath("spec", "template", "roles"))...)
+	allErrs = append(allErrs, validateRoleCoordinationImmutable(oldModelServing, modelServing)...)
+	allErrs = append(allErrs, validateCoordinatedPartitions(oldModelServing, modelServing)...)
+	return allErrs
+}
+
+func validateIndexModelServingCreate(modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
+	return validIndexGeneratedNameLength(modelServing)
+}
+
+func validateIndexModelServingUpdate(oldModelServing, modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
+	allErrs := validIndexGeneratedNameLength(modelServing)
+	allErrs = append(allErrs, validateIndexRoleCoordinationUpdate(oldModelServing, modelServing)...)
+	return allErrs
+}
+
+func (v *ModelServingValidator) validateHashModelServingCreate(modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
+	allErrs := validateReplicaIdentity(modelServing)
+	allErrs = append(allErrs, validHashNameLength(modelServing)...)
+	if v.PauseHashCreation {
+		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec", "replicaIdentity"), "creation of Hash ModelServings is paused"))
+	}
+	allErrs = append(allErrs, validateHashGangColdStart(modelServing)...)
+	return allErrs
+}
+
+func validateHashModelServingUpdate(oldModelServing, modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
+	allErrs := validateReplicaIdentity(modelServing)
+	allErrs = append(allErrs, validHashNameLength(modelServing)...)
+	if effectiveRolloutType(oldModelServing) != effectiveRolloutType(modelServing) {
+		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec", "rolloutStrategy", "type"), "rolloutStrategy.type is immutable for Hash ModelServing"))
+	}
+	allErrs = append(allErrs, validateHashRoleCoordinationUpdate(oldModelServing, modelServing)...)
+	if !reflect.DeepEqual(oldModelServing.Spec.Template.GangPolicy, modelServing.Spec.Template.GangPolicy) {
+		allErrs = append(allErrs, validateHashGangColdStart(modelServing)...)
+	}
 	return allErrs
 }
 
@@ -176,21 +219,30 @@ func validationResult(allErrs field.ErrorList) (bool, string) {
 	return true, ""
 }
 
-// validNameLength validates the resource name generated by modelServing.
+// validGeneratedNameLength dispatches generated name length validation by ReplicaIdentity.
 func validGeneratedNameLength(ms *workloadv1alpha1.ModelServing) field.ErrorList {
-	var allErrs field.ErrorList
 	if ms.Spec.ReplicaIdentity.Effective() == workloadv1alpha1.ReplicaIdentityHash {
-		// Hash mode falls back to compact DNS-1035 group/Pod names, so only the
-		// ModelServing name itself needs to fit in the parent selector label.
-		if errors := validation.IsValidLabelValue(ms.GetName()); len(errors) > 0 {
-			allErrs = append(allErrs, field.Invalid(
-				field.NewPath("metadata").Child("name"),
-				ms.GetName(),
-				fmt.Sprintf("invalid name for Hash ModelServing label: %s", strings.Join(errors, "; ")),
-			))
-		}
-		return allErrs
+		return validHashNameLength(ms)
 	}
+	return validIndexGeneratedNameLength(ms)
+}
+
+// validHashNameLength checks that a Hash ModelServing name fits in its parent selector label.
+// Hash mode falls back to compact DNS-1035 group and Pod names, so ordinal length limits do not apply.
+func validHashNameLength(ms *workloadv1alpha1.ModelServing) field.ErrorList {
+	if errors := validation.IsValidLabelValue(ms.GetName()); len(errors) > 0 {
+		return field.ErrorList{field.Invalid(
+			field.NewPath("metadata").Child("name"),
+			ms.GetName(),
+			fmt.Sprintf("invalid name for Hash ModelServing label: %s", strings.Join(errors, "; ")),
+		)}
+	}
+	return nil
+}
+
+// validIndexGeneratedNameLength validates the ordinal Pod name generated for Index ModelServings.
+func validIndexGeneratedNameLength(ms *workloadv1alpha1.ModelServing) field.ErrorList {
+	var allErrs field.ErrorList
 	roleRollout := ms.Spec.RolloutStrategy != nil && ms.Spec.RolloutStrategy.Type == workloadv1alpha1.RoleRollingUpdate
 	replicas := int(replicasOrDefault(ms.Spec.Replicas))
 	if !roleRollout && ms.Spec.Replicas != nil {

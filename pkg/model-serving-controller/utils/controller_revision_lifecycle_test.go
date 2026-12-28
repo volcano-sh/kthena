@@ -445,14 +445,11 @@ func revisionForLifecycleTest(
 ) *appsv1.ControllerRevision {
 	return &appsv1.ControllerRevision{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        name,
-			Namespace:   ms.Namespace,
-			Labels:      map[string]string{ControllerRevisionLabelKey: ms.Name},
-			Annotations: map[string]string{ControllerRevisionDataVersionAnnotation: ControllerRevisionDataVersionV1},
-			OwnerReferences: []metav1.OwnerReference{{
-				Controller: ptr.To(true),
-				UID:        ms.UID,
-			}},
+			Name:            name,
+			Namespace:       ms.Namespace,
+			Labels:          map[string]string{ControllerRevisionLabelKey: ms.Name},
+			Annotations:     map[string]string{ControllerRevisionDataVersionAnnotation: ControllerRevisionDataVersionV1},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ms, workloadv1alpha1.ModelServingKind)},
 		},
 		Revision: revision,
 		Data:     runtime.RawExtension{Raw: data},
@@ -498,5 +495,46 @@ func TestRevisionConflictRechecksIdentity(t *testing.T) {
 				t.Fatalf("must stop before retrying a changed snapshot: attempts=%d err=%v", attempts, err)
 			}
 		})
+	}
+}
+
+func TestTerminatingRevisionNotReused(t *testing.T) {
+	ctx := t.Context()
+	ms := lifecycleTestModelServing()
+	data := lifecycleRevisionData("default-scheduler")
+	client := kubefake.NewSimpleClientset()
+
+	initial, _, err := RecordModelServingRevision(ctx, client, ms, data)
+	if err != nil {
+		t.Fatalf("record initial revision error = %v", err)
+	}
+	now := metav1.Now()
+	terminating := initial.DeepCopy()
+	terminating.Revision = 3
+	terminating.DeletionTimestamp = &now
+	if _, err := client.AppsV1().ControllerRevisions(ms.Namespace).Update(ctx, terminating, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("mark revision terminating error = %v", err)
+	}
+
+	latest, equivalent, maxRev := FindModelServingRevision(ms, data, []*appsv1.ControllerRevision{terminating})
+	if latest != nil || equivalent != nil {
+		t.Fatalf("expected terminating revision to be skipped, got latest=%v equivalent=%v", latest, equivalent)
+	}
+	if maxRev != 3 {
+		t.Fatalf("expected maxRevision=3 to include terminating revision, got %d", maxRev)
+	}
+
+	created, collisions, err := RecordModelServingRevision(ctx, client, ms, data)
+	if err != nil {
+		t.Fatalf("expected fresh collision-count revision on terminating collision, got err=%v", err)
+	}
+	if created.Name == terminating.Name {
+		t.Fatalf("expected new revision name distinct from terminating %q", terminating.Name)
+	}
+	if collisions == nil || *collisions != 1 {
+		t.Fatalf("expected collisionCount=1, got %v", collisions)
+	}
+	if created.Revision != 4 {
+		t.Fatalf("expected revision=4, got %d", created.Revision)
 	}
 }

@@ -43,9 +43,15 @@ import (
 // far the current reconcile may advance.
 type coordinatedRoleState struct {
 	roleName string
-	// Hash verifies each direction against concrete histories separately.
-	hashDirection, netGrowth bool
-	stablePopulation         *roleStablePopulation
+	// hashDirection is true when Hash mode evaluates one rollout direction against
+	// concrete histories: calculateRoleRolloutLimits skips the root dependency-closure
+	// wait and old-replica retention that Index mode applies across a single wave.
+	hashDirection bool
+	// netGrowth is true when a Hash pool is expanding active capacity without replacing
+	// existing replicas: calculateRoleRolloutLimits suppresses the MaxSkewLimitReached
+	// blocker so pure scale-up is not stalled by rollout skew limits.
+	netGrowth        bool
+	stablePopulation *roleStablePopulation
 
 	userPartition int
 	totalToUpdate int

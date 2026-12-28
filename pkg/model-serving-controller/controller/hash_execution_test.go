@@ -915,6 +915,107 @@ func TestHashLostOnlyGroupPatchMarker(t *testing.T) {
 	require.NotEqual(t, first.UID, restored.UID)
 }
 
+func TestHashReservedFaultedRoleSkipsRefill(t *testing.T) {
+	ms := hashTestMS("d")
+	ms.Spec.RecoveryPolicy = api.RoleRecreate
+	ms.Spec.Template.Roles[0].WorkerReplicas = 1
+	ms.Spec.Template.Roles[0].WorkerTemplate = ms.Spec.Template.Roles[0].EntryTemplate.DeepCopy()
+	c, _, _ := newHashExecutionTest(t, ms)
+
+	x := &hashReplica{
+		hashUnit: hashUnit{id: "r1", reserved: true, fault: true},
+		role:     "d",
+		revision: "A",
+		ranks:    map[int]*corev1.Pod{0: {}},
+	}
+	g := &hashGroup{
+		hashUnit:  hashUnit{id: "g1"},
+		name:      utils.HashGroupName(ms.Name, "g1"),
+		revision:  "A",
+		instances: []*hashReplica{x},
+		pools:     map[string]*hashPool{"d": {n: 1, stable: "A", target: "A"}},
+	}
+	g.pools["d"].add(&x.hashUnit)
+	r := &hashRound{
+		ctx:                    t.Context(),
+		ms:                     ms,
+		ModelServingController: c,
+		state:                  &hashState{},
+		pool:                   hashPool{n: 1, stable: "A", target: "A"},
+		groups:                 []*hashGroup{g},
+		fates:                  map[string]hashFate{"g1": fateRetained},
+		workloads:              map[string]*api.ModelServing{"A": ms},
+		comparisons:            map[[3]string]bool{},
+	}
+	r.pool.add(&g.hashUnit)
+	require.NoError(t, r.collectCandidates())
+	for _, cand := range r.candidates {
+		require.NotEqual(t, ensureReplica, cand.op, "faulted reserved instance under RoleRecreate must wait rather than refill")
+	}
+}
+
+func TestHashScaleUpProceedsWithPendingAuxCleanup(t *testing.T) {
+	ms := hashTestMS("d")
+	c, _, _ := newHashExecutionTest(t, ms)
+	r := &hashRound{
+		ctx:                    t.Context(),
+		ms:                     ms,
+		ModelServingController: c,
+		target:                 "A",
+		state:                  &hashState{},
+		pool:                   hashPool{n: 1, stable: "A", target: "A"},
+		workloads:              map[string]*api.ModelServing{"A": ms},
+		comparisons:            map[[3]string]bool{},
+		aux: hashAuxiliary{
+			serviceTail:    true,
+			observedGroups: map[string]bool{"oldgroup": true},
+			observedRoles:  map[string]bool{"oldrole1": true},
+		},
+	}
+	require.NoError(t, r.collectPool(nil, "", &r.pool))
+	require.Len(t, r.candidates, 1)
+	require.Equal(t, createReplica, r.candidates[0].op)
+	require.NotNil(t, r.candidates[0].birth)
+	require.NotEqual(t, "oldgroup", r.candidates[0].birth.gid)
+	require.NotEqual(t, "oldrole1", r.candidates[0].birth.rid)
+}
+
+func TestHashRepresentativePrefersReadyOverUnreadyIncumbent(t *testing.T) {
+	ms := hashTestMS("d")
+	ms.UID = "ms-uid"
+	unreadyPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "unready-entry",
+			Labels: map[string]string{api.ScaleRepresentativeLabelKey: string(ms.UID)},
+		},
+	}
+	readyPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "ready-entry"},
+	}
+	g := &hashGroup{
+		pods: []*corev1.Pod{unreadyPod, readyPod},
+		instances: []*hashReplica{
+			{hashUnit: hashUnit{id: "a", ready: false}, role: "d", ranks: map[int]*corev1.Pod{0: unreadyPod}},
+			{hashUnit: hashUnit{id: "b", ready: true}, role: "d", ranks: map[int]*corev1.Pod{0: readyPod}},
+		},
+	}
+	r := &hashRound{ms: ms}
+	pod, val := r.representative(g)
+	require.Equal(t, unreadyPod, pod, "must remove stale representative label from unready incumbent first")
+	require.Nil(t, val)
+
+	// When no Ready alternative exists, retain the unready incumbent without thrashing.
+	gOnlyUnready := &hashGroup{
+		pods: []*corev1.Pod{unreadyPod},
+		instances: []*hashReplica{
+			{hashUnit: hashUnit{id: "a", ready: false}, role: "d", ranks: map[int]*corev1.Pod{0: unreadyPod}},
+		},
+	}
+	pod, val = r.representative(gOnlyUnready)
+	require.Nil(t, pod)
+	require.Nil(t, val)
+}
+
 func TestHashTerminatingHistoryDoesNotStarveGC(t *testing.T) {
 	ms := hashTestMS("d")
 	c, kube, _ := newHashExecutionTest(t, ms)

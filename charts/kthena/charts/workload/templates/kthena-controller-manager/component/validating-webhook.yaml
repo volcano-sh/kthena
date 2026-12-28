@@ -111,6 +111,9 @@ webhooks:
           (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) != (has(object.metadata.labels) ? object.metadata.labels : {}) ||
           (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}) != (has(object.metadata.annotations) ? object.metadata.annotations : {}) ||
           (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : []) != (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) ||
+          (request.resource.resource == 'pods' && request.subResource == '' &&
+            (oldObject.spec.containers.map(c, c.image) != object.spec.containers.map(c, c.image) ||
+              (has(oldObject.spec.initContainers) ? oldObject.spec.initContainers.map(c, c.image) : []) != (has(object.spec.initContainers) ? object.spec.initContainers.map(c, c.image) : []))) ||
           (request.resource.resource == 'services' && (has(oldObject.spec.selector) ? oldObject.spec.selector : {}) != (has(object.spec.selector) ? object.spec.selector : {})) ||
           (request.resource.resource == 'configmaps' && ((has(oldObject.immutable) ? oldObject.immutable : false) != (has(object.immutable) ? object.immutable : false) || (has(oldObject.data) ? oldObject.data : {}) != (has(object.data) ? object.data : {})))
     rules:
@@ -132,7 +135,7 @@ webhooks:
       - apiGroups: [ "apps" ]
         apiVersions: [ "v1" ]
         resources: [ "controllerrevisions" ]
-        operations: [ "CREATE", "UPDATE" ]
+        operations: [ "CREATE", "UPDATE", "DELETE" ]
         scope: "Namespaced"
       - apiGroups: [ "workload.serving.volcano.sh" ]
         apiVersions: [ "v1alpha1" ]
