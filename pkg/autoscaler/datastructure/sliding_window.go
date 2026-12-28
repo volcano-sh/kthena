@@ -219,6 +219,20 @@ func (window *SnapshotSlidingWindow[T]) Append(value T) {
 	window.pool.PushBack(snapshotRecord[T]{currentTimestamp, value})
 }
 
+// Snapshots returns the retained window in scrape order, including the sample
+// at its start and any samples collected while the window is warming up.
+func (window *SnapshotSlidingWindow[T]) Snapshots() []T {
+	if window.freshMilliseconds == 0 {
+		return nil
+	}
+	window.expire(window.getCurrentTimestamp())
+	values := make([]T, window.pool.Len())
+	for i := range values {
+		values[i] = window.pool.At(i).value
+	}
+	return values
+}
+
 func (window *SnapshotSlidingWindow[T]) GetLastUnfreshSnapshot() (value T, ok bool) {
 	if window.freshMilliseconds == 0 {
 		return value, false

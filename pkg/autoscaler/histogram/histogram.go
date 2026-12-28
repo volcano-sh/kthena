@@ -22,6 +22,7 @@ import (
 	"sort"
 
 	io_prometheus_client "github.com/prometheus/client_model/go"
+	"github.com/prometheus/common/model"
 )
 
 type Snapshot struct {
@@ -29,6 +30,9 @@ type Snapshot struct {
 	count   int64
 	buckets []Bucket
 }
+
+// Series holds one scrape of a histogram family, keyed by its Prometheus labels.
+type Series map[string]*Snapshot
 
 type Bucket struct {
 	leValue float64
@@ -58,9 +62,7 @@ func NewSnapshotOfHistogram(histogram *io_prometheus_client.Histogram) *Snapshot
 	}
 }
 
-// Merge adds another series from the same scrape. Different bucket boundaries
-// make the cumulative counts incomparable, so leave s unchanged in that case.
-func (s *Snapshot) Merge(other *Snapshot) bool {
+func (s *Snapshot) sameBounds(other *Snapshot) bool {
 	if len(s.buckets) != len(other.buckets) {
 		return false
 	}
@@ -69,12 +71,94 @@ func (s *Snapshot) Merge(other *Snapshot) bool {
 			return false
 		}
 	}
-	for i, bucket := range other.buckets {
-		s.buckets[i].count += bucket.count
-	}
-	s.count += other.count
-	s.sum += other.sum
 	return true
+}
+
+// continues reports whether the differences form a valid cumulative histogram.
+func (s *Snapshot) continues(past *Snapshot) bool {
+	if !s.sameBounds(past) || s.count < past.count {
+		return false
+	}
+	var last int64
+	for i, bucket := range s.buckets {
+		delta := bucket.count - past.buckets[i].count
+		if delta < last || delta > s.count-past.count {
+			return false
+		}
+		last = delta
+	}
+	return true
+}
+
+// baseline returns the oldest comparable reading since the series last appeared or reset.
+func (now *Snapshot) baseline(key string, history []Series) *Snapshot {
+	var first *Snapshot
+	newer := now
+	for i := len(history) - 1; i >= 0; i-- {
+		previous := history[i][key]
+		if previous == nil || !newer.continues(previous) {
+			break
+		}
+		first = previous
+		newer = previous
+	}
+	return first
+}
+
+func (total *Snapshot) addDelta(now, baseline *Snapshot) {
+	count, sum := now.count, now.sum
+	if baseline != nil {
+		count -= baseline.count
+		sum -= baseline.sum
+	}
+	total.count += count
+	total.sum += sum
+	for i, bucket := range now.buckets {
+		delta := bucket.count
+		if baseline != nil {
+			delta -= baseline.buckets[i].count
+		}
+		total.buckets[i].leValue = bucket.leValue
+		total.buckets[i].count += delta
+	}
+}
+
+// QuantileForSeries combines the observations each label set gained in the window.
+// On the first scrape the cumulative counts are the only observations available.
+func QuantileForSeries(percentile int32, metrics []*io_prometheus_client.Metric, history []Series) (float64, Series, bool, error) {
+	current := make(Series, len(metrics))
+	var layout *Snapshot
+	var total *Snapshot
+	for _, metric := range metrics {
+		if metric.GetHistogram() == nil {
+			return 0, nil, false, nil
+		}
+		now := NewSnapshotOfHistogram(metric.GetHistogram())
+		if layout != nil && !now.sameBounds(layout) {
+			return 0, nil, false, nil
+		}
+		layout = now
+		labels := make(model.LabelSet, len(metric.GetLabel()))
+		for _, label := range metric.GetLabel() {
+			labels[model.LabelName(label.GetName())] = model.LabelValue(label.GetValue())
+		}
+		key := labels.String()
+		current[key] = now
+
+		baseline := now.baseline(key, history)
+		if len(history) > 0 && baseline == nil {
+			continue
+		}
+		if total == nil {
+			total = &Snapshot{buckets: make([]Bucket, len(now.buckets))}
+		}
+		total.addDelta(now, baseline)
+	}
+	if total == nil {
+		return 0, current, false, nil
+	}
+	value, err := QuantileInDiff(percentile, total, NewDefaultSnapshot())
+	return value, current, err == nil, err
 }
 
 func QuantileInDiff(percentile int32, now *Snapshot, past *Snapshot) (float64, error) {
