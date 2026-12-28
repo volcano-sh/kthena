@@ -83,11 +83,19 @@ func (s *Server) Run(ctx context.Context) error {
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	// ListenAndServe returns as soon as Shutdown starts, and the process exits
+	// after Run returns, so wait for the requests in flight.
+	ctx, cancel := context.WithCancel(ctx)
+	drained := make(chan struct{})
+	defer func() { cancel(); <-drained }()
 	go func() {
+		defer close(drained)
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			klog.Errorf("Tokenizer service did not shut down cleanly: %v", err)
+		}
 	}()
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
