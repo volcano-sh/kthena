@@ -543,6 +543,11 @@ func (c *ModelServingController) deletePod(obj interface{}) {
 	if c.handleDeletionInProgress(ms, servingGroupName, roleName, roleID) {
 		return
 	}
+	// After a controller restart, a Role whose Pods were all terminating is not
+	// in the store. Requeue so that orphan cleanup can remove its Services.
+	if roleName != "" && roleID != "" && c.store.GetRoleStatus(utils.GetNamespaceName(ms), servingGroupName, roleName, roleID) == datastore.RoleNotFound {
+		c.enqueueModelServing(ms)
+	}
 
 	err := c.handleDeletedPod(ms, servingGroupName, pod)
 	if err != nil {
@@ -1787,14 +1792,22 @@ func (c *ModelServingController) DeleteRole(ctx context.Context, ms *workloadv1a
 		c.emitRoleStatusEvent(ms, corev1.EventTypeWarning, "DeletionIdentityChanged", fmt.Sprintf("Preserving replacement Pods %v; waiting for Role identity reconciliation", names))
 		return nil
 	}
-	if deleteErr = c.runRoleDeletePlugins(ctx, ms, groupName, roleName, roleID); deleteErr != nil {
-		return deleteErr
-	}
 
 	// Once the role's pods are fully deleted, remove the role from the store.
 	// Note: This measure is taken to prevent the Role’s resources from being deleted before the current function execution has completed,
 	// which would prevent them from being queued for re-coordination.
 	if c.isRoleDeleted(ms, groupName, roleName, roleID) {
+		// Terminating workers resolve the entry Pod through the headless
+		// Services, so delete them only after the last Pod is gone.
+		if deleteErr = c.runRoleDeletePlugins(ctx, ms, groupName, roleName, roleID); deleteErr != nil {
+			return deleteErr
+		}
+		if !c.roleCleanupObserved(ms, groupName, roleName, roleID) {
+			// The Service delete event requeues. The delayed requeue covers a
+			// Service kept by a finalizer, which sends no delete event yet.
+			c.enqueueModelServingAfter(ms, time.Second)
+			return nil
+		}
 		klog.V(2).Infof("Role %s of ServingGroup %s has been deleted", roleID, groupName)
 		c.store.DeleteRole(utils.GetNamespaceName(ms), groupName, roleName, roleID)
 		c.roleCleanups.Delete(auxiliaryCleanupKey{ms.UID, groupName, roleName, roleID})
@@ -3542,15 +3555,21 @@ func (c *ModelServingController) deleteServingGroup(ctx context.Context, ms *wor
 		return nil
 	}
 
-	for roleName, roles := range rolesByName {
-		for roleID := range roles {
-			if err = c.runRoleDeletePlugins(ctx, ms, servingGroupName, roleName, roleID); err != nil {
-				return err
+	if c.isServingGroupDeleted(ms, servingGroupName) {
+		// Delete the headless Services only after the last Pod is gone, as in DeleteRole.
+		observed := true
+		for roleName, roles := range rolesByName {
+			for roleID := range roles {
+				if err = c.runRoleDeletePlugins(ctx, ms, servingGroupName, roleName, roleID); err != nil {
+					return err
+				}
+				observed = observed && c.roleCleanupObserved(ms, servingGroupName, roleName, roleID)
 			}
 		}
-	}
-
-	if c.isServingGroupDeleted(ms, servingGroupName) {
+		if !observed {
+			c.enqueueModelServingAfter(ms, time.Second)
+			return nil
+		}
 		klog.V(2).Infof("ServingGroup %s has been deleted", servingGroupName)
 		c.forgetGroupCleanup(ms.UID, servingGroupName)
 		c.store.DeleteServingGroup(utils.GetNamespaceName(ms), servingGroupName)

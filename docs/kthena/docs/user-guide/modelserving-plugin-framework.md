@@ -39,7 +39,7 @@ flowchart LR
 3. Plugins can modify Pod labels, annotations, env, volumes, nodeSelector, affinity, etc.
 4. The mutated Pod is created in the cluster
 5. When the Pod is ready, the `OnPodReady` hook is triggered (for logging, metrics, etc.)
-6. The Plugin Manager invokes `OnRoleSync` before a Role's Pods are created or recreated and on every active-Role sync, and `OnRoleDelete` from the Role deletion paths. Plugins that do not need these events implement them as no-ops.
+6. The Plugin Manager invokes `OnRoleSync` before a Role's Pods are created or recreated and on every active-Role sync, and `OnRoleDelete` from the Role deletion paths after all Pods of the Role are gone. Plugins that do not need these events implement them as no-ops.
 
 ## When to Use Plugins
 
@@ -147,7 +147,7 @@ If a new Pod already has a subdomain, from its template or from an earlier plugi
 
 The plugin accepts `scope.roles`; `scope.target` must be omitted or `All`. A Role without `workerTemplate` gets neither these Services nor the generated DNS settings. A non-nil `workerTemplate` still qualifies when `workerReplicas` is zero. Desired Services are recovered after accidental deletion. They are auxiliary resources: their presence, absence, or terminating state does not establish whether a Role or ServingGroup exists.
 
-Deletion retries retain the original Pod and Service UIDs. If a new Pod has reused an instance identity, the controller reports `DeletionIdentityChanged`, preserves that Pod and its existing networking, and leaves deletion pending. It does not automatically adopt or delete the replacement; resolve the conflicting workload identity before expecting deletion to finish.
+When a Role instance or ServingGroup is deleted by scale-down, rollout or recovery, the Services are deleted only after all its Pods are gone, so terminating Pods can still resolve the Entry address. Deletion retries retain the original Pod and Service UIDs. If a new Pod has reused an instance identity, the controller reports `DeletionIdentityChanged`, preserves that Pod and its existing networking, and leaves deletion pending. It does not automatically adopt or delete the replacement; resolve the conflicting workload identity before expecting deletion to finish.
 
 ### Upgrade and migration
 

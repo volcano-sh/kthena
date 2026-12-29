@@ -7409,6 +7409,12 @@ func TestDeleteRoleRetainsDeletionOnFailure(t *testing.T) {
 			assert.NoError(t, err)
 
 			injectFailure := true
+			// The Service informer observes an accepted delete at once.
+			client.PrependReactor("delete", "services", func(action kubetesting.Action) (bool, runtime.Object, error) {
+				stub := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: action.GetNamespace(), Name: action.(kubetesting.DeleteAction).GetName()}}
+				require.NoError(t, controller.servicesInformer.GetIndexer().Delete(stub))
+				return false, nil, nil
+			})
 			if tt.podDeletionError != nil {
 				client.PrependReactor("delete", "pods", func(action kubetesting.Action) (handled bool, ret runtime.Object, err error) {
 					if injectFailure {
@@ -8009,6 +8015,7 @@ func TestDeleteServingGroupRetainsDeletionOnFailure(t *testing.T) {
 		podGroupDeletionError error
 		podDeletionError      error
 		serviceDeletionError  error
+		podGoneOnDelete       bool
 		expectedFinalStatus   datastore.ServingGroupStatus
 		expectError           bool
 		expectEnqueueCalled   bool
@@ -8042,6 +8049,7 @@ func TestDeleteServingGroupRetainsDeletionOnFailure(t *testing.T) {
 			podGroupDeletionError: nil,
 			podDeletionError:      nil,
 			serviceDeletionError:  fmt.Errorf("failed to delete services"),
+			podGoneOnDelete:       true,
 			expectedFinalStatus:   datastore.ServingGroupDeleting,
 			expectError:           true,
 			expectEnqueueCalled:   true,
@@ -8056,7 +8064,7 @@ func TestDeleteServingGroupRetainsDeletionOnFailure(t *testing.T) {
 			expectedFinalStatus:   datastore.ServingGroupDeleting,
 			expectError:           false,
 			expectEnqueueCalled:   false,
-			description:           "all deletions succeed, no rollback needed",
+			description:           "all deletions succeed, the Service is kept while the Pod is still in the informer",
 		},
 	}
 
@@ -8077,6 +8085,12 @@ func TestDeleteServingGroupRetainsDeletionOnFailure(t *testing.T) {
 			}
 
 			injectFailure := true
+			// The Service informer observes an accepted delete at once.
+			client.PrependReactor("delete", "services", func(action kubetesting.Action) (bool, runtime.Object, error) {
+				stub := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: action.GetNamespace(), Name: action.(kubetesting.DeleteAction).GetName()}}
+				require.NoError(t, controller.servicesInformer.GetIndexer().Delete(stub))
+				return false, nil, nil
+			})
 			if tt.podGroupDeletionError != nil {
 				volcanoClient.PrependReactor("delete", "podgroups", func(action kubetesting.Action) (handled bool, ret runtime.Object, err error) {
 					if injectFailure {
@@ -8172,6 +8186,13 @@ func TestDeleteServingGroupRetainsDeletionOnFailure(t *testing.T) {
 			assert.NoError(t, err)
 			err = controller.podsInformer.GetIndexer().Add(pod)
 			assert.NoError(t, err)
+			if tt.podGoneOnDelete {
+				// The Pod is gone as soon as its delete is accepted.
+				client.PrependReactor("delete", "pods", func(kubetesting.Action) (bool, runtime.Object, error) {
+					require.NoError(t, controller.podsInformer.GetIndexer().Delete(pod))
+					return false, nil, nil
+				})
+			}
 
 			_, err = client.CoreV1().Services("default").Create(context.TODO(), service, metav1.CreateOptions{})
 			assert.NoError(t, err)
@@ -8230,10 +8251,11 @@ func TestDeleteServingGroupRetainsDeletionOnFailure(t *testing.T) {
 				assert.Empty(t, serviceDeleteNames)
 			} else {
 				assert.Equal(t, []string{pod.Name}, podDeleteNames)
-				if tt.podDeletionError != nil {
-					assert.Empty(t, serviceDeleteNames)
-				} else {
+				if tt.podGoneOnDelete {
 					assert.Equal(t, []string{service.Name}, serviceDeleteNames)
+				} else {
+					// The Service is kept while the Pod is still in the informer.
+					assert.Empty(t, serviceDeleteNames)
 				}
 			}
 			injectFailure = false

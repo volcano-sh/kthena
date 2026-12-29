@@ -27,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	listerv1 "k8s.io/client-go/listers/core/v1"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
@@ -44,6 +45,8 @@ type RoleCleanup struct {
 	mu      sync.Mutex
 	targets map[string]types.UID
 	done    map[string]bool
+	// deleted holds the targets that OnRoleDelete deleted or found already gone.
+	deleted map[string]bool
 }
 
 type HeadlessServicePlugin struct {
@@ -133,9 +136,24 @@ func (c *RoleCleanup) capture(ctx context.Context, req *HookRequest) error {
 				targets[name] = service.UID
 			}
 		}
-		c.targets, c.done = targets, map[string]bool{}
+		c.targets, c.done, c.deleted = targets, map[string]bool{}, map[string]bool{}
 	}
 	return nil
+}
+
+// Observed reports whether the Service lister no longer serves a live copy of
+// a Service that OnRoleDelete deleted. A Role recreated before that would find
+// the deleted Service in the lister and create its Pods without Services.
+func (c *RoleCleanup) Observed(lister listerv1.ServiceLister, namespace string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for name := range c.deleted {
+		service, err := lister.Services(namespace).Get(name)
+		if err == nil && service.UID == c.targets[name] && service.DeletionTimestamp == nil {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *HeadlessServicePlugin) OnRoleDelete(ctx context.Context, req *HookRequest) error {
@@ -162,7 +180,7 @@ func (p *HeadlessServicePlugin) OnRoleDelete(ctx context.Context, req *HookReque
 		}
 		service, err := services.Get(ctx, name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
-			cleanup.done[name] = true
+			cleanup.done[name], cleanup.deleted[name] = true, true
 			continue
 		}
 		if err != nil {
@@ -177,7 +195,7 @@ func (p *HeadlessServicePlugin) OnRoleDelete(ctx context.Context, req *HookReque
 		if err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("delete Headless Service %s/%s: %w", req.ModelServing.Namespace, name, err)
 		}
-		cleanup.done[name] = true
+		cleanup.done[name], cleanup.deleted[name] = true, true
 	}
 	return nil
 }

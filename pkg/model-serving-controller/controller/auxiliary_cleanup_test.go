@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	kthenafake "github.com/volcano-sh/kthena/client-go/clientset/versioned/fake"
@@ -108,9 +109,150 @@ func TestCleanupRetrySurvivesImmediatePodCallback(t *testing.T) {
 	}
 }
 
+// Terminating workers resolve the entry Pod through the headless Services, so
+// the Services are kept until the last Pod of the Role is gone. The Role then
+// stays in the store until the Service informer sees the deletes: the same sync
+// would otherwise recreate the Role, find the deleted Services in the cache and
+// create the replacement Pods without them.
+func TestHeadlessServiceKeptUntilPodsAreGone(t *testing.T) {
+	for _, sg := range []bool{false, true} {
+		t.Run(fmt.Sprintf("group=%t", sg), func(t *testing.T) {
+			ctx := context.Background()
+			c, client, ms, svc := auxiliaryFixture(t)
+			// Start without the fixture Service, so that the first sync creates both Services.
+			require.NoError(t, client.CoreV1().Services(ms.Namespace).Delete(ctx, svc.Name, metav1.DeleteOptions{}))
+			entry := utils.GeneratePodName("cleanup-0", "infer-0", 0)
+			names := []string{entry, plugins.DiscoveryServiceName(entry)}
+			// Every Pod create, in every sync, needs both Services. The reactor is
+			// added before the first event is recorded, so it does not race the event sink.
+			podCreates := 0
+			client.PrependReactor("create", "pods", func(kt.Action) (bool, runtime.Object, error) {
+				podCreates++
+				for _, name := range names {
+					_, err := client.Tracker().Get(corev1.SchemeGroupVersion.WithResource("services"), ms.Namespace, name)
+					require.NoError(t, err, "Service %s must exist before the Pods", name)
+				}
+				return false, nil, nil
+			})
+			ms.Spec.Replicas = ptr.To[int32](1)
+			ms.Spec.Template.Roles = []workload.Role{{Name: "infer", Replicas: ptr.To[int32](1), WorkerReplicas: 1, WorkerTemplate: &workload.PodTemplateSpec{}}}
+			require.NoError(t, c.modelServingsInformer.GetIndexer().Add(ms))
+			key := ms.Namespace + "/" + ms.Name
+			nsn := utils.GetNamespaceName(ms)
+			require.NoError(t, c.syncModelServing(ctx, key))
+			pods, err := client.CoreV1().Pods(ms.Namespace).List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			require.Len(t, pods.Items, 2)
+			for i := range pods.Items {
+				require.NoError(t, c.podsInformer.GetIndexer().Add(&pods.Items[i]))
+			}
+			services := map[string]*corev1.Service{}
+			for _, name := range names {
+				service, err := client.CoreV1().Services(ms.Namespace).Get(ctx, name, metav1.GetOptions{})
+				require.NoError(t, err)
+				services[name] = service
+				require.NoError(t, c.servicesInformer.GetIndexer().Add(service))
+			}
+
+			if sg {
+				err = c.deleteServingGroup(ctx, ms, "cleanup-0")
+			} else {
+				err = c.DeleteRole(ctx, ms, "cleanup-0", "infer", "infer-0")
+			}
+			require.NoError(t, err)
+			// The Pod deletes were accepted, but the informer still has the terminating Pods.
+			left, err := client.CoreV1().Pods(ms.Namespace).List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			require.Empty(t, left.Items)
+			for _, name := range names {
+				_, err = client.CoreV1().Services(ms.Namespace).Get(ctx, name, metav1.GetOptions{})
+				require.NoError(t, err)
+			}
+			require.NotEqual(t, datastore.RoleNotFound, c.store.GetRoleStatus(nsn, "cleanup-0", "infer", "infer-0"))
+
+			for i := range pods.Items {
+				require.NoError(t, c.podsInformer.GetIndexer().Delete(&pods.Items[i]))
+			}
+			podCreates = 0
+			require.NoError(t, c.syncModelServing(ctx, key))
+			for _, name := range names {
+				_, err = client.CoreV1().Services(ms.Namespace).Get(ctx, name, metav1.GetOptions{})
+				require.True(t, apierrors.IsNotFound(err))
+			}
+			// The Service informer has not seen the deletes yet, so this sync keeps
+			// the Role and creates no replacement Pods.
+			require.NotEqual(t, datastore.RoleNotFound, c.store.GetRoleStatus(nsn, "cleanup-0", "infer", "infer-0"))
+			require.Zero(t, podCreates)
+			// A Service held by a finalizer sends no delete event, so a delayed requeue checks again.
+			require.Zero(t, c.workqueue.Len())
+			require.Eventually(t, func() bool { return c.workqueue.Len() == 1 }, 3*time.Second, 10*time.Millisecond)
+
+			// The informer has seen only one of the two deletes.
+			require.NoError(t, c.servicesInformer.GetIndexer().Delete(services[names[0]]))
+			require.NoError(t, c.syncModelServing(ctx, key))
+			require.NotEqual(t, datastore.RoleNotFound, c.store.GetRoleStatus(nsn, "cleanup-0", "infer", "infer-0"))
+			require.Zero(t, podCreates)
+
+			// The same sync removes the old Role and creates its replacement.
+			require.NoError(t, c.servicesInformer.GetIndexer().Delete(services[names[1]]))
+			require.NoError(t, c.syncModelServing(ctx, key))
+			require.NotZero(t, podCreates)
+			require.Equal(t, datastore.RoleCreating, c.store.GetRoleStatus(nsn, "cleanup-0", "infer", "infer-0"))
+		})
+	}
+}
+
+// Without the plugin, OnRoleDelete deletes nothing. A Service made by an older
+// controller must not keep the Role in the store. Orphan cleanup removes it later.
+func TestRoleDeleteWithoutPluginDoesNotWaitForLegacyService(t *testing.T) {
+	for _, sg := range []bool{false, true} {
+		t.Run(fmt.Sprintf("group=%t", sg), func(t *testing.T) {
+			c, client, ms, svc := auxiliaryFixture(t)
+			ms.Spec.Plugins = nil
+			nsn := utils.GetNamespaceName(ms)
+			c.store.AddRole(nsn, "cleanup-0", "infer", "infer-0", "v1", "hash")
+			require.NoError(t, c.servicesInformer.GetIndexer().Add(svc))
+			var err error
+			if sg {
+				err = c.deleteServingGroup(context.Background(), ms, "cleanup-0")
+			} else {
+				err = c.DeleteRole(context.Background(), ms, "cleanup-0", "infer", "infer-0")
+			}
+			require.NoError(t, err)
+			require.Equal(t, datastore.RoleNotFound, c.store.GetRoleStatus(nsn, "cleanup-0", "infer", "infer-0"))
+			_, err = client.CoreV1().Services(ms.Namespace).Get(context.Background(), svc.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.NoError(t, c.cleanupOrphanServices(context.Background(), ms))
+			_, err = client.CoreV1().Services(ms.Namespace).Get(context.Background(), svc.Name, metav1.GetOptions{})
+			require.True(t, apierrors.IsNotFound(err))
+		})
+	}
+}
+
+// After a controller restart, a Role whose Pods were all terminating is not in
+// the store. A delete event of its Pods must requeue the ModelServing so that
+// orphan cleanup removes the Services the Role kept.
+func TestPodDeleteOfRoleMissingFromStoreRequeues(t *testing.T) {
+	for _, policy := range []workload.RecoveryPolicy{workload.RoleRecreate, workload.ServingGroupRecreate} {
+		t.Run(string(policy), func(t *testing.T) {
+			c, _, ms, svc := auxiliaryFixture(t)
+			ms.Spec.RecoveryPolicy = policy
+			require.NoError(t, c.modelServingsInformer.GetIndexer().Add(ms))
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "terminating", Namespace: ms.Namespace, UID: "terminating-uid", Labels: svc.Labels, OwnerReferences: svc.OwnerReferences}}
+			c.deletePod(pod)
+			require.Equal(t, 1, c.workqueue.Len())
+		})
+	}
+}
+
 func TestAcceptedServiceDeleteDoesNotWaitForFinalizer(t *testing.T) {
 	c, client, ms, svc := auxiliaryFixture(t)
 	c.store.AddRole(utils.GetNamespaceName(ms), "cleanup-0", "infer", "infer-0", "v1", "hash")
+	// The informer shows the accepted delete as a terminating Service.
+	terminating := svc.DeepCopy()
+	terminating.DeletionTimestamp = ptr.To(metav1.Now())
+	terminating.Finalizers = []string{"example.com/hold"}
+	require.NoError(t, c.servicesInformer.GetIndexer().Add(terminating))
 	client.PrependReactor("delete", "services", func(kt.Action) (bool, runtime.Object, error) { return true, nil, nil })
 	require.NoError(t, c.DeleteRole(context.Background(), ms, "cleanup-0", "infer", "infer-0"))
 	require.Equal(t, datastore.RoleNotFound, c.store.GetRoleStatus(utils.GetNamespaceName(ms), "cleanup-0", "infer", "infer-0"))
@@ -401,6 +543,12 @@ func TestInPlaceFallbackPropagatesCleanupFailure(t *testing.T) {
 			_, err := client.CoreV1().Pods(ms.Namespace).Create(context.Background(), pod, metav1.CreateOptions{})
 			require.NoError(t, err)
 			require.NoError(t, c.podsInformer.GetIndexer().Add(pod))
+			// The Pod is gone as soon as its delete is accepted, so the Service
+			// cleanup runs in the same call.
+			client.PrependReactor("delete", "pods", func(kt.Action) (bool, runtime.Object, error) {
+				require.NoError(t, c.podsInformer.GetIndexer().Delete(pod))
+				return false, nil, nil
+			})
 			denied := true
 			client.PrependReactor("delete", "services", func(a kt.Action) (bool, runtime.Object, error) {
 				require.Equal(t, svc.UID, *a.(kt.DeleteAction).GetDeleteOptions().Preconditions.UID)
