@@ -2026,3 +2026,88 @@ func TestValidateEvictionStrategyUpdateRejectsMixedLevels(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateEvictionStrategyDefaultLevelOnUpdate(t *testing.T) {
+	group := workloadv1alpha1.ProtectionLevelServingGroup
+	for _, tc := range []struct {
+		name               string
+		oldLevel, newLevel workloadv1alpha1.ProtectionLevelType
+	}{
+		{"both omitted", "", ""},
+		{"default made explicit", "", group},
+		{"explicit default omitted", group, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := immutableAdmissionModelServing(workloadv1alpha1.ServingGroupRollingUpdate)
+			old.Spec.RolloutStrategy.EvictionStrategy = &workloadv1alpha1.EvictionStrategySpec{
+				ProtectionLevel:  tc.oldLevel,
+				MinAvailable:     intstrPtr(intstr.FromInt(1)),
+				RoleMinAvailable: map[string]intstr.IntOrString{"decode": intstr.FromInt(0)},
+			}
+			current := old.DeepCopy()
+			current.Spec.Replicas = ptr.To[int32](3)
+			current.Spec.RolloutStrategy.EvictionStrategy.ProtectionLevel = tc.newLevel
+			assert.Empty(t, validateEvictionStrategy(old, current))
+			assert.Equal(t, tc.oldLevel, old.Spec.RolloutStrategy.EvictionStrategy.ProtectionLevel)
+			assert.Equal(t, tc.newLevel, current.Spec.RolloutStrategy.EvictionStrategy.ProtectionLevel)
+		})
+	}
+}
+
+func TestLegacyEvictionBudgetAdmissionWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		strategy workloadv1alpha1.EvictionStrategySpec
+		want     []string
+	}{
+		{"default ServingGroup", workloadv1alpha1.EvictionStrategySpec{
+			MinAvailable:       intstrPtr(intstr.FromInt(1)),
+			RoleMinAvailable:   map[string]intstr.IntOrString{"decode": intstr.FromInt(0)},
+			RoleMaxUnavailable: map[string]intstr.IntOrString{"decode": intstr.FromInt(1)},
+		}, []string{"roleMinAvailable", "roleMaxUnavailable"}},
+		{"Role", workloadv1alpha1.EvictionStrategySpec{
+			ProtectionLevel:  workloadv1alpha1.ProtectionLevelRole,
+			RoleMinAvailable: map[string]intstr.IntOrString{"decode": intstr.FromInt(1)},
+			MinAvailable:     intstrPtr(intstr.FromInt(0)),
+			MaxUnavailable:   intstrPtr(intstr.FromInt(1)),
+		}, []string{"minAvailable", "maxUnavailable"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := immutableAdmissionModelServing(workloadv1alpha1.ServingGroupRollingUpdate)
+			old.Namespace = "legacy"
+			old.Spec.RolloutStrategy.EvictionStrategy = &tc.strategy
+			raw, err := json.Marshal(old)
+			if !assert.NoError(t, err) {
+				return
+			}
+			current := old.DeepCopy()
+			current.Spec.Replicas = ptr.To[int32](2)
+			response := immutableAdmissionResponse(t, raw, current, admissionv1.Update)
+			assert.True(t, response.Allowed, response.Result)
+			level := tc.strategy.ProtectionLevel
+			if level == "" {
+				level = workloadv1alpha1.ProtectionLevelServingGroup
+			}
+			var expected []string
+			for _, name := range tc.want {
+				expected = append(expected, "ModelServing legacy/immutable-test: protectionLevel "+string(level)+" ignores spec.rolloutStrategy.evictionStrategy."+name+". Remove this field before changing evictionStrategy.")
+			}
+			assert.ElementsMatch(t, expected, response.Warnings)
+
+			rejected := immutableAdmissionResponse(t, nil, current, admissionv1.Create)
+			assert.False(t, rejected.Allowed)
+			assert.Empty(t, rejected.Warnings)
+			current.Spec.RolloutStrategy.EvictionStrategy.ProtectionLevel = level
+			if level == workloadv1alpha1.ProtectionLevelRole {
+				current.Spec.RolloutStrategy.EvictionStrategy.MinAvailable = nil
+				current.Spec.RolloutStrategy.EvictionStrategy.MaxUnavailable = nil
+			} else {
+				current.Spec.RolloutStrategy.EvictionStrategy.RoleMinAvailable = nil
+				current.Spec.RolloutStrategy.EvictionStrategy.RoleMaxUnavailable = nil
+			}
+			corrected := immutableAdmissionResponse(t, raw, current, admissionv1.Update)
+			assert.True(t, corrected.Allowed, corrected.Result)
+			assert.Empty(t, corrected.Warnings)
+		})
+	}
+}

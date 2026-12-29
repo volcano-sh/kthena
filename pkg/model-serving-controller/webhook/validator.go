@@ -76,6 +76,18 @@ func (v *ModelServingValidator) Handle(w http.ResponseWriter, r *http.Request) {
 		UID:     admissionReview.Request.UID,
 	}
 
+	// Only unchanged legacy strategies can pass admission with mixed budgets.
+	if allowed && oldModelServing != nil && modelServing.Spec.RolloutStrategy != nil {
+		strategy := modelServing.Spec.RolloutStrategy.EvictionStrategy
+		if strategy != nil {
+			for _, invalid := range incompatibleEvictionBudgetFields(strategy) {
+				admissionResponse.Warnings = append(admissionResponse.Warnings, fmt.Sprintf(
+					"ModelServing %s/%s: protectionLevel %s ignores %s. Remove this field before changing evictionStrategy.",
+					modelServing.Namespace, modelServing.Name, effectiveProtectionLevel(strategy), invalid.Field))
+			}
+		}
+	}
+
 	if !allowed {
 		admissionResponse.Result = &metav1.Status{
 			Message: reason,
@@ -554,10 +566,7 @@ func validateEvictionStrategy(oldMS, ms *workloadv1alpha1.ModelServing) field.Er
 	strategy := ms.Spec.RolloutStrategy.EvictionStrategy
 	fldPath := field.NewPath("spec").Child("rolloutStrategy").Child("evictionStrategy")
 
-	protectionLevel := strategy.ProtectionLevel
-	if protectionLevel == "" {
-		protectionLevel = workloadv1alpha1.ProtectionLevelServingGroup
-	}
+	protectionLevel := effectiveProtectionLevel(strategy)
 
 	// Preserve previously admitted mixed-level budgets for unrelated updates.
 	// All existing budget checks still run against the requested replica counts.
@@ -566,35 +575,18 @@ func validateEvictionStrategy(oldMS, ms *workloadv1alpha1.ModelServing) field.Er
 		oldStrategy := oldMS.Spec.RolloutStrategy.EvictionStrategy
 		if oldStrategy != nil {
 			oldValue, newValue := *oldStrategy, *strategy
-			if oldValue.ProtectionLevel == "" {
-				oldValue.ProtectionLevel = workloadv1alpha1.ProtectionLevelServingGroup
-			}
-			if newValue.ProtectionLevel == "" {
-				newValue.ProtectionLevel = workloadv1alpha1.ProtectionLevelServingGroup
-			}
+			oldValue.ProtectionLevel = effectiveProtectionLevel(oldStrategy)
+			newValue.ProtectionLevel = protectionLevel
 			checkLevel = !apiequality.Semantic.DeepEqual(oldValue, newValue)
 		}
 	}
+	if checkLevel {
+		allErrs = append(allErrs, incompatibleEvictionBudgetFields(strategy)...)
+	}
 	switch protectionLevel {
 	case workloadv1alpha1.ProtectionLevelServingGroup:
-		if checkLevel {
-			if len(strategy.RoleMinAvailable) > 0 {
-				allErrs = append(allErrs, field.Invalid(fldPath.Child("roleMinAvailable"), strategy.RoleMinAvailable, "roleMinAvailable requires protectionLevel Role"))
-			}
-			if len(strategy.RoleMaxUnavailable) > 0 {
-				allErrs = append(allErrs, field.Invalid(fldPath.Child("roleMaxUnavailable"), strategy.RoleMaxUnavailable, "roleMaxUnavailable requires protectionLevel Role"))
-			}
-		}
 		allErrs = append(allErrs, validateServingGroupEvictionBudget(ms, strategy, fldPath)...)
 	case workloadv1alpha1.ProtectionLevelRole:
-		if checkLevel {
-			if strategy.MinAvailable != nil {
-				allErrs = append(allErrs, field.Invalid(fldPath.Child("minAvailable"), strategy.MinAvailable, "minAvailable requires protectionLevel ServingGroup"))
-			}
-			if strategy.MaxUnavailable != nil {
-				allErrs = append(allErrs, field.Invalid(fldPath.Child("maxUnavailable"), strategy.MaxUnavailable, "maxUnavailable requires protectionLevel ServingGroup"))
-			}
-		}
 		allErrs = append(allErrs, validateRoleEvictionBudget(ms, strategy, fldPath)...)
 	default:
 		allErrs = append(allErrs, field.NotSupported(
@@ -604,6 +596,35 @@ func validateEvictionStrategy(oldMS, ms *workloadv1alpha1.ModelServing) field.Er
 		))
 	}
 
+	return allErrs
+}
+
+func effectiveProtectionLevel(strategy *workloadv1alpha1.EvictionStrategySpec) workloadv1alpha1.ProtectionLevelType {
+	if strategy.ProtectionLevel == "" {
+		return workloadv1alpha1.ProtectionLevelServingGroup
+	}
+	return strategy.ProtectionLevel
+}
+
+func incompatibleEvictionBudgetFields(strategy *workloadv1alpha1.EvictionStrategySpec) field.ErrorList {
+	var allErrs field.ErrorList
+	fldPath := field.NewPath("spec", "rolloutStrategy", "evictionStrategy")
+	switch effectiveProtectionLevel(strategy) {
+	case workloadv1alpha1.ProtectionLevelServingGroup:
+		if len(strategy.RoleMinAvailable) > 0 {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("roleMinAvailable"), strategy.RoleMinAvailable, "roleMinAvailable requires protectionLevel Role"))
+		}
+		if len(strategy.RoleMaxUnavailable) > 0 {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("roleMaxUnavailable"), strategy.RoleMaxUnavailable, "roleMaxUnavailable requires protectionLevel Role"))
+		}
+	case workloadv1alpha1.ProtectionLevelRole:
+		if strategy.MinAvailable != nil {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("minAvailable"), strategy.MinAvailable, "minAvailable requires protectionLevel ServingGroup"))
+		}
+		if strategy.MaxUnavailable != nil {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("maxUnavailable"), strategy.MaxUnavailable, "maxUnavailable requires protectionLevel ServingGroup"))
+		}
+	}
 	return allErrs
 }
 
