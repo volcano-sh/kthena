@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -141,34 +142,81 @@ func TestFetchPrometheusMetricSendsBearerToken(t *testing.T) {
 	})
 }
 
-func TestBearerTokenStaysOnTheOriginalHost(t *testing.T) {
-	for _, tc := range []struct{ name, redirectHost, wantAuthorization string }{
-		{name: "same host keeps the token", redirectHost: "127.0.0.1", wantAuthorization: "Bearer s3cret"},
-		{name: "other host gets no token", redirectHost: "localhost"},
+func TestBearerTokenStaysOnTheSameOrigin(t *testing.T) {
+	const bearer = "Bearer s3cret"
+	for _, tc := range []struct {
+		name      string
+		firstTLS  bool     // serverURL is https, the other server is plain http
+		otherHost string   // host name used to reach the other server, 127.0.0.1 if empty
+		route     []string // server that gets each request: "A" is the serverURL, "B" the other server
+		want      []string // Authorization header of each request
+	}{
+		{name: "same origin keeps the token", route: []string{"A", "A"}, want: []string{bearer, bearer}},
+		{name: "other host gets no token", otherHost: "localhost", route: []string{"A", "B"}, want: []string{bearer, ""}},
+		{name: "other port gets no token", route: []string{"A", "B"}, want: []string{bearer, ""}},
+		{name: "https to http gets no token", firstTLS: true, route: []string{"A", "B"}, want: []string{bearer, ""}},
+		{name: "a later hop inside the other origin gets no token", route: []string{"A", "B", "B"}, want: []string{bearer, "", ""}},
+		{name: "back on the first origin gets no token", route: []string{"A", "B", "A"}, want: []string{bearer, "", ""}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var got []string
-			final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			urls := map[string]string{}
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				got = append(got, r.Header.Get("Authorization"))
+				if len(got) < len(tc.route) {
+					http.Redirect(w, r, urls[tc.route[len(got)]]+r.URL.Path, http.StatusTemporaryRedirect)
+					return
+				}
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"scalar","result":[1700000000,"5"]}}`))
-			}))
-			defer final.Close()
-			redirectURL := strings.Replace(final.URL, "127.0.0.1", tc.redirectHost, 1)
-			first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				http.Redirect(w, r, redirectURL+r.URL.Path, http.StatusTemporaryRedirect)
-			}))
+				_, _ = w.Write([]byte(scalarOnePayload))
+			})
+			other := httptest.NewServer(handler)
+			defer other.Close()
+			first := httptest.NewUnstartedServer(handler)
+			auth := &workload.PrometheusAuth{BearerTokenSecret: secretKeyRef("prom-token", "token")}
+			if tc.firstTLS {
+				first.StartTLS()
+				auth.TLSConfig = &workload.PrometheusTLSConfig{InsecureSkipVerify: true}
+			} else {
+				first.Start()
+			}
 			defer first.Close()
+			urls["A"], urls["B"] = first.URL, other.URL
+			if tc.otherHost != "" {
+				urls["B"] = strings.Replace(other.URL, "127.0.0.1", tc.otherHost, 1)
+			}
 
 			collector := newAuthTestCollector(secretGetterFor(newSecret("prom-token", map[string]string{"token": "s3cret"})))
 			_, err := collector.fetchPrometheusMetric(context.Background(), &workload.PrometheusMetricSource{
 				ServerURL: first.URL,
 				Query:     "up",
-				Auth:      &workload.PrometheusAuth{BearerTokenSecret: secretKeyRef("prom-token", "token")},
+				Auth:      auth,
 			})
 			require.NoError(t, err)
-			assert.Equal(t, []string{tc.wantAuthorization}, got)
+			assert.Equal(t, tc.want, got)
 		})
+	}
+}
+
+func TestSameOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		{"https://prom.example/api", "https://prom.example/other", true},
+		{"https://prom.example", "https://prom.example:443", true},
+		{"http://prom.example", "http://prom.example:80", true},
+		{"https://Prom.Example", "https://prom.example", true},
+		{"https://prom.example:9090", "http://prom.example:9090", false},
+		{"http://prom.example", "https://prom.example", false},
+		{"https://prom.example:9090", "https://prom.example:9091", false},
+		{"https://prom.example", "https://other.example", false},
+	} {
+		a, err := url.Parse(tc.a)
+		require.NoError(t, err)
+		b, err := url.Parse(tc.b)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, sameOrigin(a, b), "%s and %s", tc.a, tc.b)
 	}
 }
 

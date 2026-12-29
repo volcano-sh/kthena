@@ -141,7 +141,7 @@ metricSources:
           # insecureSkipVerify: true   # development only
 ```
 
-- **bearerTokenSecret**: Secret key whose value is sent as `Authorization: Bearer <token>`. Surrounding whitespace is trimmed, so a value stored from a file with a trailing newline still works. With an `http://` serverURL the token travels in cleartext, so prefer `https://` outside a trusted network.
+- **bearerTokenSecret**: Secret key whose value is sent as `Authorization: Bearer <token>`. Surrounding whitespace is trimmed, so a value stored from a file with a trailing newline still works. With an `http://` serverURL the token travels in cleartext, so prefer `https://` outside a trusted network. The token is only sent to the scheme, host and port of `serverURL`, so a redirect to anything else is followed without it.
 - **tlsConfig.caSecret**: Secret key holding a PEM-encoded CA bundle used to verify the server certificate. `tlsConfig` requires an `https://` serverURL.
 - **tlsConfig.insecureSkipVerify**: Disables certificate verification. `caSecret` is not read in this mode, so it may be missing or unlabeled. For development only.
 

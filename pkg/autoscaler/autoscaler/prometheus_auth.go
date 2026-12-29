@@ -24,6 +24,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -129,14 +130,14 @@ func (m prometheusAuthMaterial) roundTripper(timeout time.Duration) (http.RoundT
 	return bearerRoundTripper{token: m.bearerToken, next: transport}, transport, nil
 }
 
-// bearerRoundTripper adds the Authorization header to every request.
+// bearerRoundTripper adds the Authorization header unless a redirect left the serverURL origin.
 type bearerRoundTripper struct {
 	token string
 	next  http.RoundTripper
 }
 
 func (b bearerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	if redirectedToOtherHost(req) {
+	if redirectedToOtherOrigin(req) {
 		return b.next.RoundTrip(req)
 	}
 	req = req.Clone(req.Context())
@@ -144,12 +145,28 @@ func (b bearerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 	return b.next.RoundTrip(req)
 }
 
-// redirectedToOtherHost reports whether any redirect hop left the original host, which must not get the token.
-func redirectedToOtherHost(req *http.Request) bool {
+// redirectedToOtherOrigin reports whether any redirect hop changed the scheme, host or port.
+func redirectedToOtherOrigin(req *http.Request) bool {
 	for r := req; r.Response != nil && r.Response.Request != nil; r = r.Response.Request {
-		if r.URL.Hostname() != r.Response.Request.URL.Hostname() {
+		if !sameOrigin(r.URL, r.Response.Request.URL) {
 			return true
 		}
 	}
 	return false
+}
+
+// sameOrigin compares scheme, host name and port, with the default port filled in.
+func sameOrigin(a, b *url.URL) bool {
+	return a.Scheme == b.Scheme && strings.EqualFold(a.Hostname(), b.Hostname()) && effectivePort(a) == effectivePort(b)
+}
+
+// effectivePort returns the port of u, or the default port of its scheme.
+func effectivePort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
 }
