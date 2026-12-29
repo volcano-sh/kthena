@@ -24,6 +24,7 @@ import (
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/autoscaler/algorithm"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	listerv1 "k8s.io/client-go/listers/core/v1"
 	"k8s.io/klog/v2"
 )
@@ -204,8 +205,16 @@ func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.Pod
 	// average so that heterogeneous backends (different replica counts) do not
 	// distort the result.
 	externalMetrics := make(algorithm.Metrics, len(externalSamples))
+	partialExternalMetrics := sets.New[string]()
 	for name, samples := range externalSamples {
 		externalMetrics[name] = aggregateExternalSamples(name, samples)
+		// A backend without replicas has no load to report, so only backends with
+		// replicas can make the value partial.
+		if reported := sumReplicas(samples); reported < instancesCountSum {
+			klog.Warningf("external metric %s covers only %d of %d replicas because some backends did not report it",
+				name, reported, instancesCountSum)
+			partialExternalMetrics.Insert(name)
+		}
 	}
 	optimizer.Status.RecordInitialRecommendation(instancesCountSum)
 	// Get recommended replicas of all model serving instances
@@ -218,6 +227,7 @@ func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.Pod
 		UnreadyInstancesCountByMetric: unreadyInstancesCountByMetric,
 		ReadyInstancesMetrics:         readyInstancesMetrics,
 		ExternalMetrics:               externalMetrics,
+		PartialExternalMetrics:        partialExternalMetrics,
 	}
 	recommendedInstances, skip := instancesAlgorithm.GetRecommendedInstances()
 	if skip {
@@ -288,11 +298,10 @@ func aggregateExternalSamples(name string, samples []backendExternalSample) floa
 
 	// Weighted average: Σ(value_i × replicas_i) / Σ(replicas_i)
 	weightedSum := 0.0
-	totalReplicas := int32(0)
 	for _, s := range samples {
 		weightedSum += s.value * float64(s.replicas)
-		totalReplicas += s.replicas
 	}
+	totalReplicas := sumReplicas(samples)
 	if totalReplicas == 0 {
 		// Replica counts are unavailable; fall back to unweighted average so
 		// the metric still influences scaling decisions.
@@ -303,4 +312,12 @@ func aggregateExternalSamples(name string, samples []backendExternalSample) floa
 		return sum / float64(len(samples))
 	}
 	return weightedSum / float64(totalReplicas)
+}
+
+func sumReplicas(samples []backendExternalSample) int32 {
+	total := int32(0)
+	for _, s := range samples {
+		total += s.replicas
+	}
+	return total
 }

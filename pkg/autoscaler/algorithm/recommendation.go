@@ -19,6 +19,7 @@ package algorithm
 import (
 	"math"
 
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 )
 
@@ -35,6 +36,9 @@ type RecommendedInstancesAlgorithm struct {
 	UnreadyInstancesCountByMetric map[string]int32
 	ReadyInstancesMetrics         map[string][]Metrics
 	ExternalMetrics               Metrics
+	// PartialExternalMetrics names the ExternalMetrics whose value does not cover
+	// every current instance. They can raise the instance count but not lower it.
+	PartialExternalMetrics sets.Set[string]
 }
 
 func (alg *RecommendedInstancesAlgorithm) GetRecommendedInstances() (recommendedInstances int32, skip bool) {
@@ -58,6 +62,9 @@ func (alg *RecommendedInstancesAlgorithm) GetRecommendedInstances() (recommended
 					target,
 					externalMetric,
 				))
+			if alg.PartialExternalMetrics.Has(name) {
+				missingMetric = true
+			}
 		} else {
 			if desired, ok := getDesiredInstancesForSingleInstanceMetric(
 				alg.CurrentInstancesCount,
