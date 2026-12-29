@@ -70,6 +70,18 @@ class S3Downloader(ModelDownloader):
             logger.error(f"AWS CLI command exited with status: {return_code}")
             raise Exception(f"AWS S3 sync command failed with exit code: {return_code}")
 
+    @staticmethod
+    def _check_source_has_files(source, destination, env):
+        # "aws s3 sync" exits 0 when nothing matches the source. A dry-run copy
+        # selects the same objects, but also lists files that are already cached.
+        cmd = ['aws', 's3', 'cp', '--recursive', '--dryrun', source, destination]
+        result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        if result.returncode != 0:
+            # The sync has already succeeded, so don't fail the download here.
+            logger.warning(f"Could not check that {source} contains files: {result.stderr.strip()}")
+        elif not result.stdout.strip():
+            raise FileNotFoundError(f"No files found under {source}")
+
     def download(self, output_dir: str):
         logger.info(f"Syncing: {self.model_uri} to {output_dir}")
 
@@ -88,6 +100,7 @@ class S3Downloader(ModelDownloader):
 
         try:
             self._execute_command(cmd, env)
+            self._check_source_has_files(source, output_dir, env)
             logger.info(f"Sync completed: {self.model_uri} -> {output_dir}")
         except Exception as e:
             logger.error(f"Error executing AWS CLI command: {str(e)}")
