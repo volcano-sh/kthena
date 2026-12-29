@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import os
+import subprocess
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -94,9 +95,10 @@ class TestDownloadModel(unittest.TestCase):
         )
         mock_get_downloader.assert_called_once_with(self.source, self.credentials, 8)
 
+    @patch.object(S3Downloader, "_check_source_has_files")
     @patch("kthena.downloader.s3.S3Downloader._build_sync_command")
     @patch("subprocess.Popen")
-    def test_s3_download_implementation(self, mock_popen, mock_build_cmd):
+    def test_s3_download_implementation(self, mock_popen, mock_build_cmd, mock_check):
         process_mock = MagicMock()
         process_mock.stdout.readline.side_effect = ["output1", "output2", ""]
         process_mock.poll.return_value = 0
@@ -137,8 +139,9 @@ class TestDownloadModel(unittest.TestCase):
 
             self.assertIn("must be provided together", str(context.exception))
 
+    @patch.object(S3Downloader, "_check_source_has_files")
     @patch.object(S3Downloader, "_execute_command")
-    def test_s3_download_uses_default_credential_chain(self, mock_execute):
+    def test_s3_download_uses_default_credential_chain(self, mock_execute, mock_check):
         downloader = S3Downloader(model_uri=self.source)
         credential_env = {
             "AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/kthena-downloader",
@@ -157,6 +160,40 @@ class TestDownloadModel(unittest.TestCase):
         )
         self.assertNotIn("AWS_ACCESS_KEY_ID", env)
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
+
+    @patch("kthena.downloader.s3.subprocess.run")
+    @patch.object(S3Downloader, "_execute_command")
+    def test_s3_download_fails_when_source_has_no_files(self, mock_execute, mock_run):
+        mock_run.return_value = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+
+        with self.assertRaises(FileNotFoundError) as context:
+            S3Downloader(model_uri=self.source).download(self.output_dir)
+
+        self.assertIn(self.source, str(context.exception))
+
+    @patch("kthena.downloader.s3.subprocess.run")
+    @patch.object(S3Downloader, "_execute_command")
+    def test_s3_download_succeeds_when_source_has_files(self, mock_execute, mock_run):
+        mock_run.return_value = subprocess.CompletedProcess(
+            [], 0, stdout="(dryrun) download: s3://fake_bucket/fake_path/config.json\n", stderr=""
+        )
+
+        S3Downloader(model_uri=self.source).download(self.output_dir)
+
+        mock_execute.assert_called_once()
+        command = mock_run.call_args.args[0]
+        self.assertIn("--dryrun", command)
+        self.assertIn(self.source, command)
+
+    @patch("kthena.downloader.s3.subprocess.run")
+    @patch.object(S3Downloader, "_execute_command")
+    def test_s3_download_succeeds_when_source_check_errors(self, mock_execute, mock_run):
+        mock_run.return_value = subprocess.CompletedProcess([], 1, stdout="", stderr="timeout")
+
+        with self.assertLogs("kthena.downloader.logger", level="WARNING") as logs:
+            S3Downloader(model_uri=self.source).download(self.output_dir)
+
+        self.assertIn("timeout", "\n".join(logs.output))
 
     def test_get_s3_downloader(self):
         downloader = get_downloader(self.source, self.credentials)
