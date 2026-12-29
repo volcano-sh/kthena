@@ -554,3 +554,133 @@ func TestOptimizeHoldsScaleDownWithEmptyHistory(t *testing.T) {
 	assert.Equal(t, int32(10), replicas[targetKey],
 		"the first scale down after an empty history should be held by the stabilization window")
 }
+
+// The total load is unknown while a backend with replicas does not report an
+// external metric. The partial total must not scale the backends down (#2593).
+func TestOptimizeWithPartialExternalMetric(t *testing.T) {
+	const noData = `[]`
+	sample := func(value string) string {
+		return fmt.Sprintf(`[{"metric":{},"value":[1700000000,"%s"]}]`, value)
+	}
+
+	refA := corev1.ObjectReference{Kind: "ModelServing", Name: "backend-a"}
+	refB := corev1.ObjectReference{Kind: "ModelServing", Name: "backend-b"}
+
+	tests := []struct {
+		name       string
+		metricName string
+		// results maps a backend to the vector its query returns. The query of a
+		// backend without an entry fails with HTTP 503.
+		results map[string]string
+		// omitSourceB removes the metric source of backend-b.
+		omitSourceB        bool
+		currentA, currentB int32
+		wantA, wantB       int32
+	}{
+		{
+			name:       "all backends report the load",
+			metricName: "requests_waiting",
+			results:    map[string]string{"backend-a": sample("30"), "backend-b": sample("60")},
+			currentA:   5, currentB: 4,
+			wantA: 5, wantB: 4,
+		},
+		{
+			name:       "hold when a query returns no data",
+			metricName: "requests_waiting",
+			results:    map[string]string{"backend-a": sample("30"), "backend-b": noData},
+			currentA:   5, currentB: 4,
+			wantA: 5, wantB: 4,
+		},
+		{
+			name:       "hold when a query fails",
+			metricName: "requests_waiting",
+			results:    map[string]string{"backend-a": sample("30")},
+			currentA:   5, currentB: 4,
+			wantA: 5, wantB: 4,
+		},
+		{
+			name:        "hold when a backend has no source for the metric",
+			metricName:  "requests_waiting",
+			results:     map[string]string{"backend-a": sample("30")},
+			omitSourceB: true,
+			currentA:    5, currentB: 4,
+			wantA: 5, wantB: 4,
+		},
+		{
+			name:       "hold when a ratio metric is partial",
+			metricName: "kv_cache_usage",
+			results:    map[string]string{"backend-a": sample("30"), "backend-b": noData},
+			currentA:   5, currentB: 4,
+			wantA: 5, wantB: 4,
+		},
+		{
+			name:       "scale down when a backend reports zero load",
+			metricName: "requests_waiting",
+			results:    map[string]string{"backend-a": sample("30"), "backend-b": sample("0")},
+			currentA:   5, currentB: 4,
+			wantA: 2, wantB: 1,
+		},
+		{
+			name:       "scale down when the silent backend has no replicas",
+			metricName: "requests_waiting",
+			results:    map[string]string{"backend-a": sample("30"), "backend-b": noData},
+			currentA:   5, currentB: 0,
+			wantA: 2, wantB: 1,
+		},
+		{
+			name:       "scale up when the partial total already needs it",
+			metricName: "requests_waiting",
+			results:    map[string]string{"backend-a": sample("110"), "backend-b": noData},
+			currentA:   5, currentB: 4,
+			wantA: 7, wantB: 4,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// Each backend uses its own name as the query.
+				result, ok := tt.results[r.FormValue("query")]
+				if !ok {
+					http.Error(w, "unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":%s}}`, result)
+			}))
+			t.Cleanup(srv.Close)
+
+			param := func(ref corev1.ObjectReference, cost, minReplicas, maxReplicas int32) workload.HeterogeneousTargetParam {
+				return workload.HeterogeneousTargetParam{
+					Target: workload.Target{
+						TargetRef: ref,
+						MetricSources: map[string]workload.MetricSource{
+							tt.metricName: {Prometheus: &workload.PrometheusMetricSource{ServerURL: srv.URL, Query: ref.Name}},
+						},
+					},
+					Cost:        cost,
+					MinReplicas: minReplicas,
+					MaxReplicas: maxReplicas,
+				}
+			}
+			policy := newStabilizationTestPolicy(srv.URL, refA)
+			policy.Spec.Metrics[0].Name = tt.metricName
+			policy.Spec.Behavior.ScaleUp.StablePolicy.StabilizationWindow = &metav1.Duration{}
+			policy.Spec.Behavior.ScaleDown.StabilizationWindow = &metav1.Duration{}
+			policy.Spec.HeterogeneousTarget.Params = []workload.HeterogeneousTargetParam{
+				param(refA, 100, 2, 8),
+				param(refB, 30, 0, 4),
+			}
+			if tt.omitSourceB {
+				policy.Spec.HeterogeneousTarget.Params[1].Target.MetricSources = nil
+			}
+
+			keyA := HeterogeneousTargetKey(refA, policy.Namespace)
+			keyB := HeterogeneousTargetKey(refB, policy.Namespace)
+			podLister := corelister.NewPodLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
+			replicas, err := NewOptimizer(policy).Optimize(context.Background(), podLister, policy,
+				map[string]int32{keyA: tt.currentA, keyB: tt.currentB})
+			require.NoError(t, err)
+			assert.Equal(t, map[string]int32{keyA: tt.wantA, keyB: tt.wantB}, replicas)
+		})
+	}
+}
