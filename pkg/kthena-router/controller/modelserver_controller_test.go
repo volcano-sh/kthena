@@ -1214,6 +1214,22 @@ func TestModelServerController_TerminatingPodTracked(t *testing.T) {
 		context.Background(), ms, metav1.CreateOptions{})
 	require.NoError(t, err)
 
+	ms2 := &aiv1alpha1.ModelServer{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "test-modelserver-terminating-secondary",
+		},
+		Spec: aiv1alpha1.ModelServerSpec{
+			InferenceEngine: aiv1alpha1.VLLM,
+			WorkloadSelector: &aiv1alpha1.WorkloadSelector{
+				MatchLabels: map[string]string{"app": "terminating-test"},
+			},
+		},
+	}
+	_, err = kthenaClient.NetworkingV1alpha1().ModelServers("default").Create(
+		context.Background(), ms2, metav1.CreateOptions{})
+	require.NoError(t, err)
+
 	kubeInformerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
 	kthenaInformerFactory := informersv1alpha1.NewSharedInformerFactory(kthenaClient, 0)
 	store := newStoreWithMockBackend()
@@ -1228,6 +1244,12 @@ func TestModelServerController_TerminatingPodTracked(t *testing.T) {
 	kubeInformerFactory.Start(stop)
 	waitForCacheSync(t, 5*time.Second, controller.modelServerSynced, controller.podSynced)
 
+	ms2Name := types.NamespacedName{Namespace: "default", Name: ms2.Name}
+	assert.True(t, waitForObjectInCache(t, 5*time.Second, func() bool {
+		_, err := controller.modelServerLister.ModelServers("default").Get(ms2.Name)
+		return err == nil
+	}), "second ModelServer should be available in the informer cache")
+
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "default",
@@ -1235,10 +1257,15 @@ func TestModelServerController_TerminatingPodTracked(t *testing.T) {
 			Labels:    map[string]string{"app": "terminating-test"},
 		},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "engine"}}},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning,
-			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
+		},
 	}
-	_, err = kubeClient.CoreV1().Pods("default").Create(context.Background(), pod, metav1.CreateOptions{})
+	_, err = kubeClient.CoreV1().Pods("default").Create(
+		context.Background(), pod, metav1.CreateOptions{})
 	require.NoError(t, err)
 
 	msName := types.NamespacedName{Namespace: "default", Name: ms.Name}
@@ -1246,12 +1273,12 @@ func TestModelServerController_TerminatingPodTracked(t *testing.T) {
 	assert.True(t, waitForObjectInCache(t, 5*time.Second, func() bool {
 		pods, err := store.GetPodsByModelServer(msName)
 		return err == nil && len(pods) == 1
-	}), "ready pod should be a scheduling candidate")
+	}), "ready pod should be tracked by the first ModelServer")
 
-	// Mark the Pod terminating: it must stay tracked but leave the candidates.
 	now := metav1.Now()
 	pod.DeletionTimestamp = &now
-	_, err = kubeClient.CoreV1().Pods("default").Update(context.Background(), pod, metav1.UpdateOptions{})
+	_, err = kubeClient.CoreV1().Pods("default").Update(
+		context.Background(), pod, metav1.UpdateOptions{})
 	require.NoError(t, err)
 
 	assert.True(t, waitForObjectInCache(t, 5*time.Second, func() bool {
@@ -1271,15 +1298,38 @@ func TestModelServerController_TerminatingPodTracked(t *testing.T) {
 
 	pods, err := store.GetPodsByModelServer(msName)
 	require.NoError(t, err)
-	require.Len(t, pods, 1, "terminating pod must remain associated with the ModelServer")
+	require.Len(t, pods, 1, "terminating pod must remain associated with the first ModelServer")
 
 	info := store.GetPodInfo(podName)
 	require.NotNil(t, info, "ModelServer resync must not remove the terminating pod")
 	assert.True(t, info.IsDraining(), "terminating pod must remain draining after ModelServer resync")
 
-	// Object deletion clears the store entry.
-	err = kubeClient.CoreV1().Pods("default").Delete(context.Background(), pod.Name, metav1.DeleteOptions{})
+	require.NoError(t, controller.syncModelServerHandler(
+		"default/test-modelserver-terminating-secondary",
+	))
+
+	info = store.GetPodInfo(podName)
+	require.NotNil(t, info)
+	assert.True(t, info.HasModelServer(msName))
+	assert.True(t, info.HasModelServer(ms2Name))
+
+	pods, err = store.GetPodsByModelServer(ms2Name)
 	require.NoError(t, err)
+	require.Len(t, pods, 1, "second ModelServer must track the terminating Pod")
+	require.NoError(t, store.DeleteModelServer(msName))
+
+	info = store.GetPodInfo(podName)
+	require.NotNil(t, info, "PodInfo must remain while the second ModelServer owns the Pod")
+	assert.True(t, info.HasModelServer(ms2Name))
+
+	pods, err = store.GetPodsByModelServer(ms2Name)
+	require.NoError(t, err)
+	require.Len(t, pods, 1, "second ModelServer must retain its Pod association")
+
+	err = kubeClient.CoreV1().Pods("default").Delete(
+		context.Background(), pod.Name, metav1.DeleteOptions{})
+	require.NoError(t, err)
+
 	assert.True(t, waitForObjectInCache(t, 5*time.Second, func() bool {
 		return store.GetPodInfo(podName) == nil
 	}), "deleted pod must be removed from the store")
