@@ -20,7 +20,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -290,6 +292,36 @@ func CleanupOldControllerRevisions(
 	}
 
 	return nil
+}
+
+// ReleaseControllerRevisions removes the owner reference of the ModelServing from its
+// ControllerRevisions with an update. The garbage collector cannot do this on an orphan
+// delete: its patch rewrites data with sorted keys, and revision data is immutable.
+func ReleaseControllerRevisions(ctx context.Context, client kubernetes.Interface, ms *workloadv1alpha1.ModelServing) error {
+	selector := labels.SelectorFromSet(map[string]string{
+		ControllerRevisionLabelKey: ms.Name,
+	})
+	list, err := client.AppsV1().ControllerRevisions(ms.Namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: selector.String(),
+	})
+	if err != nil {
+		return fmt.Errorf("failed to list ControllerRevisions: %v", err)
+	}
+
+	owned := func(ref metav1.OwnerReference) bool { return ref.UID == ms.UID }
+	var errs []error
+	for i := range list.Items {
+		revision := &list.Items[i]
+		if !slices.ContainsFunc(revision.OwnerReferences, owned) {
+			continue
+		}
+		revision.OwnerReferences = slices.DeleteFunc(revision.OwnerReferences, owned)
+		_, err := client.AppsV1().ControllerRevisions(ms.Namespace).Update(ctx, revision, metav1.UpdateOptions{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("release ControllerRevision %s: %w", revision.Name, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // An unfinished patch can still target B after the desired revision advances to

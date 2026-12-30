@@ -291,3 +291,46 @@ func TestModelServingAtRevision(t *testing.T) {
 		assert.Error(t, err)
 	})
 }
+
+func TestReleaseControllerRevisions(t *testing.T) {
+	ctx := context.Background()
+	ms := &workloadv1alpha1.ModelServing{ObjectMeta: metav1.ObjectMeta{Name: "serve", Namespace: "default", UID: "ms-uid"}}
+	previous := ms.DeepCopy()
+	previous.UID = "previous-uid"
+	controller := *metav1.NewControllerRef(ms, workloadv1alpha1.ModelServingKind)
+	nonController := controller
+	nonController.Controller = nil
+	other := metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "other", UID: "other-uid"}
+	data := []byte(`{"spec":{"schedulerName":"volcano","plugins":[]}}`)
+	newRevision := func(name string, owners ...metav1.OwnerReference) *appsv1.ControllerRevision {
+		return &appsv1.ControllerRevision{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name, Namespace: ms.Namespace,
+				Labels:          map[string]string{ControllerRevisionLabelKey: ms.Name},
+				OwnerReferences: owners,
+			},
+			Data:     runtime.RawExtension{Raw: data},
+			Revision: 1,
+		}
+	}
+	client := kubefake.NewSimpleClientset(
+		newRevision("serve-a", controller, other),
+		newRevision("serve-b", nonController),
+		// Owned by an earlier ModelServing with the same name.
+		newRevision("serve-c", *metav1.NewControllerRef(previous, workloadv1alpha1.ModelServingKind)),
+	)
+
+	require.NoError(t, ReleaseControllerRevisions(ctx, client, ms))
+
+	want := map[string][]metav1.OwnerReference{
+		"serve-a": {other},
+		"serve-b": nil,
+		"serve-c": {*metav1.NewControllerRef(previous, workloadv1alpha1.ModelServingKind)},
+	}
+	for name, owners := range want {
+		got, err := client.AppsV1().ControllerRevisions(ms.Namespace).Get(ctx, name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.ElementsMatch(t, owners, got.OwnerReferences, name)
+		assert.Equal(t, data, got.Data.Raw, name)
+	}
+}

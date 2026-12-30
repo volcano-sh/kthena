@@ -138,6 +138,47 @@ func TestModelServingLifecycle(t *testing.T) {
 	t.Log("ModelServing lifecycle test passed successfully")
 }
 
+// TestModelServingOrphanDelete verifies that a ModelServing deleted with
+// --cascade=orphan goes away and keeps its Pods and ControllerRevisions.
+func TestModelServingOrphanDelete(t *testing.T) {
+	ctx, kthenaClient, kubeClient := setupControllerManagerE2ETest(t)
+
+	modelServing := createBasicModelServing("test-orphan-delete", 1, 0)
+	createAndWaitForModelServing(t, ctx, kthenaClient, modelServing)
+	labelSelector := modelServingLabelSelector(modelServing.Name)
+	t.Cleanup(func() {
+		// The ModelServing does not own these Pods any more, so its cleanup does not delete them.
+		if err := kubeClient.CoreV1().Pods(testNamespace).DeleteCollection(context.Background(), metav1.DeleteOptions{}, metav1.ListOptions{LabelSelector: labelSelector}); err != nil {
+			t.Logf("Failed to delete orphaned pods: %v", err)
+		}
+	})
+	pods, err := kubeClient.CoreV1().Pods(testNamespace).List(ctx, metav1.ListOptions{LabelSelector: labelSelector})
+	require.NoError(t, err, "Failed to list pods")
+	require.NotEmpty(t, pods.Items, "Expected pods before the delete")
+
+	orphan := metav1.DeletePropagationOrphan
+	err = kthenaClient.WorkloadV1alpha1().ModelServings(testNamespace).Delete(ctx, modelServing.Name, metav1.DeleteOptions{PropagationPolicy: &orphan})
+	require.NoError(t, err, "Failed to delete ModelServing")
+	require.Eventually(t, func() bool {
+		_, err := kthenaClient.WorkloadV1alpha1().ModelServings(testNamespace).Get(ctx, modelServing.Name, metav1.GetOptions{})
+		return apierrors.IsNotFound(err)
+	}, 2*time.Minute, 2*time.Second, "ModelServing deleted with orphan propagation was not removed")
+
+	for _, pod := range pods.Items {
+		current, err := kubeClient.CoreV1().Pods(testNamespace).Get(ctx, pod.Name, metav1.GetOptions{})
+		require.NoError(t, err, "Failed to get orphaned pod %s", pod.Name)
+		assert.Equal(t, pod.UID, current.UID, "Pod %s was replaced", pod.Name)
+		assert.Nil(t, current.DeletionTimestamp, "Pod %s is being deleted", pod.Name)
+		assert.Empty(t, current.OwnerReferences, "Pod %s still has an owner", pod.Name)
+	}
+	revisions, err := kubeClient.AppsV1().ControllerRevisions(testNamespace).List(ctx, metav1.ListOptions{LabelSelector: labelSelector})
+	require.NoError(t, err, "Failed to list ControllerRevisions")
+	require.NotEmpty(t, revisions.Items, "Expected the ControllerRevisions to be kept")
+	for _, revision := range revisions.Items {
+		assert.Empty(t, revision.OwnerReferences, "ControllerRevision %s still has an owner", revision.Name)
+	}
+}
+
 // TestModelServingScaleUp tests the ability to scale up a ModelServing's ServingGroup
 func TestModelServingScaleUp(t *testing.T) {
 	ctx, kthenaClient, kubeClient := setupControllerManagerE2ETest(t)
