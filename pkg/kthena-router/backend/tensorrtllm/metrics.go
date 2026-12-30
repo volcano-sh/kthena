@@ -19,6 +19,7 @@ package tensorrtllm
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 
 	dto "github.com/prometheus/client_model/go"
@@ -90,7 +91,7 @@ func fetchJSONMetrics(url string) (map[string]*dto.MetricFamily, error) {
 		return nil, fmt.Errorf("failed to fetch metrics from %s: HTTP %d", url, resp.StatusCode)
 	}
 
-	body, err := metrics.ReadResponseBody(resp.Body, metrics.MaxResponseBodyBytes)
+	body, err := io.ReadAll(metrics.LimitResponse(resp.Body))
 	if err != nil {
 		return nil, err
 	}

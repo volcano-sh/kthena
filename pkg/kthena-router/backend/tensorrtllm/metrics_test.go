@@ -101,7 +101,7 @@ func TestGetHistogramPodMetrics_Empty(t *testing.T) {
 }
 
 func TestFetchJSONMetricsRejectsOversizedBody(t *testing.T) {
-	const limit = 10 << 20
+	const limit = 10 << 20 // the default
 	payload := "[" + strings.Repeat(" ", limit) + "]"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(payload))
@@ -109,5 +109,6 @@ func TestFetchJSONMetricsRejectsOversizedBody(t *testing.T) {
 	defer server.Close()
 
 	_, err := fetchJSONMetrics(server.URL)
-	require.ErrorContains(t, err, "exceeds limit")
+	var tooLarge *http.MaxBytesError
+	require.ErrorAs(t, err, &tooLarge)
 }

@@ -17,14 +17,15 @@ limitations under the License.
 package metrics
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	dto "github.com/prometheus/client_model/go"
@@ -45,22 +46,35 @@ func PodEndpointURL(podIP string, port uint32, path string) string {
 	return "http://" + net.JoinHostPort(podIP, strconv.FormatUint(uint64(port), 10)) + path
 }
 
-// MaxResponseBodyBytes bounds how much of a backend /metrics or /v1/models
-// response the router will read so an oversized or misbehaving pod cannot
-// exhaust router memory.
-const MaxResponseBodyBytes = 10 << 20 // 10 MiB
+// MaxResponseBytesEnv overrides how much of one backend /metrics or /v1/models
+// response the router reads.
+const MaxResponseBytesEnv = "BACKEND_MAX_RESPONSE_BYTES"
 
-// ReadResponseBody reads up to limit bytes from r and returns an error if the
-// stream exceeds limit.
-func ReadResponseBody(r io.Reader, limit int64) ([]byte, error) {
-	body, err := io.ReadAll(io.LimitReader(r, limit+1))
-	if err != nil {
-		return nil, err
+// defaultMaxResponseBytes is far above a normal response, but parsed metrics can
+// take almost 20 times the memory of their text, and the router chart limits the
+// router to 512Mi.
+const defaultMaxResponseBytes int64 = 10 << 20 // 10 MiB
+
+var maxResponseBytes = sync.OnceValue(func() int64 {
+	return parseMaxResponseBytes(os.Getenv(MaxResponseBytesEnv))
+})
+
+func parseMaxResponseBytes(value string) int64 {
+	if value == "" {
+		return defaultMaxResponseBytes
 	}
-	if int64(len(body)) > limit {
-		return nil, fmt.Errorf("response body exceeds limit of %d bytes", limit)
+	limit, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || limit <= 0 {
+		klog.Warningf("Invalid %s: %q, using default %d", MaxResponseBytesEnv, value, defaultMaxResponseBytes)
+		return defaultMaxResponseBytes
 	}
-	return body, nil
+	return limit
+}
+
+// LimitResponse returns body with the configured limit. Reading past the limit
+// fails with an *http.MaxBytesError.
+func LimitResponse(body io.ReadCloser) io.ReadCloser {
+	return http.MaxBytesReader(nil, body, maxResponseBytes())
 }
 
 // This function refers to aibrix(https://github.com/vllm-project/aibrix/blob/main/pkg/metrics/utils.go)
@@ -79,15 +93,10 @@ func ParseMetricsURL(url string) (map[string]*dto.MetricFamily, error) {
 		return nil, fmt.Errorf("failed to fetch metrics from %s: HTTP %d", url, resp.StatusCode)
 	}
 
-	body, err := ReadResponseBody(resp.Body, MaxResponseBodyBytes)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read metrics from %s: %w", url, err)
-	}
-
 	parser := expfmt.NewTextParser(model.UTF8Validation)
-	allMetrics, err := parser.TextToMetricFamilies(bytes.NewReader(body))
+	allMetrics, err := parser.TextToMetricFamilies(LimitResponse(resp.Body))
 	if err != nil {
-		return nil, fmt.Errorf("error parsing metric families: %v", err)
+		return nil, fmt.Errorf("error parsing metric families: %w", err)
 	}
 	return allMetrics, nil
 }

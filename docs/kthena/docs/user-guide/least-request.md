@@ -102,6 +102,7 @@ These settings change the result:
 - **`waitingRequestWeight`**: a lower value makes the problem in step 1 smaller. With `1`, B is chosen in step 1.
 - **`maxWaitingRequests`**: with the default of 10, the Filter would not remove A in step 3. A lower value removes busy pods sooner, but can cause more `503` errors.
 - **`METRICS_SCRAPE_INTERVAL`**: how often the router reads the engine metrics, `1s` by default. This is an environment variable of the router. A shorter interval makes step 1 end sooner, but the router reads metrics more often.
+- **`BACKEND_MAX_RESPONSE_BYTES`**: how much of one `/metrics` or `/v1/models` response of a pod the router reads, `10485760` (10 MiB) by default. This is an environment variable of the router. For a pod over the limit the router keeps the last values it read and logs a warning.
 
 ## Multiple Routers
 

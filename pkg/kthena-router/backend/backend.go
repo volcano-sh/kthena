@@ -17,12 +17,17 @@ limitations under the License.
 package backend
 
 import (
+	"errors"
 	"fmt"
+	"net/http"
+	"sync"
+	"time"
 
 	dto "github.com/prometheus/client_model/go"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 
+	"github.com/volcano-sh/kthena/pkg/kthena-router/backend/metrics"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/backend/sglang"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/backend/tensorrtllm"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/backend/vllm"
@@ -50,6 +55,7 @@ func GetPodMetrics(engine string, pod *corev1.Pod, port uint32, previousHistogra
 
 	allMetrics, err := provider.GetPodMetrics(pod, port)
 	if err != nil {
+		warnIfTooLarge("/metrics", pod, err)
 		klog.V(4).Infof("failed to get metrics of pod: %s/%s: %v", pod.GetNamespace(), pod.GetName(), err)
 		return nil, nil
 	}
@@ -80,7 +86,33 @@ func GetPodModels(engine string, pod *corev1.Pod, port uint32) ([]string, error)
 		return nil, err
 	}
 
-	return provider.GetPodModels(pod, port)
+	models, err := provider.GetPodModels(pod, port)
+	if err != nil {
+		warnIfTooLarge("/v1/models", pod, err)
+	}
+	return models, err
+}
+
+// Pods are scraped every second by default, so one pod and endpoint is only
+// reported again after this long.
+const tooLargeWarningInterval = time.Minute
+
+var tooLargeWarnings sync.Map // "namespace/name path" -> time.Time
+
+// warnIfTooLarge makes a response over the limit visible: the pod is then
+// scheduled on its last known state, which looks like a wrong routing decision.
+func warnIfTooLarge(path string, pod *corev1.Pod, err error) {
+	var tooLarge *http.MaxBytesError
+	if !errors.As(err, &tooLarge) {
+		return
+	}
+	key, now := podRef(pod)+" "+path, time.Now()
+	if last, ok := tooLargeWarnings.Load(key); ok && now.Sub(last.(time.Time)) < tooLargeWarningInterval {
+		return
+	}
+	tooLargeWarnings.Store(key, now)
+	klog.Warningf("Response of pod %s from %s is over %d bytes, keeping its previous state. Set %s to raise the limit.",
+		podRef(pod), path, tooLarge.Limit, metrics.MaxResponseBytesEnv)
 }
 
 // podRef returns a "namespace/name" identifier for logging, tolerating a nil pod.

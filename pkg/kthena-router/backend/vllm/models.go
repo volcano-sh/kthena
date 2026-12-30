@@ -19,6 +19,7 @@ package vllm
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 
 	corev1 "k8s.io/api/core/v1"
@@ -46,7 +47,7 @@ func FetchPodModels(podIP string, port uint32) ([]string, error) {
 		return nil, fmt.Errorf("failed to get models from pod IP %s: HTTP %d", podIP, resp.StatusCode)
 	}
 
-	body, err := metrics.ReadResponseBody(resp.Body, metrics.MaxResponseBodyBytes)
+	body, err := io.ReadAll(metrics.LimitResponse(resp.Body))
 	if err != nil {
 		return nil, err
 	}
