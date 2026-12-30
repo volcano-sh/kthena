@@ -575,3 +575,66 @@ func TestProfileStatusController_ReplicasWriteTheSameCondition(t *testing.T) {
 		assert.Equal(t, aiv1alpha1.SchedulerProfileResolvedReasonResolved, cond.Reason)
 	}
 }
+
+// TestProfileStatusController_DelayedStatusUpdateConverges verifies that a
+// delayed ProfileNotFound update (same generation) still wakes the controller
+// after the SchedulerProfile is recreated, so the condition returns to Resolved.
+func TestProfileStatusController_DelayedStatusUpdateConverges(t *testing.T) {
+	controller, kthenaClient, factory := newProfileStatusTestController(t)
+
+	// The recreated SchedulerProfile is already in the informer cache.
+	require.NoError(t, factory.Networking().V1alpha1().SchedulerProfiles().
+		Informer().GetIndexer().Add(builtProfile("p1")))
+
+	// The API server holds the stale ProfileNotFound write from the
+	// delete -> recreate window.
+	apiMS := newModelServerWithProfileRef("default", "ms", "p1")
+	apiMS.Generation = 1
+	apiMS.Status.Conditions = []metav1.Condition{{
+		Type:               aiv1alpha1.SchedulerProfileResolvedConditionType,
+		Status:             metav1.ConditionFalse,
+		Reason:             aiv1alpha1.SchedulerProfileResolvedReasonNotFound,
+		Message:            "SchedulerProfile \"default/p1\" not found",
+		ObservedGeneration: 1,
+	}}
+	_, err := kthenaClient.NetworkingV1alpha1().ModelServers("default").Create(
+		context.Background(), apiMS, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	// The ModelServer informer cache still serves the previous Resolved=True
+	// state because the watch event for the False write is delayed.
+	cachedMS := apiMS.DeepCopy()
+	cachedMS.Status.Conditions = []metav1.Condition{{
+		Type:               aiv1alpha1.SchedulerProfileResolvedConditionType,
+		Status:             metav1.ConditionTrue,
+		Reason:             aiv1alpha1.SchedulerProfileResolvedReasonResolved,
+		Message:            "SchedulerProfile \"default/p1\" exists",
+		ObservedGeneration: 1,
+	}}
+	indexer := factory.Networking().V1alpha1().ModelServers().Informer().GetIndexer()
+	require.NoError(t, indexer.Add(cachedMS))
+
+	// The delayed watch event arrives with an unchanged generation: the
+	// condition change must enqueue the ModelServer.
+	controller.onModelServerUpdate(cachedMS, apiMS)
+	require.Equal(t, 1, controller.workqueue.Len(),
+		"a same-generation SchedulerProfileResolved condition change must enqueue")
+	obj, shutdown := controller.workqueue.Get()
+	require.False(t, shutdown)
+	controller.workqueue.Done(obj)
+	controller.workqueue.Forget(obj)
+	require.Equal(t, "default/ms", obj)
+
+	// The informer applies the delayed event to its cache before the queued
+	// key is synced, so the sync sees the stale False status and rewrites it.
+	require.NoError(t, indexer.Update(apiMS))
+	require.NoError(t, controller.syncHandler("default/ms"))
+
+	got, err := kthenaClient.NetworkingV1alpha1().ModelServers("default").Get(
+		context.Background(), "ms", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Len(t, got.Status.Conditions, 1)
+	assert.Equal(t, aiv1alpha1.SchedulerProfileResolvedConditionType, got.Status.Conditions[0].Type)
+	assert.Equal(t, metav1.ConditionTrue, got.Status.Conditions[0].Status)
+	assert.Equal(t, aiv1alpha1.SchedulerProfileResolvedReasonResolved, got.Status.Conditions[0].Reason)
+}

@@ -77,17 +77,8 @@ func NewProfileStatusController(
 	}
 
 	_, err := modelServerInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: controller.enqueueModelServer,
-		UpdateFunc: func(oldObj, newObj interface{}) {
-			// Status/metadata writes keep the generation equal; waking on them
-			// lets conflicting replica reports ping-pong the condition.
-			oldMS, okO := oldObj.(*aiv1alpha1.ModelServer)
-			newMS, okN := newObj.(*aiv1alpha1.ModelServer)
-			if okO && okN && oldMS.Generation == newMS.Generation {
-				return
-			}
-			controller.enqueueModelServer(newObj)
-		},
+		AddFunc:    controller.enqueueModelServer,
+		UpdateFunc: controller.onModelServerUpdate,
 		DeleteFunc: controller.enqueueModelServer,
 	})
 	if err != nil {
@@ -271,6 +262,29 @@ func (c *ProfileStatusController) clearSchedulerProfileCondition(ms *aiv1alpha1.
 		return err
 	}
 	return nil
+}
+
+// onModelServerUpdate wakes the controller on spec changes and on changes to
+// the SchedulerProfileResolved condition, ignoring unrelated status writes.
+func (c *ProfileStatusController) onModelServerUpdate(oldObj, newObj interface{}) {
+	oldMS, okO := oldObj.(*aiv1alpha1.ModelServer)
+	newMS, okN := newObj.(*aiv1alpha1.ModelServer)
+	if okO && okN && oldMS.Generation == newMS.Generation &&
+		!schedulerProfileResolvedChanged(oldMS, newMS) {
+		return
+	}
+	c.enqueueModelServer(newObj)
+}
+
+// schedulerProfileResolvedChanged reports whether the SchedulerProfileResolved
+// condition differs between oldMS and newMS.
+func schedulerProfileResolvedChanged(oldMS, newMS *aiv1alpha1.ModelServer) bool {
+	oldCond := apimeta.FindStatusCondition(oldMS.Status.Conditions, aiv1alpha1.SchedulerProfileResolvedConditionType)
+	newCond := apimeta.FindStatusCondition(newMS.Status.Conditions, aiv1alpha1.SchedulerProfileResolvedConditionType)
+	if oldCond == nil || newCond == nil {
+		return oldCond != newCond
+	}
+	return !reflect.DeepEqual(*oldCond, *newCond)
 }
 
 func (c *ProfileStatusController) enqueueModelServer(obj interface{}) {
