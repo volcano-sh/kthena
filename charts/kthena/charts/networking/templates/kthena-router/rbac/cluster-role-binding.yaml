@@ -1,5 +1,5 @@
 {{- $scoped := (.Values.kthenaRouter.watchScope | default dict).namespace }}
-{{- if or (not $scoped) .Values.kthenaRouter.webhook.enabled }}
+{{- if and .Values.kthenaRouter.enabled (or (not $scoped) .Values.kthenaRouter.webhook.enabled) }}
 {{- $name := ternary (include "kthena.router.webhookName" .) "kthena-router" (not (empty $scoped)) }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

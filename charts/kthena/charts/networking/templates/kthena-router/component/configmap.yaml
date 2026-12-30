@@ -1,3 +1,4 @@
+{{- if .Values.kthenaRouter.enabled }}
 {{- $watchScope := .Values.kthenaRouter.watchScope }}
 {{- if not (or (kindIs "invalid" $watchScope) (kindIs "map" $watchScope)) }}
 {{- fail "kthenaRouter.watchScope must be a mapping" }}
@@ -109,3 +110,4 @@ data:
           {{- toYaml . | nindent 10 }}
       {{- end }}
     {{- end }}
+{{- end }}

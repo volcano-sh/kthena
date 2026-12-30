@@ -1,3 +1,4 @@
+{{- if .Values.kthenaRouter.enabled }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -34,7 +35,7 @@ spec:
       name: metrics
   type: ClusterIP
 ---
-{{- if and .Values.kthenaRouter.enabled .Values.kthenaRouter.webhook.enabled }}
+{{- if .Values.kthenaRouter.webhook.enabled }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -52,4 +53,5 @@ spec:
       targetPort: {{ .Values.kthenaRouter.webhook.port }}
       name: webhook
   type: ClusterIP
+{{- end }}
 {{- end }}
