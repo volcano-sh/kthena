@@ -1613,9 +1613,9 @@ type inferenceEngineConflict struct {
 	winnerEngine string
 }
 
-func resolveInferenceEngine(
+func sortModelServers(
 	modelServers []*aiv1alpha1.ModelServer,
-) (string, *inferenceEngineConflict) {
+) []*aiv1alpha1.ModelServer {
 	candidates := make([]*aiv1alpha1.ModelServer, 0, len(modelServers))
 	for _, ms := range modelServers {
 		if ms != nil {
@@ -1623,24 +1623,28 @@ func resolveInferenceEngine(
 		}
 	}
 
-	if len(candidates) == 0 {
-		return "", nil
-	}
-
 	sort.Slice(candidates, func(i, j int) bool {
 		a := candidates[i]
 		b := candidates[j]
-
 		if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
 			return a.CreationTimestamp.Before(&b.CreationTimestamp)
 		}
-
 		if a.Namespace != b.Namespace {
 			return a.Namespace < b.Namespace
 		}
-
 		return a.Name < b.Name
 	})
+	return candidates
+}
+
+func resolveInferenceEngine(
+	modelServers []*aiv1alpha1.ModelServer,
+) (string, *inferenceEngineConflict) {
+	candidates := sortModelServers(modelServers)
+
+	if len(candidates) == 0 {
+		return "", nil
+	}
 
 	winner := candidates[0]
 	winnerName := utils.GetNamespaceName(winner)
@@ -1705,10 +1709,10 @@ func (s *store) reportInferenceEngineConflict(
 	)
 }
 
-func (s *store) resolvePodInferenceEngine(podInfo *PodInfo) string {
+func (s *store) podModelServers(podInfo *PodInfo) []*aiv1alpha1.ModelServer {
 	podName := podInfo.GetPodNamespacedName()
 	if podName.Name == "" {
-		return ""
+		return nil
 	}
 
 	modelServers := make([]*aiv1alpha1.ModelServer, 0)
@@ -1726,6 +1730,17 @@ func (s *store) resolvePodInferenceEngine(podInfo *PodInfo) string {
 
 		modelServers = append(modelServers, ms)
 	}
+
+	return modelServers
+}
+
+func (s *store) resolvePodInferenceEngine(podInfo *PodInfo) string {
+	podName := podInfo.GetPodNamespacedName()
+	if podName.Name == "" {
+		return ""
+	}
+
+	modelServers := s.podModelServers(podInfo)
 
 	engine, conflict := resolveInferenceEngine(modelServers)
 	s.reportInferenceEngineConflict(podInfo, podName, conflict)
@@ -2490,15 +2505,11 @@ func (s *store) updatePodModels(podInfo *PodInfo) bool {
 }
 
 func (s *store) getPodWorkloadPort(podInfo *PodInfo) uint32 {
+	modelServers := sortModelServers(s.podModelServers(podInfo))
+
 	var fallback int32
-	for msName := range podInfo.GetModelServers() {
-		if msValue, ok := s.modelServer.Load(msName); ok {
-			ms := msValue.(*modelServer).getModelServer()
-			if ms != nil && ms.Spec.WorkloadPort.Port > 0 {
-				fallback = ms.Spec.WorkloadPort.Port
-				break
-			}
-		}
+	if len(modelServers) > 0 {
+		fallback = modelServers[0].Spec.WorkloadPort.Port
 	}
 	// Statically configured endpoints may carry their own port, which overrides
 	// `spec.workloadPort.port` and is the only port when the latter is unset.

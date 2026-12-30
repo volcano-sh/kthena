@@ -353,21 +353,21 @@ func TestStoreUpdatePodMetrics(t *testing.T) {
 		podRuntimeInspector: &fakePodRuntimeInspector{
 			metricsFn: func(_ string, _ *corev1.Pod, _ uint32, _ map[string]*dto.Histogram) (map[string]float64, map[string]*dto.Histogram) {
 				return map[string]float64{
-					utils.KVCacheUsage:      0.8,
-					utils.RequestWaitingNum: 15,
-					utils.RequestRunningNum: 10,
-					utils.TPOT:              120,
-					utils.TTFT:              210,
-				}, map[string]*dto.Histogram{
-					utils.TPOT: {
-						SampleSum:   &sum2,
-						SampleCount: &count2,
-					},
-					utils.TTFT: {
-						SampleSum:   &sum2,
-						SampleCount: &count2,
-					},
-				}
+						utils.KVCacheUsage:      0.8,
+						utils.RequestWaitingNum: 15,
+						utils.RequestRunningNum: 10,
+						utils.TPOT:              120,
+						utils.TTFT:              210,
+					}, map[string]*dto.Histogram{
+						utils.TPOT: {
+							SampleSum:   &sum2,
+							SampleCount: &count2,
+						},
+						utils.TTFT: {
+							SampleSum:   &sum2,
+							SampleCount: &count2,
+						},
+					}
 			},
 		},
 	}
@@ -3463,6 +3463,156 @@ func TestGetPodWorkloadPort(t *testing.T) {
 			assert.Equal(t, tt.expected, s.getPodWorkloadPort(podInfo))
 		})
 	}
+}
+
+func TestPodWorkloadPortFollowsEngineWinner(t *testing.T) {
+	now := time.Now()
+
+	oldest := &aiv1alpha1.ModelServer{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         "default",
+			Name:              "z-older",
+			CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Hour)),
+		},
+		Spec: aiv1alpha1.ModelServerSpec{
+			InferenceEngine: aiv1alpha1.VLLM,
+			WorkloadPort:    aiv1alpha1.WorkloadPort{Port: 8000},
+		},
+	}
+
+	newer := &aiv1alpha1.ModelServer{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         "default",
+			Name:              "a-newer",
+			CreationTimestamp: metav1.NewTime(now.Add(-time.Hour)),
+		},
+		Spec: aiv1alpha1.ModelServerSpec{
+			InferenceEngine: aiv1alpha1.SGLang,
+			WorkloadPort:    aiv1alpha1.WorkloadPort{Port: 30000},
+		},
+	}
+
+	tests := []struct {
+		name         string
+		modelServers []*aiv1alpha1.ModelServer
+	}{
+		{
+			name:         "newer model server first",
+			modelServers: []*aiv1alpha1.ModelServer{newer, oldest},
+		},
+		{
+			name:         "oldest model server first",
+			modelServers: []*aiv1alpha1.ModelServer{oldest, newer},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var metricsEngine string
+			var metricsPort uint32
+			var modelsEngine string
+			var modelsPort uint32
+
+			inspector := &fakePodRuntimeInspector{
+				metricsFn: func(
+					engine string,
+					_ *corev1.Pod,
+					port uint32,
+					_ map[string]*dto.Histogram,
+				) (map[string]float64, map[string]*dto.Histogram) {
+					metricsEngine = engine
+					metricsPort = port
+					return nil, nil
+				},
+				modelsFn: func(
+					engine string,
+					_ *corev1.Pod,
+					port uint32,
+				) ([]string, error) {
+					modelsEngine = engine
+					modelsPort = port
+					return nil, nil
+				},
+			}
+
+			s := newStore(inspector)
+
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "default",
+					Name:      "pod1",
+				},
+				Status: corev1.PodStatus{
+					PodIP: "10.0.0.1",
+				},
+			}
+
+			for _, ms := range tt.modelServers {
+				require.NoError(t, s.AddOrUpdateModelServer(ms, nil))
+			}
+
+			require.NoError(t, s.AddOrUpdatePod(pod, tt.modelServers))
+
+			podInfo := s.GetPodInfo(utils.GetNamespaceName(pod))
+			require.NotNil(t, podInfo)
+
+			assert.Equal(t, string(aiv1alpha1.VLLM), podInfo.GetEngine())
+			assert.Equal(t, uint32(8000), s.getPodWorkloadPort(podInfo))
+
+			assert.Equal(t, string(aiv1alpha1.VLLM), metricsEngine)
+			assert.Equal(t, uint32(8000), metricsPort)
+
+			assert.Equal(t, string(aiv1alpha1.VLLM), modelsEngine)
+			assert.Equal(t, uint32(8000), modelsPort)
+		})
+	}
+}
+
+func TestPodWorkloadPortUsesWinningModelServerWhenPortIsZero(t *testing.T) {
+	now := time.Now()
+
+	oldest := &aiv1alpha1.ModelServer{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         "default",
+			Name:              "oldest",
+			CreationTimestamp: metav1.NewTime(now.Add(-time.Hour)),
+		},
+		Spec: aiv1alpha1.ModelServerSpec{
+			InferenceEngine: aiv1alpha1.VLLM,
+			WorkloadPort:    aiv1alpha1.WorkloadPort{Port: 0},
+		},
+	}
+
+	newer := &aiv1alpha1.ModelServer{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         "default",
+			Name:              "newer",
+			CreationTimestamp: metav1.NewTime(now),
+		},
+		Spec: aiv1alpha1.ModelServerSpec{
+			InferenceEngine: aiv1alpha1.SGLang,
+			WorkloadPort:    aiv1alpha1.WorkloadPort{Port: 30000},
+		},
+	}
+
+	s := newStore(&fakePodRuntimeInspector{})
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "pod1",
+		},
+	}
+
+	require.NoError(t, s.AddOrUpdateModelServer(oldest, nil))
+	require.NoError(t, s.AddOrUpdateModelServer(newer, nil))
+	require.NoError(t, s.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{newer, oldest}))
+
+	podInfo := s.GetPodInfo(utils.GetNamespaceName(pod))
+	require.NotNil(t, podInfo)
+
+	assert.Equal(t, string(aiv1alpha1.VLLM), podInfo.GetEngine())
+	assert.Zero(t, s.getPodWorkloadPort(podInfo))
 }
 
 func newUpdateTestPodInfo(engine, podIP string, withPod bool) *PodInfo {
