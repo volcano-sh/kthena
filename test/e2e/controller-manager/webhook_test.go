@@ -17,6 +17,7 @@ limitations under the License.
 package controller_manager
 
 import (
+	"context"
 	"sync"
 	"testing"
 	"time"
@@ -28,6 +29,7 @@ import (
 	"github.com/volcano-sh/kthena/test/e2e/utils"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 )
 
@@ -214,6 +216,77 @@ func TestWebhook(t *testing.T) {
 				assert.True(t, warningHandler.contains(expectedModelBoosterDeprecationWarning),
 					"Expected ModelBooster deprecation warning")
 			}
+		})
+	}
+}
+
+// TestEvictionBudgetProtectionLevel exercises admission through the API server
+// for creation and updates with each incompatible budget field.
+func TestEvictionBudgetProtectionLevel(t *testing.T) {
+	ctx, client, _ := setupControllerManagerE2ETest(t)
+	resources := client.WorkloadV1alpha1().ModelServings(testNamespace)
+	for _, tc := range []struct {
+		name  string
+		level workload.ProtectionLevelType
+		field string
+	}{
+		{"group-role-min", workload.ProtectionLevelServingGroup, "roleMinAvailable"},
+		{"group-role-max", workload.ProtectionLevelServingGroup, "roleMaxUnavailable"},
+		{"role-group-min", workload.ProtectionLevelRole, "minAvailable"},
+		{"role-group-max", workload.ProtectionLevelRole, "maxUnavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := createBasicModelServing("eviction-"+tc.name, 1, 1)
+			strategy := &workload.EvictionStrategySpec{ProtectionLevel: tc.level}
+			if tc.level == workload.ProtectionLevelRole {
+				strategy.RoleMinAvailable = map[string]intstr.IntOrString{"prefill": intstr.FromInt(0)}
+			} else {
+				strategy.MinAvailable = ptr.To(intstr.FromInt(0))
+			}
+			ms.Spec.RolloutStrategy.EvictionStrategy = strategy
+			invalid := ms.DeepCopy()
+			budget := invalid.Spec.RolloutStrategy.EvictionStrategy
+			switch tc.field {
+			case "roleMinAvailable":
+				budget.RoleMinAvailable = map[string]intstr.IntOrString{"prefill": intstr.FromInt(0)}
+			case "roleMaxUnavailable":
+				budget.RoleMaxUnavailable = map[string]intstr.IntOrString{"prefill": intstr.FromInt(0)}
+			case "minAvailable":
+				budget.MinAvailable = ptr.To(intstr.FromInt(0))
+			case "maxUnavailable":
+				budget.MaxUnavailable = ptr.To(intstr.FromInt(0))
+			}
+			_, err := resources.Create(ctx, invalid, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.field+" requires protectionLevel")
+
+			_, err = resources.Create(ctx, ms, metav1.CreateOptions{})
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				assert.NoError(t, resources.Delete(context.Background(), ms.Name, metav1.DeleteOptions{}))
+			})
+			err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				current, err := resources.Get(ctx, ms.Name, metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				current.Spec.RolloutStrategy.EvictionStrategy = budget
+				_, err = resources.Update(ctx, current, metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}})
+				return err
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.field+" requires protectionLevel")
+
+			err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				current, err := resources.Get(ctx, ms.Name, metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				current.Spec.Replicas = ptr.To[int32](2)
+				_, err = resources.Update(ctx, current, metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}})
+				return err
+			})
+			require.NoError(t, err, "Scaling a valid eviction configuration should remain allowed")
 		})
 	}
 }
