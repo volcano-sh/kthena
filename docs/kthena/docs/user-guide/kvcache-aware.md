@@ -554,6 +554,19 @@ Send the same prompt to the router multiple times. On the first request, the `kv
 
 ## Troubleshooting
 
+**KV events arrive but repeated prompts match no blocks**
+
+For a vLLM model with a single block size, check the router's startup log for
+`KVCacheAware: config` and compare `blockSizeToHash` with the number of tokens
+per block that vLLM uses. Both Redis and memory mode rely on matching token
+boundaries. For example, if vLLM uses `--block-size 64` and the router uses
+the default of 16, the router hashes four smaller blocks for each 64-token
+block in the cache.
+
+Set `blockSizeToHash: 64` under the `kvcache-aware` plugin's `args` in this
+example. Restart the router, verify the new value in the startup log, and
+repeat a request with a shared prefix longer than one block.
+
 Common to both backends:
 
 | Symptom                                                  | Possible Cause                          | Resolution                                                                                        |
