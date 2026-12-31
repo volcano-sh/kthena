@@ -7027,6 +7027,52 @@ func TestHandleErrorPodRecoveryDisabledLeavesPod(t *testing.T) {
 	}
 }
 
+// TestHandleErrorPodRecordsGroupDuringInitialSync verifies that a failed Pod found
+// during the initial sync gets its ServingGroup and Role recorded in the store.
+// Without them, a restarted controller tries to create the same Pod again.
+func TestHandleErrorPodRecordsGroupDuringInitialSync(t *testing.T) {
+	const (
+		namespace = "default"
+		msName    = "test-none"
+		groupName = msName + "-0"
+		roleName  = "prefill"
+		roleID    = "prefill-0"
+	)
+	errPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: namespace,
+			Name:      groupName + "-prefill-0-0",
+			Labels: map[string]string{
+				workloadv1alpha1.RoleLabelKey:             roleName,
+				workloadv1alpha1.RoleIDKey:                roleID,
+				workloadv1alpha1.RevisionLabelKey:         "rev-1",
+				workloadv1alpha1.RoleTemplateHashLabelKey: "role-hash-1",
+			},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodFailed},
+	}
+	ms := &workloadv1alpha1.ModelServing{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: msName},
+		Spec:       workloadv1alpha1.ModelServingSpec{RecoveryPolicy: workloadv1alpha1.NoneRestartPolicy},
+	}
+	controller, _ := newGracePeriodTestController(t, errPod)
+	controller.store = datastore.New()
+	controller.workqueue = workqueue.NewRateLimitingQueue(workqueue.DefaultControllerRateLimiter()) //nolint:staticcheck
+	t.Cleanup(controller.workqueue.ShutDown)
+
+	require.NoError(t, controller.handleErrorPod(ms, groupName, errPod))
+
+	msKey := types.NamespacedName{Namespace: namespace, Name: msName}
+	revision, found := controller.store.GetServingGroupRevision(msKey, groupName)
+	require.True(t, found, "ServingGroup of the failed Pod is not recorded")
+	assert.Equal(t, "rev-1", revision)
+	roles, err := controller.store.GetRoleList(msKey, groupName, roleName)
+	require.NoError(t, err)
+	require.Len(t, roles, 1)
+	assert.Equal(t, roleID, roles[0].Name)
+	assert.Equal(t, "role-hash-1", roles[0].RoleTemplateHash)
+}
+
 func newGracePeriodTestController(t *testing.T, pod *corev1.Pod) (*ModelServingController, *kubefake.Clientset) {
 	t.Helper()
 
