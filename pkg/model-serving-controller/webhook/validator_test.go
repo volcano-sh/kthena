@@ -117,7 +117,7 @@ func TestValidPodNameLength(t *testing.T) {
 }
 
 func TestValidateModelServingMissingReplicasDoesNotPanic(t *testing.T) {
-	validator := NewModelServingValidator()
+	validator := NewModelServingValidator(nil)
 	ms := &workloadv1alpha1.ModelServing{
 		ObjectMeta: v1.ObjectMeta{
 			Name: "valid-name",
@@ -1988,7 +1988,7 @@ func TestValidateEvictionStrategyUpdateRejectsMixedLevels(t *testing.T) {
 		},
 	}
 	old.Spec.Template.Roles[0].EntryTemplate.Spec.Containers = []corev1.Container{{Name: "engine", Image: "test:latest"}}
-	validator := NewModelServingValidator()
+	validator := NewModelServingValidator(nil)
 	current := old.DeepCopy()
 	allowed, reason := validator.validateModelServingUpdate(old, current)
 	assert.True(t, allowed, reason)
@@ -2123,20 +2123,22 @@ func TestLegacyEvictionBudgetAdmissionWarnings(t *testing.T) {
 
 func TestPriorityClassAdmission(t *testing.T) {
 	for _, tc := range []struct {
-		name, old, current string
-		operation          admissionv1.Operation
-		allow              bool
-		gets               int
+		name, scheduler, old, current string
+		operation                     admissionv1.Operation
+		allow                         bool
+		gets                          int
 	}{
-		{"omitted", "", "", admissionv1.Create, true, 0},
-		{"existing", "", "high", admissionv1.Create, true, 1},
-		{"missing", "", "missing", admissionv1.Create, false, 1},
-		{"API error", "", "unavailable", admissionv1.Create, false, 1},
-		{"set", "", "high", admissionv1.Update, true, 1},
-		{"change", "low", "high", admissionv1.Update, true, 1},
-		{"change to missing", "high", "missing", admissionv1.Update, false, 1},
-		{"unchanged deleted class", "missing", "missing", admissionv1.Update, true, 0},
-		{"clear", "high", "", admissionv1.Update, true, 0},
+		{"default scheduler", "default-scheduler", "", "missing", admissionv1.Create, true, 0},
+		{"custom scheduler", "custom", "low", "missing", admissionv1.Update, true, 0},
+		{"omitted", "volcano", "", "", admissionv1.Create, true, 0},
+		{"existing", "volcano", "", "high", admissionv1.Create, true, 1},
+		{"missing", "volcano", "", "missing", admissionv1.Create, false, 1},
+		{"API error", "volcano", "", "unavailable", admissionv1.Create, false, 1},
+		{"set", "volcano", "", "high", admissionv1.Update, true, 1},
+		{"change", "volcano", "low", "high", admissionv1.Update, true, 1},
+		{"change to missing", "volcano", "high", "missing", admissionv1.Update, false, 1},
+		{"unchanged deleted class", "volcano", "missing", "missing", admissionv1.Update, true, 0},
+		{"clear", "volcano", "high", "", admissionv1.Update, true, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := fake.NewSimpleClientset(&schedulingv1.PriorityClass{ObjectMeta: v1.ObjectMeta{Name: "high"}})
@@ -2148,7 +2150,7 @@ func TestPriorityClassAdmission(t *testing.T) {
 			old := &workloadv1alpha1.ModelServing{
 				ObjectMeta: v1.ObjectMeta{Name: "priority-test"},
 				Spec: workloadv1alpha1.ModelServingSpec{
-					PriorityClassName: tc.old, SchedulerName: "volcano", Replicas: ptr.To[int32](1),
+					PriorityClassName: tc.old, SchedulerName: tc.scheduler, Replicas: ptr.To[int32](1),
 					Template: workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{{
 						Name: "decode", Replicas: ptr.To[int32](1),
 						EntryTemplate: workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
@@ -2192,4 +2194,13 @@ func TestPriorityClassAdmission(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPriorityClassAdmissionWithoutClient(t *testing.T) {
+	ms := &workloadv1alpha1.ModelServing{}
+	ms.Spec.SchedulerName = "volcano"
+	ms.Spec.PriorityClassName = "high"
+	errs := NewModelServingValidator(nil).validatePriorityClassExists(t.Context(), nil, ms)
+	require.Len(t, errs, 1)
+	require.Contains(t, errs[0].Error(), "without a Kubernetes client")
 }

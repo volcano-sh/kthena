@@ -47,12 +47,8 @@ type ModelServingValidator struct {
 	kubeClient kubernetes.Interface
 }
 
-func NewModelServingValidator(kubeClients ...kubernetes.Interface) *ModelServingValidator {
-	validator := &ModelServingValidator{}
-	if len(kubeClients) > 0 {
-		validator.kubeClient = kubeClients[0]
-	}
-	return validator
+func NewModelServingValidator(kubeClient kubernetes.Interface) *ModelServingValidator {
+	return &ModelServingValidator{kubeClient: kubeClient}
 }
 
 // Handle handles admission requests for ModelServing resources
@@ -156,10 +152,13 @@ func (v *ModelServingValidator) validateModelServingUpdate(
 
 func (v *ModelServingValidator) validatePriorityClassExists(ctx context.Context, old, current *workloadv1alpha1.ModelServing) field.ErrorList {
 	name := current.Spec.PriorityClassName
-	if name == "" || v.kubeClient == nil || (old != nil && old.Spec.PriorityClassName == name) {
+	if current.Spec.SchedulerName != "volcano" || name == "" || (old != nil && old.Spec.PriorityClassName == name) {
 		return nil
 	}
 	path := field.NewPath("spec", "priorityClassName")
+	if v.kubeClient == nil {
+		return field.ErrorList{field.InternalError(path, fmt.Errorf("cannot validate PriorityClass without a Kubernetes client"))}
+	}
 	_, err := v.kubeClient.SchedulingV1().PriorityClasses().Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return field.ErrorList{field.NotFound(path, name)}

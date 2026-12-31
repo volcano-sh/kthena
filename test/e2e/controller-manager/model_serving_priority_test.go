@@ -72,6 +72,12 @@ func TestModelServingPriorityClass(t *testing.T) {
 	_, err = modelServings.Create(ctx, invalid, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
 	require.ErrorContains(t, err, "spec.priorityClassName")
 
+	// Other schedulers do not use the Volcano PodGroup priority.
+	nonVolcano := invalid.DeepCopy()
+	nonVolcano.Spec.SchedulerName = "default-scheduler"
+	_, err = modelServings.Create(ctx, nonVolcano, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+	require.NoError(t, err)
+
 	_, err = modelServings.Create(ctx, ms, metav1.CreateOptions{})
 	require.NoError(t, err)
 	selector := modelServingLabelSelector(ms.Name)

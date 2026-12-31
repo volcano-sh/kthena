@@ -282,7 +282,7 @@ func admitPluginsRaw(t *testing.T, operation admissionv1.Operation, oldRaw []byt
 	request := httptest.NewRequest(http.MethodPost, "/validate-workload-ai-v1alpha1-modelserving", bytes.NewReader(body))
 	request.Header.Set("Content-Type", "application/json")
 	recorder := httptest.NewRecorder()
-	NewModelServingValidator().Handle(recorder, request)
+	NewModelServingValidator(nil).Handle(recorder, request)
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 	var result admissionv1.AdmissionReview
 	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &result))

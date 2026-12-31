@@ -1813,8 +1813,7 @@ func TestUpdatePodGroupSkipsEquivalentStoredSpec(t *testing.T) {
 			}
 			// Preserve fields managed by other writers when a real update is needed.
 			pg.Spec.MinTaskMember = map[string]int32{"external": 1}
-			ms.Spec.PriorityClassName = "configured-priority"
-			pg.Spec.PriorityClassName = ms.Spec.PriorityClassName
+			pg.Spec.PriorityClassName = "external-priority"
 			syncPodGroupNetworkTopology(ms, &pg.Spec)
 			pg = appendSubGroupPolicy(ms, pg, minRoleMember)
 			// Informers observe serialized quantities and the server's default queue.
@@ -1984,6 +1983,7 @@ func TestPodGroupPriorityClass(t *testing.T) {
 			pg, err := client.SchedulingV1beta1().PodGroups(ms.Namespace).Get(ctx, "test-pg", metav1.GetOptions{})
 			require.NoError(t, err)
 			require.Equal(t, tc.old, pg.Spec.PriorityClassName)
+			require.Equal(t, tc.old, pg.Annotations[managedPriorityClassAnnotation])
 			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 			require.NoError(t, indexer.Add(pg))
 			manager.PodGroupLister = volcanoschedulerlister.NewPodGroupLister(indexer)
@@ -1998,7 +1998,26 @@ func TestPodGroupPriorityClass(t *testing.T) {
 			updated, err := client.SchedulingV1beta1().PodGroups(ms.Namespace).Get(ctx, pg.Name, metav1.GetOptions{})
 			require.NoError(t, err)
 			require.Equal(t, tc.current, updated.Spec.PriorityClassName)
+			require.Equal(t, tc.current, updated.Annotations[managedPriorityClassAnnotation])
 			require.Equal(t, "pod-priority", ms.Spec.Template.Roles[0].EntryTemplate.Spec.PriorityClassName)
 		})
 	}
+}
+
+func TestPodGroupPriorityClassOwnership(t *testing.T) {
+	pg := &schedulingv1beta1.PodGroup{}
+	pg.Spec.PriorityClassName = "high"
+	managed := pg.DeepCopy()
+	syncPodGroupPriorityClass(managed, "high")
+	require.True(t, hasPodGroupChanged(pg, managed))
+	require.Equal(t, "high", managed.Annotations[managedPriorityClassAnnotation])
+
+	managed.Spec.PriorityClassName = "external"
+	cleared := managed.DeepCopy()
+	syncPodGroupPriorityClass(cleared, "")
+	require.True(t, hasPodGroupChanged(managed, cleared))
+	require.NotContains(t, cleared.Annotations, managedPriorityClassAnnotation)
+	require.Equal(t, "external", cleared.Spec.PriorityClassName)
+	syncPodGroupPriorityClass(cleared, "")
+	require.Equal(t, "external", cleared.Spec.PriorityClassName)
 }
