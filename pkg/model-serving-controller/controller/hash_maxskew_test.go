@@ -28,9 +28,11 @@ import (
 	api "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 )
 
-// A Hash partition is a per-version quota, so maxSkew measures each direction
-// against the quota of the version it adds: N-P forward and P backward.
-func TestHashMaxSkewUsesDirectionQuota(t *testing.T) {
+// maxSkew measures the same progress for both identities: Ready replicas of the
+// version a direction adds, divided by all desired replicas. Replicas held
+// back by the partition stay in the denominator. Coordinated Roles share one
+// partition proportion, so they still reach their quotas together.
+func TestHashMaxSkewUsesReplicasAsDenominator(t *testing.T) {
 	// mix describes the Ready stable and target copies of one Role.
 	type mix struct{ replicas, partition, stable, target int }
 	// starts holds the additional starts allowed per Role; -1 means the direction is not coordinated.
@@ -42,35 +44,28 @@ func TestHashMaxSkewUsesDirectionQuota(t *testing.T) {
 		backward        starts
 	}{
 		{
-			name:    "rolling update waits for the slower Role",
+			name:    "rolling update follows the slower Role",
 			decode:  mix{replicas: 12, partition: 2, stable: 8, target: 4},
 			prefill: mix{replicas: 12, partition: 2, stable: 7, target: 5},
-			// ceil((4/10 + 10%) * 10) = 5 cumulative target copies.
-			forward:  starts{decode: 1, prefill: 0},
-			backward: starts{decode: 0, prefill: 0},
+			// ceil((4/12 + 10%) * 12) = 6 cumulative target copies.
+			forward: starts{decode: 2, prefill: 1},
+			// ceil((7/12 + 10%) * 12) = 9 cumulative stable copies; neither Role lacks stable copies.
+			backward: starts{decode: 1, prefill: 2},
 		},
 		{
-			name:    "rollback measures progress toward the stable version",
+			name:    "rollback measures Ready stable copies",
 			decode:  mix{replicas: 12, partition: 10, stable: 8, target: 4},
 			prefill: mix{replicas: 12, partition: 10, stable: 7, target: 5},
-			forward: starts{decode: 0, prefill: 0},
-			// ceil((7/10 + 10%) * 10) = 8 cumulative stable copies.
-			backward: starts{decode: 0, prefill: 1},
+			forward: starts{decode: 2, prefill: 1},
+			// ceil((7/12 + 10%) * 12) = 9 cumulative stable copies.
+			backward: starts{decode: 1, prefill: 2},
 		},
 		{
-			name:    "protected copies are outside the denominator",
+			name:    "protected replicas stay in the denominator",
 			decode:  mix{replicas: 100, partition: 90, stable: 100},
 			prefill: mix{replicas: 100, partition: 90, stable: 100},
-			// ceil((0/10 + 10%) * 10) = 1, not 10% of all 100 replicas.
-			forward:  starts{decode: 1, prefill: 1},
-			backward: starts{decode: 0, prefill: 0},
-		},
-		{
-			name:    "a Role without target quota does not hold back its sibling",
-			decode:  mix{replicas: 12, partition: 12, stable: 12},
-			prefill: mix{replicas: 12, partition: 2, stable: 12},
-			forward: starts{decode: 0, prefill: 10},
-			// decode is already at its stable quota; prefill has too many stable copies.
+			// ceil((0/100 + 10%) * 100) = 10, the whole target quota.
+			forward:  starts{decode: 10, prefill: 10},
 			backward: starts{decode: 0, prefill: 0},
 		},
 		{

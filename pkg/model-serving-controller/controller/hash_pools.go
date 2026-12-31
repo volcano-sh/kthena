@@ -337,11 +337,12 @@ func (r *hashRound) coordinateDirection(g *hashGroup, direction hashVersion) err
 		if equivalent || p.stable == "" {
 			dest = hashTarget
 		}
-		// Progress is measured toward the version this direction adds: its
-		// quota is the denominator, and only Ready copies within it advance.
+		// As for Index, progress is the share of all desired replicas that
+		// are Ready at the version this direction adds. Coordinated Roles
+		// share one partition proportion, so they reach their quotas together.
 		started := p.counts[dest]
 		state := coordinatedRoleState{roleName: name, hashDirection: true, netGrowth: len(p.units) < p.n, userPartition: p.n - p.quota(dest), totalToUpdate: p.quota(dest),
-			startedCount: started, versionStarted: started, versionTotal: p.quota(dest), versionChanged: !equivalent && p.stable != "",
+			startedCount: started, versionStarted: started, versionTotal: p.n, versionChanged: !equivalent && p.stable != "",
 			tailReady: direction == hashTarget && p.counts[hashOther] == 0 && p.ready == p.n && len(p.units) == p.n, inProgress: !p.exact() || p.ready < p.n}
 		for _, u := range p.units {
 			if u.version != dest {
@@ -350,7 +351,6 @@ func (r *hashRound) coordinateDirection(g *hashGroup, direction hashVersion) err
 				state.versionReady++
 			}
 		}
-		state.versionReady = min(state.versionReady, state.versionTotal)
 		state.hasOldVersion = state.versionOld > 0
 		if started > 0 {
 			state.targetState = targetStarted
