@@ -226,6 +226,30 @@ func newTokenizeTestServer(t *testing.T, tokens []int, statusCode int) (*httptes
 	return server, &requests
 }
 
+func TestTokenizerServiceEndpointPath(t *testing.T) {
+	for _, endpoint := range []string{"/proxy", "/proxy/"} {
+		t.Run(endpoint, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/proxy/tokenize" {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = io.WriteString(w, `{"count":1,"tokens":[42]}`)
+			}))
+			defer server.Close()
+
+			manager := NewTokenizerManager(TokenizerManagerConfig{
+				Service: TokenizerServiceConfig{Enabled: true, Endpoint: server.URL + endpoint},
+			})
+			tokens, err := manager.TokenizePrompt("test-model", &common.ChatMessage{Text: "hello"}, nil)
+			if err != nil || !reflect.DeepEqual(tokens, []uint32{42}) {
+				t.Fatalf("TokenizePrompt() = %v, %v, want [42], nil", tokens, err)
+			}
+		})
+	}
+}
+
 func TestTokenizerServiceTokenizePrompt(t *testing.T) {
 	prompt := &common.ChatMessage{Text: "hello"}
 
