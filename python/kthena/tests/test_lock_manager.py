@@ -13,7 +13,10 @@
 # limitations under the License.
 
 import os
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from kthena.downloader.lock import LockManager, LockError
@@ -101,6 +104,32 @@ class TestLockManager(unittest.TestCase):
         )
         mock_logger_error.assert_not_called()
         lock_manager1.release()
+
+    def test_lock_can_be_reacquired_after_holder_exits(self):
+        # Exit without running Python cleanup, as when a downloader is killed.
+        acquire_then_exit = (
+            "import os, sys; "
+            "from kthena.downloader.lock import LockManager; "
+            "lock = LockManager(sys.argv[1]); "
+            "os._exit(0 if lock.try_acquire() else 42)"
+        )
+        command = [sys.executable, "-c", acquire_then_exit, self.lock_path]
+        python_root = Path(__file__).resolve().parents[2]
+
+        with self.lock_manager:
+            inode = os.stat(self.lock_path).st_ino
+            contender = subprocess.run(
+                command, cwd=python_root, capture_output=True, text=True, timeout=10
+            )
+            self.assertEqual(42, contender.returncode, contender.stdout + contender.stderr)
+
+        holder = subprocess.run(
+            command, cwd=python_root, capture_output=True, text=True, timeout=10
+        )
+        self.assertEqual(0, holder.returncode, holder.stdout + holder.stderr)
+
+        with self.lock_manager:
+            self.assertEqual(inode, os.stat(self.lock_path).st_ino)
 
     def test_lock_file_does_not_store_pid(self):
         self._acquire_lock()
