@@ -198,15 +198,6 @@ func setupWebhook(ctx context.Context, wc webhookConfig) error {
 		}
 	}
 
-	kubeInformerFactory := kubeinformers.NewSharedInformerFactory(kubeClient, 0)
-	kthenaInformerFactory := informers.NewSharedInformerFactory(kthenaClient, 0)
-
-	podInformer := kubeInformerFactory.Core().V1().Pods()
-	msInformer := kthenaInformerFactory.Workload().V1alpha1().ModelServings()
-
-	go kubeInformerFactory.Start(ctx.Done())
-	go kthenaInformerFactory.Start(ctx.Done())
-
 	mux := http.NewServeMux()
 
 	modelServingValidator := modelservingwebhook.NewModelServingValidator()
@@ -215,7 +206,7 @@ func setupWebhook(ctx context.Context, wc webhookConfig) error {
 	mux.HandleFunc("/mutate/leaderworkerset", lwsMutator.Handle)
 
 	if wc.enableEviction {
-		evictionHandler := modelservingwebhook.NewEvictionHandler(kubeClient, kthenaClient, podInformer.Lister(), msInformer.Lister(), wc.evictionTrackerTTL)
+		evictionHandler := newEvictionHandler(ctx, kubeClient, kthenaClient, wc.evictionTrackerTTL)
 		mux.HandleFunc("/validate-eviction", evictionHandler.Handle)
 	} else {
 		mux.HandleFunc("/validate-eviction", modelservingwebhook.AllowEviction)
@@ -264,6 +255,19 @@ func setupWebhook(ctx context.Context, wc webhookConfig) error {
 	defer cancel()
 	_ = server.Shutdown(ctxTimeout)
 	return nil
+}
+
+func newEvictionHandler(ctx context.Context, kubeClient kubernetes.Interface, kthenaClient clientset.Interface, trackerTTL time.Duration) *modelservingwebhook.EvictionHandler {
+	kubeInformerFactory := kubeinformers.NewSharedInformerFactory(kubeClient, 0)
+	kthenaInformerFactory := informers.NewSharedInformerFactory(kthenaClient, 0)
+
+	podLister := kubeInformerFactory.Core().V1().Pods().Lister()
+	msLister := kthenaInformerFactory.Workload().V1alpha1().ModelServings().Lister()
+
+	kubeInformerFactory.Start(ctx.Done())
+	kthenaInformerFactory.Start(ctx.Done())
+
+	return modelservingwebhook.NewEvictionHandler(kubeClient, kthenaClient, podLister, msLister, trackerTTL)
 }
 
 // getNamespace returns the current pod namespace or "default".
