@@ -227,6 +227,7 @@ func (j *JWTAuthenticator) validateTimeClaims(token jwt.Token) error {
 	return nil
 }
 
+// validateExpiration allows no clockSkew: an expired token is refused at once.
 func (j *JWTAuthenticator) validateExpiration(exp interface{}, now time.Time) error {
 	switch expVal := exp.(type) {
 	case time.Time:

@@ -670,6 +670,11 @@ func TestParseAndValidateTimeClaims(t *testing.T) {
 			wantErr: `"exp" not satisfied`,
 		},
 		{
+			name:    "exp 30s ago is refused, exp gets no clock skew",
+			claims:  map[string]any{jwt.ExpirationKey: now.Add(-30 * time.Second)},
+			wantErr: "token has expired",
+		},
+		{
 			name:    "exp missing",
 			claims:  map[string]any{jwt.IssuedAtKey: now},
 			wantErr: "expiration claim (exp) missing",
