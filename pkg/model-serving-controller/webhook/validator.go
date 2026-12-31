@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	admissionv1 "k8s.io/api/admission/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -78,6 +79,18 @@ func (v *ModelServingValidator) Handle(w http.ResponseWriter, r *http.Request) {
 		UID:     admissionReview.Request.UID,
 	}
 
+	// Only unchanged legacy strategies can pass admission with mixed budgets.
+	if allowed && oldModelServing != nil && modelServing.Spec.RolloutStrategy != nil {
+		strategy := modelServing.Spec.RolloutStrategy.EvictionStrategy
+		if strategy != nil {
+			for _, invalid := range incompatibleEvictionBudgetFields(strategy) {
+				admissionResponse.Warnings = append(admissionResponse.Warnings, fmt.Sprintf(
+					"ModelServing %s/%s: protectionLevel %s ignores %s. Remove this field before changing evictionStrategy.",
+					modelServing.Namespace, modelServing.Name, effectiveProtectionLevel(strategy), invalid.Field))
+			}
+		}
+	}
+
 	if !allowed {
 		admissionResponse.Result = &metav1.Status{
 			Message: reason,
@@ -115,7 +128,7 @@ func parseOldModelServingForUpdate(admissionReview *admissionv1.AdmissionReview)
 // validateModelServing validates a ModelServing on CREATE by running mode-agnostic
 // checks first and then dispatching to the mode-specific Index or Hash validator.
 func (v *ModelServingValidator) validateModelServing(modelServing *workloadv1alpha1.ModelServing) (bool, string) {
-	allErrs := validateCommonModelServing(modelServing)
+	allErrs := validateCommonModelServing(nil, modelServing)
 	allErrs = append(allErrs, validateCoordinatedPartitions(nil, modelServing)...)
 	switch modelServing.Spec.ReplicaIdentity.Effective() {
 	case workloadv1alpha1.ReplicaIdentityIndex:
@@ -133,7 +146,7 @@ func (v *ModelServingValidator) validateModelServing(modelServing *workloadv1alp
 func (v *ModelServingValidator) validateModelServingUpdate(
 	oldModelServing, modelServing *workloadv1alpha1.ModelServing,
 ) (bool, string) {
-	allErrs := validateCommonModelServing(modelServing)
+	allErrs := validateCommonModelServing(oldModelServing, modelServing)
 	allErrs = append(allErrs, validateCommonModelServingUpdate(oldModelServing, modelServing)...)
 	switch modelServing.Spec.ReplicaIdentity.Effective() {
 	case workloadv1alpha1.ReplicaIdentityIndex:
@@ -146,7 +159,9 @@ func (v *ModelServingValidator) validateModelServingUpdate(
 	return validationResult(allErrs)
 }
 
-func validateCommonModelServing(modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
+// validateCommonModelServing runs the checks shared by both replica identities.
+// oldModelServing is nil on CREATE.
+func validateCommonModelServing(oldModelServing, modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
 	var allErrs field.ErrorList
 	allErrs = append(allErrs, validateRoleNames(modelServing)...)
 	allErrs = append(allErrs, validateWorkerImages(modelServing)...)
@@ -158,7 +173,7 @@ func validateCommonModelServing(modelServing *workloadv1alpha1.ModelServing) fie
 	allErrs = append(allErrs, validateGangPolicy(modelServing)...)
 	allErrs = append(allErrs, validateWorkerReplicas(modelServing)...)
 	allErrs = append(allErrs, validateRecoveryPolicyAndRolloutStrategy(modelServing)...)
-	allErrs = append(allErrs, validateEvictionStrategy(modelServing)...)
+	allErrs = append(allErrs, validateEvictionStrategy(oldModelServing, modelServing)...)
 	allErrs = append(allErrs, validateBootstrapAccelerateStrategy(modelServing)...)
 	return allErrs
 }
@@ -647,11 +662,14 @@ func validateRecoveryPolicyAndRolloutStrategy(ms *workloadv1alpha1.ModelServing)
 	return allErrs
 }
 
-func validateEvictionStrategy(ms *workloadv1alpha1.ModelServing) field.ErrorList {
-	return validateEvictionStrategyWithBounds(ms, true)
+func validateEvictionStrategy(oldMS, ms *workloadv1alpha1.ModelServing) field.ErrorList {
+	return validateEvictionStrategyWithBounds(oldMS, ms, true)
 }
 
-func validateEvictionStrategyWithBounds(ms *workloadv1alpha1.ModelServing, checkReplicaBounds bool) field.ErrorList {
+// validateEvictionStrategyWithBounds validates the eviction strategy against
+// oldMS, which is nil on CREATE. Reconciliation passes checkReplicaBounds=false
+// because /scale can change replicas without revalidating the budget.
+func validateEvictionStrategyWithBounds(oldMS, ms *workloadv1alpha1.ModelServing, checkReplicaBounds bool) field.ErrorList {
 	var allErrs field.ErrorList
 	if ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.EvictionStrategy == nil {
 		return allErrs
@@ -660,11 +678,23 @@ func validateEvictionStrategyWithBounds(ms *workloadv1alpha1.ModelServing, check
 	strategy := ms.Spec.RolloutStrategy.EvictionStrategy
 	fldPath := field.NewPath("spec").Child("rolloutStrategy").Child("evictionStrategy")
 
-	protectionLevel := strategy.ProtectionLevel
-	if protectionLevel == "" {
-		protectionLevel = workloadv1alpha1.ProtectionLevelServingGroup
-	}
+	protectionLevel := effectiveProtectionLevel(strategy)
 
+	// Preserve previously admitted mixed-level budgets for unrelated updates.
+	// All existing budget checks still run against the requested replica counts.
+	checkLevel := true
+	if oldMS != nil && oldMS.Spec.RolloutStrategy != nil {
+		oldStrategy := oldMS.Spec.RolloutStrategy.EvictionStrategy
+		if oldStrategy != nil {
+			oldValue, newValue := *oldStrategy, *strategy
+			oldValue.ProtectionLevel = effectiveProtectionLevel(oldStrategy)
+			newValue.ProtectionLevel = protectionLevel
+			checkLevel = !apiequality.Semantic.DeepEqual(oldValue, newValue)
+		}
+	}
+	if checkLevel {
+		allErrs = append(allErrs, incompatibleEvictionBudgetFields(strategy)...)
+	}
 	switch protectionLevel {
 	case workloadv1alpha1.ProtectionLevelServingGroup:
 		allErrs = append(allErrs, validateServingGroupEvictionBudget(ms, strategy, fldPath, checkReplicaBounds)...)
@@ -681,8 +711,38 @@ func validateEvictionStrategyWithBounds(ms *workloadv1alpha1.ModelServing, check
 	return allErrs
 }
 
+func effectiveProtectionLevel(strategy *workloadv1alpha1.EvictionStrategySpec) workloadv1alpha1.ProtectionLevelType {
+	if strategy.ProtectionLevel == "" {
+		return workloadv1alpha1.ProtectionLevelServingGroup
+	}
+	return strategy.ProtectionLevel
+}
+
+func incompatibleEvictionBudgetFields(strategy *workloadv1alpha1.EvictionStrategySpec) field.ErrorList {
+	var allErrs field.ErrorList
+	fldPath := field.NewPath("spec", "rolloutStrategy", "evictionStrategy")
+	switch effectiveProtectionLevel(strategy) {
+	case workloadv1alpha1.ProtectionLevelServingGroup:
+		if len(strategy.RoleMinAvailable) > 0 {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("roleMinAvailable"), strategy.RoleMinAvailable, "roleMinAvailable requires protectionLevel Role"))
+		}
+		if len(strategy.RoleMaxUnavailable) > 0 {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("roleMaxUnavailable"), strategy.RoleMaxUnavailable, "roleMaxUnavailable requires protectionLevel Role"))
+		}
+	case workloadv1alpha1.ProtectionLevelRole:
+		if strategy.MinAvailable != nil {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("minAvailable"), strategy.MinAvailable, "minAvailable requires protectionLevel ServingGroup"))
+		}
+		if strategy.MaxUnavailable != nil {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("maxUnavailable"), strategy.MaxUnavailable, "maxUnavailable requires protectionLevel ServingGroup"))
+		}
+	}
+	return allErrs
+}
+
 func validateServingGroupEvictionBudget(ms *workloadv1alpha1.ModelServing, strategy *workloadv1alpha1.EvictionStrategySpec, fldPath *field.Path, checkReplicaBounds bool) field.ErrorList {
 	var allErrs field.ErrorList
+
 	if strategy.MinAvailable == nil && strategy.MaxUnavailable == nil {
 		return append(allErrs, field.Required(fldPath, "one of minAvailable or maxUnavailable is required when evictionStrategy.protectionLevel is ServingGroup"))
 	}
@@ -722,6 +782,7 @@ func validateServingGroupEvictionBudget(ms *workloadv1alpha1.ModelServing, strat
 
 func validateRoleEvictionBudget(ms *workloadv1alpha1.ModelServing, strategy *workloadv1alpha1.EvictionStrategySpec, fldPath *field.Path, checkReplicaBounds bool) field.ErrorList {
 	var allErrs field.ErrorList
+
 	if len(strategy.RoleMinAvailable) == 0 && len(strategy.RoleMaxUnavailable) == 0 {
 		return append(allErrs, field.Required(fldPath, "one of roleMinAvailable or roleMaxUnavailable is required when evictionStrategy.protectionLevel is Role"))
 	}

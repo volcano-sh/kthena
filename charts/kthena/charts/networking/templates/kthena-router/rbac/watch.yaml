@@ -1,3 +1,4 @@
+{{- if .Values.kthenaRouter.enabled }}
 {{- with (.Values.kthenaRouter.watchScope | default dict).namespace }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -28,4 +29,5 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "kthena.router.prefix" $ }}router
     namespace: {{ $.Release.Namespace }}
+{{- end }}
 {{- end }}

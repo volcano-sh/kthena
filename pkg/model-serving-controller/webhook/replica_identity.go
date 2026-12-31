@@ -67,7 +67,10 @@ func ValidateHashReconcile(ms *workload.ModelServing) utils.HashValidation {
 			roleMode, field.NewPath("spec", "template", "roles").Index(i), &result, role.Name)...)
 	}
 	errs = append(errs, validateGangPolicy(ms)...)
-	errs = append(errs, validateEvictionStrategyWithBounds(ms, false)...)
+	// Budgets of the other protection level are ignored at runtime. Rejecting
+	// them is an admission rule for changed strategies, not a reason to stop
+	// reconciling an admitted object.
+	errs = append(errs, validateEvictionStrategyWithBounds(ms, ms, false)...)
 	errs = append(errs, validateRecoveryPolicyAndRolloutStrategy(ms)...)
 	errs = append(errs, validateRoleCoordination(ms)...)
 	errs = append(errs, validateCoordinatedPartitions(nil, ms)...)

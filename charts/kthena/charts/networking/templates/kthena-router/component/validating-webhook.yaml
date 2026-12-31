@@ -81,7 +81,7 @@ webhooks:
     timeoutSeconds: 30
     clientConfig:
       service:
-        name: kthena-router-webhook
+        name: {{ include "kthena.router.webhookService" . }}
         namespace: {{ .Release.Namespace }}
         path: "/validate/schedulerprofile"
         port: {{ .Values.kthenaRouter.webhook.servicePort }}

@@ -915,6 +915,26 @@ func TestHashManagedKeysCoveredByMatchCondition(t *testing.T) {
 	}
 }
 
+// Budgets of the other protection level are rejected when a strategy is
+// created or changed. They are ignored at runtime, so reconciliation of an
+// admitted object must not treat them as an invalid spec.
+func TestHashEvictionBudgetLevel(t *testing.T) {
+	ms := immutableAdmissionModelServing(workload.ServingGroupRollingUpdate)
+	ms.Spec.ReplicaIdentity = workload.ReplicaIdentityHash
+	ms.Spec.RolloutStrategy.EvictionStrategy = &workload.EvictionStrategySpec{
+		MinAvailable:     ptr.To(intstr.FromInt(1)),
+		RoleMinAvailable: map[string]intstr.IntOrString{"decode": intstr.FromInt(1)},
+	}
+	resp := admitPlugins(t, admissionv1.Create, nil, ms)
+	require.False(t, resp.Allowed)
+	assert.Contains(t, resp.Result.Message, "roleMinAvailable requires protectionLevel Role")
+
+	unrelated := ms.DeepCopy()
+	unrelated.Spec.Replicas = ptr.To(*ms.Spec.Replicas + 1)
+	assert.True(t, admitPlugins(t, admissionv1.Update, ms, unrelated).Allowed, "an unchanged legacy strategy stays admissible")
+	assert.NoError(t, ValidateHashReconcile(ms).Fatal)
+}
+
 func TestHashLongModelServingName(t *testing.T) {
 	long60 := strings.Repeat("a", 60)
 	long64 := strings.Repeat("a", 64)
