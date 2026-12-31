@@ -347,7 +347,9 @@ func insertResource[K comparable, V any](objects map[K]V, key K, obj V, kind str
 }
 
 func unmarshal(raw json.RawMessage, obj any, meta *metav1.ObjectMeta) error {
-	if err := json.Unmarshal(raw, obj); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(obj); err != nil {
 		return err
 	}
 	if meta.Name == "" {
