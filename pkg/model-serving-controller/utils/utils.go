@@ -163,6 +163,10 @@ func addPodLabelAndAnnotation(pod *corev1.Pod, metadata *workloadv1alpha1.Metada
 			pod.Labels = make(map[string]string)
 		}
 		for k, v := range metadata.Labels {
+			// Only the controller selects the /scale representative of a Hash workload.
+			if k == workloadv1alpha1.ScaleRepresentativeLabelKey {
+				continue
+			}
 			pod.Labels[k] = v
 		}
 	}
@@ -171,6 +175,10 @@ func addPodLabelAndAnnotation(pod *corev1.Pod, metadata *workloadv1alpha1.Metada
 			pod.Annotations = make(map[string]string)
 		}
 		for k, v := range metadata.Annotations {
+			// Only the controller binds a pending deletion to a Hash Pod.
+			if k == workloadv1alpha1.HashDeletionAnnotationKey {
+				continue
+			}
 			pod.Annotations[k] = v
 		}
 	}

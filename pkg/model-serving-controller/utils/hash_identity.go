@@ -116,3 +116,13 @@ func MemberName(ms *workload.ModelServing, groupName, roleID string, rank int) s
 func HashTrackerName(modelServingName string) string {
 	return "kthena-eviction-tracker-" + modelServingName
 }
+
+// HashGroupMarkerScope is the scope of a deletion marker that retires a whole ServingGroup.
+const HashGroupMarkerScope = "group"
+
+// HashDeletionMarker returns the deletion marker value that binds a pending
+// deletion of the given scope to one Pod of ms. The controller writes it and
+// the eviction webhook recognizes it, so both must derive it here.
+func HashDeletionMarker(ms *workload.ModelServing, pod metav1.Object, scope string) string {
+	return string(ms.UID) + "/" + string(pod.GetUID()) + "/" + scope
+}

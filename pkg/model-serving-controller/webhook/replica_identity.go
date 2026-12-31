@@ -122,23 +122,51 @@ func validateReplicaIdentity(ms *workload.ModelServing) field.ErrorList {
 // Index template. Template metadata is applied on top of the controller's
 // labels and the manager's own writes are exempt from metadata admission, so
 // an Index Pod could otherwise pose as the /scale representative or carry a
-// deletion marker of a Hash workload in the same namespace.
-func validateIndexTemplateKeys(ms *workload.ModelServing) field.ErrorList {
+// deletion marker of a Hash workload in the same namespace. Pod rendering drops
+// these keys as well, so an object admitted before they were reserved keeps
+// accepting updates as long as its use of them is unchanged. oldMS is nil on CREATE.
+func validateIndexTemplateKeys(oldMS, ms *workload.ModelServing) field.ErrorList {
 	var errs field.ErrorList
-	check := func(template *workload.PodTemplateSpec, path *field.Path) {
+	check := func(old, template *workload.PodTemplateSpec, path *field.Path) {
 		if template == nil || template.Metadata == nil {
 			return
 		}
-		errs = append(errs, reservedHashKeys(template.Metadata.Labels, []string{workload.ScaleRepresentativeLabelKey}, path.Child("labels"))...)
-		errs = append(errs, reservedHashKeys(template.Metadata.Annotations, []string{workload.HashDeletionAnnotationKey}, path.Child("annotations"))...)
+		var oldLabels, oldAnnotations map[string]string
+		if old != nil && old.Metadata != nil {
+			oldLabels, oldAnnotations = old.Metadata.Labels, old.Metadata.Annotations
+		}
+		errs = append(errs, changedReservedKey(oldLabels, template.Metadata.Labels, workload.ScaleRepresentativeLabelKey, path.Child("labels"))...)
+		errs = append(errs, changedReservedKey(oldAnnotations, template.Metadata.Annotations, workload.HashDeletionAnnotationKey, path.Child("annotations"))...)
+	}
+	oldRoles := map[string]*workload.Role{}
+	if oldMS != nil {
+		for i := range oldMS.Spec.Template.Roles {
+			oldRoles[oldMS.Spec.Template.Roles[i].Name] = &oldMS.Spec.Template.Roles[i]
+		}
 	}
 	for i := range ms.Spec.Template.Roles {
 		role := &ms.Spec.Template.Roles[i]
 		p := field.NewPath("spec", "template", "roles").Index(i)
-		check(&role.EntryTemplate, p.Child("entryTemplate", "metadata"))
-		check(role.WorkerTemplate, p.Child("workerTemplate", "metadata"))
+		var oldEntry, oldWorker *workload.PodTemplateSpec
+		if old := oldRoles[role.Name]; old != nil {
+			oldEntry, oldWorker = &old.EntryTemplate, old.WorkerTemplate
+		}
+		check(oldEntry, &role.EntryTemplate, p.Child("entryTemplate", "metadata"))
+		check(oldWorker, role.WorkerTemplate, p.Child("workerTemplate", "metadata"))
 	}
 	return errs
+}
+
+// changedReservedKey rejects key unless the old object already carried it with the same value.
+func changedReservedKey(old, current map[string]string, key string, path *field.Path) field.ErrorList {
+	value, exists := current[key]
+	if !exists {
+		return nil
+	}
+	if previous, existed := old[key]; existed && previous == value {
+		return nil
+	}
+	return field.ErrorList{field.Forbidden(path.Key(key), "reserved for controller-managed workload metadata")}
 }
 
 func validateHashTemplate(template *workload.PodTemplateSpec, path *field.Path) field.ErrorList {

@@ -192,13 +192,13 @@ func validateCommonModelServingUpdate(oldModelServing, modelServing *workloadv1a
 
 func validateIndexModelServingCreate(modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
 	allErrs := validIndexGeneratedNameLength(modelServing)
-	allErrs = append(allErrs, validateIndexTemplateKeys(modelServing)...)
+	allErrs = append(allErrs, validateIndexTemplateKeys(nil, modelServing)...)
 	return allErrs
 }
 
 func validateIndexModelServingUpdate(oldModelServing, modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
 	allErrs := validIndexGeneratedNameLength(modelServing)
-	allErrs = append(allErrs, validateIndexTemplateKeys(modelServing)...)
+	allErrs = append(allErrs, validateIndexTemplateKeys(oldModelServing, modelServing)...)
 	allErrs = append(allErrs, validateIndexRoleCoordinationUpdate(oldModelServing, modelServing)...)
 	return allErrs
 }

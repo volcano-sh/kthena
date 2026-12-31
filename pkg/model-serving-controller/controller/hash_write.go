@@ -38,10 +38,10 @@ import (
 )
 
 func hashMarker(ms *api.ModelServing, p *corev1.Pod, scope string) string {
-	return string(ms.UID) + "/" + string(p.UID) + "/" + scope
+	return utils.HashDeletionMarker(ms, p, scope)
 }
 func validHashMarker(ms *api.ModelServing, p *corev1.Pod, marker string) bool {
-	return marker == hashMarker(ms, p, "group") || marker == hashMarker(ms, p, "role")
+	return marker == hashMarker(ms, p, utils.HashGroupMarkerScope) || marker == hashMarker(ms, p, "role")
 }
 
 func (r *hashRound) patchMember(p *corev1.Pod, field, key string, value any) error {

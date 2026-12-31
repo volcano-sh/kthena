@@ -1154,10 +1154,18 @@ func (h *EvictionHandler) hashAvailability(ctx context.Context, ms *workloadv1al
 	instances := map[disruptionUnit][]*corev1.Pod{}
 	readyByRole := map[string]map[string]int{}
 	liveUIDs := map[string]bool{}
+	// retiring holds the groups the controller has committed to delete as a
+	// whole. The first group-scoped marker seals every member, so none of
+	// their capacity is available to another disruption, even while a
+	// surplus Role copy is still Ready.
+	retiring := map[string]bool{}
 	for _, pod := range pods {
 		group, role := hashPodUnits(ms, pod)
 		if readyByRole[group.groupName] == nil {
 			readyByRole[group.groupName] = map[string]int{}
+		}
+		if pod.Annotations[workloadv1alpha1.HashDeletionAnnotationKey] == utils.HashDeletionMarker(ms, pod, utils.HashGroupMarkerScope) {
+			retiring[group.groupName] = true
 		}
 		instances[role] = append(instances[role], pod)
 		liveUIDs[string(pod.UID)] = true
@@ -1183,7 +1191,7 @@ func (h *EvictionHandler) hashAvailability(ctx context.Context, ms *workloadv1al
 				layouts[revision][role.Name] = int(role.WorkerReplicas) + 1
 			}
 		}
-		ready[unit] = hashInstanceReady(ms, unit, members, layouts[revision][unit.role])
+		ready[unit] = !retiring[unit.groupName] && hashInstanceReady(ms, unit, members, layouts[revision][unit.role])
 		if ready[unit] {
 			releaseRecoveredHashUnit(unit, entries, liveUIDs)
 			if !h.isUnitDisrupted(entries, unit) {
