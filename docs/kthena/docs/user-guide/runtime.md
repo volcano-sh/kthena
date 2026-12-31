@@ -142,7 +142,7 @@ spec:
 Runtime renames key metrics from different engines to unified names prefixed with `kthena:*` for consistent observability (Prometheus/Grafana):
 
 - `kthena:generation_tokens_total`
-- `kthena:num_requests_waiting`. For SGLang, this includes each scheduler's queue total. Per-priority breakdowns are available in the original `sglang:num_queue_reqs` metric.
+- `kthena:num_requests_waiting`. For SGLang, Runtime counts each waiting queue once. It omits the pipeline stage label (`pp_rank`) so the queue keeps the same series when a different stage reports it. The original `sglang:num_queue_reqs` metric retains `pp_rank` and per-priority breakdowns.
 - `kthena:time_to_first_token_seconds`
 - `kthena:time_per_output_token_seconds`
 - `kthena:e2e_request_latency_seconds`

@@ -34,6 +34,25 @@ class StandardMetricNames:
     E2E_REQUEST_LATENCY_SECONDS = "kthena:e2e_request_latency_seconds"
 
 
+class SGLangWaitingRequests(RenameMetric):
+    """Expose a pipeline's waiting requests once even when several stages report them."""
+
+    def process(self, origin_metric: Metric) -> Metric:
+        metric = super().process(origin_metric)
+        queues = {}
+        for sample in metric.samples:
+            # Other labels can distinguish independent queues, including attention-DP
+            # shards that SGLang labels with tp_rank but no dp_rank.
+            key = frozenset((name, value) for name, value in sample.labels.items() if name != "pp_rank")
+            previous = queues.get(key)
+            # Prefer stage zero. If it is absent, still pick a stage consistently across scrapes.
+            if previous is None or sample.labels.get("pp_rank", "") < previous.labels.get("pp_rank", ""):
+                queues[key] = sample
+        # A queue keeps the same series when a different pipeline stage reports it.
+        metric.samples = [sample._replace(labels=dict(labels)) for labels, sample in queues.items()]
+        return metric
+
+
 STANDARD_RULES: Dict[str, List[MetricOperator]] = {
     EngineType.VLLM.value: [
         RenameMetric(
@@ -71,7 +90,7 @@ STANDARD_RULES: Dict[str, List[MetricOperator]] = {
             StandardMetricNames.GENERATION_TOKENS,
         ),
         # SGLang publishes priority breakdowns beside each scheduler's total.
-        RenameMetric(
+        SGLangWaitingRequests(
             "sglang:num_queue_reqs",
             StandardMetricNames.NUM_REQUESTS_WAITING,
             sample_filter=lambda sample: not sample.labels.get("priority"),
