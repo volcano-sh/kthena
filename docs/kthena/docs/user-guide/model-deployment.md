@@ -33,7 +33,7 @@ Keep the CRD, controller managers and validating webhooks at a compatible versio
 
 The manager checks its webhook configuration flag at startup. If the validating webhook configuration is removed or bypassed, stop reconciliation and check managed objects against a trusted snapshot before resuming. A matching UID alone cannot authenticate changes made during an admission outage.
 
-Verify that the server returns `Hash` on a dry run and after creation. When updating a Hash object, preserve `spec.replicaIdentity` in any full-object replacement. Leave the identity, rank, revision, and scale representative labels to the controller.
+Verify that the server returns `Hash` on a dry run and after creation. When updating a Hash object, preserve `spec.replicaIdentity` in any full-object replacement. Leave the identity, rank, revision, and scale representative labels, the owner references of child objects, and the spec of the PodGroups of a Hash service to the controller.
 
 ### Try a partitioned Hash rollout
 
