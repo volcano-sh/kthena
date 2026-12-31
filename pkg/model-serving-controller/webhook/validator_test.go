@@ -17,13 +17,22 @@ limitations under the License.
 package webhook
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	kubetesting "k8s.io/client-go/testing"
 
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -108,7 +117,7 @@ func TestValidPodNameLength(t *testing.T) {
 }
 
 func TestValidateModelServingMissingReplicasDoesNotPanic(t *testing.T) {
-	validator := NewModelServingValidator()
+	validator := NewModelServingValidator(nil)
 	ms := &workloadv1alpha1.ModelServing{
 		ObjectMeta: v1.ObjectMeta{
 			Name: "valid-name",
@@ -1979,7 +1988,7 @@ func TestValidateEvictionStrategyUpdateRejectsMixedLevels(t *testing.T) {
 		},
 	}
 	old.Spec.Template.Roles[0].EntryTemplate.Spec.Containers = []corev1.Container{{Name: "engine", Image: "test:latest"}}
-	validator := NewModelServingValidator()
+	validator := NewModelServingValidator(nil)
 	current := old.DeepCopy()
 	allowed, reason := validator.validateModelServingUpdate(old, current)
 	assert.True(t, allowed, reason)
@@ -2110,4 +2119,88 @@ func TestLegacyEvictionBudgetAdmissionWarnings(t *testing.T) {
 			assert.Empty(t, corrected.Warnings)
 		})
 	}
+}
+
+func TestPriorityClassAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name, scheduler, old, current string
+		operation                     admissionv1.Operation
+		allow                         bool
+		gets                          int
+	}{
+		{"default scheduler", "default-scheduler", "", "missing", admissionv1.Create, true, 0},
+		{"custom scheduler", "custom", "low", "missing", admissionv1.Update, true, 0},
+		{"omitted", "volcano", "", "", admissionv1.Create, true, 0},
+		{"existing", "volcano", "", "high", admissionv1.Create, true, 1},
+		{"missing", "volcano", "", "missing", admissionv1.Create, false, 1},
+		{"API error", "volcano", "", "unavailable", admissionv1.Create, false, 1},
+		{"set", "volcano", "", "high", admissionv1.Update, true, 1},
+		{"change", "volcano", "low", "high", admissionv1.Update, true, 1},
+		{"change to missing", "volcano", "high", "missing", admissionv1.Update, false, 1},
+		{"unchanged deleted class", "volcano", "missing", "missing", admissionv1.Update, true, 0},
+		{"clear", "volcano", "high", "", admissionv1.Update, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := fake.NewSimpleClientset(&schedulingv1.PriorityClass{ObjectMeta: v1.ObjectMeta{Name: "high"}})
+			if tc.current == "unavailable" {
+				client.PrependReactor("get", "priorityclasses", func(action kubetesting.Action) (bool, runtime.Object, error) {
+					return true, nil, errors.New("API unavailable")
+				})
+			}
+			old := &workloadv1alpha1.ModelServing{
+				ObjectMeta: v1.ObjectMeta{Name: "priority-test"},
+				Spec: workloadv1alpha1.ModelServingSpec{
+					PriorityClassName: tc.old, SchedulerName: tc.scheduler, Replicas: ptr.To[int32](1),
+					Template: workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{{
+						Name: "decode", Replicas: ptr.To[int32](1),
+						EntryTemplate: workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{Name: "main", Image: "image"}},
+						}},
+					}}},
+				},
+			}
+			current := old.DeepCopy()
+			current.Spec.PriorityClassName = tc.current
+			oldRaw, err := json.Marshal(old)
+			require.NoError(t, err)
+			currentRaw, err := json.Marshal(current)
+			require.NoError(t, err)
+			review := admissionv1.AdmissionReview{
+				TypeMeta: v1.TypeMeta{APIVersion: "admission.k8s.io/v1", Kind: "AdmissionReview"},
+				Request: &admissionv1.AdmissionRequest{
+					UID: "priority", Operation: tc.operation,
+					Object: runtime.RawExtension{Raw: currentRaw}, OldObject: runtime.RawExtension{Raw: oldRaw},
+				},
+			}
+			body, err := json.Marshal(review)
+			require.NoError(t, err)
+			request := httptest.NewRequest(http.MethodPost, "/validate", bytes.NewReader(body))
+			request.Header.Set("Content-Type", "application/json")
+			response := httptest.NewRecorder()
+			NewModelServingValidator(client).Handle(response, request)
+			require.Equal(t, http.StatusOK, response.Code)
+			var result admissionv1.AdmissionReview
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &result))
+			require.NotNil(t, result.Response)
+			require.Equal(t, tc.allow, result.Response.Allowed, "%+v", result.Response.Result)
+			require.Len(t, client.Actions(), tc.gets)
+			if !tc.allow {
+				require.Contains(t, result.Response.Result.Message, "spec.priorityClassName")
+				if tc.current == "unavailable" {
+					require.Contains(t, result.Response.Result.Message, "API unavailable")
+				} else {
+					require.Contains(t, result.Response.Result.Message, "Not found")
+				}
+			}
+		})
+	}
+}
+
+func TestPriorityClassAdmissionWithoutClient(t *testing.T) {
+	ms := &workloadv1alpha1.ModelServing{}
+	ms.Spec.SchedulerName = "volcano"
+	ms.Spec.PriorityClassName = "high"
+	errs := NewModelServingValidator(nil).validatePriorityClassExists(t.Context(), nil, ms)
+	require.Len(t, errs, 1)
+	require.Contains(t, errs[0].Error(), "without a Kubernetes client")
 }

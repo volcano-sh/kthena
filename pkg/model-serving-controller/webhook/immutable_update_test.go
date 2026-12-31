@@ -70,7 +70,7 @@ func immutableAdmissionResponse(t *testing.T, oldRaw []byte, current *workloadv1
 	req := httptest.NewRequest(http.MethodPost, "/validate", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
-	NewModelServingValidator().Handle(response, req)
+	NewModelServingValidator(nil).Handle(response, req)
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	var result admissionv1.AdmissionReview
 	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &result))

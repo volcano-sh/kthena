@@ -81,7 +81,7 @@ func TestSchedulerNameImmutableAdmission(t *testing.T) {
 			request := httptest.NewRequest(http.MethodPost, "/validate", bytes.NewReader(body))
 			request.Header.Set("Content-Type", "application/json")
 			response := httptest.NewRecorder()
-			NewModelServingValidator().Handle(response, request)
+			NewModelServingValidator(nil).Handle(response, request)
 			require.Equal(t, http.StatusOK, response.Code)
 			var result admissionv1.AdmissionReview
 			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &result))

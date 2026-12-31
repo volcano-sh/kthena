@@ -289,6 +289,35 @@ func extractQueueName(ms *workloadv1alpha1.ModelServing) string {
 	return ms.Annotations[schedulingv1beta1.QueueNameAnnotationKey]
 }
 
+// extractPriorityClassName returns the gang-level priority class from ModelServing.
+func extractPriorityClassName(ms *workloadv1alpha1.ModelServing) string {
+	if ms == nil {
+		return ""
+	}
+	return ms.Spec.PriorityClassName
+}
+
+const managedPriorityClassAnnotation = "modelserving.volcano.sh/managed-priority-class-name"
+
+// Record the last priority we set so clearing the ModelServing field preserves
+// priorities supplied independently by other PodGroup writers.
+func syncPodGroupPriorityClass(pg *schedulingv1beta1.PodGroup, name string) {
+	if name != "" {
+		if pg.Annotations == nil {
+			pg.Annotations = make(map[string]string)
+		}
+		pg.Annotations[managedPriorityClassAnnotation] = name
+		pg.Spec.PriorityClassName = name
+		return
+	}
+	if last := pg.Annotations[managedPriorityClassAnnotation]; last != "" {
+		if pg.Spec.PriorityClassName == last {
+			pg.Spec.PriorityClassName = ""
+		}
+		delete(pg.Annotations, managedPriorityClassAnnotation)
+	}
+}
+
 // createPodGroup creates a PodGroup for group-level gang scheduling
 func (m *Manager) createPodGroup(ctx context.Context, ms *workloadv1alpha1.ModelServing, podGroupName string) error {
 	// Calculate total pods and resources for this ServingGroup
@@ -315,6 +344,8 @@ func (m *Manager) createPodGroup(ctx context.Context, ms *workloadv1alpha1.Model
 			MinResources: &minResources,
 		},
 	}
+
+	syncPodGroupPriorityClass(podGroup, extractPriorityClassName(ms))
 
 	// Inherit queue name from ModelServing annotations if configured.
 	if queue := extractQueueName(ms); queue != "" {
@@ -468,6 +499,7 @@ func (m *Manager) updatePodGroupIfNeeded(ctx context.Context, existing *scheduli
 		updated := currentPodGroup.DeepCopy()
 		updated.Spec.MinMember = int32(minMember)
 		updated.Spec.MinResources = &minResources
+		syncPodGroupPriorityClass(updated, extractPriorityClassName(ms))
 
 		// Preserve the server-assigned queue unless ModelServing explicitly overrides it.
 		if queue := extractQueueName(ms); queue != "" {
@@ -631,7 +663,8 @@ func syncPodGroupNetworkTopology(ms *workloadv1alpha1.ModelServing, spec *schedu
 }
 
 func hasPodGroupChanged(current, updated *schedulingv1beta1.PodGroup) bool {
-	return !apiequality.Semantic.DeepEqual(current.Spec, updated.Spec)
+	return current.Annotations[managedPriorityClassAnnotation] != updated.Annotations[managedPriorityClassAnnotation] ||
+		!apiequality.Semantic.DeepEqual(current.Spec, updated.Spec)
 }
 
 func appendSubGroupPolicy(ms *workloadv1alpha1.ModelServing, podGroup *schedulingv1beta1.PodGroup, minRoleMember map[string]int32) *schedulingv1beta1.PodGroup {

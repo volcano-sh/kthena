@@ -62,7 +62,7 @@ func bootstrapValidationModelServing(strategy *workloadv1alpha1.BootstrapAcceler
 }
 
 func TestValidateBootstrapAccelerateStrategy(t *testing.T) {
-	validator := NewModelServingValidator()
+	validator := NewModelServingValidator(nil)
 	tests := []struct {
 		name        string
 		mutate      func(*workloadv1alpha1.ModelServing)

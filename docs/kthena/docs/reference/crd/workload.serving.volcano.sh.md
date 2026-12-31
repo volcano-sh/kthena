@@ -646,6 +646,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `replicas` _integer_ | Number of ServingGroups. That is the number of instances that run serving tasks<br />Default to 1. | 1 |  |
 | `schedulerName` _string_ | SchedulerName defines the name of the scheduler used by ModelServing | volcano |  |
+| `priorityClassName` _string_ | PriorityClassName is the priority class applied to the Volcano PodGroup of<br />every ServingGroup in this ModelServing. A PodGroup carries a single<br />priority class for its whole gang, so all ServingGroups share this value.<br />When empty the PodGroup is created without a priority class. The class<br />must exist in the cluster; the webhook rejects unknown names instead of<br />letting the scheduler silently fall back to the default priority. |  |  |
 | `plugins` _[PluginSpec](#pluginspec) array_ | Plugins defines optional plugins that customize serving pods or manage<br />auxiliary resources through controller lifecycle hooks. |  |  |
 | `bootstrapAccelerateStrategy` _[BootstrapAccelerateStrategy](#bootstrapacceleratestrategy)_ | BootstrapAccelerateStrategy creates ServingGroups in source-aware batches<br />for peer-to-peer model weight loading. If unset, creation is unchanged. |  |  |
 | `template` _[ServingGroup](#servinggroup)_ | Template defines the template for ServingGroup |  |  |
