@@ -41,6 +41,9 @@ const (
 	bearerScheme = "Bearer"
 )
 
+// clockSkew is how far a token's nbf or iat may be ahead of the router's clock.
+const clockSkew = time.Minute
+
 // extractTokenFromHeader extracts the Bearer token from the Authorization header
 func extractTokenFromHeader(req *http.Request) string {
 	fields := strings.Fields(req.Header.Get(header))
@@ -100,7 +103,7 @@ func (j *JWTAuthenticator) parseAndValidate(tokenStr string) (jwt.Token, string,
 			jwksValue.Jwks,
 			jws.WithInferAlgorithmFromKey(true),
 		),
-		jwt.WithAcceptableSkew(time.Minute),
+		jwt.WithAcceptableSkew(clockSkew),
 	)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to parse jwt: %w", err)
@@ -224,6 +227,7 @@ func (j *JWTAuthenticator) validateTimeClaims(token jwt.Token) error {
 	return nil
 }
 
+// validateExpiration allows no clockSkew: an expired token is refused at once.
 func (j *JWTAuthenticator) validateExpiration(exp interface{}, now time.Time) error {
 	switch expVal := exp.(type) {
 	case time.Time:
@@ -253,18 +257,18 @@ func (j *JWTAuthenticator) validateExpiration(exp interface{}, now time.Time) er
 func (j *JWTAuthenticator) validateNotBefore(nbf interface{}, now time.Time) error {
 	switch nbfVal := nbf.(type) {
 	case time.Time:
-		if now.Before(nbfVal) {
+		if now.Add(clockSkew).Before(nbfVal) {
 			return fmt.Errorf("token not yet valid")
 		}
 	case float64:
 		nbfTime := time.Unix(int64(nbfVal), 0)
-		if now.Before(nbfTime) {
+		if now.Add(clockSkew).Before(nbfTime) {
 			return fmt.Errorf("token not yet valid")
 		}
 	case json.Number:
 		if nbfInt, err := nbfVal.Int64(); err == nil {
 			nbfTime := time.Unix(nbfInt, 0)
-			if now.Before(nbfTime) {
+			if now.Add(clockSkew).Before(nbfTime) {
 				return fmt.Errorf("token not yet valid")
 			}
 		} else {
@@ -281,18 +285,18 @@ func (j *JWTAuthenticator) validateIssuedAt(iat interface{}, now time.Time) erro
 	case time.Time:
 		// iat should be before or equal to the current time
 		// Allow a 1-minute clock skew
-		if now.Add(1 * time.Minute).Before(iatVal) {
+		if now.Add(clockSkew).Before(iatVal) {
 			return fmt.Errorf("token issued in the future")
 		}
 	case float64:
 		iatTime := time.Unix(int64(iatVal), 0)
-		if now.Add(1 * time.Minute).Before(iatTime) {
+		if now.Add(clockSkew).Before(iatTime) {
 			return fmt.Errorf("token issued in the future")
 		}
 	case json.Number:
 		if iatInt, err := iatVal.Int64(); err == nil {
 			iatTime := time.Unix(iatInt, 0)
-			if now.Add(1 * time.Minute).Before(iatTime) {
+			if now.Add(clockSkew).Before(iatTime) {
 				return fmt.Errorf("token issued in the future")
 			}
 		} else {

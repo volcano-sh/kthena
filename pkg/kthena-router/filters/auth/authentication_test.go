@@ -490,6 +490,12 @@ func TestValidateNotBefore(t *testing.T) {
 		assert.Contains(t, err.Error(), "token not yet valid")
 	})
 
+	t.Run("token within clock skew as time.Time", func(t *testing.T) {
+		nbf := now.Add(30 * time.Second) // within 1 min skew
+		err := authenticator.validateNotBefore(nbf, now)
+		assert.NoError(t, err)
+	})
+
 	t.Run("valid nbf as float64", func(t *testing.T) {
 		nbf := float64(now.Add(-1 * time.Minute).Unix())
 		err := authenticator.validateNotBefore(nbf, now)
@@ -503,6 +509,12 @@ func TestValidateNotBefore(t *testing.T) {
 		assert.Contains(t, err.Error(), "token not yet valid")
 	})
 
+	t.Run("token within clock skew as float64", func(t *testing.T) {
+		nbf := float64(now.Add(30 * time.Second).Unix())
+		err := authenticator.validateNotBefore(nbf, now)
+		assert.NoError(t, err)
+	})
+
 	t.Run("valid nbf as json.Number", func(t *testing.T) {
 		nbf := json.Number(fmt.Sprintf("%d", now.Add(-1*time.Minute).Unix()))
 		err := authenticator.validateNotBefore(nbf, now)
@@ -514,6 +526,12 @@ func TestValidateNotBefore(t *testing.T) {
 		err := authenticator.validateNotBefore(nbf, now)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "token not yet valid")
+	})
+
+	t.Run("token within clock skew as json.Number", func(t *testing.T) {
+		nbf := json.Number(fmt.Sprintf("%d", now.Add(30*time.Second).Unix()))
+		err := authenticator.validateNotBefore(nbf, now)
+		assert.NoError(t, err)
 	})
 
 	t.Run("invalid json.Number", func(t *testing.T) {
@@ -652,9 +670,18 @@ func TestParseAndValidateTimeClaims(t *testing.T) {
 			wantErr: `"exp" not satisfied`,
 		},
 		{
+			name:    "exp 30s ago is refused, exp gets no clock skew",
+			claims:  map[string]any{jwt.ExpirationKey: now.Add(-30 * time.Second)},
+			wantErr: "token has expired",
+		},
+		{
 			name:    "exp missing",
 			claims:  map[string]any{jwt.IssuedAtKey: now},
 			wantErr: "expiration claim (exp) missing",
+		},
+		{
+			name:   "nbf 30s ahead is within the clock skew",
+			claims: map[string]any{jwt.ExpirationKey: exp, jwt.NotBeforeKey: now.Add(30 * time.Second)},
 		},
 		{
 			name:    "nbf in the future",
