@@ -23,6 +23,9 @@ spec:
           image: "{{ .Values.controllerManager.image.repository }}:{{ .Values.controllerManager.image.tag }}"
           args:
             {{- toYaml .Values.controllerManager.image.args | nindent 12 }}
+            {{- if gt (int .Values.controllerManager.replicas) 1 }}
+            - --leader-elect=true
+            {{- end }}
             - --enable-webhook={{ .Values.controllerManager.webhook.enabled }}
             - --enable-eviction-webhook={{ .Values.controllerManager.evictionWebhook.enabled }}
             - --eviction-tracker-ttl={{ .Values.controllerManager.evictionWebhook.trackerTTLSeconds }}s
