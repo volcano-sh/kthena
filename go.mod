@@ -6,7 +6,7 @@ require (
 	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/cespare/xxhash v1.1.0
 	github.com/distribution/reference v0.6.0
-	github.com/gammazero/deque v1.0.0
+	github.com/gammazero/deque v1.2.6
 	github.com/gin-gonic/gin v1.12.0
 	github.com/go-redis/redis/v8 v8.11.5
 	github.com/google/go-cmp v0.7.0
