@@ -1845,17 +1845,19 @@ func (s *store) cleanRequestWaitingQueues(names []string) {
 	}
 }
 
+// sortModelRoutesInPlace orders routes oldest first, then by namespace and name.
+// resourceVersion must not be used as a tie-break: it changes on every write, so
+// editing a route would change which one is selected.
 func sortModelRoutesInPlace(routes []*aiv1alpha1.ModelRoute) {
 	sort.Slice(routes, func(i, j int) bool {
 		ti, tj := routes[i].CreationTimestamp.Time, routes[j].CreationTimestamp.Time
 		if !ti.Equal(tj) {
 			return ti.Before(tj)
 		}
-		ri, rj := routes[i].ResourceVersion, routes[j].ResourceVersion
-		if ri != rj {
-			return ri < rj
+		if routes[i].Namespace != routes[j].Namespace {
+			return routes[i].Namespace < routes[j].Namespace
 		}
-		return routes[i].Namespace+"/"+routes[i].Name < routes[j].Namespace+"/"+routes[j].Name
+		return routes[i].Name < routes[j].Name
 	})
 }
 

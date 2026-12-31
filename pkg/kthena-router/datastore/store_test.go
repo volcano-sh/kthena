@@ -33,6 +33,7 @@ import (
 
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -1777,7 +1778,7 @@ func TestStoreMatchModelTargetForModelServer(t *testing.T) {
 			expectedError:  false,
 		},
 		{
-			name: "duplicate model route - same CreationTimestamp, resourceVersion tie-break prefers older",
+			name: "duplicate model route - same CreationTimestamp, tie-break by namespace/name ignores resourceVersion",
 			setupStore: func() *store {
 				s := &store{
 					routeInfo:  make(map[string]*modelRouteInfo),
@@ -1785,11 +1786,10 @@ func TestStoreMatchModelTargetForModelServer(t *testing.T) {
 					loraRoutes: make(map[string][]*aiv1alpha1.ModelRoute),
 				}
 				baseTime := time.Now()
-				// Older route (smaller resourceVersion = earlier in etcd)
-				older := &aiv1alpha1.ModelRoute{
+				routeZ := &aiv1alpha1.ModelRoute{
 					ObjectMeta: metav1.ObjectMeta{
 						Namespace:         "default",
-						Name:              "z-older-route",
+						Name:              "z-route",
 						CreationTimestamp: metav1.NewTime(baseTime),
 						ResourceVersion:   "10",
 					},
@@ -1799,17 +1799,16 @@ func TestStoreMatchModelTargetForModelServer(t *testing.T) {
 							{
 								Name: "default-rule",
 								TargetModels: []*aiv1alpha1.TargetModel{
-									{ModelServerName: "older-server", Weight: ptr(uint32(100))},
+									{ModelServerName: "z-server", Weight: ptr(uint32(100))},
 								},
 							},
 						},
 					},
 				}
-				// Newer route (larger resourceVersion, created in same second)
-				newer := &aiv1alpha1.ModelRoute{
+				routeA := &aiv1alpha1.ModelRoute{
 					ObjectMeta: metav1.ObjectMeta{
 						Namespace:         "default",
-						Name:              "a-newer-route",
+						Name:              "a-route",
 						CreationTimestamp: metav1.NewTime(baseTime),
 						ResourceVersion:   "11",
 					},
@@ -1819,20 +1818,20 @@ func TestStoreMatchModelTargetForModelServer(t *testing.T) {
 							{
 								Name: "default-rule",
 								TargetModels: []*aiv1alpha1.TargetModel{
-									{ModelServerName: "newer-server", Weight: ptr(uint32(100))},
+									{ModelServerName: "a-server", Weight: ptr(uint32(100))},
 								},
 							},
 						},
 					},
 				}
-				// Add newer first - lexicographic name would wrongly prefer a-newer-route; resourceVersion ensures z-older-route wins
-				s.AddOrUpdateModelRoute(newer)
-				s.AddOrUpdateModelRoute(older)
+				// routeZ has the smaller resourceVersion and is added first, but routeA sorts first by name
+				s.AddOrUpdateModelRoute(routeZ)
+				s.AddOrUpdateModelRoute(routeA)
 				return s
 			},
 			modelName:      "llama2-7b",
 			request:        &http.Request{URL: &url.URL{Path: "/v1/chat/completions"}},
-			expectedServer: types.NamespacedName{Namespace: "default", Name: "older-server"},
+			expectedServer: types.NamespacedName{Namespace: "default", Name: "a-server"},
 			expectedIsLora: false,
 			expectedError:  false,
 		},
@@ -2105,6 +2104,96 @@ func TestAddOrUpdateModelRoute_UpdatesLoraRoutes(t *testing.T) {
 	assert.True(t, exists)
 	_, exists = s.requestWaitingQueue.Load("math-lora")
 	assert.False(t, exists)
+}
+
+// Every write bumps resourceVersion, including metadata-only edits. That must not
+// change which of two ModelRoutes created in the same second serves the model.
+func TestAddOrUpdateModelRoute_EditKeepsSelectedRoute(t *testing.T) {
+	created := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	newRoute := func(name, resourceVersion string) *aiv1alpha1.ModelRoute {
+		return &aiv1alpha1.ModelRoute{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:         "default",
+				Name:              name,
+				CreationTimestamp: created,
+				ResourceVersion:   resourceVersion,
+			},
+			Spec: aiv1alpha1.ModelRouteSpec{
+				ModelName:    "base-model",
+				LoraAdapters: []string{"lora-adapter"},
+				Rules: []*aiv1alpha1.Rule{
+					{
+						Name:         "default-rule",
+						TargetModels: []*aiv1alpha1.TargetModel{{ModelServerName: name + "-server"}},
+					},
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name    string
+		initial []*aiv1alpha1.ModelRoute
+		edited  *aiv1alpha1.ModelRoute
+	}{
+		{
+			name:    "selected route edited",
+			initial: []*aiv1alpha1.ModelRoute{newRoute("route-a", "100"), newRoute("route-b", "101")},
+			edited:  newRoute("route-a", "102"),
+		},
+		{
+			// As strings, "1000" sorts before "998".
+			name:    "other route edited and resourceVersion gains a digit",
+			initial: []*aiv1alpha1.ModelRoute{newRoute("route-a", "998"), newRoute("route-b", "999")},
+			edited:  newRoute("route-b", "1000"),
+		},
+	}
+
+	for _, tt := range tests {
+		for _, model := range []string{"base-model", "lora-adapter"} {
+			t.Run(tt.name+"/"+model, func(t *testing.T) {
+				s := New()
+				selectedServer := func() string {
+					target, _, _, _, err := s.MatchModelTarget(model, &http.Request{URL: &url.URL{Path: "/v1/chat/completions"}}, "")
+					require.NoError(t, err)
+					return target.Name.Name
+				}
+
+				for _, route := range tt.initial {
+					require.NoError(t, s.AddOrUpdateModelRoute(route))
+				}
+				require.Equal(t, "route-a-server", selectedServer())
+
+				require.NoError(t, s.AddOrUpdateModelRoute(tt.edited))
+				assert.Equal(t, "route-a-server", selectedServer())
+			})
+		}
+	}
+}
+
+// The namespace is compared on its own, as HTTPRoute matching does. Joined as
+// "namespace/name", "prod-eu" would sort before "prod" because '-' < '/'.
+func TestAddOrUpdateModelRoute_TieBreakComparesNamespaceFirst(t *testing.T) {
+	created := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	s := New()
+	for _, namespace := range []string{"prod-eu", "prod"} {
+		require.NoError(t, s.AddOrUpdateModelRoute(&aiv1alpha1.ModelRoute{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "route", CreationTimestamp: created},
+			Spec: aiv1alpha1.ModelRouteSpec{
+				ModelName: "base-model",
+				Rules: []*aiv1alpha1.Rule{
+					{
+						Name:         "default-rule",
+						TargetModels: []*aiv1alpha1.TargetModel{{ModelServerName: "server"}},
+					},
+				},
+			},
+		}))
+	}
+
+	target, _, _, _, err := s.MatchModelTarget("base-model", &http.Request{URL: &url.URL{Path: "/v1/chat/completions"}}, "")
+	require.NoError(t, err)
+	assert.Equal(t, types.NamespacedName{Namespace: "prod", Name: "server"}, target.Name)
 }
 
 func TestAddOrUpdateModelRoute_UpdatesGatewayRoutes(t *testing.T) {
