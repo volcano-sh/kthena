@@ -160,6 +160,7 @@ async def test_process_message_keeps_extra_keys_of_map_format():
                 "token_ids": [1, 2, 9, 9, 9, 9, 3, 4],
                 "block_size": 4,
                 "lora_id": None,
+                "lora_name": "my-lora",
                 "extra_keys": [[["content:abc", 2]], ["my-lora", ["content:abc", -2], "salt"]],
             },
         ],
@@ -170,3 +171,4 @@ async def test_process_message_keeps_extra_keys_of_map_format():
     assert len(publisher.events) == 1
     assert publisher.events[0].vllm_event.extra_keys == [
         [["content:abc", 2]], ["my-lora", ["content:abc", -2], "salt"]]
+    assert publisher.events[0].vllm_event.lora_name == "my-lora"

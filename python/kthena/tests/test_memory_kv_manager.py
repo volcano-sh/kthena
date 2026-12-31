@@ -25,6 +25,7 @@ from kthena.runtime.kv_cache_manager import (
     VLLMKVCacheEventHandler,
     VLLMKVCacheRedisManager,
     compute_standardized_hash,
+    has_cache_salt,
     multimodal_block_keys,
     standardize_block_hashes,
 )
@@ -493,3 +494,126 @@ async def test_add_blocks_rejects_extra_keys_not_one_per_block():
     manager = MemoryKVCacheManager()
     assert not await manager.add_blocks(
         "qwen", [111, 222], "pod-1.default", list(range(8)), extra_keys=[None])
+
+
+def test_has_cache_salt():
+    assert not has_cache_salt(None)
+    assert not has_cache_salt([None, [["content:abc", 2]], [b"digest"]])
+    assert has_cache_salt([["tenant-a"], None])
+    assert has_cache_salt([[["content:abc", 2], "tenant-a", b"digest"]])
+
+    # With a LoRA adapter its name is the first key of every block.
+    assert not has_cache_salt([["my-lora"], ["my-lora", ["content:abc", -2]]], lora_name="my-lora")
+    assert has_cache_salt([["my-lora", "tenant-a"], ["my-lora"]], lora_name="my-lora")
+    assert has_cache_salt([["my-lora", "my-lora"], ["my-lora"]], lora_name="my-lora")
+
+
+def _vllm_pipeline(manager):
+    """A vLLM subscriber wired to the KV cache handler, as the runtime does."""
+    handler = VLLMKVCacheEventHandler(manager)
+    subscriber = VLLMZMQSubscriber("pod-1", "qwen")
+    subscriber.event_publisher = EventPublisher()
+    for event_type in (EventType.VLLM_BLOCK_STORED, EventType.VLLM_BLOCK_REMOVED,
+                       EventType.VLLM_ALL_BLOCKS_CLEARED):
+        subscriber.event_publisher.subscribe(event_type, handler)
+
+    async def send(event):
+        await subscriber._process_message(msgspec.msgpack.encode([1.0, [event], None]), "pod-1", "qwen")
+
+    async def store(hashes, token_ids, parent=None, **fields):
+        await send({"type": "BlockStored", "block_hashes": hashes, "parent_block_hash": parent,
+                    "token_ids": token_ids, "block_size": 16, **fields})
+
+    return handler, send, store
+
+
+@pytest.mark.asyncio
+async def test_salted_vllm_blocks_stay_out_of_the_index(caplog):
+    """Same tokens with and without a salt give the same standardized hash.
+
+    The router cannot tell them apart, so a salted request must not be
+    indexed. Only its first block carries the salt; the rest follow through
+    the parent hash.
+    """
+    manager = MemoryKVCacheManager()
+    handler, send, store = _vllm_pipeline(manager)
+
+    def indexed():
+        return set(manager._blocks.get("qwen", {}))
+
+    with caplog.at_level("WARNING"):
+        await store([201, 202], list(range(32)), extra_keys=[["tenant-a"], None])
+        await store([203], list(range(32, 48)), parent=202)
+        await store([204], list(range(48, 64)), parent=203, extra_keys=[None])
+    assert indexed() == set()
+    assert manager.hash_mapping == {}
+    assert "unknown parent" not in caplog.text
+
+    await store([101, 102], list(range(32)))
+    await store([103], list(range(32, 48)), parent=102)
+    assert indexed() == set(GOLDEN_HASHES[:3])
+
+    await send({"type": "BlockRemoved", "block_hashes": [201, 202, 203, 204]})
+    assert indexed() == set(GOLDEN_HASHES[:3])
+    assert handler._salted_hashes == set()
+
+    await send({"type": "BlockRemoved", "block_hashes": [101, 102, 103]})
+    assert indexed() == set()
+
+
+@pytest.mark.asyncio
+async def test_lora_name_is_not_taken_for_a_cache_salt():
+    manager = MemoryKVCacheManager()
+    _, _, store = _vllm_pipeline(manager)
+
+    await store([101, 102], list(range(32)), lora_name="my-lora",
+                extra_keys=[["my-lora"], ["my-lora"]])
+    assert set(manager._blocks["qwen"]) == set(GOLDEN_HASHES[:2])
+
+    await store([201, 202], list(range(32)), lora_name="my-lora",
+                extra_keys=[["my-lora", "tenant-a"], ["my-lora"]])
+    assert set(manager.hash_mapping) == {101, 102}
+
+
+class _RecordingManager:
+    """Stands in for either KV cache manager and records what it is asked."""
+
+    def __init__(self):
+        self.added = []
+        self.removed = []
+        self.cleared = 0
+
+    async def add_blocks(self, block_hashes, **kwargs):
+        self.added.append(block_hashes)
+        return True
+
+    async def remove_blocks(self, block_hashes, **kwargs):
+        self.removed.append(block_hashes)
+        return len(block_hashes)
+
+    async def clear_all_blocks(self, **kwargs):
+        self.cleared += 1
+        return 0
+
+
+@pytest.mark.asyncio
+async def test_salted_vllm_blocks_are_not_removed_from_the_backend():
+    """In Redis mode a removal drops the pod from the block's owners, so the
+    removal of a salted block must not reach the manager at all."""
+    manager = _RecordingManager()
+    handler, send, store = _vllm_pipeline(manager)
+
+    await store([201], list(range(16)), extra_keys=[["tenant-a"]])
+    await store([202], list(range(16, 32)), parent=201)
+    await store([101], list(range(16)))
+    assert manager.added == [[101]]
+
+    await send({"type": "BlockRemoved", "block_hashes": [201]})
+    assert manager.removed == []
+    await send({"type": "BlockRemoved", "block_hashes": [202, 101]})
+    assert manager.removed == [[101]]
+
+    await store([301], list(range(16)), extra_keys=[["tenant-b"]])
+    await send({"type": "AllBlocksCleared"})
+    assert manager.cleared == 1
+    assert handler._salted_hashes == set()
