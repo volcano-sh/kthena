@@ -18,14 +18,11 @@ package controller
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	api "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
@@ -246,22 +243,18 @@ func (c *ModelServingController) adoptCoordinatedSurge(ctx context.Context, ms *
 	if err != nil {
 		return err
 	}
+	var toAdopt []*corev1.Pod
 	for _, pod := range pods {
 		_, ordinal := utils.GetParentNameAndOrdinal(utils.GetRoleID(pod))
 		if ordinal < 0 || ordinal >= roleReplicas(role) || pod.DeletionTimestamp != nil {
 			continue
 		}
-		patch, err := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{
-			"uid": pod.UID, "resourceVersion": pod.ResourceVersion,
-			"annotations": map[string]interface{}{surgeAnnotation: nil},
-		}})
-		if err != nil {
-			return err
-		}
-		if _, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Patch(ctx, pod.Name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
-			return err
-		}
+		toAdopt = append(toAdopt, pod)
 	}
+	// Reuse clearSurgeMarker semantics: UID-only precondition without pinning a
+	// cached resourceVersion, ignoring NotFound/Invalid, and retrying transient errors
+	// asynchronously without blocking the rest of syncModelServing.
+	c.clearSurgeMarker(ctx, ms, toAdopt)
 	return nil
 }
 
