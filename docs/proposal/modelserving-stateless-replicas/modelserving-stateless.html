@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Making ModelServing stateless · Kthena</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#152941;--muted:#52677c;--line:#d9e3e9;--green:#007667;--blue:#2856b4;--purple:#7955ad;--gold:#995108}
+body{margin:0;background:#f2f6f8;color:var(--ink);font:15px/1.58 system-ui,"Microsoft YaHei",sans-serif}
+button,input,select{font:inherit;cursor:pointer;accent-color:var(--green)}
+button,select{border:1px solid var(--line);border-radius:9px;background:white;color:inherit;padding:8px 14px}
+button:hover:not(:disabled){border-color:#479b9a;box-shadow:0 2px 7px #17474f14}
+button:disabled{opacity:.45;cursor:default}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #ecaa43;outline-offset:3px}
+button[aria-pressed=true],.solid{background:var(--ink);color:white;border-color:var(--ink)}
+button.go{background:var(--green);color:white;border-color:var(--green)}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(24px,2.35vw,36px);letter-spacing:-.035em}h2{font-size:18px}h3{font-size:15px}
+small,.sub{color:var(--muted);font-size:13px}
+code,.num,.id{font:600 14px/1.5 ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+header{background:#10243b;color:#fff}
+.wrap{max-width:1360px;margin:auto;padding:0 4vw}
+header .wrap,.row,footer{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
+header .wrap{padding-block:14px}header b{color:#7ee7d6;letter-spacing:2px}header span{font-size:13px;color:#d4e1eb}
+header button{background:transparent;color:#fff;padding:4px 11px;border-color:#52677c;font-size:13px}
+header button[aria-pressed=true]{background:#7ee7d6;color:#10243b;border-color:#7ee7d6;font-weight:700}
+.head-tools{display:flex;align-items:center;gap:6px}
+nav{display:flex;overflow:auto;gap:22px;border-bottom:1px solid var(--line)}
+nav button{flex:none;background:none;border:none;color:var(--muted);border-bottom:3px solid transparent;border-radius:0;padding:15px 2px}
+nav button[aria-current=page]{color:var(--green);border-color:var(--green);font-weight:700}
+nav button span{font:12px monospace;margin-right:7px}
+.heading{margin:20px 0 16px}.heading p{color:var(--muted);margin-top:4px}
+.box{padding:20px;background:white;border:1px solid var(--line);border-radius:16px;min-width:0}
+.grid{display:grid;grid-template-columns:minmax(0,2.1fr) minmax(290px,1fr);gap:16px}
+.stack{display:grid;gap:14px;align-content:start;min-width:0}
+.toolbar,.pills{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.pills button{font-size:14px;padding:6px 11px}
+.canvas{background-color:#f7fafb;background-image:radial-gradient(#d9e3e9 .9px,transparent .9px);background-size:14px 14px}
+.root{background:#163250;color:white;margin:auto;border-radius:10px;width:fit-content;padding:10px 24px;text-align:center}
+.root small{color:#9edfd6;display:block}
+.branch{height:26px;width:50%;margin:auto;border-bottom:2px solid #92a8ba;position:relative}
+.branch:before{content:"";height:100%;border-left:2px solid #92a8ba;position:absolute;left:50%}
+.groups{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.sg{position:relative;padding:12px;border:1px solid #b9cbdc;background:#eef4fa;border-radius:13px;margin-top:14px}
+.sg:before{content:"";position:absolute;bottom:100%;height:16px;left:50%;border-left:2px solid #92a8ba}
+.sg.active{border-color:#298779;background:#def4ef}
+.role{background:white;border:1px solid #dce5ee;border-radius:9px;padding:9px 11px;margin-top:8px}
+.role.active{border-color:#9474c4;box-shadow:0 0 0 1px #9474c4}
+.pods{display:flex;gap:6px;margin-top:6px}.pods button{flex:1;padding:5px;font-size:13px}
+.tag{font:600 12px/1.6 ui-monospace,monospace;border-radius:6px;background:#e9eff6;padding:3px 7px}
+.n0{color:var(--blue);background:#e8efff}.n1{color:var(--green);background:#d6f4eb}.n2{color:var(--purple);background:#f1eafa}.n3{color:var(--gold);background:#fff0d7}
+.name{display:flex;flex-wrap:wrap;align-items:center;gap:3px;margin:12px 0}
+.name button{font:600 clamp(15px,1.6vw,22px) monospace;border:0;padding:7px 9px}
+.name button.chosen{outline:2px solid currentColor;outline-offset:1px}
+.part{display:grid;grid-template-columns:auto 1fr;align-items:center;gap:10px;margin-top:10px}
+.pod-labels{display:block;margin-top:8px;font-weight:400}
+.pod-labels span{display:block;padding:3px 6px;border-radius:4px}
+.pod-labels b{display:inline-block}
+.callout{color:#dce7f4;background:#142e49;border:0}.callout small{color:#90e5d7;letter-spacing:.06em}.callout h2{color:white;margin:5px 0 8px}
+.note{margin-top:14px;border-left:3px solid #229888;padding-left:12px;color:#3f566a}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(116px,1fr));gap:10px;margin:20px 0}
+.tile{padding:14px;border:1px solid #cbdaec;border-top:4px solid var(--blue);border-radius:11px;background:#f3f7ff;min-width:0}
+.tile.B{background:#e9f8f3;border-color:#a7d9cc;border-top-color:var(--green)}
+.tile.C{background:#f4eeff;border-color:#d1c4ed;border-top-color:var(--purple)}
+.tile.wait{background:#fffaed;border:2px dashed #d8a54c}
+.tile.exit{background:#fff0ef;border:2px dashed #d47973}
+.tile b{font-size:23px;display:block}.tile small{display:block;margin-top:8px}
+.tile .id{font-size:13px}.tile.focus{box-shadow:0 0 0 2px #0e937f}
+.burst{display:grid;grid-template-columns:repeat(auto-fit,minmax(98px,1fr));gap:6px;margin:10px 0}
+.burst .tile{padding:8px;text-align:center}
+.burst .tile small{margin:2px 0 0;font-size:12px}
+.burst .tile.focus{background:#e4faf2;border-color:var(--green);box-shadow:none;color:var(--green)}
+.burst-bar{display:flex;position:relative;height:26px;margin:9px 0 17px;background:#e6edf4;border-radius:6px}
+.burst-bar span{font:12px/26px system-ui;text-align:center;white-space:nowrap}
+.burst-bar i{position:absolute;top:-4px;bottom:-4px;width:3px;background:#162d48}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:14px}
+.stats div{padding:12px;background:#f3f6fa;border-radius:10px}.stats b{font-size:26px;display:block;font-variant-numeric:tabular-nums}
+.track{height:7px;border-radius:5px;background:#e3ebef;overflow:hidden;margin:16px 0}
+.track i{display:block;height:100%;background:#179482;transition:width .2s}
+.range{display:flex;gap:14px;align-items:center;margin:18px 0}.range input{flex:1;min-width:60px}
+.range output{min-width:52px;text-align:center;font:bold 20px monospace}
+.meter{margin:12px 0;background:var(--ink);border-radius:9px;padding:14px;color:#d0f8ed}
+.blocks{display:flex;gap:4px;margin:10px 0}
+.blocks i{font:600 13px/37px monospace;flex:1;text-align:center;border-radius:5px;color:#fff;background:#466dbc}
+.blocks i.B{background:#078571}.blocks i.pending{background:#fff0d7;border:1px dashed #c77b1b;color:#7a440b}
+.lane{margin-top:18px;border-top:1px solid var(--line);padding-top:14px}
+.lane button{padding:5px 11px;font-size:14px}
+.good{color:var(--green);font-weight:650}
+.step{display:flex;gap:6px;flex-wrap:wrap;margin-top:15px}
+.step button{padding:4px 9px;font-size:13px}
+footer{border-top:1px solid var(--line);padding:15px 0 22px;margin-top:18px}
+.switch{display:flex;gap:8px;flex-wrap:wrap}.switch button{font-size:14px}
+.legend{display:inline-flex;gap:12px;flex-wrap:wrap;color:var(--muted);font-size:13px}
+.legend b{color:var(--blue)}.legend b+b{color:var(--green)}
+@media(max-width:940px){.grid{grid-template-columns:1fr}.wrap{padding-inline:18px}.box{padding:16px}nav{gap:16px}.heading{margin-top:14px}}
+@media(max-width:570px){.groups{grid-template-columns:1fr}.branch,.sg:before{display:none}.wrap{padding-inline:12px}.box{padding:12px}.stats div{padding:8px}.stats b{font-size:20px}.name button{font-size:14px;padding:5px}.blocks{gap:2px}header span{display:none}footer small{order:3}.sg{margin-top:9px}nav button{padding:11px 1px}}
+</style>
+</head>
+<body>
+<header><div class="wrap"><div><b>KTHENA</b>　Making ModelServing stateless</div><span id="subtitle"></span><div class="head-tools"><button id="lang-en" data-lang="en">EN</button><button id="lang-zh" data-lang="zh">中文</button><button id="full"></button></div></div></header>
+<div class="wrap">
+<nav aria-label="Walkthrough sections"></nav>
+<main><div class="heading"><h1 id="title"></h1><p id="intro"></p></div><div id="demo"></div></main>
+<footer><button id="prev"></button><small id="page"></small><div class="toolbar"><button id="reset"></button><button id="next" class="solid"></button></div></footer>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+let lang=(()=>{
+ const q=new URLSearchParams(location.search).get('lang');
+ if(q==='zh'||q==='en')return q;
+ try{const s=localStorage.getItem('kthena-stateless-lang');if(s==='zh'||s==='en')return s}catch{}
+ return 'en';
+})();
+const t=(zh,en)=>lang==='en'?en:zh;
+const getPages=()=>[
+ [t('架构与身份','Architecture'),t('不再固定副本的位置，仍保留组内的顺序','Decouple replica identity from ordinals, keep ranks ordered'),t('点击任意 Pod 看名字如何组成。Hash 表示副本身份，不是模型版本；同一份 Role 内的 rank 仍然有序。','Click any Pod to inspect its name. Hashes identify replicas rather than model versions; ranks within a Role copy remain ordered.')],
+ ['Scale',t('缩掉不合适的副本，扩容时不必补回旧编号','Remove unsuitable replicas without refilling old ordinals'),t('先看三个同版副本：中间一份 unReady。缩到两份，再扩回三份，观察哪些身份被保留。','Start with three replicas of the same version where the middle one is unReady. Scale down to two, then back to three, and watch which identities survive.')],
+ [t('缩容后急扩','Rapid Scale-Up'),t('流量突然回升，旧副本还在退出','Traffic spikes back while old replicas are still terminating'),t('4 → 2 → 4：缩容仅 10 秒，流量就回来了。对比同一批旧副本退出期间，两种身份模式何时能恢复 4 份服务能力。','4 → 2 → 4: traffic returns 10s after scale-down. Compare when each identity mode restores 4 Ready replicas while old ones terminate.')],
+ ['RollingUpdate',t('用一个额外位置更新三份模型','Roll out three replicas with one surge slot'),t('普通整组发布：N = 3，maxSurge = 1，maxUnavailable = 0。先建后退，第一份预热完成的 B 可以一直留下。','Whole-group rollout: N = 3, maxSurge = 1, maxUnavailable = 0. Create before retiring so the first warm B stays in service.')],
+ ['Partition',t('改变分区，控制新旧版本各留多少份','Adjust partition to control stable and target counts'),t('灰度期间 A 是稳定版，B 是发布目标。选择新的 partition，再逐份执行替换，观察放量或回滚。','During a rollout, A is the stable version and B is the target. Change partition and step through replacements to advance or roll back.')],
+ ['maxSkew',t('让 Prefill 和 Decode 协调换版','Coordinate Prefill and Decode rollouts with maxSkew'),t('同一个 SG 内，每个 Role 各有 12 份。切换正向发布与回滚，对比同一快照下谁能先走一步。','Within one SG, each Role has 12 copies. Switch between rolling update and rolling back on the same snapshot to see which Role advances.')],
+ [t('连续发布','Superseding Revision'),t('B 还没发完，就发布了 C','Publish C before B finishes rolling out'),t('上次全量成功的是 A，最新目标是 C。只计算最终需要多少份，不先完成 B，也不把所有 B 回退为 A。','A is the last fully successful version and C is the new target. Reconcile directly toward final quotas without finishing B or rolling all B back to A.')],
+ [t('故障恢复','Recovery'),t('同样少一个 Worker，为什么恢复范围不同？','Why does losing one Worker trigger different recovery scopes?'),t('切换缺员前的状态和恢复策略。这里演示的是 recoveryPolicy，不是更新方法。','Switch the prior state and recoveryPolicy to compare outcomes. This illustrates recoveryPolicy, not rollout update methods.')]
+];
+let index=0,state={},ticker=null;
+const num=n=>String(n).padStart(2,'0');
+const btn=(text,act,style='',disabled=false)=>`<button data-act="${act}" class="${style}" ${disabled?'disabled':''}>${text}</button>`;
+const options=(names,active,key)=>`<div class="pills">${names.map((n,i)=>`<button data-act="${key}:${i}" aria-pressed="${i===active}">${n}</button>`).join('')}</div>`;
+const stats=items=>`<div class="stats">${items.map(([k,v])=>`<div><small>${k}</small><b>${v}</b></div>`).join('')}</div>`;
+const aside=(caption,title,text)=>`<div class="box callout"><small>${caption}</small><h2>${title}</h2><p>${text}</p></div>`;
+const box=body=>`<div class="box">${body}</div>`;
+const grid=(left,right)=>`<div class="grid"><div class="stack">${left}</div><div class="stack">${right}</div></div>`;
+const legend=()=>`<span class="legend"><b>● ${t('A 稳定版','A Stable')}</b><b>● ${t('B 目标版','B Target')}</b></span>`;
+const tile=(id,v='A',status='Ready',style='')=>`<div class="tile ${v} ${style}"><span class="id">${id}</span><b>${t(v+' 版','Ver '+v)}</b><small>${status}</small></div>`;
+const tiles=content=>`<div class="tiles">${content}</div>`;
+const groupIDs=['gx7k2p','gb4n6w','gc6t2y','gu5s7j','gv4a3e','gw3n2y','gy7c3a','gz6u2v'];
+const roleIDs=[['rp6m3k','rh4q2m','rb3n6w'],['rf4t2x','rd6p2k','rn5s7t']];
+const parts=['msName','servinggroupHash','roleHash','roleindex'];
+function architecture(){
+ const {g,r,rank,part}=state;
+ const G=groupIDs[g], R=roleIDs[g][r];
+ const values=['deepseek-v3',G,R,rank];
+ const labelPanel=box(`<h3>${t('从标签读取归属，不拆解名字','Read ownership from labels, not Pod names')}</h3>
+ <small>${t('固定示例：','Fixed example: ')}<code>deepseek-v3-gx7k2p-rh4q2m-0</code> (${t('Decode 入口','Decode Entry')})</small>
+ <code class="pod-labels">
+ <span>modelserving.volcano.sh/name: <b>deepseek-v3</b></span>
+ <span>modelserving.volcano.sh/group-name: <b>deepseek-v3-gx7k2p</b></span>
+ <span>modelserving.volcano.sh/role: <b>decode</b></span>
+ <span>modelserving.volcano.sh/role-id: <b>rh4q2m</b></span>
+ <span>modelserving.volcano.sh/rank: <b>"0"</b></span>
+ <span>modelserving.volcano.sh/entry: <b>"true"</b></span>
+ </code><small>${t('rank 对应 WORKER_INDEX。只有 rank 0 的入口 Pod 带有 entry 标签。','rank maps to WORKER_INDEX. Only the rank-0 entry Pod carries the entry label.')}</small>`);
+ const explanations=[
+  ['ModelServing',t('两组都属于同一个 ModelServing。它是 Pod、PodGroup 和受管 Service 的直接 Kubernetes Owner。','Both groups belong to the same ModelServing. It is the direct Kubernetes controller owner of Pods, PodGroups and managed Services.')],
+  ['ServingGroup',t('组 ID 在同一个 ModelServing 内唯一。同组所有 Pod 共用 group-name，启用 Volcano 时它也是 PodGroup 名。','Unique within the ModelServing. All Pods in the group share group-name, which is also the Volcano PodGroup name when enabled.')],
+  [t('Role 副本','Role copy'),t('role-id 就是 roleHash。同组内即使 Role 名不同，副本 ID 也不能重复。替换一份 Role 不改变组身份。','role-id stores roleHash. It must be unique across the SG even across different Role names. Replacing one Role copy keeps the group identity.')],
+  ['Pod rank',t('0 是 Entry，1…W 是 Worker。只补缺失的 rank 时复用名称，但新 Pod 的 UID 不同。','0 is the entry and 1…W are workers. Refilling a missing rank reuses the Pod name with a new Pod UID.')]
+ ];
+ const graph=[0,1].map(i=>`<div class="sg ${g===i?'active':''}"><div class="row"><b>SG · ${groupIDs[i]}</b><span class="tag n1">PodGroup × 1</span></div>${roleIDs[i].map((id,j)=>`<div class="role ${g===i&&r===j?'active':''}"><div class="row"><b>${j?'Decode':'Prefill'}</b><span class="tag n2">${id}</span></div><div class="pods">${[0,1].map(k=>`<button data-act="pod:${i}${j}${k}" aria-pressed="${g===i&&r===j&&rank===k}">${k?'Worker · 1':'Entry · 0'}</button>`).join('')}</div></div>`).join('')}</div>`).join('');
+ return grid(`<div class="box canvas"><div class="root"><small>ModelServing · Hash</small><b>deepseek-v3</b></div><div class="branch"></div><div class="groups">${graph}</div><p class="note">${t('逻辑层级：2 个 SG × 每组 3 份 Role × 每份 2 个 Pod。SG 和 Role 是内存中的管理单元，不是新增 CR。','Logical hierarchy: 2 SGs × 3 Role copies each × 2 Pods per copy. SG and Role states live in controller memory, not new CRs.')}</p></div>`+labelPanel,
+ box(`<h2>${t('拆解所选 Pod 名','Inspect selected Pod name')}</h2><code>${parts.join('-')}</code><div class="name">${values.map((v,i)=>`<button data-act="part:${i}" class="n${i} ${i===part?'chosen':''}">${v}</button>`).join('-')}</div><small>${t('点击彩色片段查看它代表的资源','Click a highlighted segment to see what it represents')}</small>${parts.map((p,i)=>`<div class="part"><span class="tag n${i}">${p}</span><code>${values[i]}</code></div>`).join('')}`)+
+ aside(parts[part],...explanations[part])+
+ box(`<h3>${t('如何确认是同一个成员？','How is a logical member identified?')}</h3><p>${t('先核对 ModelServing 的 Owner UID，再按 group-name、role、role-id 和 rank 识别成员，不解析 Pod 名称。','Verify the ModelServing owner UID first, then match group-name, role, role-id and rank labels without parsing Pod names.')}</p><p class="note">${t('Hash 本身就是副本 ID，不另存长 ID。分配时避开仍在使用、退出或清理中的身份；重试同一次创建时沿用原名。','The hash is the replica ID itself—no separate long ID. Allocation avoids active, terminating or cleaning IDs; retries of the same create reuse the name.')}</p>`));
+}
+function scale(){
+ const {step:i,scope}=state;
+ const frames=[
+  [t('原有三份','Three initial copies'),t('同一版本，只有中间一份 unReady。','Same version; only the middle copy is unReady.'),['Ready','Pending','Ready']],
+  [t('目标降至两份','Scale down to 2'),t('选择 unReady 的副本删除，不影响另两份健康容量。','Retire the unReady copy without disturbing the two healthy replicas.'),['Ready','Terminating','Ready']],
+  [t('缩容完成','Scale-down complete'),t('已退出的身份无需补位。保留两份原有副本。','The removed identity leaves no gap to refill. Both surviving copies stay intact.'),['Ready','','Ready']],
+  [t('目标增至三份','Scale up to 3'),t('分配全新身份，不重新排列原有副本。','Allocate a fresh identity without moving or renaming the surviving copies.'),['Ready','','Ready','Starting']],
+  [t('扩容完成','Scale-up complete'),t('幸存副本始终不变，新副本就绪后恢复三份容量。','Survivors never change; full capacity returns once the new copy is Ready.'),['Ready','','Ready','Ready']]
+ ];
+ const [title,desc,list]=frames[i],ids=scope?['rh4q2m','rb3n6w','rd6p2k','rf7v4a']:groupIDs;
+ const steps=[t('缩到 2 份','Scale to 2'),t('确认已删除','Finish delete'),t('扩到 3 份','Scale to 3'),t('标记 Ready','Mark Ready'),t('重新演示','Restart')];
+ return grid(box(`<div class="row">${options([t('整组扩缩','ServingGroup scale'),t('组内 Decode 扩缩','In-group Decode scale')],scope,'scope')}<small>${t(`步骤 ${i+1} / 5`,`Step ${i+1} / 5`)}</small></div>${stats([[t('目标副本','Desired'),[3,2,2,3,3][i]],[t('实际在场','Present'),list.filter(Boolean).length],['Ready',list.filter(x=>x==='Ready').length]])}
+ <p class="note">${scope?t('SG gx7k2p · Prefill 不变 · 原 PodGroup 保留','SG gx7k2p · Prefill untouched · PodGroup retained'):t('ModelServing · 每张卡片是一组 ServingGroup','ModelServing · each card is one ServingGroup')}</p>
+ ${tiles(list.map((s,k)=>s?tile(ids[k],'A',s,s==='Terminating'?'exit':s!=='Ready'?'wait':k===3?'focus':''):'').join(''))}
+ <div class="toolbar">${btn(t('← 上一步','← Back'),'back','',!i)}${btn(steps[i],'advance','go')}</div>`),
+ aside('SCALE · '+num(i+1),title,desc)+box(`<h3>${t('缩容先选版本，再选副本','Select surplus versions first, then pick victims')}</h3><p>${t('先排除没有多余份额的版本和不能安全退出的副本。其余候选先看不可调度、未就绪、健康，再比较删除成本和装箱策略。','Filter out versions not above quota and protected copies. Among eligible victims, prefer unschedulable, then unready, then healthy, followed by deletion cost and bin-packing.')}</p><p class="note">${t('扩容可以直接利用发布期间已有的额外副本。更快获得容量是身份可互换的收益，而不是固定的时延保证。','An existing surge replica can satisfy a scale-up. Faster capacity recovery is a benefit of interchangeable identities, not a hard latency SLA.')}</p>`));
+}
+const burstTimes=[0,10,20,35,50,60,70,90,110,120,130,140,160];
+function burst(){
+ const {step,limited}=state,tSec=burstTimes[step],desired=tSec===10?2:4;
+ const exits=[90,120],warm=40;
+ const launch=limited?exits:[20,20];
+ const full=launch[1]+warm;
+ function lane(hash){
+  const starts=hash?launch:exits;
+  const ids=hash?groupIDs:['SG-0','SG-1','SG-2','SG-3'];
+  const card=(id,status,style='')=>`<div class="tile ${style}"><code>${id}</code><small>${status}</small></div>`;
+  const cards=ids.slice(0,tSec===0?4:2).map(id=>card(id,'Ready'));
+  let ready=cards.length;
+  if(tSec>=10)exits.forEach((end,j)=>{
+   if(tSec<end)cards.push(card(ids[j+2],'Terminating','exit'));
+  });
+  if(tSec>=20)starts.forEach((start,j)=>{
+   if(tSec<start)return;
+   const done=tSec>=start+warm;
+   if(done)ready++;
+   cards.push(card(ids[j+(hash?4:2)],done?t('新建 · Ready','New · Ready'):t(`预热剩 ${start+warm-tSec}s`,`Warmup ${start+warm-tSec}s left`),done?'focus':'wait'));
+  });
+  const waiting=tSec>=20?starts.filter(start=>start>tSec).length:0;
+  const message=waiting?(hash?t(`${waiting} 份等待容量释放`,`${waiting} copy(s) waiting for capacity`):t(`等待 ${tSec<90?'SG-2、':''}SG-3 的旧对象删除，才能复用原名`,`Waiting for ${tSec<90?'SG-2 and ':''}SG-3 to finish terminating before reusing ordinals`)):
+   tSec<20?(tSec?t('退出中的副本不再接收新请求','Terminating copies no longer serve new traffic'):t('四份副本均在提供服务','All four copies are serving traffic')):
+   ready<4?t('新副本正在加载模型，尚不能接收请求','New copies are loading weights and not Ready yet'):hash&&tSec<120?t('已恢复满容量，旧副本仍可继续退出','Full capacity restored while old copies finish draining'):t('已恢复满容量','Full capacity restored');
+  return `<div class="lane"><div class="row"><h2>${hash?t('Hash · 分配新身份','Hash · Fresh identities'):t('Index · 复用原序号','Index · Reuse ordinals')}</h2><span>${t('实际占用','Occupied')} ${cards.length} / ${limited?4:6}　<b class="good">Ready ${ready} / ${desired}</b></span></div>
+   <div class="burst">${cards.join('')}</div><div class="sub">${message}</div></div>`;
+ }
+ function bar(name,start){
+  return `<div class="row"><b>${name}</b><small>${t(`扩容后 ${start+warm-20}s 恢复`,`Ready ${start+warm-20}s after scale-up`)}</small></div>
+  <div class="burst-bar" aria-label="${name} ${t('最后一份副本的启动时间线','final replica timeline')}">
+  <span style="width:12.5%"></span>${start>20?`<span class="n3" style="width:62.5%">${t('等待 100s','Wait 100s')}</span>`:''}<span class="n0" style="width:25%">${t('预热 40s','Warm 40s')}</span>
+  ${start===20?`<span class="n1" style="width:62.5%">${t('已恢复 4 份','4 Ready')}</span>`:''}<i style="left:${100*tSec/160}%"></i></div>`;
+ }
+ const story=tSec===0?t('四份同版 ServingGroup 正在服务。两条路径采用相同的退出和预热耗时。','Four ServingGroups of the same version are serving. Both modes share the same drain and warmup durations.'):
+  tSec===10?t('缩到两份。另两份停止接收新请求，仍在处理存量请求和清理资源，分别在第 90 秒和第 120 秒消失。','Scale down to 2. Two copies stop taking new requests while draining and disappear at T+90s and T+120s.'):
+  tSec<120?(limited?t('两种模式都要等空位。每释放一个位置才能启动一份；Hash 不需要原名，但不能凭空增加 GPU。','Both modes wait for free slots. Hash avoids name blocking, but cannot create GPUs out of thin air.'):
+  tSec<60?t('旧名字仍被占用。Hash 在第 20 秒用两个新 ID 启动副本，把模型预热和旧副本退出重叠起来。','Old ordinals are still occupied. Hash launches two fresh IDs at T+20s, overlapping warmup with termination.'):
+  tSec<90?t('两份新 Hash 副本已就绪。此时两份旧副本仍在退出，Index 还不能复用任何一个名字。','Both new Hash copies are Ready while old ones are still terminating; Index cannot reuse either ordinal yet.'):
+  t('SG-2 已释放，Index 开始预热第一份。SG-3 仍在退出。','SG-2 is gone, so Index starts warming its first replacement while SG-3 is still terminating.')):
+  tSec<160?t('SG-3 的旧对象已消失，最后一份副本从第 120 秒开始预热。','SG-3 is gone; the final replacement begins warming up at T+120s.'):t('两条路径都恢复了四份。幸存的两份始终不动，Hash 不需要再把新副本搬回旧位置。','Both modes reach 4 Ready copies. Survivors never move, and Hash never relocates new copies back to old slots.');
+ const last=step===burstTimes.length-1;
+ return grid(box(`<div class="row"><h2>T + ${tSec}s　·　${t(`目标 ${desired} 份`,`Desired ${desired}`)}</h2>${options([t('可容纳 6 份','Capacity 6'),t('仅容纳 4 份','Capacity 4')],limited,'limited')}</div>
+ ${lane(false)}${lane(true)}
+ <div class="step">${burstTimes.map((sec,i)=>`<button data-act="jump:${i}" aria-pressed="${i===step}">${sec}s</button>`).join('')}</div>
+ <div class="toolbar" style="margin-top:14px">${btn(t('上一步','Back'),'back','',!step)}${btn(last?t('重新演示','Restart'):step===0?t('缩到 2 份','Scale to 2'):step===1?t('立即扩回 4 份','Scale back to 4'):t('下一步 →','Next →'),'advance','go')}${btn(ticker?t('暂停','Pause'):t('▶ 自动播放','▶ Auto play'),'play')}</div>`),
+ aside('4 → 2 → 4 · T + '+tSec+'s',tSec===0?t('稳定运行','Steady state'):tSec===10?t('开始缩容','Scale-down starts'):tSec===20?t('扩容请求到达','Scale-up arrives'):tSec===160?t('恢复完成','Recovered'):t(`当前目标：${desired} 份 Ready`,`Target: ${desired} Ready`),story)+
+ box(`<h2>${limited?t('容量不足，恢复时间相同','No spare capacity: same recovery time'):t(`Hash 提前 ${160-full} 秒恢复`,`Hash recovers ${160-full}s earlier`)}</h2><small>${t('示例推演，非实测。黑线为当前时刻。','Illustrative timeline. Vertical bar marks current time.')}</small>
+ <div class="lane">${bar('Index',120)}${bar('Hash',launch[1])}</div>
+ <p>${t('从第 20 秒扩容开始计时，比较最后一份副本何时 Ready。两边的模型预热都需要 40 秒。','Measured from T+20s when scale-up arrives. Both modes take 40s to warm up a model.')}</p>
+ <p class="note">${t('Terminating 仍占物理位置。上限同时考虑调度资源和控制器预算。Hash 省去的是等待原名释放的时间，不是模型加载时间。','Terminating copies still occupy physical capacity. Hash eliminates waiting on ordinal release, not model load time.')}</p>`));
+}
+function rolling(){
+ const i=state.step, done=Math.floor(i/4),phase=i%4;
+ const old=groupIDs.slice(0,3-done),fresh=groupIDs.slice(3,3+done+(phase?1:0));
+ const count=old.length+fresh.length;
+ const desc=[t('有一个空位，可以先启动一份 B。','One surge slot is free, so start a new B copy first.'),t('B 已占用空位，但还不能提供容量。此时退出一个健康 A 会低于三组可用的下限。','B occupies the surge slot but is not Ready yet. Retiring a healthy A now would breach maxUnavailable = 0.'),t('新 B 已 Ready，现在可以退出一份 A。','The new B is Ready; retiring one A now keeps 3 groups available.'),t('退出中的 A 仍占物理位置。等它实际消失，才能再次使用这个空位。','Terminating A still holds physical capacity. Wait until it disappears before reusing the surge slot.')];
+ const lab=[t('启动新 B','Start new B'),t('等待 B Ready','Wait for B Ready'),t('允许退出 A','Retire one A'),t('等待 A 消失','Wait for A exit')];
+ return grid(box(`<div class="row"><h2>${i===12?t('全部完成','Rollout complete'):t(`第 ${done+1} 轮 · ${lab[phase]}`,`Round ${done+1} · ${lab[phase]}`)}</h2>${legend()}</div>
+ ${stats([[t('物理占用','Physical slots'),`${count} / 4`],[t('可用组数','Available'),phase===2?4:3],[t('B 累计冷启动','B cold starts'),fresh.length]])}
+ ${tiles(old.map((id,k)=>phase===3&&k===old.length-1?tile(id,'A','Terminating','exit'):tile(id)).join('')+fresh.map((id,k)=>phase===1&&k===fresh.length-1?tile(id,'B','Starting','wait'):tile(id,'B',k===0?t('Ready · 首份 B','Ready · first B'):'Ready','')).join(''))}
+ <div class="range"><input aria-label="${t('发布时间线','Rollout timeline')}" type="range" min="0" max="12" value="${i}" id="timeline"><output>${i}/12</output></div><div class="toolbar">${btn(t('上一步','Back'),'back','',i===0)}${btn(i===12?t('从头开始','Restart'):[t('创建 B','Create B'),t('B 已就绪','Mark B Ready'),t('删除 A','Delete A'),t('A 已消失','Finish A exit')][phase],'advance','go')}${btn(ticker?t('暂停','Pause'):t('▶ 自动播放','▶ Auto play'),'play')}</div>`),
+ aside('ROLLING UPDATE',i===12?t('首份 B 仍在服务','First warm B stays in service'):lab[phase],i===12?t('三次冷启动完成三组换版。无需额外创建第四份 B，也不用回收已经预热的 gu5s7j。','Three cold starts replace all three groups. No fourth B is needed, and the already-warm gu5s7j stays serving.'):desc[phase])+
+ box(`<h3>${t('为什么 Hash 少一次冷启动？','Why does Hash save a cold start?')}</h3><p>${t('若要求恢复原有三个序号，临时位置上的 B 可能要被替换。Hash 只关心版本和数量，额外位置是容量，不是临时身份。','Restoring fixed ordinals can force replacing a temporary surge copy. Hash tracks version counts only, so a surge copy is permanent capacity.')}</p><p class="note">${t('示例：Index 归位路径 4 次，Hash 3 次。前提是没有故障、扩缩容或额外重试。','Example: 4 cold starts on an ordinal return path vs. 3 with Hash, assuming no failures, scaling or retries.')}</p>`));
+}
+function partition(){
+ const {p,units,promoted}=state, a=units.filter(u=>u.v==='A').length;
+ const delta=promoted?0:p-a;
+ const dir=delta>0?'B → A':'A → B';
+ return grid(box(`<div class="row"><h2>${t('固定 5 个 SG','Fixed 5 ServingGroups')}</h2>${legend()}</div>
+ <div class="range"><label for="part">partition</label><input id="part" type="range" min="0" max="5" value="${p}"><output>${p}</output></div>
+ ${options(['0','1','2','3','4','5'],p,'p')}
+ ${stats([[t('当前配比','Current mix'),`${a}A + ${5-a}B`],[t('目标配比','Target mix'),promoted?'5B':`${p}A + ${5-p}B`],[t('还需替换','Remaining'),Math.abs(delta)]])}
+ ${tiles(units.map(u=>tile(u.id,u.v)).join(''))}
+ <div class="toolbar">${btn(t('替换一份 ','Replace one ')+(delta?dir:''),'replace','go',!delta)}${btn(t('收敛到目标','Converge'),'finish','',!delta)}${btn(t('恢复初始配比','Reset mix'),'reset')}</div><p class="note">${t('每次替换展示预算允许、旧组退出且新组 Ready 后的快照，不是同时删建。调整滑块只修改目标。','Each step shows the snapshot after budgets allow replacing one group and the new copy is Ready. Moving the slider only updates the target.')}</p>`),
+ aside('PARTITION',promoted?t('B 已晋升为稳定版','B promoted to stable'):delta?t(`${delta>0?'主动回滚':'继续发布'} · ${Math.abs(delta)} 份`,`${delta>0?'Rolling back':'Advancing'} · ${Math.abs(delta)} left`):p===5?t('全部回到 A','All copies back on A'):t('已到灰度停点','Partition reached'),promoted?t('此时再调高 P 不会找回 A，要回到 A 需重新提交历史模板。','Raising P now will not restore A; returning to A requires republishing its template.'):delta?t(`稳定版 A 需要 ${p} 份，目前有 ${a} 份。只替换多余的 ${delta>0?'B':'A'}，其余身份不变。`,`Target needs ${p} copies of A (currently ${a}). Replace only surplus ${delta>0?'B':'A'} copies; retained identities stay unchanged.`):p===5?t('B 仍是待发布目标。这不是撤销发布。','B is still the desired template; raising P to N holds all copies on A.'):t('试试把 P 从 2 调到 3，再降至 0。','Try raising P from 2 to 3 to roll back, then down to 0 to complete.') )+
+ box(`<h3>${t('保留份数 ≠ 流量比例','Retained count ≠ traffic ratio')}</h3><div class="meter mono">A = P　 /　 B = N − P</div><p>${t('百分比 P 向上取整。若 P 固定为 3，总数由 5 增至 6，目标会从 3A + 2B 变成 3A + 3B。','Percentage partitions round up. With P fixed at 3, scaling N from 5 to 6 changes the target from 3A + 2B to 3A + 3B.')}</p>`));
+}
+function limits(){
+ const {reverse,ready,pending,skew}=state,slow=Math.min(...ready);
+ const cap=Math.min(10,Math.ceil((slow*10+skew)/10));
+ return {cap,slow,avail:ready.map((v,i)=>Math.max(0,cap-v-pending[i])),incoming:reverse?'A':'B'};
+}
+function skewDemo(){
+ const {reverse,ready,pending,skew}=state;
+ const {cap,slow,avail,incoming}=limits(),other=reverse?'B':'A',names=['Prefill','Decode'];
+ const lanes=ready.map((r,i)=>{
+  const n=pending[i],old=12-r-n;
+  return `<div class="lane"><div class="row"><h2>${names[i]}</h2><strong>${r}/10 · ${r*10}%</strong></div>
+  <div class="blocks">${Array.from({length:12},(_,k)=>k<r?`<i class="${incoming}">${incoming}</i>`:k<r+n?`<i class="pending">${incoming}…</i>`:`<i class="${other}">${other}</i>`).join('')}</div>
+  <div class="row"><span>${t(`${r} 份 ${incoming} Ready · ${n} 启动中 · ${old} 份 ${other}`,`${r} ${incoming} Ready · ${n} starting · ${old} ${other}`)}</span><b class="good">${t(`还可启动 ${avail[i]} 份`,`Can start ${avail[i]} more`)}</b></div>
+  <div class="toolbar">${btn(t('启动一份 ','Start one ')+incoming,`start:${i}`,'go',!avail[i])}${btn(t('一份已 Ready','Mark one Ready'),`ready:${i}`,'',!n)}<small>${t('已占额度','Used')} ${r+n} / ${cap}</small></div></div>`;
+ }).join('');
+ const eligible=names.filter((_,i)=>avail[i]).join(t('、',', '));
+ return grid(box(`<div class="row">${options([t('正向 · P = 2','Forward · P = 2'),t('回滚 · P = 10','Rollback · P = 10')],reverse,'reverse')}${legend()}</div>
+ <div class="range"><label for="skew">maxSkew</label><input id="skew" type="range" min="1" max="100" value="${skew}"><output>${skew}%</output></div>
+ <small>${t('切换方向会恢复同一初始快照：Prefill 7A + 5B，Decode 8A + 4B。条形图每格是一份 Role。','Switching direction resets to the same snapshot: Prefill 7A + 5B, Decode 8A + 4B. Each block is one Role copy.')}</small>${lanes}`),
+ aside(reverse?'ROLLING BACK · B → A':'ROLLING UPDATE · A → B',slow===10?t('两个 Role 均已达标','Both Roles reached target'):eligible?t(eligible+' 可以推进',eligible+' can advance'):t('等待已启动的副本就绪','Wait for pending copies to become Ready'),t(`本轮按 ${incoming} 的目标份数计算。${reverse?'已有的 A 计入回滚进度，不从零开始。':'保护的 2 份 A 不参与分母。'} 启动即占额度，只有 Ready 才推动进度。`,`Progress is measured toward incoming version ${incoming}. ${reverse?'Existing Ready A copies count toward rollback progress.':'The 2 partition-protected A copies are excluded from the denominator.'} Starting consumes allowance immediately; only Ready copies advance progress.`))+
+ box(`<h3>${t('本轮累计启动上限','Cumulative start limit')}</h3><p>${t('目标份数','Target count')} d = ${reverse?'P':'N − P'} = 10</p><p>${t('最慢进度','Slowest progress')} = ${slow*10}%</p><div class="meter"><code>min(10, ceil((${slow*10}% + ${skew}%) × 10)) = ${cap}</code></div><p>${t('可新增 = max(0, 上限 − 已就绪 − 启动中)','Additional starts = max(0, limit − Ready − starting)')}</p><p class="note">${t('向上取整限制新启动数量，不保证实时进度差。超前只停发，不撤销。滑块对比不同配置，不表示线上可修改不可变字段。','Rounding up bounds new starts rather than instantaneous Ready gap. A leading Role pauses instead of rolling back.')}</p><small>${t('仅演示协调许可，假设依赖、可用性与资源预算允许；启动中代表已分配的替换份额。','Illustrates skew allowance only, assuming dependencies, availability and capacity budgets allow the start.')}</small>`));
+}
+function consecutive(){
+ const {step,p}=state,rollback=p===4,final=rollback?1:2;
+ const units=['Aa','Ab',step===2?'Cw':'Ac',step?(rollback?'Af':'Cz'):'Bu','Cx','Cy'];
+ return grid(box(`<div class="row"><h2>N = 6 · A → B → C</h2>${options(['P = 2','P = 4'],+rollback,'mix')}</div>
+ ${stats([[t('稳定版目标','Stable quota'),p+'A'],[t('过渡版目标','Intermediate'),'0B'],[t('目标版配额','Target quota'),(6-p)+'C']])}
+ ${tiles(units.map(([v,id])=>tile('SG · '+id,v,id==='x'||id==='y'?t('Ready · 保留','Ready · kept'):'Ready')).join(''))}
+ <div class="toolbar">${btn(t('上一步','Back'),'back','',!step)}${btn(step===final?t('重新演示','Restart'):step?t('多余 A → C','Surplus A → C'):rollback?t('过渡 B → A','Intermediate B → A'):t('过渡 B → C','Intermediate B → C'),'advance','go')}</div>`),
+ aside('REVISION · A / B / C',step===final?t('已达到目标','Target mix reached'):t(`还需替换 ${final-step} 份`,`${final-step} replacement(s) left`),rollback?t('目标为 4A + 2C。只缺一个 A，直接用它替换 B。','Target is 4A + 2C. Only one A is missing, so replace intermediate B directly with A.'):t('目标为 2A + 4C。先用 C 替换过渡版 B，再替换一份多余 A。','Target is 2A + 4C. Replace intermediate B with C, then replace one surplus A with C.'))+
+ box(`<h3>${t('只有两个版本有目标配额','Only stable and target versions have quotas')}</h3><p>${t('过渡版 B 可以暂时服务，但不再主动新增。两份已就绪的 C 始终保留。示例假设健康与成本相同，每步均省略受预算约束的中间过程。','Intermediate B can keep serving temporarily, but never gets new starts. Both existing C copies stay untouched.')}</p>`));
+}
+function recovery(){
+ const {life,policy,step}=state,normal=life===0,exit=life===3,scope=exit?3:normal?0:policy;
+ const outcomes=[t('只补 Worker 2','Refill Worker 2 only'),t('重建这份 Decode','Recreate this Decode copy'),t('重建整个 SG','Recreate the entire SG'),t('继续原有整组退出','Continue planned SG exit')];
+ const why=[t('原 Entry、Worker 1、两类 Service 和 PodGroup 都保留。','Entry, Worker 1, both Services and the PodGroup are all retained.'),t('更新 roleHash 和专用 Service，保留同组 Prefill、组身份和 PodGroup。','Assigns a new roleHash and dedicated Services while keeping Prefill, group identity and PodGroup.'),t('为整组分配新身份，替换所有 Role、PodGroup 和专用 Service。','Assigns a new group identity and replaces all Roles, the PodGroup and dedicated Services.'),t('不为正在退出的组补员。确认成员消失、无未决创建或引用后，先清专用 Service，再清 PodGroup。','Never refills an exiting group. After Pods and pending refs clear, delete dedicated Services before the PodGroup.')];
+ const group=step&&scope===2?'gnew2p':'gx7k2p',role=step&&scope>0?'rnew3k':'rh4q2m';
+ return grid(box(`<h3>${t('缺员前的状态','State before member loss')}</h3>${options(['Creating','Running',t('接管后未知','Unknown after restart'),t('计划内退出','Planned exit')],life,'life')}<br><h3>recoveryPolicy</h3>${options(['None','RoleRecreate','ServingGroupRecreate'],policy,'policy')}
+ <div class="lane"><h2>${step?t('恢复后','After recovery'):t('当前观察','Observed state')} · ${step&&exit?t('无剩余组','Group removed'):'SG '+group}</h2>
+ ${step&&exit?`<p class="note">${t('Pod、专用 Service、PG 均已清理。','Pods, dedicated Services and PodGroup are all cleaned up.')}</p>`:`<small>Prefill · ${step&&scope===2?t('新副本','New copy'):t('保留','Retained')}　/　Decode · ${role}</small>${tiles([0,1,2].map(i=>tile(i?'Worker '+i:'Entry','A',!step&&i===2?t('缺失','Missing'):step&&(scope||i===2)?t('新 UID','New UID'):t('原 UID','Original UID'),!step&&i===2?'exit':'')).join(''))}<small>PodGroup · ${group}　/　Entry + Discovery · ${role}</small>`}</div>
+ <div class="toolbar">${btn(step?t('返回缺员快照','Back to snapshot'):t('查看处理结果','Apply recovery'),'advance','go')}</div>`),
+ aside('RECOVERY · '+(normal?t('已知初建','Known Creating'):exit?t('已确认退出','Confirmed exit'):life===2?t('历史未知','Unknown history'):t('异常缺员','Unexpected loss')),outcomes[scope],why[scope])+
+ box(`<h3>${life===2?t('未知不等于缓存未同步','Unknown history ≠ stale cache'):t('先判断缺员性质，再决定恢复范围','Classify the loss before choosing recovery scope')}</h3><p>${life===2?t('接管后先同步缓存并重算当前期望配额（多余不完整副本优先退出），排除计划内操作后，仅对确定保留仍缺员的副本按策略兜底。这可能让中断的初建额外重建。','After restart, wait for cache sync and recompute desired quotas first so surplus incomplete copies finish retiring; then apply recoveryPolicy only to retained copies with verified missing ranks. This accepts an extra rebuild if interrupted mid-creation.'):t('本任期确认的初建只续建；意外丢失按策略处理。已确认的计划内操作优先，不能借旧删除标记扩大范围。','Known initial creation continues creating missing ranks; unexpected loss follows recoveryPolicy. Confirmed planned operations always take priority.')}</p><p class="note">${t('此例使用整组滚动模式。RoleRollingUpdate 不支持 ServingGroupRecreate。','This example uses ServingGroupRollingUpdate. RoleRollingUpdate does not support ServingGroupRecreate.')}</p>`));
+}
+const renderers=[architecture,scale,burst,rolling,partition,skewDemo,consecutive,recovery];
+function reset(){
+ stop();
+ state={step:0,limited:0,g:0,r:1,rank:0,part:1,scope:0,p:2,units:['A','A','B','B','B'].map((v,i)=>({v,id:groupIDs[i]})),serial:0,promoted:false,reverse:0,ready:[5,4],pending:[0,0],skew:10,life:2,policy:1};
+}
+function stop(){clearInterval(ticker);ticker=null}
+function render(){
+ const active=document.activeElement, key=active?.dataset.act, id=active?.id;
+ $('demo').innerHTML=renderers[index]();
+ const target=key?document.querySelector(`[data-act="${key}"]`):id?$(id):null;
+ if(target&&!target.disabled)target.focus({preventScroll:true});
+}
+function syncChrome(){
+ const pages=getPages();
+ document.documentElement.lang=lang==='en'?'en':'zh-CN';
+ $('subtitle').textContent=t('Proposal 演示 · 本地模拟，不操作集群','Proposal walkthrough · local simulation, no cluster calls');
+ $('lang-en').setAttribute('aria-pressed',lang==='en');
+ $('lang-zh').setAttribute('aria-pressed',lang==='zh');
+ $('full').textContent=document.fullscreenElement?t('退出全屏','Exit Fullscreen'):t('⛶ 全屏','⛶ Fullscreen');
+ const nav=document.querySelector('nav');
+ nav.setAttribute('aria-label',t('讲解章节','Walkthrough sections'));
+ nav.innerHTML=pages.map(([label],i)=>`<button data-page="${i}" aria-current="${i===index?'page':'false'}"><span>${num(i+1)}</span>${label}</button>`).join('');
+ $('title').textContent=pages[index][1];$('intro').textContent=pages[index][2];
+ $('prev').textContent=t('← 上一页','← Prev');$('prev').disabled=!index;
+ $('reset').textContent=t('重置本页','Reset');
+ $('next').textContent=index===pages.length-1?t('回到架构 ↺','Back to start ↺'):t('下一页 →','Next →');
+ $('page').textContent=`${num(index+1)} / ${num(pages.length)}　·　${t('← → 翻页　·　演示使用示例身份','← → navigate · sample identities')}`;
+}
+function setLang(next){
+ if(next===lang)return;
+ lang=next;
+ try{localStorage.setItem('kthena-stateless-lang',lang)}catch{}
+ syncChrome();render();
+}
+function show(n){
+ const pages=getPages();
+ index=Math.min(pages.length-1,Math.max(0,n));reset();
+ syncChrome();
+ document.querySelector('nav').children[index].scrollIntoView({block:'nearest',inline:'nearest'});
+ render();window.scrollTo(0,0);
+}
+function replaceOne(){
+ const s=state,a=s.units.filter(u=>u.v==='A').length;
+ if(s.promoted||a===s.p)return;
+ const from=a>s.p?'A':'B',i=s.units.findIndex(u=>u.v===from);
+ s.units[i]={v:from==='A'?'B':'A',id:'gnew'+String(++s.serial).padStart(2,'0')};
+ if(!s.p&&a===1)s.promoted=true;
+}
+function act(command){
+ const [key,arg]=command.split(':'),v=Number(arg),s=state;
+ const steps=[1,5,burstTimes.length,13,1,1,s.p===4?2:3,2][index];
+ if(key!=='play')stop();
+ switch(key){
+ case 'pod':[s.g,s.r,s.rank]=arg.split('').map(Number);s.part=3;break;
+ case 'part':case 'p':case 'scope':case 'life':case 'policy':s[key]=v;s.step=0;break;
+ case 'back':s.step=Math.max(0,s.step-1);break;
+ case 'jump':s.step=v;break;
+ case 'limited':s.limited=v;break;
+ case 'advance':s.step=(s.step+1)%steps;break;
+ case 'reset':reset();break;
+ case 'replace':replaceOne();break;
+ case 'finish':for(let i=0;i<5;i++)replaceOne();break;
+ case 'mix':s.p=v?4:2;s.step=0;break;
+ case 'reverse':s.reverse=v;s.ready=v?[7,8]:[5,4];s.pending=[0,0];break;
+ case 'start':if(limits().avail[v])s.pending[v]++;break;
+ case 'ready':if(s.pending[v]){s.ready[v]++;s.pending[v]--}break;
+ case 'play':
+  if(ticker){stop();break}
+  if(s.step===steps-1)s.step=0;
+  ticker=setInterval(()=>{if(++s.step===steps-1)stop();render()},2000);break;
+ }
+ render();
+}
+document.querySelector('nav').onclick=e=>{const b=e.target.closest('button');if(b)show(+b.dataset.page)};
+$('lang-en').onclick=()=>setLang('en');
+$('lang-zh').onclick=()=>setLang('zh');
+$('demo').onclick=e=>{const b=e.target.closest('[data-act]');if(b)act(b.dataset.act)};
+$('demo').oninput=e=>{
+ const el=e.target;
+ if(el.type!=='range')return;
+ stop();state[({part:'p',skew:'skew',timeline:'step'})[el.id]]=+el.value;
+ const shell=document.createElement('div');shell.innerHTML=renderers[index]();
+ const input=shell.querySelector('input'),left=$('demo').querySelector('.stack'),newLeft=shell.querySelector('.stack');
+ Array.from(newLeft.firstElementChild.children).forEach((child,i)=>{
+  const existing=left.firstElementChild.children[i];
+  if(child.contains(input))existing.querySelector('output').textContent=child.querySelector('output').textContent;
+  else existing.replaceWith(child.cloneNode(true));
+ });
+ $('demo').querySelector('.grid').lastElementChild.replaceWith(shell.querySelector('.grid').lastElementChild);
+};
+$('prev').onclick=()=>show(index-1);$('next').onclick=()=>show((index+1)%getPages().length);
+$('reset').onclick=()=>show(index);
+document.addEventListener('keydown',e=>{
+ if(e.target.tagName==='INPUT'||e.ctrlKey||e.metaKey||e.altKey)return;
+ if(e.key==='ArrowRight'||e.key==='ArrowLeft'){e.preventDefault();show(index+(e.key==='ArrowRight'?1:-1))}
+});
+if(!document.fullscreenEnabled)$('full').hidden=true;
+$('full').onclick=()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen();
+document.onfullscreenchange=()=>{$('full').textContent=document.fullscreenElement?t('退出全屏','Exit Fullscreen'):t('⛶ 全屏','⛶ Fullscreen')};
+show(0);
+</script>
+</body>
+</html>
