@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -208,7 +209,11 @@ func (s *SGLangConnector) Proxy(c *gin.Context, reqBody map[string]interface{}, 
 		metricsRecorder.DecActiveUpstreamRequests()
 	}
 
-	if prefillResult.err != nil {
+	// A decode error response cancels the prefill above, so the prefill error is
+	// then only that cancellation. Return the decode response instead, so the
+	// retry loop can forward it to the client.
+	var decodeResp *DecodeUpstreamError
+	if prefillResult.err != nil && !errors.As(decodeErr, &decodeResp) {
 		klog.Errorf("sglang prefill error (bootstrap_room=%d): %v", bootstrapRoom, prefillResult.err)
 		return 0, prefillResult.err
 	}
