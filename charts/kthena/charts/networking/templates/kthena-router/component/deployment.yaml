@@ -133,7 +133,7 @@ spec:
             {{- end }}
             - name: SESSION_BOOST_GRACE_PERIOD
               value: {{ .gracePeriod | quote }}
-            {{- if .timeout }}
+            {{- if or .timeout (eq (toString .timeout) "0") }}
             - name: SESSION_BOOST_TIMEOUT
               value: {{ .timeout | quote }}
             {{- end }}
