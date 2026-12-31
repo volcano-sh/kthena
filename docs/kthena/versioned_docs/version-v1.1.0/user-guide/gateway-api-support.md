@@ -243,7 +243,7 @@ metadata:
   namespace: kthena-system
 spec:
   selector:
-    app: kthena-router
+    app.kubernetes.io/component: kthena-router
   ports:
   - name: http-8081
     port: 8081
