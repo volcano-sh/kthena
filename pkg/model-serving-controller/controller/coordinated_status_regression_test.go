@@ -107,6 +107,8 @@ func TestCoordinatedSurgeKeepsRolloutInProgressUntilRetired(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "old-revision", got.Status.CurrentRevision,
 		"CurrentRevision must not advance while ordinal 0 is vacant and surge ordinal 2 is unretired")
+	require.Zero(t, got.Status.CurrentReplicas,
+		"CurrentReplicas must stay 0 while CurrentRevision remains on old-revision during pending surge")
 }
 
 // The final in-place completion happens inside manageRollingUpdateWithPolicy.
