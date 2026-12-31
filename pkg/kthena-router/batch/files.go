@@ -61,6 +61,15 @@ type FileStore interface {
 	VolumeID(ctx context.Context) (string, error)
 	// NewWriter starts a file that is written bit by bit and appears under id only once committed.
 	NewWriter(ctx context.Context, tenant, id string) (FileWriter, error)
+	// Append starts a new file under id that can be read while it grows.
+	Append(ctx context.Context, tenant, id string) (AppendFile, error)
+}
+
+// AppendFile is a file that only grows, and what was synced stays after a crash.
+type AppendFile interface {
+	io.Writer
+	Sync() error
+	io.Closer
 }
 
 // FileWriter is a file being written; nobody can read it under its ID until Commit returns.
@@ -203,6 +212,32 @@ func (w *fsWriter) Commit() (int64, error) {
 func (w *fsWriter) Abort() {
 	_ = w.temp.Close()
 	_ = os.Remove(w.temp.Name())
+}
+
+// Append creates the file under its ID at once, and fails when that ID is taken.
+func (s *FSStore) Append(_ context.Context, tenant, id string) (AppendFile, error) {
+	path, err := s.path(tenant, id)
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Dir(path)
+	if err := ensureDir(dir); err != nil {
+		return nil, err
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE|os.O_EXCL, fileMode)
+	if err != nil {
+		return nil, err
+	}
+	// The umask can take away the group's bit, and the new name must survive a crash.
+	if err = file.Chmod(fileMode); err == nil {
+		err = syncDir(dir)
+	}
+	if err != nil {
+		_ = file.Close()
+		_ = os.Remove(path)
+		return nil, err
+	}
+	return file, nil
 }
 
 // Open returns the file for reading.

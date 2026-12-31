@@ -7,6 +7,8 @@ local now = redis.call('TIME')[1]
 -- A batch that never ran leaves the queue KEYS[2], lets go of its input and is cancelled at once.
 if job[2] == 'validating' then
   redis.call('ZREM', KEYS[2], ARGV[2])
+  -- It can no longer expire, so it also leaves the expiry index KEYS[3].
+  redis.call('ZREM', KEYS[3], ARGV[2])
   redis.call('SREM', ARGV[3] .. 'fileref:' .. job[3], ARGV[2])
   redis.call('HSET', KEYS[1], 'status', 'cancelled', 'cancelling_at', now, 'cancelled_at', now)
   return 'cancelled'

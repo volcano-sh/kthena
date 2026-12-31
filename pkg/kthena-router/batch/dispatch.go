@@ -19,6 +19,7 @@ package batch
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"time"
@@ -85,7 +86,7 @@ func (d *HandlerDispatcher) Dispatch(ctx context.Context, request *Request) (res
 	writer := &lineWriter{header: http.Header{}, limit: d.maxResponse, done: lineCtx.Done()}
 	d.handler.ServeHTTP(writer, req)
 	// gin writes a 200 header on its own, so an answer cut off by the line's end can look like a success.
-	if err := lineCtx.Err(); err != nil {
+	if err := lineCtx.Err(); err != nil && !writer.whole() {
 		return &Response{Err: err}
 	}
 	if writer.overflow {
@@ -141,4 +142,10 @@ func (w *lineWriter) code() int {
 		return http.StatusOK
 	}
 	return w.status
+}
+
+// whole tells a complete success from one that was cut off, which is never valid JSON.
+func (w *lineWriter) whole() bool {
+	code := w.code()
+	return code >= http.StatusOK && code < http.StatusMultipleChoices && json.Valid(w.body.Bytes())
 }

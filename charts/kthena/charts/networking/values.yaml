@@ -66,6 +66,11 @@ kthenaRouter:
     limits:
       # maxFileBytes caps one uploaded file (default: 200 MB)
       maxFileBytes: 209715200
+    worker:
+      # leaseTTL is how long a silent replica or a failed run keeps its batch before another can take it
+      leaseTTL: 30s
+      # maxAttempts is how many runs in a row may make no progress before a batch fails
+      maxAttempts: 5
   # fairness configuration for request scheduling
   fairness:
     # enabled controls whether fairness scheduling is active

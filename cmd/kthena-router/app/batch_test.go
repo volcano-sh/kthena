@@ -18,12 +18,14 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -54,6 +56,8 @@ func enableBatch(t *testing.T) (*miniredis.Miniredis, string) {
 	t.Setenv("BATCH_ENABLED", "true")
 	t.Setenv("BATCH_STORAGE_PATH", root)
 	t.Setenv("BATCH_MAX_FILE_BYTES", "")
+	t.Setenv("BATCH_LEASE_TTL", "")
+	t.Setenv("BATCH_MAX_ATTEMPTS", "")
 	t.Setenv("REDIS_HOST", redisServer.Host())
 	t.Setenv("REDIS_PORT", redisServer.Port())
 	t.Setenv("REDIS_PASSWORD", "")
@@ -170,8 +174,23 @@ func TestBatchOptionsFromEnv(t *testing.T) {
 		{name: "nothing set", want: batchOptions{storagePath: "/var/lib/kthena/batch"}},
 		{
 			name: "everything set",
-			env:  map[string]string{"BATCH_ENABLED": "true", "BATCH_STORAGE_PATH": "/data", "BATCH_MAX_FILE_BYTES": "1024"},
-			want: batchOptions{enabled: true, storagePath: "/data", maxFileBytes: 1024},
+			env:  map[string]string{"BATCH_ENABLED": "true", "BATCH_STORAGE_PATH": "/data", "BATCH_MAX_FILE_BYTES": "1024", "BATCH_LEASE_TTL": "45s", "BATCH_MAX_ATTEMPTS": "3"},
+			want: batchOptions{enabled: true, storagePath: "/data", maxFileBytes: 1024, leaseTTL: 45 * time.Second, maxAttempts: 3},
+		},
+		{
+			name: "an attempt limit that is not a number keeps the default",
+			env:  map[string]string{"BATCH_ENABLED": "true", "BATCH_MAX_ATTEMPTS": "many"},
+			want: batchOptions{enabled: true, storagePath: defaultBatchStoragePath},
+		},
+		{
+			name: "an attempt limit under one keeps the default",
+			env:  map[string]string{"BATCH_ENABLED": "true", "BATCH_MAX_ATTEMPTS": "0"},
+			want: batchOptions{enabled: true, storagePath: defaultBatchStoragePath},
+		},
+		{
+			name: "one attempt is the fewest",
+			env:  map[string]string{"BATCH_ENABLED": "true", "BATCH_MAX_ATTEMPTS": "1"},
+			want: batchOptions{enabled: true, storagePath: defaultBatchStoragePath, maxAttempts: 1},
 		},
 		{
 			name: "a switch that is not a boolean leaves batch off",
@@ -188,10 +207,25 @@ func TestBatchOptionsFromEnv(t *testing.T) {
 			env:  map[string]string{"BATCH_ENABLED": "true", "BATCH_MAX_FILE_BYTES": "-1"},
 			want: batchOptions{enabled: true, storagePath: defaultBatchStoragePath},
 		},
+		{
+			name: "a lease that is not a duration keeps the default",
+			env:  map[string]string{"BATCH_ENABLED": "true", "BATCH_LEASE_TTL": "30"},
+			want: batchOptions{enabled: true, storagePath: defaultBatchStoragePath},
+		},
+		{
+			name: "a lease under a second keeps the default",
+			env:  map[string]string{"BATCH_ENABLED": "true", "BATCH_LEASE_TTL": "999ms"},
+			want: batchOptions{enabled: true, storagePath: defaultBatchStoragePath},
+		},
+		{
+			name: "a lease of one second is the shortest",
+			env:  map[string]string{"BATCH_ENABLED": "true", "BATCH_LEASE_TTL": "1s"},
+			want: batchOptions{enabled: true, storagePath: defaultBatchStoragePath, leaseTTL: time.Second},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			for _, key := range []string{"BATCH_ENABLED", "BATCH_STORAGE_PATH", "BATCH_MAX_FILE_BYTES"} {
+			for _, key := range []string{"BATCH_ENABLED", "BATCH_STORAGE_PATH", "BATCH_MAX_FILE_BYTES", "BATCH_LEASE_TTL", "BATCH_MAX_ATTEMPTS"} {
 				t.Setenv(key, tt.env[key])
 			}
 			assert.Equal(t, tt.want, batchOptionsFromEnv())
@@ -289,7 +323,9 @@ func TestBatchCreateIsRefusedInGatewayAPIMode(t *testing.T) {
 
 	assert.Equal(t, http.StatusBadRequest, created.Code, created.Body.String())
 	assert.Contains(t, created.Body.String(), "Gateway API mode")
-	assert.False(t, redisServer.Exists("kthena:batch:{b}:queue"), "nothing is queued")
+	for _, key := range redisServer.Keys() {
+		assert.NotContains(t, key, ":queue", "nothing is queued")
+	}
 }
 
 func TestBatchUploadLimitComesFromTheEnvironment(t *testing.T) {
@@ -327,6 +363,25 @@ func TestBatchAPIAnswers503UntilRedisIsBack(t *testing.T) {
 
 	require.NoError(t, redisServer.Restart())
 	assert.Empty(t, listedIDs(t, serve(handler, request(http.MethodGet, "/v1/files", ""))), "the API works again without a restart")
+}
+
+func TestASilentRedisHoldsNoBatchCallPastItsTimeLimit(t *testing.T) {
+	// Connections wait in the backlog, so nothing ever answers.
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer silent.Close()
+	host, port, err := net.SplitHostPort(silent.Addr().String())
+	require.NoError(t, err)
+	t.Setenv("REDIS_HOST", host)
+	t.Setenv("REDIS_PORT", port)
+	client := newBatchRedis()
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	require.Error(t, client.Ping(ctx).Err())
+	assert.Less(t, time.Since(start), 2*time.Second, "by itself go-redis waits 3 seconds for an answer")
 }
 
 func TestBatchUploadAnswers503UntilTheVolumeIsUsable(t *testing.T) {

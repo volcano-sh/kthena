@@ -138,3 +138,36 @@ func TestDispatchOfAnAnswerCutOffByTheTimeoutIsAnError(t *testing.T) {
 	response := dispatcher.Dispatch(context.Background(), lineRequest())
 	assert.ErrorIs(t, response.Err, context.DeadlineExceeded, "a 200 that was written before the end is not an answer")
 }
+
+func TestDispatchKeepsOnlyAWholeAnswerOnceTheRunIsStopped(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   string
+		kept   bool
+	}{
+		{name: "a whole answer", status: http.StatusOK, body: `{"id":"chatcmpl-1"}`, kept: true},
+		{name: "an answer that was cut off", status: http.StatusOK, body: `{"id":"chatcmpl-1","choi`},
+		{name: "an answer without its body", status: http.StatusOK},
+		{name: "an error, which the stop itself can cause", status: http.StatusServiceUnavailable, body: `"request to all pods failed"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, stop := context.WithCancel(context.Background())
+			defer stop()
+			dispatcher := NewHandlerDispatcher(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tt.status)
+				_, _ = io.WriteString(w, tt.body)
+				// The router still writes its logs and metrics when the stop comes.
+				stop()
+			}))
+			response := dispatcher.Dispatch(ctx, lineRequest())
+			if tt.kept {
+				require.NoError(t, response.Err, "an answer that was paid for is not asked for again")
+				assert.Equal(t, tt.body, string(response.Body))
+				return
+			}
+			assert.ErrorIs(t, response.Err, context.Canceled, "the next run sends the line again")
+		})
+	}
+}
