@@ -198,6 +198,48 @@ func TestHashEvictionReservesUnreadyUnit(t *testing.T) {
 	}
 }
 
+// The first group-scoped deletion marker commits the whole group. A surplus
+// Ready copy of a Role must not keep that group counted as available.
+func TestHashEvictionExcludesRetiringGroup(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		marker  func(*workload.ModelServing, *corev1.Pod) string
+		allowed bool
+	}{
+		{name: "group marker", marker: func(ms *workload.ModelServing, p *corev1.Pod) string {
+			return utils.HashDeletionMarker(ms, p, utils.HashGroupMarkerScope)
+		}},
+		{name: "role marker leaves the surplus copy serving", allowed: true, marker: func(ms *workload.ModelServing, p *corev1.Pod) string {
+			return utils.HashDeletionMarker(ms, p, "role")
+		}},
+		{name: "marker of another Pod is not verified", allowed: true, marker: func(ms *workload.ModelServing, _ *corev1.Pod) string {
+			return string(ms.UID) + "/other/" + utils.HashGroupMarkerScope
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms, pods, cr := hashEvictionFixture(t, workload.ProtectionLevelServingGroup)
+			// Give the first group a second, fully Ready copy of its only Role.
+			group := pods[0].Labels[workload.GroupNameLabelKey]
+			surplus := utils.HashRoleID("e" + strings.Repeat("a", 7))
+			for rank, source := range pods[:2] {
+				p := source.DeepCopy()
+				p.Labels[workload.RoleIDKey] = surplus
+				p.Name = utils.HashPodName(group, surplus, rank)
+				p.UID = types.UID("uid-" + p.Name)
+				pods = append(pods, p)
+			}
+			pods[0].Annotations = map[string]string{workload.HashDeletionAnnotationKey: tc.marker(ms, pods[0])}
+			h, _ := newTestEvictionHandlerWithLivePods(ms, pods, pods, cr)
+
+			resp := handleEvictionRequest(h, pods[2].Name)
+			require.Equal(t, tc.allowed, resp.Allowed, "%+v", resp.Result)
+			if !tc.allowed {
+				assert.Contains(t, resp.Result.Message, "minAvailable")
+			}
+		})
+	}
+}
+
 func TestHashEvictionRejectsUnverifiedCapacity(t *testing.T) {
 	ms, pods, cr := hashEvictionFixture(t, workload.ProtectionLevelServingGroup)
 	for _, tc := range []struct {

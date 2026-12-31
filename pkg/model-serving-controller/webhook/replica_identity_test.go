@@ -981,6 +981,11 @@ func TestIndexTemplateRejectsHashAuthorizationKeys(t *testing.T) {
 						assert.Contains(t, resp.Result.Message, "reserved for controller-managed workload metadata")
 					}
 				}
+				// An object admitted before the keys were reserved still accepts unrelated updates.
+				scaled := ms.DeepCopy()
+				scaled.Spec.Replicas = ptr.To(*ms.Spec.Replicas + 1)
+				resp := admitPlugins(t, admissionv1.Update, ms, scaled)
+				assert.True(t, resp.Allowed, "%+v", resp.Result)
 			})
 		}
 	}
