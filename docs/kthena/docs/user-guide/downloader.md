@@ -21,8 +21,11 @@ For new deployments, add the downloader as an init container in your `ModelServi
 | S3 | `s3://model-bucket/models/qwen3` | Synchronizes objects under the specified bucket prefix using AWS CLI. |
 | OBS | `obs://model-bucket/models/qwen3` | Uses the same S3-compatible synchronization path with a configured endpoint. |
 | PVC | `pvc:///source/models/qwen3` | Copies a directory already visible inside the container using `rsync`. |
+| Presigned HTTP(S) URL | `https://bucket.s3.../model.tar.gz?X-Amz-Signature=...` | Downloads a single model file over HTTP without credentials. |
 
 For S3 and OBS, upload the complete model directory to the bucket before starting the downloader. Include the weights, model configuration, tokenizer, and any other files required by your inference engine.
+
+A presigned URL can be passed directly as the source instead of `s3://`. It is recognized by an `X-Amz-Signature`, `X-Goog-Signature`, or `sig` query parameter and downloaded with a plain HTTP GET, so no `access_key` or `secret_key` is needed. This path downloads one file at a time; use `s3://` or `obs://` to sync a whole model prefix.
 
 ## Deploy with ModelServing
 

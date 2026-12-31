@@ -10,6 +10,7 @@ A universal LLM downloader tool that supports retrieving model files from multip
   - S3 buckets (`s3://bucket/path`)
   - Object Storage (`obs://bucket/path`)
   - PVC storage (`pvc://path`)
+  - Presigned HTTP(S) URLs (`https://...?X-Amz-Signature=...`), no credentials needed
 - Concurrent downloads for improved performance
 - Thread-safe operations with file-based locking mechanism
 - Flexible configuration options (environment variables or JSON)

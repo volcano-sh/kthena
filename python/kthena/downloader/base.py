@@ -17,7 +17,7 @@ import threading
 from abc import ABC, abstractmethod
 from typing import Optional
 from typing import Tuple
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from kthena.downloader.lock import LockManager
 from kthena.downloader.logger import setup_logger
@@ -30,6 +30,18 @@ def parse_bucket_from_model_url(url: str, scheme: str) -> Tuple[str, str]:
     bucket_name = result.netloc
     bucket_path = result.path.lstrip("/")
     return bucket_name, bucket_path
+
+
+PRESIGNED_SIGNATURE_PARAMS = ("X-Amz-Signature", "X-Goog-Signature", "sig")
+
+
+def is_presigned_url(source: str) -> bool:
+    """Return True for http(s) URLs carrying a presigned signature parameter."""
+    parsed = urlparse(source)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    params = parse_qs(parsed.query)
+    return any(param in params for param in PRESIGNED_SIGNATURE_PARAMS)
 
 
 class ModelDownloader(ABC):
@@ -82,6 +94,10 @@ def get_downloader(source: str, config: dict, max_workers: int = 8) -> ModelDown
             from kthena.downloader.pvc import PVCDownloader
 
             return PVCDownloader(source_path=source)
+        elif is_presigned_url(source):
+            from kthena.downloader.presigned_url import PresignedURLDownloader
+
+            return PresignedURLDownloader(source)
         elif source.startswith("ms://"):
             from kthena.downloader.modelscope_downloader import ModelScopeDownloader
 
