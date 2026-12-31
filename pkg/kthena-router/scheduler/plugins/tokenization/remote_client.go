@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/go-retryablehttp"
@@ -51,7 +52,7 @@ func newRetryableHTTPClient() *retryablehttp.Client {
 func newHTTPClient(baseURL string, retryClient *retryablehttp.Client) *httpClient {
 	return &httpClient{
 		client:  retryClient,
-		baseURL: baseURL,
+		baseURL: strings.TrimRight(baseURL, "/"),
 	}
 }
 
