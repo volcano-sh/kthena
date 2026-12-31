@@ -65,8 +65,9 @@ type Plugin interface {
 	OnPodReady(ctx context.Context, req *HookRequest) error
 	// OnRoleSync idempotently ensures resources for an active Role.
 	OnRoleSync(ctx context.Context, req *HookRequest) error
-	// OnRoleDelete deletes resources associated with a Role. It must not wait for
-	// the underlying resources to disappear.
+	// OnRoleDelete deletes resources associated with a Role. The controller calls
+	// it after all Pods of the Role are gone. It must not wait for the underlying
+	// resources to disappear.
 	OnRoleDelete(ctx context.Context, req *HookRequest) error
 }
 

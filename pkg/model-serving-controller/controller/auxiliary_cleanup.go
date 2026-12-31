@@ -217,6 +217,14 @@ func (c *ModelServingController) prepareRoleCleanup(ctx context.Context, ms *wor
 	return cleanup.(*plugins.RoleCleanup).Capture(ctx, &plugins.HookRequest{ModelServing: ms, ServingGroup: group, RoleName: role, RoleID: id, KubeClient: c.kubeClientSet})
 }
 
+// roleCleanupObserved reports whether the Service lister has seen the Service
+// deletes of a Role. The same sync can recreate a removed Role at once, so the
+// Role stays in the store until then.
+func (c *ModelServingController) roleCleanupObserved(ms *workload.ModelServing, group, role, id string) bool {
+	cleanup, ok := c.roleCleanups.Load(auxiliaryCleanupKey{ms.UID, group, role, id})
+	return !ok || cleanup.(*plugins.RoleCleanup).Observed(c.servicesLister, ms.Namespace)
+}
+
 func (c *ModelServingController) forgetGroupCleanup(uid types.UID, group string) {
 	for _, records := range []*sync.Map{&c.roleCleanups, &c.podDeletions} {
 		records.Range(func(key, _ any) bool {

@@ -140,8 +140,8 @@ Optional Role lifecycle hooks:
   - Called before a Role's Pods are created or recreated, and from the existing active-Role management loop.
   - Idempotently ensures auxiliary resources owned by one Role replica; an error blocks Pod creation for that Role.
 - `OnRoleDelete`
-  - Called from the existing Role and ServingGroup deletion paths.
-  - Issues cleanup for auxiliary Role resources without adding those resources to core deletion-completion checks.
+  - Called from the existing Role and ServingGroup deletion paths, after all Pods of the Role are gone.
+  - Issues cleanup for auxiliary Role resources without waiting for them to disappear. The Role leaves the store once the controller's cache has seen the deletes it issued, so a Role recreated in the same sync does not read a stale copy.
   - Failed cleanup requests remain retryable after Pod/store removal and controller restart. Verify owner and Role identity and fence deletion by the validated resource UID; never delete a same-name replacement. A successful deletion request need not wait for the auxiliary resource's finalizers.
 
 Other future hook points:
