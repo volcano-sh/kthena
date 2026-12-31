@@ -17,8 +17,10 @@ limitations under the License.
 package tokenizer
 
 import (
+	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -205,6 +207,70 @@ func TestServerModelsAndHealth(t *testing.T) {
 		require.NoError(t, err)
 		resp.Body.Close()
 		assert.Equal(t, want, resp.StatusCode, path)
+	}
+}
+
+// The process exits once Run returns, so Run must not return while a request is
+// still being served.
+func TestServerRunWaitsForRequestsInFlight(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		inFlight bool
+	}{
+		{name: "idle server", inFlight: false},
+		{name: "request in flight", inFlight: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			received, release := make(chan struct{}), make(chan struct{})
+			backend := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				close(received)
+				<-release
+			}))
+			defer backend.Close()
+
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			addr := listener.Addr().(*net.TCPAddr)
+			require.NoError(t, listener.Close())
+
+			s := newTestServer(t, backend)
+			s.config.Host, s.config.Port = "127.0.0.1", addr.Port
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			stopped := make(chan error, 1)
+			go func() { stopped <- s.Run(ctx) }()
+			require.Eventually(t, func() bool {
+				resp, err := http.Get("http://" + addr.String() + "/healthz")
+				return err == nil && resp.Body.Close() == nil
+			}, 5*time.Second, 10*time.Millisecond)
+
+			if !tt.inFlight {
+				cancel()
+				require.NoError(t, <-stopped)
+				return
+			}
+			status := make(chan int, 1)
+			go func() {
+				resp, err := http.Post("http://"+addr.String()+"/tokenize", "application/json",
+					strings.NewReader(`{"model": "served", "prompt": "hello"}`))
+				if assert.NoError(t, err) {
+					_ = resp.Body.Close()
+					status <- resp.StatusCode
+				}
+				close(status)
+			}()
+			<-received
+			cancel()
+			select {
+			case <-stopped:
+				t.Error("Run returned while a request was in flight")
+				stopped <- nil
+			case <-time.After(300 * time.Millisecond):
+			}
+			close(release)
+			assert.Equal(t, http.StatusOK, <-status)
+			require.NoError(t, <-stopped)
+		})
 	}
 }
 

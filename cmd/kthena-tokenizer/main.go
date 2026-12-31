@@ -55,8 +55,12 @@ func main() {
 		cancel()
 	}()
 
+	// The renderers outlive ctx: requests in flight still need them while the
+	// server shuts down.
+	managerCtx, stopManager := context.WithCancel(context.Background())
+	defer stopManager()
 	manager := tokenizer.NewRendererManager(cfg)
-	go manager.Start(ctx)
+	go manager.Start(managerCtx)
 
 	watcher, err := tokenizer.NewModelServerWatcher(kthenaClient, cfg, manager)
 	if err != nil {
@@ -73,6 +77,6 @@ func main() {
 		klog.Fatalf("Tokenizer service stopped: %v", err)
 	}
 	// Give renderer subprocesses a moment to terminate gracefully.
-	cancel()
+	stopManager()
 	time.Sleep(time.Second)
 }
