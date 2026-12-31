@@ -967,6 +967,9 @@ func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error 
 
 		klog.Errorf("request failed reqID: %s: %v", c.Request.Header.Get("x-request-id"), err)
 		accesslog.SetError(c, "proxy", "request processing failed")
+		// The response may already be partly written, for example when the
+		// backend failed mid-stream, so its status code can still be 200.
+		c.Set("finishReason", "proxy")
 
 		if !c.Writer.Written() {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, "request processing failed")
@@ -1291,11 +1294,9 @@ func (r *Router) proxy(
 	}
 	if lastUpstreamErr != nil {
 		lastUpstreamErr.WriteTo(c)
-		c.Set("finishReason", "proxy")
 		return lastUpstreamErr
 	}
 	c.AbortWithStatusJSON(http.StatusServiceUnavailable, "request to all pods failed")
-	c.Set("finishReason", "proxy")
 	return fmt.Errorf("request to all pods failed")
 }
 
