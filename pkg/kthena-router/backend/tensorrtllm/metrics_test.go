@@ -165,7 +165,7 @@ func TestGetPodMetrics(t *testing.T) {
 		{
 			name:    "returns error on non-200 status",
 			status:  http.StatusServiceUnavailable,
-			body:    `service unavailable`,
+			body:    `[]`,
 			wantErr: true,
 		},
 		{
@@ -219,7 +219,7 @@ func TestGetPodModels(t *testing.T) {
 		{
 			name:    "returns error on non-200 status",
 			status:  http.StatusInternalServerError,
-			body:    `error`,
+			body:    `{"data":[]}`,
 			wantErr: true,
 		},
 		{
