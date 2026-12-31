@@ -260,6 +260,11 @@ func (m *TokenizerManager) tokenizeWith(tokenizer Tokenizer, prompt *common.Chat
 			AddGenerationPrompt: true,
 			ReturnTokenStrings:  false,
 		}
+		// Tools of the Responses and Messages APIs have other formats, which
+		// /tokenize rejects.
+		if prompt.API == common.APIChatCompletions {
+			input.Tools, _ = prompt.Request["tools"].([]interface{})
+		}
 
 		result, err := extendedTok.TokenizeWithOptions(ctx, input)
 		if err != nil {
