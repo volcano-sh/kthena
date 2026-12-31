@@ -3870,6 +3870,47 @@ func TestSessionBoostBackendPods(t *testing.T) {
 	}
 }
 
+func TestSessionBoostServerCapacity(t *testing.T) {
+	const perPod = 4
+	server := types.NamespacedName{Namespace: "default", Name: "server"}
+	base := types.NamespacedName{Namespace: "default", Name: "base"}
+	adapter := types.NamespacedName{Namespace: "default", Name: "adapter"}
+	for _, tt := range []struct {
+		name     string
+		lora     bool
+		draining bool
+		waiting  float64
+		want     int
+	}{
+		{name: "one free pod opens the server", waiting: 2, want: 2 * perPod},
+		{name: "only the adapter pod counts", lora: true, want: perPod},
+		{name: "idle base pod cannot serve a busy adapter", lora: true, waiting: 2, want: 0},
+		{name: "a draining pod cannot open the server", draining: true, waiting: 2, want: 0},
+		{name: "a draining pod adds no slots", draining: true, want: perPod},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newTestRouteStore()
+			s.modelServer.Store(server, &modelServer{pods: sets.New(base, adapter)})
+			basePod := &corev1.Pod{}
+			if tt.draining {
+				now := metav1.Now()
+				basePod.DeletionTimestamp = &now
+			}
+			s.pods.Store(base, &PodInfo{Pod: basePod, models: sets.New("base")})
+			s.pods.Store(adapter, &PodInfo{
+				Pod:               &corev1.Pod{},
+				models:            sets.New("base", "lora"),
+				RequestWaitingNum: tt.waiting,
+			})
+			req := &Request{ModelServer: server, ModelName: "base"}
+			if tt.lora {
+				req.IsLora, req.ModelName = true, "lora"
+			}
+			assert.Equal(t, tt.want, s.sessionBoostServerCapacity(req, perPod))
+		})
+	}
+}
+
 func TestStoreUnregisterClearsBackingArraySlot(t *testing.T) {
 	s := &store{
 		modelServer: sync.Map{},
