@@ -37,6 +37,7 @@ var (
 	releaseJobScript    = mustLoadScript("release_job.lua")
 	renewJobScript      = mustLoadScript("renew_job.lua")
 	takeoverJobScript   = mustLoadScript("takeover_job.lua")
+	moveOldQueueScript  = mustLoadScript("move_old_queue.lua")
 	cancelJobScript     = mustLoadScript("cancel_job.lua")
 )
 
@@ -53,6 +54,11 @@ func (s *RedisStore) claimedKey(fence string) string { return s.prefix + "claime
 // oldQueueKey is the queue of builds without checkpoints, whose workers cannot continue our batches.
 func (s *RedisStore) oldQueueKey() string { return s.prefix + "queue" }
 
+// moveOldQueue moves 100 batches of the old queue into ours and gives the waiting ones an expiry entry.
+func (s *RedisStore) moveOldQueue(ctx context.Context) error {
+	return moveOldQueueScript.Run(ctx, s.client, []string{s.oldQueueKey(), s.queueKey(), s.unstartedKey()}, s.prefix).Err()
+}
+
 func (s *RedisStore) batchIndexKey(tenant string) string { return s.prefix + "idx:batches:" + tenant }
 
 // newFence makes the random token of one claim, so a fence is never handed out twice.
@@ -66,7 +72,11 @@ func newFence() string {
 
 // Claim takes the oldest queued batch; a call with the same fence, also a retry, returns the batch that fence already took.
 func (s *RedisStore) Claim(ctx context.Context, holder, fence string, ttl time.Duration) (*Lease, error) {
-	id, err := claimJobScript.Run(ctx, s.client, []string{s.queueKey(), s.claimedKey(fence), s.activeKey(), s.unstartedKey(), s.oldQueueKey()}, s.prefix, holder, fence, claimScan, ttl.Milliseconds()).Text()
+	// What an older build queued moves over first, so the oldest batch of both queues is claimed.
+	if err := s.moveOldQueue(ctx); err != nil {
+		return nil, err
+	}
+	id, err := claimJobScript.Run(ctx, s.client, []string{s.queueKey(), s.claimedKey(fence), s.activeKey(), s.unstartedKey()}, s.prefix, holder, fence, claimScan, ttl.Milliseconds()).Text()
 	if errors.Is(err, redis.Nil) {
 		return nil, nil
 	}
@@ -84,6 +94,10 @@ func (s *RedisStore) Renew(ctx context.Context, lease *Lease, ttl time.Duration)
 
 // Takeover requeues the batches whose run stopped renewing, and a retry finds them queued.
 func (s *RedisStore) Takeover(ctx context.Context) (int, error) {
+	// A claim needs a free runner, so the scan moves them too and can expire the ones that wait.
+	if err := s.moveOldQueue(ctx); err != nil {
+		return 0, err
+	}
 	return takeoverJobScript.Run(ctx, s.client, []string{s.activeKey(), s.queueKey(), s.unstartedKey()}, s.prefix).Int()
 }
 

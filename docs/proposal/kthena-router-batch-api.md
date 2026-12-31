@@ -820,8 +820,10 @@ Job, file and checkpoint records carry a format version, starting at 1. Old and 
 run side by side during a rolling update, so a later release that changes a record's format
 has to keep reading the version before it. The queue has a version in its name for the same
 reason. A release whose batches the workers before it cannot continue queues them under a
-new name, and its own workers also take what is left under the old one. `queue:v2` is the
-first case: the workers of builds of main from before leases and checkpoints read only `queue`.
+new name, and its own workers also take what is left under the old one. They move it over a
+hundred batches at a time and add the entries the older release did not write, such as
+`unstarted`. `queue:v2` is the first case: the workers of builds of main from before leases
+and checkpoints read only `queue`.
 
 #### Test Plan
 

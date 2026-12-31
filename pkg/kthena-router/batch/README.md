@@ -145,8 +145,10 @@ No release has the batch API yet, but builds of main have run batches since
 [#2366](https://github.com/volcano-sh/kthena/pull/2366) has no leases and no checkpoints, so its workers
 cannot continue a batch that a newer router ran. Both can still run side by side during a rolling update,
 because each has its own queue. Newer routers queue their batches under `queue:v2`, which an older worker
-never reads. Newer workers also take what an older router left under `queue`, and such a batch begins again
-at its first line.
+never reads. They also move what an older router left under `queue` to their own queue, the hundred oldest
+batches at each claim and at each takeover scan. A moved batch that already ran begins again at its first
+line. One that still waits gets its entry under `unstarted`, so it expires at the end of its window like any
+other, also while no runner is free.
 
 A batch that an older worker is running has only the guarantees of that build. When its router is killed,
 the batch never ends and must be created again. In a build from before

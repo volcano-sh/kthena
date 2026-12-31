@@ -278,7 +278,7 @@ func TestARetriedClaimReturnsTheSameBatch(t *testing.T) {
 	queueJob(t, store, "batch_1", 1000)
 	queueJob(t, store, "batch_2", 2000)
 	claim := func() any {
-		res, err := claimJobScript.Run(ctx, store.client, []string{store.queueKey(), store.claimedKey("f00d"), store.activeKey(), store.unstartedKey(), store.oldQueueKey()}, store.prefix, "pod-a", "f00d", claimScan, testLease.Milliseconds()).Result()
+		res, err := claimJobScript.Run(ctx, store.client, []string{store.queueKey(), store.claimedKey("f00d"), store.activeKey(), store.unstartedKey()}, store.prefix, "pod-a", "f00d", claimScan, testLease.Milliseconds()).Result()
 		require.NoError(t, err)
 		return res
 	}
@@ -327,19 +327,24 @@ func TestNoBatchIsQueuedWhereOlderWorkersLook(t *testing.T) {
 	}
 }
 
+// queueByAnOlderBuild queues alice's batch id as a build before leases did, without an expiry entry.
+func queueByAnOlderBuild(t *testing.T, mini *miniredis.Miniredis, store *RedisStore, id string, createdAt, expiresAt int64) string {
+	t.Helper()
+	ctx := context.Background()
+	queueJobEnding(t, store, id, createdAt, expiresAt)
+	require.NoError(t, store.client.ZRem(ctx, store.queueKey(), id).Err())
+	require.NoError(t, store.client.ZRem(ctx, store.unstartedKey(), id).Err())
+	_, err := mini.ZAdd(olderQueue, float64(createdAt), id)
+	require.NoError(t, err)
+	return id
+}
+
 func TestClaimAlsoTakesWhatAnOlderBuildQueued(t *testing.T) {
 	mini, store := newTestStore(t)
 	ctx := context.Background()
 	queueJob(t, store, "batch_2", 2000)
 	for id, createdAt := range map[string]int64{"batch_0": 500, "batch_1": 1000, "batch_3": 3000} {
-		queueJob(t, store, id, createdAt)
-		// An older build has its own queue and no expiry index.
-		for _, key := range []string{store.queueKey(), store.unstartedKey()} {
-			_, err := mini.ZRem(key, id)
-			require.NoError(t, err)
-		}
-		_, err := mini.ZAdd(olderQueue, float64(createdAt), id)
-		require.NoError(t, err)
+		queueByAnOlderBuild(t, mini, store, id, createdAt, time.Now().Add(batchWindow).Unix())
 	}
 	_, err := store.CancelJob(ctx, "alice", "batch_0")
 	require.NoError(t, err)
@@ -353,6 +358,111 @@ func TestClaimAlsoTakesWhatAnOlderBuildQueued(t *testing.T) {
 		}
 	}
 	assert.Equal(t, []string{"batch_1", "batch_2", "batch_3"}, claimed, "each once, oldest first, without the cancelled one")
+	assert.False(t, mini.Exists(olderQueue), "nothing is left for an older worker to run a second time")
+}
+
+func TestABatchAnOlderBuildQueuedExpiresWhileNoRunnerIsFree(t *testing.T) {
+	tests := []struct {
+		name string
+		// claims is how many batches the runners of this build take before all of them are busy.
+		claims int
+		first  Status
+	}{
+		{name: "the runners took the batches before it", claims: 2, first: StatusInProgress},
+		{name: "no runner was free since the update", claims: 0, first: StatusExpired},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mini, store := newTestStore(t)
+			ctx := context.Background()
+			mini.SetTime(time.Unix(4990, 0))
+			for i := range 3 {
+				queueByAnOlderBuild(t, mini, store, "batch_"+strconv.Itoa(i+1), int64(1000+i), 5000)
+			}
+			for range tt.claims {
+				lease, err := store.Claim(ctx, "pod-a", newFence(), testLease)
+				require.NoError(t, err)
+				require.NotNil(t, lease)
+			}
+
+			mini.SetTime(time.Unix(4999, 0))
+			_, err := store.Takeover(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, StatusValidating, statusOf(t, store, "batch_3"), "one second is left of its window")
+			mini.SetTime(time.Unix(5000, 0))
+			_, err = store.Takeover(ctx)
+			require.NoError(t, err)
+
+			assert.Equal(t, StatusExpired, statusOf(t, store, "batch_3"), "the scan ends it, as no runner reaches it")
+			assert.Equal(t, tt.first, statusOf(t, store, "batch_1"))
+			queued, err := store.client.ZRange(ctx, store.queueKey(), 0, -1).Result()
+			require.NoError(t, err)
+			assert.NotContains(t, queued, "batch_3", "it left the queue")
+			held, err := store.client.SIsMember(ctx, store.fileRefsKey("file-input-alice"), "batch_3").Result()
+			require.NoError(t, err)
+			assert.False(t, held, "and lets go of its input")
+		})
+	}
+}
+
+func TestOnlyABatchOfAnOlderBuildThatStillWaitsCanExpire(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	mini.SetTime(time.Unix(4000, 0))
+	queueByAnOlderBuild(t, mini, store, "batch_waits", 1000, 5000)
+	queueByAnOlderBuild(t, mini, store, "batch_no_window", 1001, 0)
+	// An older worker ran this one and handed it back at its shutdown.
+	queueByAnOlderBuild(t, mini, store, "batch_ran", 1002, 5000)
+	mini.HSet(store.jobKey("batch_ran"), "status", string(StatusInProgress))
+
+	_, err := store.Takeover(ctx)
+	require.NoError(t, err)
+	unstarted, err := store.client.ZRangeWithScores(ctx, store.unstartedKey(), 0, -1).Result()
+	require.NoError(t, err)
+	require.Len(t, unstarted, 1, "only a batch that never ran and has a window is left to scan")
+	assert.Equal(t, "batch_waits", unstarted[0].Member)
+	assert.Equal(t, float64(5000), unstarted[0].Score, "by the end of its window")
+
+	mini.SetTime(time.Unix(9000, 0))
+	_, err = store.Takeover(ctx)
+	require.NoError(t, err)
+	want := map[string]Status{
+		"batch_waits":     StatusExpired,
+		"batch_no_window": StatusValidating,
+		"batch_ran":       StatusInProgress,
+	}
+	for id, status := range want {
+		assert.Equal(t, status, statusOf(t, store, id), id)
+	}
+}
+
+func TestAnOlderBuildsQueueMovesOverAHundredBatchesAtATime(t *testing.T) {
+	mini, store := newTestStore(t)
+	ctx := context.Background()
+	var want []string
+	for i := range 205 {
+		want = append(want, queueByAnOlderBuild(t, mini, store, "batch_"+strconv.Itoa(i), int64(1000+2*i), 0))
+		// A batch of this build was created between two of them.
+		if i == 50 {
+			want = append(want, queueJob(t, store, "batch_new", 1101))
+		}
+	}
+
+	_, err := store.Takeover(ctx)
+	require.NoError(t, err)
+	left, err := store.client.ZCard(ctx, olderQueue).Result()
+	require.NoError(t, err)
+	assert.Equal(t, int64(105), left, "one call moves a hundred, however long that queue is")
+
+	var claimed []string
+	for range len(want) + 1 {
+		lease, err := store.Claim(ctx, "pod-a", newFence(), testLease)
+		require.NoError(t, err)
+		if lease != nil {
+			claimed = append(claimed, lease.JobID)
+		}
+	}
+	assert.Equal(t, want, claimed, "each once and oldest first, from both queues")
 	assert.False(t, mini.Exists(olderQueue), "nothing is left for an older worker to run a second time")
 }
 
