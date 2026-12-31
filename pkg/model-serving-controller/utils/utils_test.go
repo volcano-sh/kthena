@@ -60,6 +60,33 @@ func TestGenerateEntryPod_WithAnnotations(t *testing.T) {
 	assert.Equal(t, annotations, pod.Annotations)
 }
 
+// Template metadata is applied over the controller's labels. The keys that
+// authorize Hash work never reach a rendered Pod, whatever the template says.
+func TestGeneratedPodsDropHashAuthorizationKeys(t *testing.T) {
+	ms := &workloadv1alpha1.ModelServing{ObjectMeta: metav1.ObjectMeta{Name: "test-ms", Namespace: "default"}}
+	metadata := &workloadv1alpha1.Metadata{
+		Labels:      map[string]string{workloadv1alpha1.ScaleRepresentativeLabelKey: "other-uid", "app": "demo"},
+		Annotations: map[string]string{workloadv1alpha1.HashDeletionAnnotationKey: "marker", "note": "kept"},
+	}
+	role := workloadv1alpha1.Role{
+		Name:           "test-role",
+		EntryTemplate:  workloadv1alpha1.PodTemplateSpec{Metadata: metadata},
+		WorkerReplicas: 1,
+		WorkerTemplate: &workloadv1alpha1.PodTemplateSpec{Metadata: metadata},
+	}
+	for name, pod := range map[string]*corev1.Pod{
+		"entry":  GenerateEntryPod(role, ms, "test-group", "test-role-0", "rev", "hash"),
+		"worker": GenerateWorkerPod(role, ms, "test-group", "test-role-0", 1, "rev", "hash"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.NotContains(t, pod.Labels, workloadv1alpha1.ScaleRepresentativeLabelKey)
+			assert.NotContains(t, pod.Annotations, workloadv1alpha1.HashDeletionAnnotationKey)
+			assert.Equal(t, "demo", pod.Labels["app"])
+			assert.Equal(t, "kept", pod.Annotations["note"])
+		})
+	}
+}
+
 func TestGenerateWorkerPod_WithAnnotations(t *testing.T) {
 	ms := &workloadv1alpha1.ModelServing{
 		ObjectMeta: metav1.ObjectMeta{

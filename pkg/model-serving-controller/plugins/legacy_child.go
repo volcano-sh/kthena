@@ -37,6 +37,13 @@ import (
 // SG/Role counts, but must migrate before requesting new workload capacity or a
 // template change. This does not restore implicit DNS for a no-plugin child.
 func PreserveChildPluginConfiguration(old, desired *workload.ModelServing) error {
+	// LWS and ModelBooster generate Index workloads. Keep the stored form
+	// (including a pre-defaulting omission) so an upgrade alone is a no-op.
+	if old.Spec.ReplicaIdentity.Effective() != workload.ReplicaIdentityIndex ||
+		desired.Spec.ReplicaIdentity.Effective() != workload.ReplicaIdentityIndex {
+		return fmt.Errorf("ModelServing %s/%s must use Index replicaIdentity for this parent", old.Namespace, old.Name)
+	}
+	desired.Spec.ReplicaIdentity = old.Spec.ReplicaIdentity
 	hasHeadless := false
 	for _, plugin := range old.Spec.Plugins {
 		if plugin.Name == HeadlessServicePluginName {
@@ -59,13 +66,18 @@ func PreserveChildPluginConfiguration(old, desired *workload.ModelServing) error
 		return fmt.Errorf("MigrationRequired: ModelServing %s/%s has a different immutable plugin declaration; create a new parent workload and migrate traffic instead of changing plugins", old.Namespace, old.Name)
 	}
 	desired.Spec.Plugins = old.DeepCopy().Spec.Plugins
-	if hasHeadless {
-		return nil
-	}
-
 	previous, next := old.DeepCopy(), desired.DeepCopy()
 	normalizeChildDefaults(previous)
 	normalizeChildDefaults(next)
+	if hasHeadless {
+		// LWS compares the entire spec after conversion. Keep the persisted
+		// representation when admission defaults are the only difference.
+		if apiequality.Semantic.DeepEqual(previous.Spec, next.Spec) {
+			desired.Spec = old.DeepCopy().Spec
+		}
+		return nil
+	}
+
 	countsOnly := *next.Spec.Replicas <= *previous.Spec.Replicas && len(next.Spec.Template.Roles) == len(previous.Spec.Template.Roles)
 	if countsOnly {
 		next.Spec.Replicas = previous.Spec.Replicas
@@ -105,6 +117,7 @@ func PreserveChildPluginConfiguration(old, desired *workload.ModelServing) error
 // Normalize only defaults in the ModelServing CRD, including its embedded Pod
 // schema. Do not apply built-in Pod admission defaults or erase template edits.
 func normalizeChildDefaults(ms *workload.ModelServing) {
+	ms.Spec.ReplicaIdentity = ms.Spec.ReplicaIdentity.Effective()
 	if ms.Spec.Replicas == nil {
 		ms.Spec.Replicas = ptr.To[int32](1)
 	}

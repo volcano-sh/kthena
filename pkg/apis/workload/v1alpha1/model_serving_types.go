@@ -32,8 +32,34 @@ const (
 	GroupSizeEnv = "GROUP_SIZE"
 )
 
+// ReplicaIdentity selects the identity of both ServingGroups and Role instances.
+type ReplicaIdentity string
+
+const (
+	// ReplicaIdentityIndex uses ordinal identities.
+	ReplicaIdentityIndex ReplicaIdentity = "Index"
+	// ReplicaIdentityHash uses opaque identities that change on replacement.
+	ReplicaIdentityHash ReplicaIdentity = "Hash"
+)
+
+// Effective returns the identity used by the controller, including for older stored objects.
+func (identity ReplicaIdentity) Effective() ReplicaIdentity {
+	if identity == "" {
+		return ReplicaIdentityIndex
+	}
+	return identity
+}
+
 // ModelServingSpec defines the specification of the ModelServing resource.
 type ModelServingSpec struct {
+	// ReplicaIdentity is immutable after creation. Index preserves ordinal-based
+	// names. Hash assigns opaque identities to ServingGroups and Role instances
+	// and keeps eligible surge replicas after an update. Worker ranks remain ordered.
+	// +optional
+	// +kubebuilder:default=Index
+	// +kubebuilder:validation:Enum={Index,Hash}
+	ReplicaIdentity ReplicaIdentity `json:"replicaIdentity,omitempty"`
+
 	// Number of ServingGroups. That is the number of instances that run serving tasks
 	// Default to 1.
 	//
@@ -357,9 +383,12 @@ type RollingUpdateConfiguration struct {
 	// +optional
 	MaxSurge *intstr.IntOrString `json:"maxSurge,omitempty"`
 
-	// Partition protects replicas whose absolute ordinal is in [0, Partition)
+	// With Index identity, Partition protects replicas whose absolute ordinal is in [0, Partition)
 	// from template updates, including when the existing ordinal set is sparse.
 	// It does not change the selection priority of explicit replica-count decreases.
+	// With Hash identity, Partition specifies how many replicas retain the last
+	// fully rolled out version. Increasing it during an update can roll replicas
+	// back to that version. Initial creation uses the desired template for all replicas.
 	// Value can be an absolute number (ex: 5) or a percentage of total replicas (ex: 10%).
 	// Absolute number is calculated from percentage by rounding up.
 	// The default value is 0.
@@ -462,6 +491,11 @@ type ModelServingStatus struct {
 	// +optional
 	CurrentRevision string `json:"currentRevision,omitempty"`
 
+	// RoleCurrentRevisions records stable ControllerRevision references by Role
+	// name for Hash Roles that completed an update independently of CurrentRevision.
+	// +optional
+	RoleCurrentRevisions map[string]string `json:"roleCurrentRevisions,omitempty"`
+
 	// UpdateRevision, if not empty, indicates the ControllerRevision version targeted by
 	// the current ModelServing spec.
 	// +optional
@@ -481,6 +515,8 @@ type ModelServingStatus struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:subresource:scale:specpath=.spec.replicas,statuspath=.status.replicas,selectorpath=.status.labelSelector
+// +kubebuilder:validation:XValidation:rule="has(self.spec)",message="spec is required"
+// +kubebuilder:validation:XValidation:rule="has(self.spec) && ((has(self.spec.replicaIdentity) ? self.spec.replicaIdentity : 'Index') == ((has(oldSelf.spec) && has(oldSelf.spec.replicaIdentity)) ? oldSelf.spec.replicaIdentity : 'Index'))",message="spec.replicaIdentity is immutable"
 // +kubebuilder:storageversion
 // +genclient
 // +kubebuilder:printcolumn:name="Replicas",type="integer",JSONPath=".status.replicas",description="Total number of serving groups"

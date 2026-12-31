@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -41,6 +42,8 @@ import (
 
 // ModelServingValidator handles validation of ModelServing resources.
 type ModelServingValidator struct {
+	// PauseHashCreation only gates new objects during a control-plane upgrade.
+	PauseHashCreation bool
 }
 
 func NewModelServingValidator() *ModelServingValidator {
@@ -122,29 +125,44 @@ func parseOldModelServingForUpdate(admissionReview *admissionv1.AdmissionReview)
 	return oldModelServing, nil
 }
 
-// validateModelServing validates the ModelServing resource
+// validateModelServing validates a ModelServing on CREATE by running mode-agnostic
+// checks first and then dispatching to the mode-specific Index or Hash validator.
 func (v *ModelServingValidator) validateModelServing(modelServing *workloadv1alpha1.ModelServing) (bool, string) {
-	allErrs := modelServingValidationErrors(nil, modelServing)
+	allErrs := validateCommonModelServing(nil, modelServing)
 	allErrs = append(allErrs, validateCoordinatedPartitions(nil, modelServing)...)
+	switch modelServing.Spec.ReplicaIdentity.Effective() {
+	case workloadv1alpha1.ReplicaIdentityIndex:
+		allErrs = append(allErrs, validateIndexModelServingCreate(modelServing)...)
+	case workloadv1alpha1.ReplicaIdentityHash:
+		allErrs = append(allErrs, v.validateHashModelServingCreate(modelServing)...)
+	default:
+		allErrs = append(allErrs, field.NotSupported(field.NewPath("spec", "replicaIdentity"), modelServing.Spec.ReplicaIdentity, []string{"Index", "Hash"}))
+	}
 	return validationResult(allErrs)
 }
 
+// validateModelServingUpdate validates a ModelServing on UPDATE by running mode-agnostic
+// checks first and then dispatching to the mode-specific Index or Hash update validator.
 func (v *ModelServingValidator) validateModelServingUpdate(
 	oldModelServing, modelServing *workloadv1alpha1.ModelServing,
 ) (bool, string) {
-	allErrs := modelServingValidationErrors(oldModelServing, modelServing)
-	allErrs = append(allErrs, validatePluginsImmutable(oldModelServing, modelServing)...)
-	allErrs = append(allErrs, validateSchedulerNameUpdate(oldModelServing, modelServing)...)
-	allErrs = append(allErrs, apivalidation.ValidateImmutableField(roleNameSet(modelServing), roleNameSet(oldModelServing), field.NewPath("spec", "template", "roles"))...)
-	allErrs = append(allErrs, validateRoleCoordinationUpdate(oldModelServing, modelServing)...)
-	allErrs = append(allErrs, validateRoleCoordinationImmutable(oldModelServing, modelServing)...)
-	allErrs = append(allErrs, validateCoordinatedPartitions(oldModelServing, modelServing)...)
+	allErrs := validateCommonModelServing(oldModelServing, modelServing)
+	allErrs = append(allErrs, validateCommonModelServingUpdate(oldModelServing, modelServing)...)
+	switch modelServing.Spec.ReplicaIdentity.Effective() {
+	case workloadv1alpha1.ReplicaIdentityIndex:
+		allErrs = append(allErrs, validateIndexModelServingUpdate(oldModelServing, modelServing)...)
+	case workloadv1alpha1.ReplicaIdentityHash:
+		allErrs = append(allErrs, validateHashModelServingUpdate(oldModelServing, modelServing)...)
+	default:
+		allErrs = append(allErrs, field.NotSupported(field.NewPath("spec", "replicaIdentity"), modelServing.Spec.ReplicaIdentity, []string{"Index", "Hash"}))
+	}
 	return validationResult(allErrs)
 }
 
-func modelServingValidationErrors(oldModelServing, modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
+// validateCommonModelServing runs the checks shared by both replica identities.
+// oldModelServing is nil on CREATE.
+func validateCommonModelServing(oldModelServing, modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
 	var allErrs field.ErrorList
-	allErrs = append(allErrs, validGeneratedNameLength(modelServing)...)
 	allErrs = append(allErrs, validateRoleNames(modelServing)...)
 	allErrs = append(allErrs, validateWorkerImages(modelServing)...)
 	allErrs = append(allErrs, validatePodTemplates(modelServing)...)
@@ -157,7 +175,54 @@ func modelServingValidationErrors(oldModelServing, modelServing *workloadv1alpha
 	allErrs = append(allErrs, validateRecoveryPolicyAndRolloutStrategy(modelServing)...)
 	allErrs = append(allErrs, validateEvictionStrategy(oldModelServing, modelServing)...)
 	allErrs = append(allErrs, validateBootstrapAccelerateStrategy(modelServing)...)
+	return allErrs
+}
 
+func validateCommonModelServingUpdate(oldModelServing, modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
+	var allErrs field.ErrorList
+	allErrs = append(allErrs, apivalidation.ValidateImmutableField(modelServing.Spec.ReplicaIdentity.Effective(),
+		oldModelServing.Spec.ReplicaIdentity.Effective(), field.NewPath("spec", "replicaIdentity"))...)
+	allErrs = append(allErrs, validatePluginsImmutable(oldModelServing, modelServing)...)
+	allErrs = append(allErrs, validateSchedulerNameUpdate(oldModelServing, modelServing)...)
+	allErrs = append(allErrs, apivalidation.ValidateImmutableField(roleNameSet(modelServing), roleNameSet(oldModelServing), field.NewPath("spec", "template", "roles"))...)
+	allErrs = append(allErrs, validateRoleCoordinationImmutable(oldModelServing, modelServing)...)
+	allErrs = append(allErrs, validateCoordinatedPartitions(oldModelServing, modelServing)...)
+	return allErrs
+}
+
+func validateIndexModelServingCreate(modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
+	allErrs := validIndexGeneratedNameLength(modelServing)
+	allErrs = append(allErrs, validateIndexTemplateKeys(nil, modelServing)...)
+	return allErrs
+}
+
+func validateIndexModelServingUpdate(oldModelServing, modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
+	allErrs := validIndexGeneratedNameLength(modelServing)
+	allErrs = append(allErrs, validateIndexTemplateKeys(oldModelServing, modelServing)...)
+	allErrs = append(allErrs, validateIndexRoleCoordinationUpdate(oldModelServing, modelServing)...)
+	return allErrs
+}
+
+func (v *ModelServingValidator) validateHashModelServingCreate(modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
+	allErrs := validateReplicaIdentity(modelServing)
+	allErrs = append(allErrs, validHashNameLength(modelServing)...)
+	if v.PauseHashCreation {
+		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec", "replicaIdentity"), "creation of Hash ModelServings is paused"))
+	}
+	allErrs = append(allErrs, validateHashGangColdStart(modelServing)...)
+	return allErrs
+}
+
+func validateHashModelServingUpdate(oldModelServing, modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
+	allErrs := validateReplicaIdentity(modelServing)
+	allErrs = append(allErrs, validHashNameLength(modelServing)...)
+	if effectiveRolloutType(oldModelServing) != effectiveRolloutType(modelServing) {
+		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec", "rolloutStrategy", "type"), "rolloutStrategy.type is immutable for Hash ModelServing"))
+	}
+	allErrs = append(allErrs, validateHashRoleCoordinationUpdate(oldModelServing, modelServing)...)
+	if !reflect.DeepEqual(oldModelServing.Spec.Template.GangPolicy, modelServing.Spec.Template.GangPolicy) {
+		allErrs = append(allErrs, validateHashGangColdStart(modelServing)...)
+	}
 	return allErrs
 }
 
@@ -172,8 +237,29 @@ func validationResult(allErrs field.ErrorList) (bool, string) {
 	return true, ""
 }
 
-// validNameLength validates the resource name generated by modelServing.
+// validGeneratedNameLength dispatches generated name length validation by ReplicaIdentity.
 func validGeneratedNameLength(ms *workloadv1alpha1.ModelServing) field.ErrorList {
+	if ms.Spec.ReplicaIdentity.Effective() == workloadv1alpha1.ReplicaIdentityHash {
+		return validHashNameLength(ms)
+	}
+	return validIndexGeneratedNameLength(ms)
+}
+
+// validHashNameLength checks that a Hash ModelServing name fits in its parent selector label.
+// Hash mode falls back to compact DNS-1035 group and Pod names, so ordinal length limits do not apply.
+func validHashNameLength(ms *workloadv1alpha1.ModelServing) field.ErrorList {
+	if errors := validation.IsValidLabelValue(ms.GetName()); len(errors) > 0 {
+		return field.ErrorList{field.Invalid(
+			field.NewPath("metadata").Child("name"),
+			ms.GetName(),
+			fmt.Sprintf("invalid name for Hash ModelServing label: %s", strings.Join(errors, "; ")),
+		)}
+	}
+	return nil
+}
+
+// validIndexGeneratedNameLength validates the ordinal Pod name generated for Index ModelServings.
+func validIndexGeneratedNameLength(ms *workloadv1alpha1.ModelServing) field.ErrorList {
 	var allErrs field.ErrorList
 	roleRollout := ms.Spec.RolloutStrategy != nil && ms.Spec.RolloutStrategy.Type == workloadv1alpha1.RoleRollingUpdate
 	replicas := int(replicasOrDefault(ms.Spec.Replicas))
@@ -251,6 +337,12 @@ func validateMaxUnavailableForRoles(ms *workloadv1alpha1.ModelServing) field.Err
 // Settings of the inactive granularity, and of zero replicas, only need valid
 // syntax because they do not bound any rollout.
 func validateRolloutBudget(config workloadv1alpha1.RollingUpdateConfiguration, replicas int32, active bool, path *field.Path) field.ErrorList {
+	return checkRolloutBudget(config, replicas, active, path, nil, "")
+}
+
+// Admission rejects invalid budgets. Reconciliation can still make progress
+// after /scale changes the denominator without revalidating the budget.
+func checkRolloutBudget(config workloadv1alpha1.RollingUpdateConfiguration, replicas int32, active bool, path *field.Path, runtime *utils.HashValidation, role string) field.ErrorList {
 	maxUnavailablePath, maxSurgePath, partitionPath := path.Child("maxUnavailable"), path.Child("maxSurge"), path.Child("partition")
 	var allErrs field.ErrorList
 	allErrs = append(allErrs, validateIntOrPercent(config.MaxUnavailable, maxUnavailablePath)...)
@@ -261,8 +353,15 @@ func validateRolloutBudget(config workloadv1alpha1.RollingUpdateConfiguration, r
 	}
 
 	// Percentages are bounded by 100%, so only integers can exceed replicas.
-	allErrs = append(allErrs, validateIntegerReplicaLimit(config.MaxUnavailable, replicas, path, "maxUnavailable")...)
-	allErrs = append(allErrs, validateIntegerReplicaLimit(config.Partition, replicas, path, "partition")...)
+	limits := validateIntegerReplicaLimit(config.MaxUnavailable, replicas, path, "maxUnavailable")
+	limits = append(limits, validateIntegerReplicaLimit(config.Partition, replicas, path, "partition")...)
+	if runtime == nil {
+		allErrs = append(allErrs, limits...)
+	} else {
+		for _, limit := range limits {
+			runtime.Warnings = append(runtime.Warnings, fmt.Sprintf("%s clamped to %d", limit.Field, replicas))
+		}
+	}
 	maxSurge := ptr.Deref(config.MaxSurge, intstr.FromInt32(0))
 	if !surgeFitsInt32(maxSurge, replicas) {
 		return append(allErrs, field.Invalid(maxSurgePath, config.MaxSurge, "replicas + maxSurge cannot exceed 2147483647"))
@@ -271,7 +370,15 @@ func validateRolloutBudget(config workloadv1alpha1.RollingUpdateConfiguration, r
 	unavailable, _ := intstr.GetScaledValueFromIntOrPercent(&maxUnavailable, int(replicas), false)
 	surge, _ := intstr.GetScaledValueFromIntOrPercent(&maxSurge, int(replicas), true)
 	if unavailable == 0 && surge == 0 {
-		allErrs = append(allErrs, field.Invalid(path, "", "maxUnavailable and maxSurge cannot both resolve to 0"))
+		err := field.Invalid(path, "", "maxUnavailable and maxSurge cannot both resolve to 0")
+		switch {
+		case runtime == nil:
+			allErrs = append(allErrs, err)
+		case role == "":
+			runtime.RollBudgetErr = err
+		default:
+			runtime.RoleRollErrs[role] = err
+		}
 	}
 	return allErrs
 }
@@ -508,6 +615,13 @@ func validateImageField(image string) error {
 	return nil
 }
 
+func effectiveRolloutType(ms *workloadv1alpha1.ModelServing) workloadv1alpha1.RolloutStrategyType {
+	if s := ms.Spec.RolloutStrategy; s != nil && s.Type != "" {
+		return s.Type
+	}
+	return workloadv1alpha1.ServingGroupRollingUpdate
+}
+
 func validateRecoveryPolicyAndRolloutStrategy(ms *workloadv1alpha1.ModelServing) field.ErrorList {
 	var allErrs field.ErrorList
 	// Effective defaults:
@@ -520,13 +634,7 @@ func validateRecoveryPolicyAndRolloutStrategy(ms *workloadv1alpha1.ModelServing)
 		effectiveRecoveryPolicy = workloadv1alpha1.RoleRecreate
 	}
 
-	effectiveRolloutType := workloadv1alpha1.ServingGroupRollingUpdate
-	if ms.Spec.RolloutStrategy != nil {
-		effectiveRolloutType = ms.Spec.RolloutStrategy.Type
-		if effectiveRolloutType == "" {
-			effectiveRolloutType = workloadv1alpha1.ServingGroupRollingUpdate
-		}
-	}
+	effectiveRolloutType := effectiveRolloutType(ms)
 
 	unMatched := (effectiveRecoveryPolicy == workloadv1alpha1.ServingGroupRecreate && effectiveRolloutType == workloadv1alpha1.RoleRollingUpdate)
 
@@ -558,6 +666,13 @@ func validateRecoveryPolicyAndRolloutStrategy(ms *workloadv1alpha1.ModelServing)
 }
 
 func validateEvictionStrategy(oldMS, ms *workloadv1alpha1.ModelServing) field.ErrorList {
+	return validateEvictionStrategyWithBounds(oldMS, ms, true)
+}
+
+// validateEvictionStrategyWithBounds validates the eviction strategy against
+// oldMS, which is nil on CREATE. Reconciliation passes checkReplicaBounds=false
+// because /scale can change replicas without revalidating the budget.
+func validateEvictionStrategyWithBounds(oldMS, ms *workloadv1alpha1.ModelServing, checkReplicaBounds bool) field.ErrorList {
 	var allErrs field.ErrorList
 	if ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.EvictionStrategy == nil {
 		return allErrs
@@ -585,9 +700,9 @@ func validateEvictionStrategy(oldMS, ms *workloadv1alpha1.ModelServing) field.Er
 	}
 	switch protectionLevel {
 	case workloadv1alpha1.ProtectionLevelServingGroup:
-		allErrs = append(allErrs, validateServingGroupEvictionBudget(ms, strategy, fldPath)...)
+		allErrs = append(allErrs, validateServingGroupEvictionBudget(ms, strategy, fldPath, checkReplicaBounds)...)
 	case workloadv1alpha1.ProtectionLevelRole:
-		allErrs = append(allErrs, validateRoleEvictionBudget(ms, strategy, fldPath)...)
+		allErrs = append(allErrs, validateRoleEvictionBudget(ms, strategy, fldPath, checkReplicaBounds)...)
 	default:
 		allErrs = append(allErrs, field.NotSupported(
 			fldPath.Child("protectionLevel"),
@@ -628,7 +743,7 @@ func incompatibleEvictionBudgetFields(strategy *workloadv1alpha1.EvictionStrateg
 	return allErrs
 }
 
-func validateServingGroupEvictionBudget(ms *workloadv1alpha1.ModelServing, strategy *workloadv1alpha1.EvictionStrategySpec, fldPath *field.Path) field.ErrorList {
+func validateServingGroupEvictionBudget(ms *workloadv1alpha1.ModelServing, strategy *workloadv1alpha1.EvictionStrategySpec, fldPath *field.Path, checkReplicaBounds bool) field.ErrorList {
 	var allErrs field.ErrorList
 
 	if strategy.MinAvailable == nil && strategy.MaxUnavailable == nil {
@@ -653,7 +768,7 @@ func validateServingGroupEvictionBudget(ms *workloadv1alpha1.ModelServing, strat
 	// budget, not a minimum replica constraint. An integer value may exceed the
 	// current replica count and is clamped to zero required healthy replicas at
 	// evaluation time.
-	if len(allErrs) > 0 || isMaxUnavailable || ms.Spec.Replicas == nil || *ms.Spec.Replicas < 0 {
+	if len(allErrs) > 0 || isMaxUnavailable || !checkReplicaBounds || ms.Spec.Replicas == nil || *ms.Spec.Replicas < 0 {
 		return allErrs
 	}
 
@@ -668,7 +783,7 @@ func validateServingGroupEvictionBudget(ms *workloadv1alpha1.ModelServing, strat
 	return allErrs
 }
 
-func validateRoleEvictionBudget(ms *workloadv1alpha1.ModelServing, strategy *workloadv1alpha1.EvictionStrategySpec, fldPath *field.Path) field.ErrorList {
+func validateRoleEvictionBudget(ms *workloadv1alpha1.ModelServing, strategy *workloadv1alpha1.EvictionStrategySpec, fldPath *field.Path, checkReplicaBounds bool) field.ErrorList {
 	var allErrs field.ErrorList
 
 	if len(strategy.RoleMinAvailable) == 0 && len(strategy.RoleMaxUnavailable) == 0 {
@@ -710,7 +825,7 @@ func validateRoleEvictionBudget(ms *workloadv1alpha1.ModelServing, strategy *wor
 
 		before := len(allErrs)
 		allErrs = append(allErrs, validateIntOrPercent(&value, rolePath)...)
-		if len(allErrs) > before || isMaxUnavailable {
+		if len(allErrs) > before || isMaxUnavailable || !checkReplicaBounds {
 			continue
 		}
 

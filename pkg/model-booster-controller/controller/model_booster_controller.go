@@ -243,6 +243,9 @@ func (mc *ModelBoosterController) isModelServingActive(model *workload.ModelBoos
 	}
 	// Check if all ModelServings are available
 	for _, modelServing := range modelServings {
+		if err := checkModelServingOwner(model, modelServing); err != nil {
+			return false, err
+		}
 		if !meta.IsStatusConditionPresentAndEqual(modelServing.Status.Conditions, string(workload.ModelServingAvailable), metav1.ConditionTrue) {
 			// requeue until all ModelServings are active
 			klog.InfoS("ModelServing is not available", "ModelServing", klog.KObj(modelServing))

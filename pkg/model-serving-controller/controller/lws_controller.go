@@ -258,7 +258,9 @@ func (c *LWSController) syncHandler(ctx context.Context, key string) error {
 		return err
 	} else {
 		// Never rewrite a ModelServing that this LWS did not create.
-		if !metav1.IsControlledBy(ms, lws) {
+		owner := metav1.GetControllerOfNoCopy(ms)
+		if owner == nil || owner.UID != lws.UID || owner.Name != lws.Name ||
+			owner.APIVersion != lwsv1.GroupVersion.String() || owner.Kind != "LeaderWorkerSet" {
 			return fmt.Errorf("ModelServing %s/%s already exists and is not controlled by LeaderWorkerSet %s",
 				namespace, msName, lws.Name)
 		}
@@ -317,12 +319,12 @@ func (c *LWSController) handleObject(obj interface{}) {
 	}
 	klog.V(4).Infof("Processing object: %s", object.GetName())
 	if ownerRef := metav1.GetControllerOf(object); ownerRef != nil {
-		if ownerRef.Kind != "LeaderWorkerSet" {
+		if ownerRef.Kind != "LeaderWorkerSet" || ownerRef.APIVersion != lwsv1.GroupVersion.String() {
 			return
 		}
 
 		lws, err := c.lwsLister.LeaderWorkerSets(object.GetNamespace()).Get(ownerRef.Name)
-		if err != nil {
+		if err != nil || ownerRef.UID != lws.UID {
 			klog.V(4).Infof("ignoring orphaned object '%s' of lws '%s'", object.GetSelfLink(), ownerRef.Name)
 			return
 		}

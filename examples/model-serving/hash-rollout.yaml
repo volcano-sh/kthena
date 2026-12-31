@@ -1,0 +1,30 @@
+# Exercise a three-group rollout without GPUs. Change the entry image to
+# nginx:alpine after all three groups are Ready to update two of them.
+apiVersion: workload.serving.volcano.sh/v1alpha1
+kind: ModelServing
+metadata:
+  name: hash-rollout
+spec:
+  replicaIdentity: Hash
+  schedulerName: default-scheduler
+  replicas: 3
+  rolloutStrategy:
+    type: ServingGroupRollingUpdate
+    rollingUpdateConfiguration:
+      partition: 1
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    roles:
+      - name: decode
+        replicas: 1
+        workerReplicas: 0
+        entryTemplate:
+          spec:
+            containers:
+              - name: server
+                image: nginx:1.28.2
+                readinessProbe:
+                  httpGet:
+                    path: /
+                    port: 80

@@ -97,7 +97,7 @@ func GeneratePodName(groupName, roleName string, podIndex int) string {
 }
 
 func GenerateEntryPod(role workloadv1alpha1.Role, ms *workloadv1alpha1.ModelServing, groupName, roleID, revision, roleTemplateHash string) *corev1.Pod {
-	entryPodName := GeneratePodName(groupName, roleID, 0)
+	entryPodName := MemberName(ms, groupName, roleID, 0)
 	entryPod := createBasePod(role, ms, entryPodName, groupName, roleID, revision, roleTemplateHash)
 	entryPod.ObjectMeta.Labels[workloadv1alpha1.EntryLabelKey] = Entry
 	addPodLabelAndAnnotation(entryPod, role.EntryTemplate.Metadata)
@@ -120,7 +120,7 @@ func GenerateWorkerPod(role workloadv1alpha1.Role, ms *workloadv1alpha1.ModelSer
 		return nil
 	}
 
-	workerPodName := GeneratePodName(groupName, roleID, podIndex)
+	workerPodName := MemberName(ms, groupName, roleID, podIndex)
 	workerPod := createBasePod(role, ms, workerPodName, groupName, roleID, revision, roleTemplateHash)
 	addPodLabelAndAnnotation(workerPod, role.WorkerTemplate.Metadata)
 	workerPod.Spec = *role.WorkerTemplate.Spec.DeepCopy()
@@ -163,6 +163,10 @@ func addPodLabelAndAnnotation(pod *corev1.Pod, metadata *workloadv1alpha1.Metada
 			pod.Labels = make(map[string]string)
 		}
 		for k, v := range metadata.Labels {
+			// Only the controller selects the /scale representative of a Hash workload.
+			if k == workloadv1alpha1.ScaleRepresentativeLabelKey {
+				continue
+			}
 			pod.Labels[k] = v
 		}
 	}
@@ -171,6 +175,10 @@ func addPodLabelAndAnnotation(pod *corev1.Pod, metadata *workloadv1alpha1.Metada
 			pod.Annotations = make(map[string]string)
 		}
 		for k, v := range metadata.Annotations {
+			// Only the controller binds a pending deletion to a Hash Pod.
+			if k == workloadv1alpha1.HashDeletionAnnotationKey {
+				continue
+			}
 			pod.Annotations[k] = v
 		}
 	}

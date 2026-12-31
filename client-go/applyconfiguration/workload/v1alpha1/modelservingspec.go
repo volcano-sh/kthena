@@ -27,6 +27,10 @@ import (
 //
 // ModelServingSpec defines the specification of the ModelServing resource.
 type ModelServingSpecApplyConfiguration struct {
+	// ReplicaIdentity is immutable after creation. Index preserves ordinal-based
+	// names. Hash assigns opaque identities to ServingGroups and Role instances
+	// and keeps eligible surge replicas after an update. Worker ranks remain ordered.
+	ReplicaIdentity *workloadv1alpha1.ReplicaIdentity `json:"replicaIdentity,omitempty"`
 	// Number of ServingGroups. That is the number of instances that run serving tasks
 	// Default to 1.
 	Replicas *int32 `json:"replicas,omitempty"`
@@ -54,6 +58,14 @@ type ModelServingSpecApplyConfiguration struct {
 // apply.
 func ModelServingSpec() *ModelServingSpecApplyConfiguration {
 	return &ModelServingSpecApplyConfiguration{}
+}
+
+// WithReplicaIdentity sets the ReplicaIdentity field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ReplicaIdentity field is set to the value of the last call.
+func (b *ModelServingSpecApplyConfiguration) WithReplicaIdentity(value workloadv1alpha1.ReplicaIdentity) *ModelServingSpecApplyConfiguration {
+	b.ReplicaIdentity = &value
+	return b
 }
 
 // WithReplicas sets the Replicas field in the declarative configuration to the given value

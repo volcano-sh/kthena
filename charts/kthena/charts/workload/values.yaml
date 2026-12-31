@@ -1,6 +1,8 @@
 controllerManager:
   webhook:
     enabled: true
+    # Set false during upgrades until all controller writers support Hash.
+    allowHashCreation: true
     tls:
       # certSecretName is the name of the secret to store auto-generated certificates
       certSecretName: kthena-controller-manager-webhook-certs

@@ -17,6 +17,8 @@ limitations under the License.
 package controller
 
 type Config struct {
+	EvictionEnabled              bool
+	HashProtectionEnabled        bool
 	EnableLeaderElection         bool
 	Workers                      int
 	Kubeconfig                   string

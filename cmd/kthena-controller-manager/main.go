@@ -54,6 +54,7 @@ type webhookConfig struct {
 	kubeAPIQPS         float32
 	kubeAPIBurst       int
 	enableEviction     bool
+	allowHashCreation  bool
 	evictionTrackerTTL time.Duration
 }
 
@@ -74,6 +75,7 @@ func main() {
 	pflag.CommandLine.AddGoFlagSet(flag.CommandLine)
 	pflag.StringVar(&cc.Kubeconfig, "kubeconfig", "", "kubeconfig file path")
 	pflag.BoolVar(&enableWebhook, "enable-webhook", true, "If true, webhook will be used. Default is true")
+	pflag.BoolVar(&wc.allowHashCreation, "allow-hash-creation", true, "Allow the webhook to admit new Hash ModelServings. Existing objects are unaffected.")
 	pflag.StringVar(&cc.MasterURL, "master", "", "The address of the Kubernetes API server. Overrides any value in kubeconfig. Only required if out-of-cluster.")
 	pflag.StringVar(&wc.tlsCertFile, "tls-cert-file", "/etc/tls/tls.crt", "File containing the x509 Certificate for HTTPS")
 	pflag.StringVar(&wc.tlsPrivateKey, "tls-private-key-file", "/etc/tls/tls.key", "File containing the x509 private key to --tls-cert-file")
@@ -120,6 +122,8 @@ func main() {
 			}
 		}()
 	}
+	cc.EvictionEnabled = enableWebhook && wc.enableEviction
+	cc.HashProtectionEnabled = enableWebhook
 	controller.SetupController(ctx, cc)
 }
 
@@ -210,6 +214,9 @@ func setupWebhook(ctx context.Context, wc webhookConfig) error {
 	mux := http.NewServeMux()
 
 	modelServingValidator := modelservingwebhook.NewModelServingValidator()
+	modelServingValidator.PauseHashCreation = !wc.allowHashCreation
+	metadataValidator := modelservingwebhook.NewHashMetadataValidator(kthenaClient, namespace)
+	mux.HandleFunc("/validate-hash-metadata", metadataValidator.Handle)
 	lwsMutator := modelservingwebhook.NewLWSMutator()
 	mux.HandleFunc("/validate-workload-ai-v1alpha1-modelserving", modelServingValidator.Handle)
 	mux.HandleFunc("/mutate/leaderworkerset", lwsMutator.Handle)

@@ -399,6 +399,29 @@ func TestSurgeDisabledWhileUpdatingInPlace(t *testing.T) {
 	}
 }
 
+func TestIndexReadinessLossOnlyUpdatesAvailability(t *testing.T) {
+	f := newInPlaceFixture(t, nil, nil)
+	c := f.controller
+	t.Cleanup(c.workqueue.ShutDown)
+	c.initialSync.Store(true)
+	require.NoError(t, c.modelServingsInformer.GetIndexer().Add(f.oldMS))
+	old := f.syncPodFromAPI(t)
+	pod := old.DeepCopy()
+	pod.Status.Conditions[0].Status = corev1.ConditionFalse
+	require.NoError(t, c.podsInformer.GetIndexer().Update(pod))
+	f.kubeClient.ClearActions()
+	c.updatePod(old, pod)
+	require.Equal(t, datastore.ServingGroupCreating, c.store.GetServingGroupStatus(utils.GetNamespaceName(f.oldMS), inPlaceTestGroup))
+	require.Equal(t, datastore.RoleCreating, f.roleStatus())
+	require.Equal(t, 1, c.workqueue.Len())
+	_, recovering := c.graceMap.Load(getPodGracePeriodKey(pod))
+	require.False(t, recovering)
+	for _, a := range f.kubeClient.Actions() {
+		require.False(t, a.Matches("delete", "pods"))
+		require.False(t, a.Matches("create", "pods"))
+	}
+}
+
 func TestUpdatePodDoesNotRecoverInPlaceUpdatingPod(t *testing.T) {
 	f := newInPlaceFixture(t, nil, nil)
 	ctx := context.Background()

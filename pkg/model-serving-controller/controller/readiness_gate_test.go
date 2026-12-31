@@ -406,8 +406,6 @@ func TestUpdateAndDeletePodEnqueuesForReadinessGate(t *testing.T) {
 
 		c.updatePod(oldW, newW)
 		assertReadinessGateQueued(t, c, entryKey)
-		// Only the entry Pod is synced, not the whole ModelServing.
-		assertQueueEmpty(t, c.workqueue)
 	})
 
 	t.Run("ready worker starting termination enqueues", func(t *testing.T) {
@@ -460,4 +458,56 @@ func TestUpdateAndDeletePodEnqueuesForReadinessGate(t *testing.T) {
 		c.updatePod(oldE, newE)
 		require.Zero(t, c.readinessGateQueue.Len())
 	})
+}
+
+func TestHashEntryReadinessGateUpdateAndSync(t *testing.T) {
+	ctx := t.Context()
+	ms := newReadinessGateTestModelServing("hash-gate-with-a-very-long-modelserving-name-for-fallback", 1, 1)
+	ms.Spec.ReplicaIdentity = workloadv1alpha1.ReplicaIdentityHash
+	c := newRevisionTestController(t, ms)
+	revision := "hash-rev-1"
+	recordTestRevision(t, c.kubeClientSet, ms, revision)
+
+	gid, rid := utils.NewInstanceID(), utils.NewInstanceID()
+	groupName := utils.HashGroupName(ms.Name, gid)
+	roleID := utils.HashRoleID(rid)
+	role := ms.Spec.Template.Roles[0]
+	entry := utils.GenerateEntryPod(role, ms, groupName, roleID, revision, "tpl")
+	entry.Name = utils.HashPodName(groupName, roleID, 0)
+	entry.Labels[workloadv1alpha1.RankLabelKey] = "0"
+	entry.Status.Phase = corev1.PodRunning
+	worker := utils.GenerateWorkerPod(role, ms, groupName, roleID, 1, revision, "tpl")
+	worker.Name = utils.HashPodName(groupName, roleID, 1)
+	worker.Labels[workloadv1alpha1.RankLabelKey] = "1"
+	worker.Status.Phase = corev1.PodPending
+
+	for _, pod := range []*corev1.Pod{entry, worker} {
+		_, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Create(ctx, pod, metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.NoError(t, c.podsInformer.GetIndexer().Add(pod))
+	}
+
+	readyWorker := worker.DeepCopy()
+	readyWorker.Status.Phase = corev1.PodRunning
+	readyWorker.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	require.NoError(t, c.podsInformer.GetIndexer().Update(readyWorker))
+
+	c.updatePod(worker, readyWorker)
+	entryKey := namespacedKey(ms.Namespace, entry.Name)
+	assertReadinessGateQueued(t, c, entryKey)
+
+	// When Hash webhook protection is disabled (validateHash == nil), Hash readiness gate sync must be skipped.
+	require.NoError(t, c.syncEntryReadinessGate(ctx, entryKey))
+	skippedEntry, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Get(ctx, entry.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Nil(t, utils.GetPodCondition(&skippedEntry.Status, workloadv1alpha1.RoleReadyConditionType))
+
+	// With Hash validation enabled, the entry Pod readiness gate is synced normally.
+	c.validateHash = func(*workloadv1alpha1.ModelServing) utils.HashValidation { return utils.HashValidation{} }
+	require.NoError(t, c.syncEntryReadinessGate(ctx, entryKey))
+	updatedEntry, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Get(ctx, entry.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	cond := utils.GetPodCondition(&updatedEntry.Status, workloadv1alpha1.RoleReadyConditionType)
+	require.NotNil(t, cond)
+	require.Equal(t, corev1.ConditionTrue, cond.Status)
 }

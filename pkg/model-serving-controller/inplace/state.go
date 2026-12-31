@@ -39,6 +39,9 @@ import (
 type State struct {
 	// Revision is the ModelServing revision the Pod is being updated to.
 	Revision string `json:"revision"`
+	// GroupUpdate records the original scope of an unfinished Hash update.
+	// A later rollout strategy change cannot widen a Role's authorization.
+	GroupUpdate bool `json:"groupUpdate,omitempty"`
 	// StartedAt is used for the progress deadline.
 	StartedAt metav1.Time `json:"startedAt"`
 	// Patched holds, per container patched by the unfinished update, the target
@@ -372,10 +375,15 @@ func normalizeImage(image string) string {
 // It is a no-op when the Pod is already being updated to revision. The
 // resourceVersion precondition makes a concurrent double start conflict.
 func Start(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, images map[string]string, revision string, now time.Time) (bool, error) {
+	return StartScoped(ctx, client, pod, images, revision, now, false)
+}
+
+// StartScoped persists the scope in the same write as the image changes.
+func StartScoped(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, images map[string]string, revision string, now time.Time, groupUpdate bool) (bool, error) {
 	if state := StateOf(pod); state != nil && !state.Done && state.Revision == revision {
 		return false, nil
 	}
-	state := State{Revision: revision, StartedAt: metav1.NewTime(now), Patched: map[string]PatchedContainer{}, Expected: map[string]int32{}}
+	state := State{Revision: revision, GroupUpdate: groupUpdate, StartedAt: metav1.NewTime(now), Patched: map[string]PatchedContainer{}, Expected: map[string]int32{}}
 	if prior := StateOf(pod); prior != nil {
 		for name, count := range prior.Expected {
 			state.Expected[name] = count

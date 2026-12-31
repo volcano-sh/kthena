@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -42,6 +43,57 @@ import (
 	kthenainformers "github.com/volcano-sh/kthena/client-go/informers/externalversions"
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 )
+
+func TestEvictionDryRun(t *testing.T) {
+	for _, mode := range []workloadv1alpha1.ReplicaIdentity{workloadv1alpha1.ReplicaIdentityIndex, workloadv1alpha1.ReplicaIdentityHash} {
+		for _, query := range []bool{true, false} {
+			channel := "deleteOptions"
+			var raw []byte
+			if query {
+				channel = "query"
+			} else {
+				raw = []byte(`{"deleteOptions":{"dryRun":["All"]}}`)
+			}
+			t.Run(string(mode)+"/"+channel, func(t *testing.T) {
+				ms, pods, cr := hashEvictionFixture(t, workloadv1alpha1.ProtectionLevelServingGroup)
+				if mode == workloadv1alpha1.ReplicaIdentityIndex {
+					ms.Spec.ReplicaIdentity = mode
+					pods = withModelServingOwnerPods(ms, []*corev1.Pod{
+						createRolePodWithUID("a", "ms-0", "decode", "decode-0", "uid-a", true),
+						createRolePodWithUID("b", "ms-1", "decode", "decode-0", "uid-b", true),
+					})
+				}
+				handler, client := newTestEvictionHandlerWithLivePods(ms, pods, pods, cr)
+				check := func(pod string, allowed bool) {
+					t.Helper()
+					client.ClearActions()
+					response := handleEvictionWithOptions(handler, pod, &query, raw)
+					require.Equal(t, allowed, response.Allowed, "%+v", response.Result)
+					if !allowed {
+						require.Contains(t, response.Result.Message, "minAvailable")
+					}
+					for _, a := range client.Actions() {
+						require.Contains(t, []string{"get", "list"}, a.GetVerb(), "dry run must not write %s", a.GetResource().Resource)
+					}
+				}
+
+				// Preview consumes no budget, including when the tracker is absent.
+				first, last := pods[0].Name, pods[len(pods)-1].Name
+				check(first, true)
+				check(last, true)
+				if mode == workloadv1alpha1.ReplicaIdentityIndex {
+					// Real Index admission may reset a legacy unowned tracker.
+					_, err := client.CoreV1().ConfigMaps(ms.Namespace).Create(t.Context(), trackerConfigMap(ms, nil), metav1.CreateOptions{})
+					require.NoError(t, err)
+					check(first, true)
+				}
+				require.True(t, handleEvictionRequest(handler, first).Allowed)
+				check(last, false)
+				check(first, true)
+			})
+		}
+	}
+}
 
 func TestEvictionHandler(t *testing.T) {
 	ms := &workloadv1alpha1.ModelServing{
@@ -1327,9 +1379,15 @@ func withModelServingOwner(pod *corev1.Pod, ms *workloadv1alpha1.ModelServing) *
 }
 
 func handleEvictionRequest(handler *EvictionHandler, podName string) *admissionv1.AdmissionResponse {
+	return handleEvictionWithOptions(handler, podName, nil, nil)
+}
+
+func handleEvictionWithOptions(handler *EvictionHandler, podName string, dryRun *bool, object []byte) *admissionv1.AdmissionResponse {
 	ar := &admissionv1.AdmissionReview{
 		Request: &admissionv1.AdmissionRequest{
-			UID: "test-uid",
+			UID:    "test-uid",
+			DryRun: dryRun,
+			Object: runtime.RawExtension{Raw: object},
 			Resource: metav1.GroupVersionResource{
 				Group:    "",
 				Version:  "v1",
