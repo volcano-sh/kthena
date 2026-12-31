@@ -319,6 +319,13 @@ func (c *ModelServingController) updateModelServing(old, cur interface{}) {
 		return
 	}
 
+	// An orphan delete changes neither the spec nor the queue, but it cannot
+	// finish until the ControllerRevisions are released.
+	if orphansDependents(curms) {
+		c.enqueueModelServing(curms)
+		return
+	}
+
 	// The Volcano queue comes from an annotation, not the spec, but it is
 	// still copied to the PodGroups, so a queue change needs a reconcile too.
 	if reflect.DeepEqual(oldms.Spec, curms.Spec) &&
@@ -338,6 +345,12 @@ func (c *ModelServingController) updateModelServing(old, cur interface{}) {
 	}
 
 	c.enqueueModelServing(curms)
+}
+
+// orphansDependents reports whether the ModelServing is deleted with its
+// dependents orphaned, as with kubectl delete --cascade=orphan.
+func orphansDependents(ms *workloadv1alpha1.ModelServing) bool {
+	return ms.DeletionTimestamp != nil && slices.Contains(ms.Finalizers, metav1.FinalizerOrphanDependents)
 }
 
 func (c *ModelServingController) deleteModelServing(obj interface{}) {
@@ -372,7 +385,8 @@ func (c *ModelServingController) deleteModelServing(obj interface{}) {
 		Namespace: ms.Namespace,
 		Name:      ms.Name,
 	})
-	// ControllerRevisions will be automatically deleted via OwnerReference when ModelServing is deleted
+	// ControllerRevisions will be automatically deleted via OwnerReference when ModelServing is deleted,
+	// unless the delete orphans them
 }
 
 func (c *ModelServingController) addPod(obj interface{}) {
@@ -724,6 +738,11 @@ func (c *ModelServingController) syncModelServing(ctx context.Context, key strin
 	}
 	if err != nil {
 		return err
+	}
+	// During an orphan delete only release the ControllerRevisions. A normal sync
+	// would create Pods and ControllerRevisions owned by the ModelServing again.
+	if orphansDependents(ms) {
+		return utils.ReleaseControllerRevisions(ctx, c.kubeClientSet, ms)
 	}
 
 	// Recover orphan cleanup independently of migration errors in surviving Roles.
