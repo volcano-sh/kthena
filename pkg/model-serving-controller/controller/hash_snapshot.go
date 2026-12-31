@@ -209,6 +209,9 @@ type hashReplica struct {
 	ranks map[int]*corev1.Pod
 	// complete is true when all expected ranks exist, are not terminating/sealed, and are not updating.
 	complete bool
+	// awaitingExit is true when ranks are missing after a restart while another member is still exiting under a
+	// recreating recoveryPolicy. Missing ranks are not refilled; the whole instance is recovered once the exit completes.
+	awaitingExit bool
 }
 
 // hashRound holds all per-reconcile inputs, snapshots, projections, and execution state

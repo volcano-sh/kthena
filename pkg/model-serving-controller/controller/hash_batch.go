@@ -202,6 +202,8 @@ func (r *hashRound) collectCandidates() error {
 				if !x.reserved && !x.protected {
 					r.offer(hashCandidate{class: rootRepair, op: retireUnit, parent: g, unit: &x.hashUnit, role: x.role})
 				}
+			} else if x.awaitingExit {
+				continue
 			} else if len(x.ranks) < r.requiredRanks(x) || g.serviceMissing[x.id] {
 				r.offer(hashCandidate{class: rootRepair, op: ensureReplica, parent: g, x: x, unit: &x.hashUnit})
 			}

@@ -190,7 +190,7 @@ func (r *hashRound) run() error {
 			if err := r.stillCurrent(); err != nil {
 				return err
 			}
-			return r.publish(status, r.aux.pending() || r.chooseRootClass() == rootBind)
+			return r.publish(status, r.chooseRootClass() == rootBind)
 		}
 	}
 	class, plan, err := r.selectBatch()
@@ -209,7 +209,7 @@ func (r *hashRound) run() error {
 		}
 		return err
 	}
-	return r.publish(status, r.aux.pending() || class == rootBind)
+	return r.publish(status, class == rootBind)
 }
 
 func (r *hashRound) project() error {
@@ -355,7 +355,13 @@ func (r *hashRound) publishFatal(problem error) error {
 	return r.writeStatus(copy)
 }
 
-func (r *hashRound) publish(copy *api.ModelServing, pending bool) error {
+// publish writes the status projected from this observation. unsettled means
+// the observation cannot certify completion: a revision is still being bound
+// or a repair was rejected. Cleanup of orphan Services and PodGroups does not
+// hold back availability or promotion: an object kept by a foreign finalizer
+// would otherwise pin the previous stable revision indefinitely.
+func (r *hashRound) publish(copy *api.ModelServing, unsettled bool) error {
+	pending := unsettled || r.aux.pending()
 	s := &copy.Status
 	r.history.copyCollisionCount(copy)
 	if r.ms.Status.ObservedGeneration != r.ms.Generation {
@@ -368,7 +374,7 @@ func (r *hashRound) publish(copy *api.ModelServing, pending bool) error {
 	s.Replicas, s.CurrentReplicas, s.UpdatedReplicas, s.AvailableReplicas = 0, 0, 0, 0
 	s.UnschedulableReplicas, s.UnschedulableSince = 0, nil
 	s.UpdateRevision = r.target
-	exact := !pending && r.pool.exact() && r.pool.ready == r.pool.n
+	exact := !unsettled && r.pool.exact() && r.pool.ready == r.pool.n
 	partitioned := r.pool.partition > 0
 	changing := r.pool.updatingStatus()
 	shrinking := len(r.pool.units) > r.pool.n || int(r.ms.Status.Replicas) > r.pool.n

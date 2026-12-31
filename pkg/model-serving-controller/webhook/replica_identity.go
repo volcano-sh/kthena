@@ -118,6 +118,29 @@ func validateReplicaIdentity(ms *workload.ModelServing) field.ErrorList {
 	return errs
 }
 
+// validateIndexTemplateKeys rejects the keys that authorize Hash work in an
+// Index template. Template metadata is applied on top of the controller's
+// labels and the manager's own writes are exempt from metadata admission, so
+// an Index Pod could otherwise pose as the /scale representative or carry a
+// deletion marker of a Hash workload in the same namespace.
+func validateIndexTemplateKeys(ms *workload.ModelServing) field.ErrorList {
+	var errs field.ErrorList
+	check := func(template *workload.PodTemplateSpec, path *field.Path) {
+		if template == nil || template.Metadata == nil {
+			return
+		}
+		errs = append(errs, reservedHashKeys(template.Metadata.Labels, []string{workload.ScaleRepresentativeLabelKey}, path.Child("labels"))...)
+		errs = append(errs, reservedHashKeys(template.Metadata.Annotations, []string{workload.HashDeletionAnnotationKey}, path.Child("annotations"))...)
+	}
+	for i := range ms.Spec.Template.Roles {
+		role := &ms.Spec.Template.Roles[i]
+		p := field.NewPath("spec", "template", "roles").Index(i)
+		check(&role.EntryTemplate, p.Child("entryTemplate", "metadata"))
+		check(role.WorkerTemplate, p.Child("workerTemplate", "metadata"))
+	}
+	return errs
+}
+
 func validateHashTemplate(template *workload.PodTemplateSpec, path *field.Path) field.ErrorList {
 	if template == nil || template.Metadata == nil {
 		return nil

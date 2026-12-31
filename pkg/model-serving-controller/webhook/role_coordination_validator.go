@@ -339,14 +339,20 @@ func validateInProgressDependencyCapacity(
 		if _, isDependency := dependencyRoles[newRole.Name]; !isDependency {
 			continue
 		}
-		if _, stableOnly := held[newRole.Name]; stableOnly {
-			continue
-		}
 		oldRole, existed := oldRoles[newRole.Name]
 		if !existed || !roleCapacitySettingChanged(oldRole, newRole, includeHashSurge) {
 			continue
 		}
 		newReplicas := int(replicasOrDefault(newRole.Replicas))
+		if _, stableOnly := held[newRole.Name]; stableOnly {
+			// Rolling back is the mirror image: a target copy stays while an
+			// unfinished caller depends on it, next to the first stable copy.
+			if newReplicas > 0 && newReplicas+roleSurgeCapacity(newRole) < 2 {
+				allErrs = append(allErrs, field.Invalid(rolesPath.Index(roleIndex), newRole.Name,
+					fmt.Sprintf("dependency Role %q must retain capacity for one stable and one target replica while coordinated rollout is rolled back; increase replicas or maxSurge", newRole.Name)))
+			}
+			continue
+		}
 		partition, err := resolvedRolePartition(newRole)
 		if err != nil {
 			continue

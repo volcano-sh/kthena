@@ -1264,16 +1264,22 @@ func (h *EvictionHandler) checkHashProtection(ctx context.Context, ms *workloadv
 		total = expectedRoleInstancesInServingGroup(ms, unit.role, 0)
 		minimum = roleMinAvailable(strategy, unit.role, total)
 	}
-	if total == 0 || !isPodReady(live) {
+	if total == 0 || h.isUnitDisrupted(entries, unit) {
 		return true, "", nil, nil
+	}
+	// An unready unit costs no availability, but it is still reserved: it
+	// could become Ready before this deletion is visible and then be counted
+	// as healthy by a second eviction.
+	if !isPodReady(live) {
+		return true, "", &unit, nil
 	}
 
 	ready, err := h.hashAvailability(ctx, ms, pods, entries)
 	if err != nil {
 		return false, "", nil, err
 	}
-	if h.isUnitDisrupted(entries, unit) || !ready[unit] {
-		return true, "", nil, nil
+	if !ready[unit] {
+		return true, "", &unit, nil
 	}
 	available := 0
 	for candidate, healthy := range ready {
