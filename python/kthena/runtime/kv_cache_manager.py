@@ -341,6 +341,10 @@ class VLLMKVCacheRedisManager:
         if not model_name or not pod_identifier:
             return 0
 
+        # The engine reset invalidates this manager's local mappings even
+        # when there are no Redis keys to remove.
+        self.hash_mapping.clear()
+
         try:
             pod_field = pod_identifier
             matrix_pattern = f"{get_matrix_key_prefix()}:{model_name}@*"
