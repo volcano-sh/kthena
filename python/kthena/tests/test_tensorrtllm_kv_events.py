@@ -223,3 +223,43 @@ async def test_poll_keeps_valid_events_after_malformed_entry(monkeypatch, malfor
     client.post.assert_awaited_once_with("http://engine.local/kv_cache_events", json={})
     published = poller.event_publisher.publish.await_args_list
     assert [call.args[0].vllm_event.block_hashes for call in published] == [[10], [11]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base_path", "configured_path", "expected_path"),
+    [
+        ("", None, "/kv_cache_events"),
+        ("", "", "/kv_cache_events"),
+        ("", "custom/events", "/custom/events"),
+        ("/engine/", "/custom/events", "/engine/custom/events"),
+        ("/engine/", "custom/events", "/engine/custom/events"),
+    ],
+)
+async def test_poll_joins_engine_base_url_and_events_path(
+    monkeypatch, base_path, configured_path, expected_path
+):
+    if configured_path is None:
+        monkeypatch.delenv("TRTLLM_KV_EVENTS_PATH", raising=False)
+    else:
+        monkeypatch.setenv("TRTLLM_KV_EVENTS_PATH", configured_path)
+
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, json=[])
+
+    async def stop_after_first_poll(_delay):
+        poller.running = False
+
+    monkeypatch.setattr(asyncio, "sleep", stop_after_first_poll)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        poller = TensorRTLLMKVEventPoller(
+            f"http://127.0.0.1:8000{base_path}", "pod-a", "model", client=client
+        )
+        await poller.start()
+
+    assert [(request.method, str(request.url)) for request in requests] == [
+        ("POST", f"http://127.0.0.1:8000{expected_path}")
+    ]

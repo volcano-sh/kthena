@@ -88,9 +88,10 @@ class TensorRTLLMKVEventPoller:
         self.engine_base_url = engine_base_url.rstrip("/")
         self.pod_identifier = pod_identifier
         self.model_name = model_name
-        self.events_path = events_path or os.getenv(
-            "TRTLLM_KV_EVENTS_PATH", DEFAULT_EVENTS_PATH
+        configured_path = (
+            events_path or os.getenv("TRTLLM_KV_EVENTS_PATH") or DEFAULT_EVENTS_PATH
         )
+        self.events_path = "/" + configured_path.lstrip("/")
 
         self.min_sleep = (
             min_sleep
