@@ -93,6 +93,60 @@ def _make_args():
     )
 
 
+@pytest.mark.parametrize("async_download", [False, True])
+@pytest.mark.parametrize("fields", [{}, {"lora_name": None}, {"lora_name": ""}, {"lora_name": ["sql"]}])
+def test_load_lora_adapter_rejects_invalid_name_before_download(monkeypatch, async_download, fields):
+    def unexpected_download(*args, **kwargs):
+        pytest.fail("Invalid adapter names must not start a download")
+
+    monkeypatch.setattr(runtime_app, "download_model", unexpected_download)
+    client = TestClient(create_application(_make_args()))
+    body = {
+        "source": "s3://bucket/lora-sql",
+        "output_dir": "/tmp/lora",
+        "async_download": async_download,
+        **fields,
+    }
+
+    response = client.post("/v1/load_lora_adapter", json=body)
+
+    assert response.status_code == 400
+    assert "lora_name" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("path", ["/v1/download_model", "/v1/load_lora_adapter"])
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("source", 123),
+        ("source", ""),
+        ("output_dir", []),
+        ("output_dir", None),
+        ("max_workers", True),
+        ("max_workers", 0),
+        ("max_workers", -1),
+        ("max_workers", 1.5),
+        ("async_download", "false"),
+        ("async_download", 1),
+    ],
+)
+def test_invalid_download_options_prevent_download(monkeypatch, path, field, value):
+    def unexpected_download(*args, **kwargs):
+        pytest.fail("Invalid options must not start a download")
+
+    monkeypatch.setattr(runtime_app, "download_model", unexpected_download)
+    client = TestClient(create_application(_make_args()))
+    body = {"source": "s3://bucket/model", "output_dir": "/tmp/model", "async_download": True}
+    if path == "/v1/load_lora_adapter":
+        body["lora_name"] = "sql"
+    body[field] = value
+
+    response = client.post(path, json=body)
+
+    assert response.status_code == 400
+    assert field in response.json()["detail"]
+
+
 def test_load_lora_adapter_success(monkeypatch):
     # Arrange: create app and inject fake async client and downloader
     app = create_application(_make_args())
