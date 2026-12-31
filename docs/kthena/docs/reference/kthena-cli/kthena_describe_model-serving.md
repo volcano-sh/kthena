@@ -15,6 +15,13 @@ This will display the model serving configuration, status, and resource details.
 kthena describe model-serving [NAME] [flags]
 ```
 
+### Examples
+
+```
+  kthena describe model-serving my-serving
+  kthena describe ms my-serving -n production
+```
+
 ### Options
 
 ```

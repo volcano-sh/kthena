@@ -10,10 +10,18 @@ Show detailed information about a template
 Show detailed information about a specific template.
 
 This will display the template description, available variables,
-and the full template content.
+and the full template content. Use the vendor/model name shown by
+"kthena get templates".
 
 ```
 kthena describe template [NAME] [flags]
+```
+
+### Examples
+
+```
+  kthena describe template deepseek-ai/DeepSeek-R1-Distill-Qwen-32B
+  kthena describe template Qwen/Qwen3-8B
 ```
 
 ### Options

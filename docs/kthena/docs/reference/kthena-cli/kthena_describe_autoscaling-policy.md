@@ -15,6 +15,13 @@ This will display the autoscaling policy configuration and rules.
 kthena describe autoscaling-policy [NAME] [flags]
 ```
 
+### Examples
+
+```
+  kthena describe autoscaling-policy my-policy
+  kthena describe asp my-policy -n production
+```
+
 ### Options
 
 ```

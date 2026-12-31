@@ -69,14 +69,24 @@ customized with your specific values. This command will:
 3. Ask for confirmation
 4. Apply the resources to Kubernetes (unless --dry-run is specified)
 
+Values merge in this order (highest priority first): --name and an explicit
+-n/--namespace, then --set, then --values-file, then the template defaults.
+Without an explicit -n, a namespace from --values-file or --set is kept.
+
 ModelBooster is deprecated as of Kthena v1.1.
 Use ModelServing, ModelServer, and ModelRoute instead.
 ModelBooster remains supported during the deprecation period and will be removed no earlier than Kthena v1.5.
 
-Examples:
-  kthena create manifest --template basic-inference --name my-model --image my-registry/model:v1.0
-  kthena create manifest --template basic-inference --values-file values.yaml
-  kthena create manifest --template basic-inference --name my-model --dry-run`,
+The bundled templates render legacy ModelBooster resources. Browse them with
+"kthena get templates" and inspect one with "kthena describe template".`,
+	Example: `  # Preview the rendered YAML without touching the cluster
+  kthena create manifest --template Qwen/Qwen3-8B --name my-qwen --dry-run
+
+  # Render with values from a file
+  kthena create manifest --template Qwen/Qwen3-8B --values-file values.yaml --dry-run
+
+  # Override individual template values
+  kthena create manifest --template Qwen/Qwen3-8B --name my-qwen --set gpuLimit=4,workerReplicas=2 --dry-run`,
 	Args: cobra.NoArgs,
 	RunE: runCreateManifest,
 }

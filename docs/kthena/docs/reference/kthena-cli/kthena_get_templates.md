@@ -16,6 +16,13 @@ customized with your specific values.
 kthena get templates [flags]
 ```
 
+### Examples
+
+```
+  kthena get templates
+  kthena get templates -o yaml
+```
+
 ### Options
 
 ```

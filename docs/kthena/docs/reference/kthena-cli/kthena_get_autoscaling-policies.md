@@ -9,8 +9,17 @@ List autoscaling policies
 
 List AutoscalingPolicy resources in the cluster.
 
+Columns: NAME, AGE (plus NAMESPACE with --all-namespaces).
+
 ```
 kthena get autoscaling-policies [flags]
+```
+
+### Examples
+
+```
+  kthena get autoscaling-policies
+  kthena get autoscaling-policies -n production
 ```
 
 ### Options

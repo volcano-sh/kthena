@@ -9,8 +9,18 @@ List model serving workloads
 
 List ModelServing resources in the cluster.
 
+Columns: NAME, READY, STATUS, AGE (plus NAMESPACE with --all-namespaces).
+
 ```
 kthena get model-servings [flags]
+```
+
+### Examples
+
+```
+  kthena get model-servings
+  kthena get model-servings -n production
+  kthena get model-servings --all-namespaces
 ```
 
 ### Options

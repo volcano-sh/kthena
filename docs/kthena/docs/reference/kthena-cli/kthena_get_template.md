@@ -15,6 +15,13 @@ Use -o yaml flag to output the template content in YAML format.
 kthena get template [NAME] [flags]
 ```
 
+### Examples
+
+```
+  kthena get template deepseek-ai/DeepSeek-R1-Distill-Qwen-32B
+  kthena get template deepseek-ai/DeepSeek-R1-Distill-Qwen-32B -o yaml
+```
+
 ### Options
 
 ```

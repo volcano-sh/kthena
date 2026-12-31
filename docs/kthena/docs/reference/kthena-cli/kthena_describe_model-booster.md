@@ -9,10 +9,18 @@ Show detailed information about a model booster
 
 Show detailed information about a specific ModelBooster resource in the cluster.
 
+ModelBooster is deprecated in v1.1; prefer model-serving and model-server.
 This will display the model booster configuration, status, and resource details.
 
 ```
 kthena describe model-booster [NAME] [flags]
+```
+
+### Examples
+
+```
+  kthena describe model-booster my-model
+  kthena describe model-booster my-model -n production
 ```
 
 ### Options

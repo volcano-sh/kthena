@@ -9,8 +9,20 @@ List model routes
 
 List ModelRoute resources in the cluster.
 
+Columns: NAME, MODEL, RULES, AGE (plus NAMESPACE with --all-namespaces).
+MODEL is the routed model name, or the LoRA adapters when the route only
+serves adapters. RULES is the number of rules in the route.
+
 ```
 kthena get model-routes [flags]
+```
+
+### Examples
+
+```
+  kthena get model-routes
+  kthena get mroute -n production
+  kthena get model-routes --all-namespaces
 ```
 
 ### Options

@@ -18,11 +18,13 @@ It allows you to:
 
 Examples:
   kthena get templates
-  kthena describe template DeepSeek-R1-Distill-Qwen-32B
-  kthena get template DeepSeek-R1-Distill-Qwen-32B -o yaml
-  kthena create manifest --name my-model --template DeepSeek-R1-Distill-Qwen-32B
-  kthena get model-boosters
+  kthena describe template deepseek-ai/DeepSeek-R1-Distill-Qwen-32B
+  kthena get template deepseek-ai/DeepSeek-R1-Distill-Qwen-32B -o yaml
+  kthena create manifest --name my-model --template Qwen/Qwen3-8B --dry-run
   kthena get model-servings --all-namespaces
+  kthena get model-servers
+  kthena get model-routes
+  kthena describe model-route my-route
 
 ### Options
 
