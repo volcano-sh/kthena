@@ -177,6 +177,35 @@ func TestHealthEndpoint(t *testing.T) {
 	assert.Equal(t, "ok\n", recorder.Body.String())
 }
 
+func TestJWKSEndpoint(t *testing.T) {
+	const jwks = `{"keys":[{"kty":"RSA","kid":"e2e","n":"AQAB","e":"AQAB"}]}`
+	tests := []struct {
+		name       string
+		jwks       string
+		method     string
+		wantStatus int
+		wantBody   string
+	}{
+		{name: "serves configured key set", jwks: jwks, method: http.MethodGet, wantStatus: http.StatusOK, wantBody: jwks},
+		{name: "not found without key set", method: http.MethodGet, wantStatus: http.StatusNotFound},
+		{name: "rejects other methods", jwks: jwks, method: http.MethodPost, wantStatus: http.StatusMethodNotAllowed},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newMockServer(mockConfig{JWKS: tt.jwks})
+			recorder := httptest.NewRecorder()
+
+			server.adminHandler().ServeHTTP(recorder, httptest.NewRequest(tt.method, jwksPath, nil))
+
+			require.Equal(t, tt.wantStatus, recorder.Code)
+			if tt.wantBody != "" {
+				assert.Equal(t, "application/json", recorder.Header().Get("Content-Type"))
+				assert.JSONEq(t, tt.wantBody, recorder.Body.String())
+			}
+		})
+	}
+}
+
 func TestAdminCaptureLifecycle(t *testing.T) {
 	server := newTestMockServer()
 	server.captures.put(capturedRequest{RequestID: "capture-1", Method: http.MethodPost, Path: "/v1/responses", Body: json.RawMessage(`{"model":"m"}`)})
