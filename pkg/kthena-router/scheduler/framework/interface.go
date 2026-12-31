@@ -27,6 +27,15 @@ import (
 	"github.com/volcano-sh/kthena/pkg/kthena-router/metrics"
 )
 
+// PDRole is the role of the pods that Schedule filters or scores in PD
+// disaggregated mode.
+type PDRole string
+
+const (
+	PDRoleDecode  PDRole = "decode"
+	PDRolePrefill PDRole = "prefill"
+)
+
 // Context stores information which maybe useful in Filter or Score plugins.
 type Context struct {
 	// RequestContext is the context of the client request. It is canceled when
@@ -50,6 +59,9 @@ type Context struct {
 	// ModelServer.spec.model is set.
 	UpstreamModel string
 	PDGroup       *aiv1alpha1.PDGroup
+	// PDRole is the role of the pods in the current Filter or Score call.
+	// Schedule sets it before each PD pass. It is empty in aggregated mode.
+	PDRole PDRole
 	// 1. In PD Disaggregated mode, both DecodePods and PrefillPods are set.
 	DecodePods  []*datastore.PodInfo
 	PrefillPods []*datastore.PodInfo

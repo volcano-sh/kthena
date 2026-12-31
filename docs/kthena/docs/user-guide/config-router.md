@@ -29,6 +29,8 @@ Plugin Configuration (PluginConfig):
 
 The router exits with a configuration error when this value is outside the `0.0` to `1.0` range, or is non-finite.
 
+In Prefill-Decode Disaggregation, least-latency ranks prefill pods by TTFT alone, and `TTFTTPOTWeightFactor` does not apply to them. A prefill request generates only one token, so there is no time between tokens to measure.
+
 `inflightRequestWeight` and `waitingRequestWeight` are the two weights of the least-request score formula. A pod's load is:
 
 ```text
