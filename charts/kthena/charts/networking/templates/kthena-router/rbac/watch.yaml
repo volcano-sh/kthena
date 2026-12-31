@@ -28,6 +28,6 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: {{ include "kthena.router.prefix" $ }}router
-    namespace: {{ $.Release.Namespace }}
+    namespace: {{ $.Release.Namespace | quote }}
 {{- end }}
 {{- end }}

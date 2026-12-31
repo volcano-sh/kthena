@@ -19,7 +19,7 @@ webhooks:
     clientConfig:
       service:
         name: kthena-controller-manager-webhook
-        namespace: {{ .Release.Namespace }}
+        namespace: {{ .Release.Namespace | quote }}
         path: "/validate/modelbooster"
         port: 443
       {{- if eq .Values.global.certManagementMode "manual" }}
@@ -39,7 +39,7 @@ webhooks:
     clientConfig:
       service:
         name: kthena-controller-manager-webhook
-        namespace: {{ .Release.Namespace }}
+        namespace: {{ .Release.Namespace | quote }}
         path: "/validate/autoscalingpolicy"
         port: 443
       {{- if eq .Values.global.certManagementMode "manual" }}
@@ -59,7 +59,7 @@ webhooks:
     clientConfig:
       service:
         name: kthena-controller-manager-webhook
-        namespace: {{ .Release.Namespace }}
+        namespace: {{ .Release.Namespace | quote }}
         path: "/validate-workload-ai-v1alpha1-modelserving"
         port: 443
       {{- if eq .Values.global.certManagementMode "manual" }}
@@ -80,7 +80,7 @@ webhooks:
     clientConfig:
       service:
         name: kthena-controller-manager-webhook
-        namespace: {{ .Release.Namespace }}
+        namespace: {{ .Release.Namespace | quote }}
         path: "/validate-eviction"
         port: 443
       {{- if eq .Values.global.certManagementMode "manual" }}

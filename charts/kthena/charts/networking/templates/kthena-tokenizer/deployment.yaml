@@ -4,7 +4,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ include "kthena.router.prefix" $ }}tokenizer
-  namespace: {{ $.Release.Namespace }}
+  namespace: {{ $.Release.Namespace | quote }}
   labels:
     app.kubernetes.io/component: kthena-tokenizer
     {{- include "kthena.labels" $ | nindent 4 }}
