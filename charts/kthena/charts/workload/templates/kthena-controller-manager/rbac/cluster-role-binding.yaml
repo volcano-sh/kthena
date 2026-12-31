@@ -12,4 +12,4 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: kthena-controller-manager
-    namespace: {{ .Release.Namespace }}
+    namespace: {{ .Release.Namespace | quote }}

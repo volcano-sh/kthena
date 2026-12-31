@@ -20,7 +20,7 @@ webhooks:
     clientConfig:
       service:
         name: {{ include "kthena.router.webhookService" . }}
-        namespace: {{ .Release.Namespace }}
+        namespace: {{ .Release.Namespace | quote }}
         path: "/validate/modelroute"
         port: {{ .Values.kthenaRouter.webhook.servicePort }}
       {{- if eq .Values.global.certManagementMode "manual" }}
@@ -41,7 +41,7 @@ webhooks:
     clientConfig:
       service:
         name: {{ include "kthena.router.webhookService" . }}
-        namespace: {{ .Release.Namespace }}
+        namespace: {{ .Release.Namespace | quote }}
         path: "/validate/modelserver"
         port: {{ .Values.kthenaRouter.webhook.servicePort }}
       {{- if eq .Values.global.certManagementMode "manual" }}
@@ -62,7 +62,7 @@ webhooks:
     clientConfig:
       service:
         name: {{ include "kthena.router.webhookService" . }}
-        namespace: {{ .Release.Namespace }}
+        namespace: {{ .Release.Namespace | quote }}
         path: "/validate/externalmodelprovider"
         port: {{ .Values.kthenaRouter.webhook.servicePort }}
       {{- if eq .Values.global.certManagementMode "manual" }}
@@ -82,7 +82,7 @@ webhooks:
     clientConfig:
       service:
         name: {{ include "kthena.router.webhookService" . }}
-        namespace: {{ .Release.Namespace }}
+        namespace: {{ .Release.Namespace | quote }}
         path: "/validate/schedulerprofile"
         port: {{ .Values.kthenaRouter.webhook.servicePort }}
       {{- if eq .Values.global.certManagementMode "manual" }}

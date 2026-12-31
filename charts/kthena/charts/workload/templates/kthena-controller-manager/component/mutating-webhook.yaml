@@ -19,7 +19,7 @@ webhooks:
     clientConfig:
       service:
         name: kthena-controller-manager-webhook
-        namespace: {{ .Release.Namespace }}
+        namespace: {{ .Release.Namespace | quote }}
         path: "/mutate/leaderworkerset"
         port: 443
       {{- if eq .Values.global.certManagementMode "manual" }}
@@ -40,7 +40,7 @@ webhooks:
     clientConfig:
       service:
         name: kthena-controller-manager-webhook
-        namespace: {{ .Release.Namespace }}
+        namespace: {{ .Release.Namespace | quote }}
         path: "/mutate/modelbooster"
         port: 443
       {{- if eq .Values.global.certManagementMode "manual" }}
@@ -62,7 +62,7 @@ webhooks:
     clientConfig:
       service:
         name: kthena-controller-manager-webhook
-        namespace: {{ .Release.Namespace }}
+        namespace: {{ .Release.Namespace | quote }}
         path: "/mutate/autoscalingpolicy"
         port: 443
       {{- if eq .Values.global.certManagementMode "manual" }}
