@@ -407,6 +407,8 @@ func (m *MockStore) IncrPodOnFlightRequests(datastore.OnFlightPod) {}
 
 func (m *MockStore) DecrPodOnFlightRequests(datastore.OnFlightPod) {}
 
+func (m *MockStore) PodScrapeFailures(podName types.NamespacedName) int32 { return 0 }
+
 func newTestContext(params gin.Params) (*gin.Context, *httptest.ResponseRecorder) {
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
