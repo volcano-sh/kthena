@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -1821,5 +1822,42 @@ func TestHashInTermCreatingRefillsWithoutRecreate(t *testing.T) {
 	for _, p := range after.Items {
 		require.Equal(t, entry.Labels[api.GroupNameLabelKey], p.Labels[api.GroupNameLabelKey])
 		require.Equal(t, utils.GetRoleID(&entry), utils.GetRoleID(&p))
+	}
+}
+
+// hashSyncCounter counts OnModelServingSync invocations.
+type hashSyncCounter struct {
+	plugins.BasePlugin
+	calls *int
+}
+
+func (hashSyncCounter) Name() string { return "sync-counter" }
+
+func (p hashSyncCounter) OnModelServingSync(context.Context, *plugins.HookRequest) plugins.HookResult {
+	*p.calls++
+	return plugins.HookResult{RequeueAfter: time.Minute}
+}
+
+// A plugin relies on OnModelServingSync for periodic work. A settled Hash
+// workload has an empty plan and must still invoke the hook.
+func TestHashSettledReconcileRunsSyncHook(t *testing.T) {
+	ms := hashTestMS("d")
+	ms.Spec.Plugins = []api.PluginSpec{{Name: "sync-counter", Type: api.PluginTypeBuiltIn}}
+	c, kube, _ := newHashExecutionTest(t, ms)
+	calls := 0
+	c.pluginsRegistry = plugins.NewRegistry()
+	c.pluginsRegistry.Register("sync-counter", func(api.PluginSpec) (plugins.Plugin, error) {
+		return hashSyncCounter{calls: &calls}, nil
+	})
+	ctx := t.Context()
+	for range 8 {
+		require.NoError(t, c.reconcileHash(ctx, ms))
+	}
+	kube.ClearActions()
+	settled := calls
+	require.NoError(t, c.reconcileHash(ctx, ms))
+	assert.Equal(t, settled+1, calls)
+	for _, a := range kube.Actions() {
+		assert.Contains(t, []string{"get", "list"}, a.GetVerb(), "a settled reconcile must stay read-only")
 	}
 }

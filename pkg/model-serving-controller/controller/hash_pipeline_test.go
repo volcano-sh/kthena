@@ -171,7 +171,7 @@ func TestHashParentFates(t *testing.T) {
 }
 
 func TestHashBatchAndFairness(t *testing.T) {
-	r := &hashRound{state: &hashState{}, ms: hashTestMS("d")}
+	r := &hashRound{state: &hashState{}, ms: hashTestMS("d"), ModelServingController: &ModelServingController{}}
 	for i := range 32 {
 		r.offer(hashCandidate{op: resumeExit, class: rootResume, parent: &hashGroup{hashUnit: hashUnit{id: fmt.Sprint(i)}}})
 	}

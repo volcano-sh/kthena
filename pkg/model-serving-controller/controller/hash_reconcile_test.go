@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apiextfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
@@ -376,6 +377,140 @@ func TestHashDormantRole(t *testing.T) {
 				}
 			}
 			require.Equal(t, 3, creates)
+		})
+	}
+}
+
+// An in-place update that misses progressDeadlineSeconds is handled like a
+// failed Pod: recoveryPolicy applies after restartGracePeriodSeconds. A member
+// that never received its patch is healthy, so its unit recovers at the deadline.
+func TestHashOverdueInPlaceUpdate(t *testing.T) {
+	const deadline = 100 * time.Second
+	for _, tc := range []struct {
+		name string
+		// elapsed is the time since the update started.
+		elapsed time.Duration
+		// workerPatched also starts the update on the worker; neither Pod finishes.
+		workerPatched bool
+		grace         *int64
+		policy        api.RecoveryPolicy
+		want          patchRule
+	}{
+		{name: "half patched within the deadline continues", elapsed: deadline / 2, want: patchPatchNext},
+		{name: "half patched past the deadline recovers", elapsed: deadline + time.Second, want: patchFault},
+		{name: "half patched past the deadline ignores the grace period", elapsed: deadline + time.Second, grace: ptr.To[int64](60), want: patchFault},
+		{name: "half patched with recovery disabled continues", elapsed: deadline + time.Second, policy: api.NoneRestartPolicy, want: patchPatchNext},
+		{name: "unfinished past the deadline recovers immediately without grace", elapsed: deadline + time.Second, workerPatched: true, want: patchFault},
+		{name: "unfinished waits for the grace period", elapsed: deadline + 59*time.Second, workerPatched: true, grace: ptr.To[int64](60), want: patchOverdue},
+		{name: "unfinished recovers after the grace period", elapsed: deadline + 61*time.Second, workerPatched: true, grace: ptr.To[int64](60), want: patchFault},
+		{name: "unfinished with recovery disabled stays overdue", elapsed: deadline + 61*time.Second, workerPatched: true, grace: ptr.To[int64](-1), want: patchOverdue},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			ms := hashTestMS("decode")
+			ms.Spec.RolloutStrategy = &api.RolloutStrategy{Type: api.RoleRollingUpdate, UpdateMethod: api.InPlaceUpdateMethod,
+				ProgressDeadlineSeconds: ptr.To(int32(deadline / time.Second))}
+			ms.Spec.RecoveryPolicy = tc.policy
+			ms.Spec.Template.RestartGracePeriodSeconds = tc.grace
+			ms.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "new"
+			ms.Spec.Template.Roles[0].WorkerReplicas = 1
+			ms.Spec.Template.Roles[0].WorkerTemplate = ms.Spec.Template.Roles[0].EntryTemplate.DeepCopy()
+			ms.Status.CurrentRevision = "A"
+			old := ms.DeepCopy()
+			old.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "old"
+			old.Spec.Template.Roles[0].WorkerTemplate.Spec.Containers[0].Image = "old"
+			role := old.Spec.Template.Roles[0]
+			group, instance := utils.HashGroupName(ms.Name, utils.NewInstanceID()), utils.HashRoleID(utils.NewInstanceID())
+			entry := utils.GenerateEntryPod(role, old, group, instance, "A", "a")
+			worker := utils.GenerateWorkerPod(role, old, group, instance, 1, "A", "a")
+			for rank, p := range []*corev1.Pod{entry, worker} {
+				p.Labels[api.RankLabelKey] = fmt.Sprint(rank)
+				p.UID = types.UID(fmt.Sprint("pod-", rank))
+				setPodReady(p, true)
+			}
+			entry.Labels[api.ScaleRepresentativeLabelKey] = string(ms.UID)
+			kube := kubefake.NewSimpleClientset(entry, worker)
+			now := time.Now()
+			patched := []*corev1.Pod{entry}
+			if tc.workerPatched {
+				patched = append(patched, worker)
+			}
+			for _, p := range patched {
+				_, err := inplace.StartScoped(ctx, kube, p, map[string]string{"model": "new"}, "B", now.Add(-tc.elapsed), false)
+				require.NoError(t, err)
+			}
+			c, err := NewModelServingController(kube, kthenafake.NewSimpleClientset(ms), nil, apiextfake.NewSimpleClientset())
+			require.NoError(t, err)
+			t.Cleanup(c.workqueue.ShutDown)
+			r := &hashRound{ctx: ctx, now: now, ms: ms, ModelServingController: c, target: "B", state: &hashState{}, roleMode: true,
+				workloads: map[string]*api.ModelServing{"A": old, "B": ms}, comparisons: map[[3]string]bool{}}
+			require.NoError(t, r.project())
+			require.Len(t, r.groups, 1)
+			require.NoError(t, r.groups[0].guard)
+			require.Len(t, r.groups[0].instances, 1)
+			patch := r.groups[0].instances[0].patch
+			require.NotNil(t, patch)
+			assert.Equal(t, tc.want, patch.rule)
+			if tc.want == patchFault {
+				assert.Same(t, r.groups[0].instances[0], patch.fault)
+			}
+		})
+	}
+}
+
+// Without a grace period a crash recovers its unit even when the container is
+// Ready again before the next reconcile. Restarts that were tolerated earlier,
+// or that predate this controller term, are not recovered later.
+func TestHashRestartRecoveryIsNotLostToReadiness(t *testing.T) {
+	restarted := func(count int32, ready bool) *corev1.Pod {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", UID: "p"}}
+		setPodReady(p, ready)
+		p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "model", RestartCount: count}}
+		return p
+	}
+	type step struct {
+		grace  *int64
+		policy api.RecoveryPolicy
+		pod    *corev1.Pod
+		failed bool
+	}
+	for _, tc := range []struct {
+		name  string
+		steps []step
+	}{
+		{name: "crash and recovery between two reconciles", steps: []step{
+			{pod: restarted(0, true)},
+			{pod: restarted(1, true), failed: true},
+			{pod: restarted(1, true), failed: true},
+		}},
+		{name: "restart before the first observation is unknown history", steps: []step{
+			{pod: restarted(3, true)},
+			{pod: restarted(4, true), failed: true},
+		}},
+		{name: "restart tolerated within a grace period stays tolerated", steps: []step{
+			{pod: restarted(0, true)},
+			{grace: ptr.To[int64](30), pod: restarted(1, true)},
+			{pod: restarted(1, true)},
+			{pod: restarted(2, true), failed: true},
+		}},
+		{name: "restart while recovery is disabled stays tolerated", steps: []step{
+			{pod: restarted(0, true)},
+			{policy: api.NoneRestartPolicy, pod: restarted(1, false)},
+			{pod: restarted(1, true)},
+		}},
+		{name: "unready crashed Pod fails as before", steps: []step{
+			{pod: restarted(1, false), failed: true},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := &hashState{failures: map[types.UID]time.Time{}}
+			for i, s := range tc.steps {
+				ms := &api.ModelServing{}
+				ms.Spec.RecoveryPolicy = s.policy
+				ms.Spec.Template.RestartGracePeriodSeconds = s.grace
+				r := hashRound{ms: ms, now: time.Now(), state: state}
+				assert.Equal(t, s.failed, r.failed(s.pod), "step %d", i)
+			}
 		})
 	}
 }

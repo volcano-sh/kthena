@@ -21,9 +21,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
 	appsv1 "k8s.io/api/apps/v1"
@@ -33,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
+	scheduling "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 
 	kthenafake "github.com/volcano-sh/kthena/client-go/clientset/versioned/fake"
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
@@ -721,6 +725,194 @@ func TestHashCoordinatedDependencySurgeCapacity(t *testing.T) {
 	rollbackNew.Spec.Template.Roles[0].Partition = ptr.To(intstr.FromInt(1))
 	rollbackNew.Spec.Template.Roles[1].Partition = ptr.To(intstr.FromInt(1))
 	require.True(t, admitPlugins(t, admissionv1.Update, inProgressOld, rollbackNew).Allowed)
+}
+
+// A Hash partition is a stable-version quota. A dependency needs no
+// target-version capacity once it and every Role reaching it are stable-only.
+func TestHashStableOnlyDependencyExemption(t *testing.T) {
+	const caller, provider, other = 0, 1, 2
+	base := func(identity workload.ReplicaIdentity) *workload.ModelServing {
+		ms := immutableAdmissionModelServing(workload.RoleRollingUpdate)
+		ms.Spec.ReplicaIdentity = identity
+		extra := ms.Spec.Template.Roles[provider].DeepCopy()
+		extra.Name = "cache"
+		ms.Spec.Template.Roles = append(ms.Spec.Template.Roles, *extra)
+		for i := range ms.Spec.Template.Roles {
+			ms.Spec.Template.Roles[i].Replicas = ptr.To[int32](2)
+		}
+		ms.Spec.RolloutStrategy.RoleCoordination = &workload.RoleCoordination{
+			MaxSkew:      ptr.To(intstr.FromString("50%")),
+			Dependencies: []workload.RoleRolloutDependency{{Role: "prefill", DependsOn: []string{"decode"}}},
+		}
+		return ms
+	}
+	setImage := func(ms *workload.ModelServing, roles ...int) {
+		for _, i := range roles {
+			ms.Spec.Template.Roles[i].EntryTemplate.Spec.Containers[0].Image = "v2"
+		}
+	}
+	setPartition := func(ms *workload.ModelServing, value int, roles ...int) {
+		for _, i := range roles {
+			ms.Spec.Template.Roles[i].Partition = ptr.To(intstr.FromInt(value))
+		}
+	}
+	setReplicas := func(ms *workload.ModelServing, value int32, roles ...int) {
+		for _, i := range roles {
+			ms.Spec.Template.Roles[i].Replicas = ptr.To(value)
+		}
+	}
+	for _, tc := range []struct {
+		name       string
+		identity   workload.ReplicaIdentity
+		inProgress bool
+		mutate     func(*workload.ModelServing)
+		allowed    bool
+		message    string
+	}{
+		{
+			name: "full rollback restoring templates", identity: workload.ReplicaIdentityHash, inProgress: true,
+			mutate: func(ms *workload.ModelServing) {
+				setImage(ms, caller, provider)
+				setPartition(ms, 2, caller, provider, other)
+			},
+			allowed: true,
+		},
+		{
+			name: "index keeps ordinal partition rule", identity: workload.ReplicaIdentityIndex, inProgress: true,
+			mutate: func(ms *workload.ModelServing) {
+				setImage(ms, caller, provider)
+				setPartition(ms, 2, caller, provider, other)
+			},
+			message: "must leave target-version capacity outside partition",
+		},
+		{
+			name: "caller still rolls forward", identity: workload.ReplicaIdentityHash,
+			mutate: func(ms *workload.ModelServing) {
+				setImage(ms, caller, provider)
+				setPartition(ms, 2, provider)
+			},
+			message: "must leave target-version capacity outside partition",
+		},
+		{
+			name: "dormant component beside an active Role", identity: workload.ReplicaIdentityHash, inProgress: true,
+			mutate: func(ms *workload.ModelServing) {
+				setImage(ms, other)
+				setReplicas(ms, 0, caller, provider)
+			},
+			allowed: true,
+		},
+		{
+			name: "new caller has no stable version to hold", identity: workload.ReplicaIdentityHash,
+			mutate: func(ms *workload.ModelServing) {
+				router := ms.Spec.Template.Roles[caller].DeepCopy()
+				router.Name = "router"
+				ms.Spec.Template.Roles = append(ms.Spec.Template.Roles, *router)
+				ms.Spec.RolloutStrategy.RoleCoordination.Dependencies = append(ms.Spec.RolloutStrategy.RoleCoordination.Dependencies,
+					workload.RoleRolloutDependency{Role: "router", DependsOn: []string{"decode"}})
+				setImage(ms, provider)
+				setPartition(ms, 2, caller, provider, other, 3)
+			},
+			message: "must leave target-version capacity outside partition",
+		},
+		{
+			name: "provider scaled to zero under a live caller", identity: workload.ReplicaIdentityHash, inProgress: true,
+			mutate:  func(ms *workload.ModelServing) { setReplicas(ms, 0, provider) },
+			message: "must retain capacity",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := base(tc.identity)
+			if tc.inProgress {
+				old.Generation, old.Status.ObservedGeneration = 2, 1
+			}
+			next := old.DeepCopy()
+			tc.mutate(next)
+			resp := admitPlugins(t, admissionv1.Update, old, next)
+			require.Equal(t, tc.allowed, resp.Allowed, "%+v", resp.Result)
+			if !tc.allowed {
+				assert.Contains(t, resp.Result.Message, tc.message)
+			}
+		})
+	}
+}
+
+// An added non-controller owner keeps a child alive after its ModelServing is
+// deleted, and a PodGroup spec edit can weaken gang scheduling. Both leave the
+// protected label and annotation keys untouched.
+func TestHashOwnerReferencesAndPodGroupSpecProtection(t *testing.T) {
+	hashMS := immutableAdmissionModelServing(workload.ServingGroupRollingUpdate)
+	hashMS.Name, hashMS.UID, hashMS.Namespace = "hash-ms", "hash-uid", "default"
+	hashMS.Spec.ReplicaIdentity = workload.ReplicaIdentityHash
+	indexMS := hashMS.DeepCopy()
+	indexMS.Name, indexMS.UID, indexMS.Spec.ReplicaIdentity = "index-ms", "index-uid", workload.ReplicaIdentityIndex
+	validator := NewHashMetadataValidator(kthenafake.NewSimpleClientset(hashMS, indexMS), "system")
+
+	podGroup := func(owner *workload.ModelServing, minMember int32, running int32) *scheduling.PodGroup {
+		return &scheduling.PodGroup{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: owner.Namespace, Name: owner.Name + "-abcdefgh",
+				Labels:          map[string]string{workload.ModelServingNameLabelKey: owner.Name, workload.GroupNameLabelKey: owner.Name + "-abcdefgh"},
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(owner, workload.ModelServingKind)},
+			},
+			Spec:   scheduling.PodGroupSpec{MinMember: minMember, MinTaskMember: map[string]int32{"decode": minMember}},
+			Status: scheduling.PodGroupStatus{Running: running},
+		}
+	}
+	extraOwner := func(owner *workload.ModelServing) *scheduling.PodGroup {
+		pg := podGroup(owner, 4, 0)
+		pg.OwnerReferences = append(pg.OwnerReferences, metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "keeper", UID: "keeper"})
+		return pg
+	}
+	unblocked := podGroup(hashMS, 4, 0)
+	unblocked.OwnerReferences[0].BlockOwnerDeletion = ptr.To(false)
+
+	for _, tc := range []struct {
+		name     string
+		old, obj *scheduling.PodGroup
+		allowed  bool
+	}{
+		{"status only", podGroup(hashMS, 4, 0), podGroup(hashMS, 4, 3), true},
+		{"hash minMember weakened", podGroup(hashMS, 4, 0), podGroup(hashMS, 1, 0), false},
+		{"index spec remains editable", podGroup(indexMS, 4, 0), podGroup(indexMS, 1, 0), true},
+		{"hash extra owner appended", podGroup(hashMS, 4, 0), extraOwner(hashMS), false},
+		{"hash owner flag changed", podGroup(hashMS, 4, 0), unblocked, false},
+		{"index extra owner appended", podGroup(indexMS, 4, 0), extraOwner(indexMS), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldRaw, err := json.Marshal(tc.old)
+			require.NoError(t, err)
+			raw, err := json.Marshal(tc.obj)
+			require.NoError(t, err)
+			obj := &managedObject{}
+			require.NoError(t, json.Unmarshal(raw, obj))
+			req := &admissionv1.AdmissionRequest{
+				Operation: admissionv1.Update, Namespace: hashMS.Namespace,
+				Resource:  metav1.GroupVersionResource{Group: "scheduling.volcano.sh", Version: "v1beta1", Resource: "podgroups"},
+				OldObject: runtime.RawExtension{Raw: oldRaw}, Object: runtime.RawExtension{Raw: raw},
+			}
+			req.UserInfo.Username = "user:alice"
+			err = validator.validate(t.Context(), req, obj)
+			if tc.allowed {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorContains(t, err, "only the controller manager")
+			}
+		})
+	}
+}
+
+// The admission match condition lists the protected keys in CEL. A key missing
+// there would let an edit bypass the validator without reaching this package.
+func TestHashManagedKeysCoveredByMatchCondition(t *testing.T) {
+	raw, err := os.ReadFile("../../../charts/kthena/charts/workload/templates/kthena-controller-manager/component/validating-webhook.yaml")
+	require.NoError(t, err)
+	_, condition, found := strings.Cut(string(raw), "- name: protected-change")
+	require.True(t, found)
+	condition, _, found = strings.Cut(condition, "    rules:")
+	require.True(t, found)
+	for _, key := range slices.Concat(hashManagedLabels, hashManagedAnnotations) {
+		assert.Contains(t, condition, "'"+key+"'", "protected key missing from the protected-change match condition")
+	}
 }
 
 func TestHashLongModelServingName(t *testing.T) {
