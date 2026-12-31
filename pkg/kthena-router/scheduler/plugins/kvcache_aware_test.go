@@ -2888,8 +2888,7 @@ func TestKVCacheAware_QueryRedisForBlocks_DropsOwnershipFromBeforeRestart(t *tes
 }
 
 // The restart happened well beyond the GC freshness window, so no timing shortcut can be used
-// to skip the check: gcStaleFields scans a bounded slice of the keyspace per tick and may not
-// have reached this entry yet.
+// to skip the check: gcStaleFields runs hourly and may not have reached this entry yet.
 func TestKVCacheAware_QueryRedisForBlocks_DropsOldOwnershipAfterLongAgoRestart(t *testing.T) {
 	mr, err := miniredis.Run()
 	if err != nil {

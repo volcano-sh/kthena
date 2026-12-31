@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,10 +40,17 @@ import (
 )
 
 type fakeSubscriberStore struct {
+	unsynced     atomic.Bool
+	syncChecks   atomic.Int32
 	mu           sync.Mutex
 	pods         map[types.NamespacedName]*datastore.PodInfo
 	modelServers map[types.NamespacedName]*aiv1alpha1.ModelServer
 	msPods       map[types.NamespacedName][]types.NamespacedName
+}
+
+func (f *fakeSubscriberStore) HasSynced() bool {
+	f.syncChecks.Add(1)
+	return !f.unsynced.Load()
 }
 
 func newFakeSubscriberStore() *fakeSubscriberStore {
