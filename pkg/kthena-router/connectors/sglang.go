@@ -17,11 +17,9 @@ limitations under the License.
 package connectors
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math/rand"
 	"net"
 	"net/http"
@@ -235,9 +233,5 @@ func buildRequest(req *http.Request, reqBody map[string]interface{}) (*http.Requ
 	if err != nil {
 		return nil, fmt.Errorf("sglang: failed to marshal request body: %w", err)
 	}
-	reqCopy := req.Clone(req.Context())
-	reqCopy.URL.Scheme = "http"
-	reqCopy.Body = io.NopCloser(bytes.NewBuffer(body))
-	reqCopy.ContentLength = int64(len(body))
-	return reqCopy, nil
+	return newUpstreamRequest(req, body), nil
 }

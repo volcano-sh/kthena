@@ -17,7 +17,6 @@ limitations under the License.
 package connectors
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -179,12 +178,7 @@ func (n *NIXLConnector) buildDecodeRequest(c *gin.Context, reqBody map[string]in
 		return nil, fmt.Errorf("failed to marshal decode request body: %w", err)
 	}
 
-	reqCopy := c.Request.Clone(c.Request.Context())
-	reqCopy.URL.Scheme = "http"
-	reqCopy.Body = io.NopCloser(bytes.NewBuffer(body))
-	reqCopy.ContentLength = int64(len(body))
-
-	return reqCopy, nil
+	return newUpstreamRequest(c.Request, body), nil
 }
 
 // decode send decode request with streaming response
@@ -221,10 +215,5 @@ func (n *NIXLConnector) buildPrefillRequest(c *gin.Context, req *http.Request, r
 		return nil, fmt.Errorf("failed to marshal prefill request body: %w", err)
 	}
 
-	prefillReq := req.Clone(req.Context())
-	prefillReq.URL.Scheme = "http"
-	prefillReq.Body = io.NopCloser(bytes.NewBuffer(body))
-	prefillReq.ContentLength = int64(len(body))
-
-	return prefillReq, nil
+	return newUpstreamRequest(req, body), nil
 }
