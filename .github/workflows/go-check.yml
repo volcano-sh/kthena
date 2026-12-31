@@ -33,6 +33,7 @@ jobs:
         shell: bash
         run: |
           helm lint charts/kthena
+          helm template demo charts/kthena --set workload.enabled=true --set-json 'workload.controllerManager.image.args=[]' > /dev/null
       - name: Setup Go
         uses: actions/setup-go@v7
         with:
