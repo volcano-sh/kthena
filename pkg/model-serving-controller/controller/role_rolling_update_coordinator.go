@@ -887,6 +887,20 @@ func (c *ModelServingController) resolveRoleRolloutPolicy(
 	return policy, nil
 }
 
+// roleRolloutEvaluation holds the pre-ordinal limits and candidate blockers
+// computed for one Role before evaluating group-wide dependency-retention drain.
+type roleRolloutEvaluation struct {
+	// limits holds count-based partition and deletion bounds before sparse
+	// stablePopulation ordinal mapping.
+	limits roleRolloutLimits
+	// dependencyBlocker is non-nil when startup dependency readiness gates this Role.
+	dependencyBlocker *coordinatedRoleBlocker
+	// retentionBlocker is non-nil when retaining a last old replica binds this Role.
+	retentionBlocker *coordinatedRoleBlocker
+	// skewBlocker is non-nil when maxSkew caps further stable starts for this Role.
+	skewBlocker *coordinatedRoleBlocker
+}
+
 // calculateRoleRolloutLimits converts dependency and maxSkew constraints into
 // per-Role limits without mutating the user-supplied partition.
 func calculateRoleRolloutLimits(
@@ -921,12 +935,10 @@ func calculateRoleRolloutLimits(
 			progressingRoleCount++
 		}
 	}
-	terminal := fullRoleRolloutTailReady(states)
 	policy := roleRolloutGroupPolicy{
 		roles: make(map[string]roleRolloutLimits, len(states)),
 	}
-	var blockerPriority int
-	var blockerRole string
+	evals := make([]roleRolloutEvaluation, len(states))
 	for i := range states {
 		state := &states[i]
 		policy.inProgress = policy.inProgress || state.inProgress
@@ -959,17 +971,6 @@ func calculateRoleRolloutLimits(
 				allowedStarted = allowedStartedReplicas(*state, baseline, maxSkewPercent)
 			}
 			limits.remainingDeletions = max(allowedStarted-state.versionStarted, 0)
-			if terminal && limits.remainingDeletions == 0 && state.versionOld == 1 &&
-				len(oldDirectDependents(state.roleName, stateByName, dependents)) == 0 {
-				for _, name := range dependencies[state.roleName] {
-					if dependency := stateByName[name]; dependency != nil && dependency.hasOldVersion {
-						limits.remainingDeletions = 1
-						klog.V(2).InfoS("Allowing one full-rollout terminal rounding step", "role", state.roleName,
-							"targetReady", state.versionReady, "total", state.versionTotal, "maxSkew", maxSkewPercent)
-						break
-					}
-				}
-			}
 			allowedEligible := min(state.totalToUpdate, state.startedCount+limits.remainingDeletions)
 			limits.effectivePartition = state.userPartition + state.totalToUpdate - allowedEligible
 			if limits.remainingDeletions == 0 && state.startedCount < state.totalToUpdate {
@@ -996,6 +997,38 @@ func calculateRoleRolloutLimits(
 				}
 			}
 		}
+		evals[i] = roleRolloutEvaluation{
+			limits:            limits,
+			dependencyBlocker: dependencyBlocker,
+			retentionBlocker:  retentionBlocker,
+			skewBlocker:       skewBlocker,
+		}
+	}
+
+	if drainCallers := dependencyRetentionDrainCallers(states, stateByName, dependents, evals, baseline); drainCallers.Len() > 0 {
+		for i := range states {
+			state := &states[i]
+			eval := &evals[i]
+			if !drainCallers.Has(state.roleName) || !state.inProgress || state.totalToUpdate <= 0 ||
+				state.startedCount >= state.totalToUpdate || !eval.limits.allowTargetStart ||
+				eval.limits.remainingDeletions != 0 || eval.limits.retainOldReplica || state.versionOld <= 0 {
+				continue
+			}
+			eval.limits.remainingDeletions = 1
+			allowedEligible := min(state.totalToUpdate, state.startedCount+eval.limits.remainingDeletions)
+			eval.limits.effectivePartition = state.userPartition + state.totalToUpdate - allowedEligible
+			eval.skewBlocker = nil
+			klog.V(2).InfoS("Allowing one full-rollout dependency-retention drain step", "role", state.roleName,
+				"targetReady", state.versionReady, "total", state.versionTotal, "old", state.versionOld, "maxSkew", maxSkewPercent)
+		}
+	}
+
+	var blockerPriority int
+	var blockerRole string
+	for i := range states {
+		state := &states[i]
+		eval := evals[i]
+		limits := eval.limits
 		// Convert the count boundary to an actual ordinal after skew and
 		// dependencies. A sparse ordinal is not a replica count.
 		if state.stablePopulation != nil {
@@ -1006,7 +1039,7 @@ func calculateRoleRolloutLimits(
 		policy.roles[state.roleName] = limits
 		// Apply the same blocker priority across the group as within a Role.
 		// Break ties by Role name so status does not depend on declaration order.
-		for priority, blocker := range []*coordinatedRoleBlocker{dependencyBlocker, retentionBlocker, skewBlocker} {
+		for priority, blocker := range []*coordinatedRoleBlocker{eval.dependencyBlocker, eval.retentionBlocker, eval.skewBlocker} {
 			if blocker == nil {
 				continue
 			}
@@ -1058,7 +1091,9 @@ func allowedStartedReplicas(state, baseline coordinatedRoleState, maxSkewPercent
 	return int(allowed)
 }
 
-func fullRoleRolloutTailReady(states []coordinatedRoleState) bool {
+// fullRoleRolloutQuiet reports whether all participating Roles are in an
+// unpartitioned, fully Ready steady state with no in-flight replacements.
+func fullRoleRolloutQuiet(states []coordinatedRoleState) bool {
 	participants := 0
 	for _, state := range states {
 		if state.versionTotal == 0 {
@@ -1073,12 +1108,80 @@ func fullRoleRolloutTailReady(states []coordinatedRoleState) bool {
 			continue
 		}
 		participants++
-		if state.userPartition != 0 || state.versionOld > 1 ||
+		if state.userPartition != 0 ||
 			state.versionReady+state.versionOld != state.versionTotal || state.versionStarted != state.versionReady {
 			return false
 		}
 	}
 	return participants > 1
+}
+
+// roleCanMakeNormalProgress reports whether a Role can replace at least one
+// more old replica under ordinary maxSkew and dependency-retention limits.
+func roleCanMakeNormalProgress(state coordinatedRoleState, limits roleRolloutLimits) bool {
+	if !state.inProgress || state.totalToUpdate <= 0 || state.startedCount >= state.totalToUpdate ||
+		!limits.allowTargetStart || limits.remainingDeletions <= 0 {
+		return false
+	}
+	if limits.retainOldReplica && (state.versionOld <= 1 || state.totalToUpdate-state.startedCount <= 1) {
+		return false
+	}
+	return true
+}
+
+// dependencyRetentionDrainCallers returns the leaf callers (Roles with no old
+// direct dependents) that should drain one old replica when dependency retention
+// is the sole blocker preventing the group from making progress.
+func dependencyRetentionDrainCallers(
+	states []coordinatedRoleState,
+	stateByName map[string]*coordinatedRoleState,
+	dependents map[string][]string,
+	evals []roleRolloutEvaluation,
+	baseline coordinatedRoleState,
+) sets.Set[string] {
+	if !fullRoleRolloutQuiet(states) || baseline.versionTotal <= 0 || baseline.versionReady >= baseline.versionTotal {
+		return nil
+	}
+	var retainedBaselines []string
+	for i, state := range states {
+		if !state.versionChanged || state.versionTotal == 0 {
+			continue
+		}
+		if roleCanMakeNormalProgress(state, evals[i].limits) {
+			return nil
+		}
+		if int64(state.versionReady)*int64(baseline.versionTotal) == int64(baseline.versionReady)*int64(state.versionTotal) {
+			if !evals[i].limits.allowTargetStart || state.targetState != targetReady ||
+				!evals[i].limits.retainOldReplica || state.versionOld != 1 {
+				return nil
+			}
+			retainedBaselines = append(retainedBaselines, state.roleName)
+		}
+	}
+	if len(retainedBaselines) == 0 {
+		return nil
+	}
+	callers := sets.New[string]()
+	visited := sets.New[string]()
+	var visit func(string)
+	visit = func(roleName string) {
+		if visited.Has(roleName) {
+			return
+		}
+		visited.Insert(roleName)
+		oldDeps := oldDirectDependents(roleName, stateByName, dependents)
+		if len(oldDeps) == 0 {
+			callers.Insert(roleName)
+			return
+		}
+		for _, dep := range oldDeps {
+			visit(dep)
+		}
+	}
+	for _, roleName := range retainedBaselines {
+		visit(roleName)
+	}
+	return callers
 }
 
 func oldDirectDependents(
