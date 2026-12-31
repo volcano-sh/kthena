@@ -23,6 +23,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	api "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/inplace"
@@ -209,13 +210,21 @@ func (r *hashRound) projectPatch(g *hashGroup, x *hashReplica, pool *hashPool) {
 			if s := inplace.StateOf(p); s.InProgress() {
 				if !podFinished(r.ms, s, p) {
 					ctx.ready = false
-					if expired {
+					// Like a failed Pod, an overdue update gets the restart
+					// grace period, counted from the progress deadline.
+					if expired && r.graceElapsed(expires) {
 						patch.fault = member
 					}
 				}
 			} else if utils.ObjectRevision(p) != patch.revision {
 				ctx.unpatchedOrig = true
 				ctx.ready = false
+				// A patch that keeps failing must not leave the unit half
+				// updated forever. The original Pod is healthy, so there
+				// is no recovery to wait for.
+				if expired {
+					patch.fault = member
+				}
 			} else if !utils.IsPodRunningAndReady(p) {
 				ctx.ready = false
 			}
@@ -275,22 +284,72 @@ func (p *hashPool) independentExit(u *hashUnit) bool {
 	return excess[u.version] > 0 && credit > 0
 }
 
-func (r *hashRound) failed(p *corev1.Pod) bool {
-	if p.DeletionTimestamp != nil || recoveryDisabled(r.ms) {
-		delete(r.state.failures, p.UID)
-		return false
-	}
-	state := inplace.StateOf(p)
-	if !state.InProgress() && utils.IsPodRunningAndReady(p) {
-		delete(r.state.failures, p.UID)
-		return false
-	}
-	if !utils.IsPodFailed(p) && !state.UnexpectedRestart(p) {
-		delete(r.state.failures, p.UID)
-		return false
-	}
+// graceElapsed reports whether restartGracePeriodSeconds has passed since the
+// given instant, and schedules a wakeup for that moment otherwise.
+func (r *hashRound) graceElapsed(since time.Time) bool {
 	grace := r.ms.Spec.Template.RestartGracePeriodSeconds
 	if grace == nil || *grace <= 0 {
+		return true
+	}
+	expires := since.Add(time.Duration(*grace) * time.Second)
+	r.wakeAt(expires)
+	return !r.now.Before(expires)
+}
+
+// unexpectedRestarts counts the container restarts of a Pod that an in-place
+// update does not explain.
+func unexpectedRestarts(state *inplace.State, p *corev1.Pod) int32 {
+	var n int32
+	for _, status := range p.Status.InitContainerStatuses {
+		n += status.RestartCount
+	}
+	for _, status := range p.Status.ContainerStatuses {
+		expected := int32(0)
+		if state != nil {
+			expected = state.Expected[status.Name]
+		}
+		n += max(0, status.RestartCount-expected)
+	}
+	return n
+}
+
+// failed reports whether a Pod must be recovered according to recoveryPolicy.
+// A reconcile only sees the latest state, so a container that crashed and
+// became Ready again before this round would otherwise go unnoticed. Without
+// a grace period such a crash still recovers its unit, as it does for an Index
+// workload; restarts tolerated earlier are not recovered again.
+func (r *hashRound) failed(p *corev1.Pod) bool {
+	state := inplace.StateOf(p)
+	restarts := unexpectedRestarts(state, p)
+	accepted, seen := r.state.restarts[p.UID]
+	if !seen {
+		accepted = restarts
+	}
+	if r.state.restarts == nil {
+		r.state.restarts = map[types.UID]int32{}
+	}
+	r.state.restarts[p.UID] = accepted
+	healthy := func() bool {
+		r.state.restarts[p.UID] = restarts
+		delete(r.state.failures, p.UID)
+		return false
+	}
+	if p.DeletionTimestamp != nil || recoveryDisabled(r.ms) {
+		return healthy()
+	}
+	grace := r.ms.Spec.Template.RestartGracePeriodSeconds
+	immediate := grace == nil || *grace <= 0
+	crashed := state.UnexpectedRestart(p)
+	if immediate && crashed && restarts > accepted {
+		return true
+	}
+	if !state.InProgress() && utils.IsPodRunningAndReady(p) {
+		return healthy()
+	}
+	if !utils.IsPodFailed(p) && !crashed {
+		return healthy()
+	}
+	if immediate {
 		return true
 	}
 	since, ok := r.state.failures[p.UID]

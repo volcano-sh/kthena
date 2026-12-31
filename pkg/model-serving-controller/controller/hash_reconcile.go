@@ -268,9 +268,17 @@ func (r *hashRound) project() error {
 	return nil
 }
 
+// hashPartitionHold records a pool that keeps more active units than desired
+// while its partition retains both versions, such as a surge-backed shrink that
+// waits for Ready capacity. trackPartitions compares the next observation with
+// it. When the partition has since moved to an endpoint (0 or n) and the pool has
+// the same size and revisions and no additional active unit, the hold is released
+// and the surplus is retired without counting as rollout surge.
 type hashPartitionHold struct {
+	// stable and target are the pool's revisions when the hold was recorded.
 	stable, target string
-	n, active      int
+	// n is the desired replica count and active the number of non-leaving units at that time.
+	n, active int
 }
 
 func (p *hashPool) shrinkDetail(key string) string {

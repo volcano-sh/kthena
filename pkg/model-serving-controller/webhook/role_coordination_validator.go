@@ -238,8 +238,12 @@ func validateRoleCoordinationUpdateWithSurge(
 	newRoles := roleSpecsByName(newMS.Spec.Template.Roles)
 	selected := selectedRoleNames(coordination, newRoles)
 	requirements := dependencyCapacityRequirements(coordination, selected, oldRoles, newRoles)
+	var held map[string]struct{}
+	if includeHashSurge {
+		held = hashStableOnlyDependencies(newMS, coordination, selected, oldRoles)
+	}
 	if coordinatedRoleRolloutMayBeActive(oldMS) {
-		allErrs = append(allErrs, validateInProgressDependencyCapacity(newMS, coordination, selected, oldRoles, includeHashSurge)...)
+		allErrs = append(allErrs, validateInProgressDependencyCapacity(newMS, coordination, selected, oldRoles, held, includeHashSurge)...)
 	}
 
 	rolesPath := field.NewPath("spec", "template", "roles")
@@ -247,6 +251,9 @@ func validateRoleCoordinationUpdateWithSurge(
 		roleName := newRole.Name
 		retainOld, required := requirements[roleName]
 		if !required {
+			continue
+		}
+		if _, stableOnly := held[roleName]; stableOnly {
 			continue
 		}
 		newReplicas := replicasOrDefault(newRole.Replicas)
@@ -311,11 +318,9 @@ func validateInProgressDependencyCapacity(
 	coordination *workloadv1alpha1.RoleCoordination,
 	selected map[string]struct{},
 	oldRoles map[string]workloadv1alpha1.Role,
+	held map[string]struct{},
 	includeHashSurge bool,
 ) field.ErrorList {
-	if includeHashSurge && isFullHashRollback(newMS, selected) {
-		return nil
-	}
 	var allErrs field.ErrorList
 	dependencyRoles := make(map[string]struct{})
 	for _, dependency := range coordination.Dependencies {
@@ -332,6 +337,9 @@ func validateInProgressDependencyCapacity(
 	rolesPath := field.NewPath("spec", "template", "roles")
 	for roleIndex, newRole := range newMS.Spec.Template.Roles {
 		if _, isDependency := dependencyRoles[newRole.Name]; !isDependency {
+			continue
+		}
+		if _, stableOnly := held[newRole.Name]; stableOnly {
 			continue
 		}
 		oldRole, existed := oldRoles[newRole.Name]
@@ -364,20 +372,65 @@ func roleSurgeCapacity(role workloadv1alpha1.Role) int {
 	return surge
 }
 
-func isFullHashRollback(ms *workloadv1alpha1.ModelServing, selected map[string]struct{}) bool {
-	if len(selected) == 0 {
-		return false
-	}
+// hashStableOnlyDependencies returns the coordinated Roles that need no
+// target-version capacity. A Hash partition is a stable-version quota, so a Role
+// whose partition covers all of its replicas, including a Role scaled to zero,
+// requests no target replica. A Role added by this update has no stable version:
+// the controller ignores its partition and starts every replica at the target.
+// A Role is exempt only when every Role that reaches it through the dependency
+// graph is also stable-only: a caller that still rolls forward needs a
+// target-version path through its dependencies.
+func hashStableOnlyDependencies(
+	ms *workloadv1alpha1.ModelServing,
+	coordination *workloadv1alpha1.RoleCoordination,
+	selected map[string]struct{},
+	oldRoles map[string]workloadv1alpha1.Role,
+) map[string]struct{} {
+	stableOnly := make(map[string]bool, len(selected))
 	for _, role := range ms.Spec.Template.Roles {
 		if _, participates := selected[role.Name]; !participates {
 			continue
 		}
+		replicas := int(replicasOrDefault(role.Replicas))
+		if _, existed := oldRoles[role.Name]; !existed && replicas > 0 {
+			continue
+		}
 		partition, err := resolvedRolePartition(role)
-		if err != nil || partition < int(replicasOrDefault(role.Replicas)) {
-			return false
+		stableOnly[role.Name] = err == nil && partition >= replicas
+	}
+	callers := make(map[string][]string, len(coordination.Dependencies))
+	for _, dependency := range coordination.Dependencies {
+		if _, participates := selected[dependency.Role]; !participates {
+			continue
+		}
+		for _, dependencyRole := range dependency.DependsOn {
+			callers[dependencyRole] = append(callers[dependencyRole], dependency.Role)
 		}
 	}
-	return true
+	held := make(map[string]struct{})
+	for roleName := range selected {
+		visited := make(map[string]bool)
+		var allStableOnly func(string) bool
+		allStableOnly = func(current string) bool {
+			if visited[current] {
+				return true
+			}
+			visited[current] = true
+			if !stableOnly[current] {
+				return false
+			}
+			for _, caller := range callers[current] {
+				if !allStableOnly(caller) {
+					return false
+				}
+			}
+			return true
+		}
+		if allStableOnly(roleName) {
+			held[roleName] = struct{}{}
+		}
+	}
+	return held
 }
 
 func roleCapacitySettingChanged(oldRole, newRole workloadv1alpha1.Role, includeHashSurge bool) bool {

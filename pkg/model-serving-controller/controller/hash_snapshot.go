@@ -106,6 +106,10 @@ type hashState struct {
 	creating map[string]bool
 	// failures maps Pod UID -> timestamp when the Pod first entered a failed/restarted state for grace-period tracking.
 	failures map[types.UID]time.Time
+	// restarts maps Pod UID -> number of unexpected container restarts already accounted for: those seen at the
+	// first observation in this term (their history is unknown), or tolerated because the Pod recovered within a
+	// grace period or while recovery was disabled. A higher live count is a new crash.
+	restarts map[types.UID]int32
 	// sealed maps Pod UID -> verified HashDeletionAnnotationKey marker value written or observed for that Pod.
 	sealed map[types.UID]string
 	// anchors maps ServingGroup ID (gid) -> revision holding an empty parent group alive while replacing its last Role instance.
@@ -438,6 +442,11 @@ func (r *hashRound) observe() error {
 	for uid := range r.state.sealed {
 		if _, ok := members[uid]; !ok {
 			delete(r.state.sealed, uid)
+		}
+	}
+	for uid := range r.state.restarts {
+		if _, ok := members[uid]; !ok {
+			delete(r.state.restarts, uid)
 		}
 	}
 	for rid := range r.state.creating {

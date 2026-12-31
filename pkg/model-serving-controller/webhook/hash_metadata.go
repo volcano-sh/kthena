@@ -27,9 +27,11 @@ import (
 	"slices"
 
 	admissionv1 "k8s.io/api/admission/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
+	scheduling "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 
 	clientset "github.com/volcano-sh/kthena/client-go/clientset/versioned"
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
@@ -142,11 +144,14 @@ func (v *HashMetadataValidator) validate(ctx context.Context, req *admissionv1.A
 		}
 		return nil
 	}
-	if req.Operation == admissionv1.Update && !managedFieldsChanged(old, obj) {
-		return nil
-	}
-	if req.Operation == admissionv1.Update && v.isVerifiedOrphanUpdate(ctx, req, old, obj) {
-		return nil
+	if req.Operation == admissionv1.Update {
+		specChanged := req.Resource.Resource == "podgroups" && podGroupSpecChanged(req)
+		if !specChanged && !managedFieldsChanged(old, obj) {
+			return nil
+		}
+		if !specChanged && v.isVerifiedOrphanUpdate(ctx, req, old, obj) {
+			return nil
+		}
 	}
 
 	// Check both sides to cover removal of labels or the controller owner.
@@ -235,7 +240,10 @@ func (v *HashMetadataValidator) isVerifiedOrphanUpdate(ctx context.Context, req 
 	if oldRef == nil || oldRef.Kind != workload.ModelServingKind.Kind || oldRef.APIVersion != workload.GroupVersion.String() {
 		return false
 	}
-	if metav1.GetControllerOfNoCopy(obj) != nil {
+	// The garbage collector removes exactly the deleting owner. Any other
+	// ownerReference edit in the same request is not part of orphaning.
+	remaining := slices.DeleteFunc(slices.Clone(old.OwnerReferences), func(ref metav1.OwnerReference) bool { return ref.UID == oldRef.UID })
+	if !apiequality.Semantic.DeepEqual(remaining, obj.OwnerReferences) {
 		return false
 	}
 	if v.client == nil {
@@ -251,12 +259,24 @@ func (v *HashMetadataValidator) isVerifiedOrphanUpdate(ctx context.Context, req 
 }
 
 // managedFieldsChanged reports whether any controller-protected field differs between old and obj.
+// The whole ownerReferences list is compared, including its flags: an added
+// non-controller owner would keep a child alive after its ModelServing is deleted.
 func managedFieldsChanged(old, obj *managedObject) bool {
-	a, b := metav1.GetControllerOfNoCopy(old), metav1.GetControllerOfNoCopy(obj)
-	if (a == nil) != (b == nil) || a != nil && (a.Name != b.Name || a.UID != b.UID || a.Kind != b.Kind || a.APIVersion != b.APIVersion) {
+	return !apiequality.Semantic.DeepEqual(old.OwnerReferences, obj.OwnerReferences) || managedNonOwnerFieldsChanged(old, obj)
+}
+
+// podGroupSpecChanged reports whether an UPDATE changes the scheduling
+// requirements of a PodGroup. The controller derives them from the applied
+// revision, so an external edit could weaken gang scheduling. An undecodable
+// object counts as changed.
+func podGroupSpecChanged(req *admissionv1.AdmissionRequest) bool {
+	var old, current struct {
+		Spec scheduling.PodGroupSpec `json:"spec"`
+	}
+	if json.Unmarshal(req.OldObject.Raw, &old) != nil || json.Unmarshal(req.Object.Raw, &current) != nil {
 		return true
 	}
-	return managedNonOwnerFieldsChanged(old, obj)
+	return !apiequality.Semantic.DeepEqual(old.Spec, current.Spec)
 }
 
 func managedNonOwnerFieldsChanged(old, obj *managedObject) bool {

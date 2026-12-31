@@ -623,8 +623,11 @@ func (r *hashRound) executeBatch(class hashRootClass, plan []hashCandidate) erro
 			r.state.lastClass = class
 		}
 	}()
-	if len(plan) > 0 && plan[0].op != bindRevision {
-		if r.ms.Spec.SchedulerName == "volcano" {
+	// OnModelServingSync runs on every reconcile that reaches planning, also
+	// when nothing is left to do, so a plugin's RequeueAfter keeps working on a
+	// settled workload. Binding a revision is the only step of its observation.
+	if len(plan) == 0 || plan[0].op != bindRevision {
+		if len(plan) > 0 && r.ms.Spec.SchedulerName == "volcano" {
 			r.ctx = podgroupmanager.WithHashMemberSnapshot(r.ctx)
 		}
 		if err := r.runModelServingSyncPlugins(r.ctx, r.ms); err != nil {
