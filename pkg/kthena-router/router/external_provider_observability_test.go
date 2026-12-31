@@ -98,7 +98,7 @@ func TestExternalProviderObservabilitySuccess(t *testing.T) {
 			assert.Equal(t, http.StatusOK, w.Code)
 			assertExternalAccessLog(t, accessCtx, fixture, http.StatusOK, 1, http.StatusOK, "", tt.wantOutputTokens)
 			assertExternalMetricDeltas(t, fixture, tt.path, http.StatusOK, "successful_request", before, accessCtx.InputTokens, tt.wantOutputTokens)
-			assertExternalMetricsExposed(t, fixture, tt.path, http.StatusOK, "successful_request", accessCtx.InputTokens, tt.wantOutputTokens)
+			assertExternalMetricsExposed(t, fixture, tt.path, http.StatusOK, "successful_request", before, accessCtx.InputTokens, tt.wantOutputTokens)
 		})
 	}
 }
@@ -159,7 +159,7 @@ func TestExternalProviderObservabilityNonTextInputUsesLocalTextAccounting(t *tes
 			assert.Zero(t, accessCtx.InputTokens)
 			assertExternalAccessLog(t, accessCtx, fixture, http.StatusOK, 1, http.StatusOK, "", tt.wantOutputTokens)
 			assertExternalMetricDeltas(t, fixture, tt.path, http.StatusOK, "successful_request", before, 0, tt.wantOutputTokens)
-			assertExternalMetricsExposed(t, fixture, tt.path, http.StatusOK, "successful_request", 0, tt.wantOutputTokens)
+			assertExternalMetricsExposed(t, fixture, tt.path, http.StatusOK, "successful_request", before, 0, tt.wantOutputTokens)
 		})
 	}
 }
@@ -282,7 +282,7 @@ func TestExternalProviderObservabilityStreamingUsageProtocols(t *testing.T) {
 			assert.Contains(t, w.Body.String(), tt.responseMarker)
 			assertExternalAccessLog(t, accessCtx, fixture, http.StatusOK, 1, http.StatusOK, "", tt.wantOutputTokens)
 			assertExternalMetricDeltas(t, fixture, tt.path, http.StatusOK, "successful_request", before, accessCtx.InputTokens, tt.wantOutputTokens)
-			assertExternalMetricsExposed(t, fixture, tt.path, http.StatusOK, "successful_request", accessCtx.InputTokens, tt.wantOutputTokens)
+			assertExternalMetricsExposed(t, fixture, tt.path, http.StatusOK, "successful_request", before, accessCtx.InputTokens, tt.wantOutputTokens)
 		})
 	}
 }
@@ -495,7 +495,7 @@ func TestExternalProviderObservabilityUpstreamResponse(t *testing.T) {
 	assert.JSONEq(t, `{"error":"rate limited"}`, w.Body.String())
 	assertExternalAccessLog(t, accessCtx, fixture, http.StatusTooManyRequests, 1, http.StatusTooManyRequests, "upstream", 0)
 	assertExternalMetricDeltas(t, fixture, path, http.StatusTooManyRequests, "upstream_response", before, accessCtx.InputTokens, 0)
-	assertExternalMetricsExposed(t, fixture, path, http.StatusTooManyRequests, "upstream_response", accessCtx.InputTokens, 0)
+	assertExternalMetricsExposed(t, fixture, path, http.StatusTooManyRequests, "upstream_response", before, accessCtx.InputTokens, 0)
 }
 
 func TestExternalProviderObservabilityTransportFailure(t *testing.T) {
@@ -518,7 +518,7 @@ func TestExternalProviderObservabilityTransportFailure(t *testing.T) {
 	assert.NotContains(t, accessCtx.Error.Message, baseURL)
 	assert.NotContains(t, accessCtx.Error.Message, "provider-key")
 	assertExternalMetricDeltas(t, fixture, path, http.StatusBadGateway, "upstream_transport", before, accessCtx.InputTokens, 0)
-	assertExternalMetricsExposed(t, fixture, path, http.StatusBadGateway, "upstream_transport", accessCtx.InputTokens, 0)
+	assertExternalMetricsExposed(t, fixture, path, http.StatusBadGateway, "upstream_transport", before, accessCtx.InputTokens, 0)
 }
 
 func TestExternalProviderObservabilityClientCancellation(t *testing.T) {
@@ -1082,7 +1082,7 @@ func TestExternalProviderObservabilityStreamReadFailure(t *testing.T) {
 	require.NotNil(t, accessCtx.Error)
 	assert.Equal(t, "response_forwarding", accessCtx.Error.Type)
 	assertExternalMetricDeltas(t, fixture, path, http.StatusOK, "response_forwarding", before, accessCtx.InputTokens, 0)
-	assertExternalMetricsExposed(t, fixture, path, http.StatusOK, "response_forwarding", accessCtx.InputTokens, 0)
+	assertExternalMetricsExposed(t, fixture, path, http.StatusOK, "response_forwarding", before, accessCtx.InputTokens, 0)
 }
 
 func TestExternalProviderObservabilityConfigurationFailure(t *testing.T) {
@@ -1103,7 +1103,7 @@ func TestExternalProviderObservabilityConfigurationFailure(t *testing.T) {
 	assert.NotContains(t, accessCtx.Error.Message, fixture.secretName)
 	assert.NotContains(t, accessCtx.Error.Message, "api-key")
 	assertExternalMetricDeltas(t, fixture, path, http.StatusServiceUnavailable, "provider_config", before, accessCtx.InputTokens, 0)
-	assertExternalMetricsExposed(t, fixture, path, http.StatusServiceUnavailable, "provider_config", accessCtx.InputTokens, 0)
+	assertExternalMetricsExposed(t, fixture, path, http.StatusServiceUnavailable, "provider_config", before, accessCtx.InputTokens, 0)
 }
 
 func TestExternalProviderObservabilityDiscoveryFailure(t *testing.T) {
@@ -1152,7 +1152,7 @@ func TestExternalProviderObservabilityProtocolFailure(t *testing.T) {
 	assert.Equal(t, "request_protocol", accessCtx.Error.Type)
 	assert.NotContains(t, accessCtx.Error.Message, "provider-key")
 	assertExternalMetricDeltas(t, fixture, path, http.StatusBadRequest, "request_protocol", before, accessCtx.InputTokens, 0)
-	assertExternalMetricsExposed(t, fixture, path, http.StatusBadRequest, "request_protocol", accessCtx.InputTokens, 0)
+	assertExternalMetricsExposed(t, fixture, path, http.StatusBadRequest, "request_protocol", before, accessCtx.InputTokens, 0)
 }
 
 func TestExternalProviderActiveMetricsTrackInFlightRequest(t *testing.T) {
@@ -1340,23 +1340,25 @@ func assertExternalMetricDeltas(t *testing.T, fixture externalObservabilityFixtu
 	assert.Equal(t, before.activeRequests, after.activeRequests)
 }
 
-func assertExternalMetricsExposed(t *testing.T, fixture externalObservabilityFixture, path string, statusCode int, errorType string, inputTokens, outputTokens int) {
+// The router metrics are package globals, so compare against the snapshot taken
+// before the request; absolute values break when the test runs more than once.
+func assertExternalMetricsExposed(t *testing.T, fixture externalObservabilityFixture, path string, statusCode int, errorType string, before externalMetricSnapshot, inputTokens, outputTokens int) {
 	t.Helper()
 	requestLabels := map[string]string{
 		"model": fixture.clientModel, "path": path, "status_code": fmt.Sprint(statusCode), "error_type": errorType,
 		"model_route": fixture.modelRoute, "backend_type": metrics.BackendTypeExternalProvider,
 		"backend_name": fixture.backendName, "upstream_model": fixture.providerModel,
 	}
-	assert.Equal(t, float64(1), gatheredExternalCounter(t, "kthena_router_requests_total", requestLabels))
+	assert.Equal(t, float64(1), gatheredExternalCounter(t, "kthena_router_requests_total", requestLabels)-before.requests)
 	tokenLabels := map[string]string{
 		"model": fixture.clientModel, "path": path, "model_route": fixture.modelRoute,
 		"backend_type": metrics.BackendTypeExternalProvider, "backend_name": fixture.backendName,
 		"upstream_model": fixture.providerModel,
 	}
 	tokenLabels["token_type"] = metrics.TokenTypeInput
-	assert.Equal(t, float64(inputTokens), gatheredExternalCounter(t, "kthena_router_tokens_total", tokenLabels))
+	assert.Equal(t, float64(inputTokens), gatheredExternalCounter(t, "kthena_router_tokens_total", tokenLabels)-before.inputTokens)
 	tokenLabels["token_type"] = metrics.TokenTypeOutput
-	assert.Equal(t, float64(outputTokens), gatheredExternalCounter(t, "kthena_router_tokens_total", tokenLabels))
+	assert.Equal(t, float64(outputTokens), gatheredExternalCounter(t, "kthena_router_tokens_total", tokenLabels)-before.outputTokens)
 }
 
 func assertExternalAccessLog(t *testing.T, accessCtx *accesslog.AccessLogContext, fixture externalObservabilityFixture, statusCode, attempts, upstreamStatus int, errorOrigin string, outputTokens int) {
