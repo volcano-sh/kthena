@@ -94,7 +94,7 @@ kthenaRouter:
 | `kthenaRouter.fairness.outputTokenWeight`  | float   | `2.0`            | Fairness: weight for output tokens (≥0)                                       |
 | `kthenaRouter.fairness.maxConcurrent`      | int     | `0`              | Fairness: global inflight limit (`0` falls back to QPS mode)                  |
 | `kthenaRouter.sessionBoost.enabled`        | boolean | `false`          | Enable session-boost scheduling (mutually exclusive with fairness)            |
-| `kthenaRouter.sessionBoost.header`         | string  | `"X-Session-ID"` | HTTP header used to identify conversation sessions                            |
+| `kthenaRouter.sessionBoost.header`         | string  | `"X-Session-ID"` | Comma-separated header names in lookup order. First non-empty value wins.    |
 | `kthenaRouter.sessionBoost.maxSessions`    | int     | `4096`           | Max recently-completed sessions kept warm (LRU-evicted)                       |
 | `kthenaRouter.sessionBoost.inflightPerPod` | int     | `16`             | Inflight requests per backend pod; total = perPod x pod count                 |
 | `kthenaRouter.sessionBoost.gracePeriod`    | string  | `"0s"`           | Wait time for a same-session follow-up (disabled by default)                  |
@@ -115,9 +115,25 @@ with user fairness.
 kthenaRouter:
   sessionBoost:
     enabled: true
-    header: "X-Session-ID"
+    header: "X-Claude-Code-Agent-Id,X-Claude-Code-Session-Id,thread-id,X-Session-ID"
     maxSessions: 4096         # LRU cache of recently-completed sessions kept warm
     inflightPerPod: 16        # total inflight = perPod x backend pod count
+```
+
+The router tracks only the first non-empty ID. Putting `X-Claude-Code-Agent-Id`
+first gives each Claude Code subagent its own completion history. The main
+conversation uses `X-Claude-Code-Session-Id`. Omit the agent header only if
+subagents should share the main conversation's history.
+
+Set `header` to **one comma-separated string**. Helm renders a YAML list as a
+single bracketed header name. Include `X-Session-ID` explicitly to keep it as
+a fallback. When using `--set` with the parent chart, single-quote the argument
+and escape each comma as `\,`.
+
+```bash
+helm template kthena charts/kthena \
+  --set networking.kthenaRouter.sessionBoost.enabled=true \
+  --set 'networking.kthenaRouter.sessionBoost.header=X-Claude-Code-Agent-Id\,X-Claude-Code-Session-Id\,thread-id\,X-Session-ID'
 ```
 
 #### Configuration Scenarios

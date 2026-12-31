@@ -312,8 +312,8 @@ type Store interface {
 	// has completed, enabling priority boosting for follow-up requests in the same session.
 	MarkSessionRequestCompleted(modelName, sessionID string)
 
-	// GetSessionIDHeader returns the configured HTTP header name used to identify
-	// conversation sessions. Returns empty string if session boost is not enabled.
+	// GetSessionIDHeader returns comma-separated session header names in priority
+	// order, or an empty string when session boost is disabled.
 	GetSessionIDHeader() string
 
 	// GetRequestWaitingQueueStats returns per-model queue lengths
@@ -987,8 +987,7 @@ func (s *store) MarkSessionRequestCompleted(modelName, sessionID string) {
 	}
 }
 
-// GetSessionIDHeader returns the configured HTTP header name used to identify
-// conversation sessions. Returns empty string if session boost is not enabled.
+// GetSessionIDHeader returns the raw header list with the environment default applied.
 func (s *store) GetSessionIDHeader() string {
 	if !s.fairnessQueueConfig.SessionBoostEnabled {
 		return ""

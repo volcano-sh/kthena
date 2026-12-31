@@ -58,7 +58,7 @@ func TestSessionBoostShared(t *testing.T, testCtx *routercontext.RouterTestConte
 	}
 	ctx := context.Background()
 
-	enableRouterSessionBoost(t, testCtx, testNamespace, kthenaNamespace)
+	enableRouterSessionBoost(t, testCtx, testNamespace, kthenaNamespace, sessionBoostHeader)
 
 	// Session-boost state is per router replica, so log and metric assertions require a single replica.
 	routerPods := utils.GetReadyRouterPods(t, testCtx.KubeClient, kthenaNamespace)
@@ -169,8 +169,8 @@ func TestSessionBoostShared(t *testing.T, testCtx *routercontext.RouterTestConte
 
 // enableRouterSessionBoost enables session boost on the kthena-router Deployment, raises the log
 // verbosity so boost decisions are logged, and restores the original container spec on cleanup.
-// extraEnv sets additional SESSION_BOOST_* options on top of the defaults.
-func enableRouterSessionBoost(t *testing.T, testCtx *routercontext.RouterTestContext, testNamespace, kthenaNamespace string, extraEnv ...corev1.EnvVar) {
+// sessionHeaders sets the ordered list of header names in one environment variable.
+func enableRouterSessionBoost(t *testing.T, testCtx *routercontext.RouterTestContext, testNamespace, kthenaNamespace, sessionHeaders string, extraEnv ...corev1.EnvVar) {
 	t.Helper()
 	patchRouterContainer(t, testCtx, testNamespace, kthenaNamespace, "session boost", func(_ *corev1.PodSpec, c *corev1.Container) {
 		env := make([]corev1.EnvVar, 0, len(c.Env)+2+len(extraEnv))
@@ -183,7 +183,7 @@ func enableRouterSessionBoost(t *testing.T, testCtx *routercontext.RouterTestCon
 		}
 		env = append(env,
 			corev1.EnvVar{Name: "ENABLE_SESSION_BOOST", Value: "true"},
-			corev1.EnvVar{Name: "SESSION_BOOST_HEADER", Value: sessionBoostHeader},
+			corev1.EnvVar{Name: "SESSION_BOOST_HEADER", Value: sessionHeaders},
 		)
 		c.Env = append(env, extraEnv...)
 		c.Args = append(append([]string{}, c.Args...), routerVerboseLogFlag)

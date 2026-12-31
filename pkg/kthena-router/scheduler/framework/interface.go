@@ -38,8 +38,8 @@ type Context struct {
 	Model  string
 	Prompt *common.ChatMessage
 
-	// SessionID is the session identifier extracted from the HTTP header configured
-	// via the SESSION_BOOST_HEADER environment variable.
+	// SessionID is the first non-empty value selected from SESSION_BOOST_HEADER
+	// before enqueueing. It is empty when session boost is disabled or no header matches.
 	SessionID string
 
 	Hashes []uint64

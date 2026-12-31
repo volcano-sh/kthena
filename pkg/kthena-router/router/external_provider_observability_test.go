@@ -618,6 +618,8 @@ func TestExternalProviderObservabilityClientCancellation(t *testing.T) {
 }
 
 func TestExternalProviderCancellationDoesNotCompleteSession(t *testing.T) {
+	setTestSchedulingMode(t, false, true)
+	t.Setenv("SESSION_BOOST_HEADER", "X-Session-ID")
 	started := make(chan struct{})
 	release := make(chan struct{})
 
@@ -642,15 +644,7 @@ func TestExternalProviderCancellationDoesNotCompleteSession(t *testing.T) {
 		Store: fixture.store,
 	}
 	fixture.router.store = trackingStore
-
-	previousFairness := EnableFairnessScheduling
-	previousSessionBoost := EnableSessionBoost
-	EnableFairnessScheduling = false
-	EnableSessionBoost = true
-	defer func() {
-		EnableFairnessScheduling = previousFairness
-		EnableSessionBoost = previousSessionBoost
-	}()
+	trackingStore.Run(t.Context())
 
 	clientCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -703,8 +697,7 @@ func TestExternalProviderCancellationDoesNotCompleteSession(t *testing.T) {
 	}
 
 	assert.Equal(t, clientCancelledStatusCode, w.Code)
-	assert.Equal(t, 1, trackingStore.enqueueCalls)
-	assert.Equal(t, "session-123", trackingStore.enqueuedSessionID)
+	assert.Equal(t, []string{"session-123"}, trackingStore.enqueuedSessionIDs)
 	assert.Empty(t, trackingStore.completedSessions)
 
 	reason, exists := c.Get("finishReason")
@@ -1460,26 +1453,4 @@ type cancelOnWriteRecorder struct {
 func (r *cancelOnWriteRecorder) Write(p []byte) (int, error) {
 	r.cancel()
 	return 0, io.ErrClosedPipe
-}
-
-type sessionCompletionTrackingStore struct {
-	datastore.Store
-	enqueueCalls      int
-	enqueuedSessionID string
-	completedSessions []string
-}
-
-func (s *sessionCompletionTrackingStore) GetSessionIDHeader() string {
-	return "X-Session-ID"
-}
-
-func (s *sessionCompletionTrackingStore) Enqueue(req *datastore.Request) error {
-	s.enqueueCalls++
-	s.enqueuedSessionID = req.SessionID
-	close(req.NotifyChan)
-	return nil
-}
-
-func (s *sessionCompletionTrackingStore) MarkSessionRequestCompleted(modelName, sessionID string) {
-	s.completedSessions = append(s.completedSessions, sessionID)
 }

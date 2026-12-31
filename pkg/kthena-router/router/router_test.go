@@ -55,6 +55,7 @@ import (
 	"github.com/volcano-sh/kthena/pkg/kthena-router/datastore"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/metrics"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/providers"
+	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler/framework"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/sessionsticky"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/testutil"
@@ -3989,6 +3990,285 @@ func setupFairnessTestRouter(t *testing.T, backendHandler http.Handler) (*Router
 	store.AddOrUpdateModelRoute(modelRoute)
 
 	return router, store, backend
+}
+
+func setTestSchedulingMode(t *testing.T, fairness, boost bool) {
+	t.Helper()
+	t.Setenv("ENABLE_FAIRNESS_SCHEDULING", strconv.FormatBool(fairness))
+	t.Setenv("ENABLE_SESSION_BOOST", strconv.FormatBool(boost))
+	oldFairness, oldBoost := EnableFairnessScheduling, EnableSessionBoost
+	EnableFairnessScheduling, EnableSessionBoost = fairness, boost
+	t.Cleanup(func() {
+		EnableFairnessScheduling, EnableSessionBoost = oldFairness, oldBoost
+	})
+}
+
+// sessionCompletion identifies the per-model record written after a request.
+type sessionCompletion struct {
+	model, id string
+}
+
+// sessionCompletionTrackingStore records handler calls while using the real queue.
+type sessionCompletionTrackingStore struct {
+	datastore.Store
+	enqueuedSessionIDs []string
+	completedSessions  []sessionCompletion
+}
+
+func (s *sessionCompletionTrackingStore) Enqueue(req *datastore.Request) error {
+	s.enqueuedSessionIDs = append(s.enqueuedSessionIDs, req.SessionID)
+	return s.Store.Enqueue(req)
+}
+
+func (s *sessionCompletionTrackingStore) MarkSessionRequestCompleted(modelName, sessionID string) {
+	s.completedSessions = append(s.completedSessions, sessionCompletion{modelName, sessionID})
+	s.Store.MarkSessionRequestCompleted(modelName, sessionID)
+}
+
+// sessionTrackingScheduler records the session seen by the scheduling plugins.
+type sessionTrackingScheduler struct {
+	scheduler.Scheduler
+	sessionIDs []string
+	// fail simulates a scheduling error before any pod is selected.
+	fail bool
+}
+
+func (s *sessionTrackingScheduler) Schedule(ctx *framework.Context, pods []*datastore.PodInfo) error {
+	s.sessionIDs = append(s.sessionIDs, ctx.SessionID)
+	if s.fail {
+		return fmt.Errorf("no available pods")
+	}
+	return s.Scheduler.Schedule(ctx, pods)
+}
+
+const (
+	claudeSessionHeader = "X-Claude-Code-Session-Id"
+	threadHeader        = "thread-id"
+)
+
+func TestRouter_ExtractSessionID(t *testing.T) {
+	const (
+		a   = claudeSessionHeader
+		b   = threadHeader
+		c   = "X-Session-ID"
+		ab  = a + "," + b
+		abc = ab + "," + c
+	)
+	all := map[string]string{a: "a", b: "b", c: "c"}
+	tests := []struct {
+		name    string
+		config  string
+		unset   bool
+		headers map[string]string
+		want    string
+	}{
+		{name: "first wins", config: abc, headers: all, want: "a"},
+		{name: "reversed priority", config: b + "," + a + "," + c, headers: all, want: "b"},
+		{name: "missing first", config: abc, headers: map[string]string{b: "b", c: "c"}, want: "b"},
+		{name: "empty first", config: abc, headers: map[string]string{a: "", b: "b", c: "c"}, want: "b"},
+		{name: "only last has a value", config: abc, headers: map[string]string{b: "", c: "c"}, want: "c"},
+		{name: "all missing", config: abc, want: ""},
+		{name: "all empty", config: abc, headers: map[string]string{a: "", b: "", c: ""}, want: ""},
+		{name: "unlisted default", config: ab, headers: map[string]string{c: "c"}, want: ""},
+		{name: "unset config", unset: true, headers: all, want: "c"},
+		{name: "empty config", headers: all, want: "c"},
+		{name: "default missing", unset: true, headers: map[string]string{a: "a", b: "b"}, want: ""},
+		{name: "single custom header", config: b, headers: all, want: "b"},
+		{name: "custom header missing", config: b, headers: map[string]string{c: "c"}, want: ""},
+		{name: "case insensitive name", config: "THREAD-ID", headers: map[string]string{b: "AbC"}, want: "AbC"},
+		{name: "trim names and ignore blanks", config: " , " + a + " , , " + b + ",", headers: map[string]string{b: "b"}, want: "b"},
+		{name: "no usable names", config: " , , ", headers: all, want: ""},
+		{name: "keep value intact", config: ab, headers: map[string]string{a: " X,y ", b: "b"}, want: " X,y "},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setTestSchedulingMode(t, false, true)
+			t.Setenv("SESSION_BOOST_HEADER", tt.config)
+			if tt.unset {
+				require.NoError(t, os.Unsetenv("SESSION_BOOST_HEADER"))
+			}
+			router := NewRouter(datastore.New(), "../scheduler/testdata/configmap.yaml", common.NewTransportRegistry())
+			for _, order := range [][]string{{a, b, c}, {c, b, a}} {
+				headers := make(http.Header)
+				for _, name := range order {
+					if value, ok := tt.headers[name]; ok {
+						headers.Set(name, value)
+					}
+				}
+				for range 10 {
+					require.Equal(t, tt.want, router.extractSessionID(headers), "insertion order %v", order)
+				}
+			}
+		})
+	}
+}
+
+func TestRouter_SessionBoostHeaderWarning(t *testing.T) {
+	tests := []struct {
+		name         string
+		enabled      bool
+		header       string
+		wantWarnings int
+	}{
+		{name: "disabled", header: " , "},
+		{name: "default", enabled: true},
+		{name: "empty entries around a name", enabled: true, header: " , thread-id, "},
+		{name: "whitespace only", enabled: true, header: " \t ", wantWarnings: 1},
+		{name: "no names", enabled: true, header: " , , ", wantWarnings: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setTestSchedulingMode(t, false, tt.enabled)
+			t.Setenv("SESSION_BOOST_HEADER", tt.header)
+
+			state := klog.CaptureState()
+			defer state.Restore()
+			var warnings bytes.Buffer
+			klog.LogToStderr(false)
+			klog.SetOutput(io.Discard)
+			klog.SetOutputBySeverity("WARNING", &warnings)
+
+			NewRouter(datastore.New(), "../scheduler/testdata/configmap.yaml", common.NewTransportRegistry())
+			klog.Flush()
+			assert.Equal(t, tt.wantWarnings, strings.Count(warnings.String(), "SESSION_BOOST_HEADER"))
+		})
+	}
+}
+
+func TestRouter_SessionBoostRepeatedHeader(t *testing.T) {
+	tests := []struct {
+		name, config, first, want string
+	}{
+		{name: "use first value", config: threadHeader, first: "b1", want: "b1"},
+		{name: "empty first value tries next name", config: threadHeader + ",X-Session-ID", first: "", want: "c"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			router := &Router{sessionBoostHeaders: parseSessionBoostHeaders(tt.config)}
+			headers := make(http.Header)
+			headers.Add(threadHeader, tt.first)
+			headers.Add(threadHeader, "b2")
+			headers.Set("X-Session-ID", "c")
+			assert.Equal(t, tt.want, router.extractSessionID(headers))
+		})
+	}
+}
+
+func TestRouter_SessionBoostHeaderPriority(t *testing.T) {
+	const (
+		a     = claudeSessionHeader
+		b     = threadHeader
+		ab    = a + "," + b
+		abc   = ab + ",X-Session-ID"
+		agent = "X-Claude-Code-Agent-Id"
+	)
+	tests := []struct {
+		name, before, after   string
+		headers               http.Header
+		wantBefore, wantAfter string
+	}{
+		{"append after first match", a, abc, http.Header{a: {"a"}, "Thread-Id": {"b"}, "X-Session-Id": {"c"}}, "a", "a"},
+		{"append after fallback", ab, abc, http.Header{a: {""}, "Thread-Id": {"b"}, "X-Session-Id": {"c"}}, "b", "b"},
+		{"append after miss", ab, abc, http.Header{"X-Session-Id": {"c"}}, "", "c"},
+		{"prepend higher priority", b, ab, http.Header{a: {"a"}, "Thread-Id": {"b"}}, "b", "a"},
+		{"separate a subagent from its session", abc, agent + "," + abc, http.Header{agent: {"agent-1"}, a: {"s1"}}, "s1", "agent-1"},
+		{"main session has no agent ID", abc, agent + "," + abc, http.Header{a: {"s1"}}, "s1", "s1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			before := &Router{sessionBoostHeaders: parseSessionBoostHeaders(tt.before)}
+			after := &Router{sessionBoostHeaders: parseSessionBoostHeaders(tt.after)}
+			assert.Equal(t, tt.wantBefore, before.extractSessionID(tt.headers))
+			assert.Equal(t, tt.wantAfter, after.extractSessionID(tt.headers))
+		})
+	}
+}
+
+func TestRouter_SessionBoostLifecycle(t *testing.T) {
+	tests := []struct {
+		name                 string
+		headers              map[string]string
+		boost, fairness      bool
+		failSchedule, cancel bool
+		wantStatus           int
+		wantEnqueued         []string
+		wantScheduled        []string
+		wantCompleted        []sessionCompletion
+	}{
+		{
+			name: "first header wins", boost: true,
+			headers:    map[string]string{claudeSessionHeader: "a", threadHeader: "b"},
+			wantStatus: http.StatusOK, wantEnqueued: []string{"a"}, wantScheduled: []string{"a"},
+			wantCompleted: []sessionCompletion{{"fair-model", "a"}},
+		},
+		{
+			name: "empty first header falls back", boost: true,
+			headers:    map[string]string{claudeSessionHeader: "", threadHeader: "b"},
+			wantStatus: http.StatusOK, wantEnqueued: []string{"b"}, wantScheduled: []string{"b"},
+			wantCompleted: []sessionCompletion{{"fair-model", "b"}},
+		},
+		{
+			name: "no configured header", boost: true,
+			headers:    map[string]string{"X-Session-ID": "c"},
+			wantStatus: http.StatusOK, wantEnqueued: []string{""}, wantScheduled: []string{""},
+		},
+		{
+			name: "scheduling failure", boost: true, failSchedule: true,
+			headers:    map[string]string{threadHeader: "b"},
+			wantStatus: http.StatusServiceUnavailable, wantEnqueued: []string{"b"}, wantScheduled: []string{"b"},
+		},
+		{
+			name: "cancelled after admission", boost: true, cancel: true,
+			headers:    map[string]string{threadHeader: "b"},
+			wantStatus: clientCancelledStatusCode, wantEnqueued: []string{"b"},
+		},
+		{
+			name:       "direct forwarding",
+			headers:    map[string]string{claudeSessionHeader: "a", threadHeader: "b"},
+			wantStatus: http.StatusOK, wantScheduled: []string{""},
+		},
+		{
+			name: "fairness only", fairness: true,
+			headers:    map[string]string{claudeSessionHeader: "a", threadHeader: "b"},
+			wantStatus: http.StatusOK, wantEnqueued: []string{""}, wantScheduled: []string{""},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setTestSchedulingMode(t, tt.fairness, tt.boost)
+			t.Setenv("SESSION_BOOST_HEADER", claudeSessionHeader+","+threadHeader)
+			router, store, backend := setupFairnessTestRouter(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprint(w, `{"id":"fair-ok"}`)
+			}))
+			t.Cleanup(backend.Close)
+			store.Run(t.Context())
+			trackingStore := &sessionCompletionTrackingStore{Store: store}
+			router.store = trackingStore
+			sched := &sessionTrackingScheduler{Scheduler: router.scheduler, fail: tt.failSchedule}
+			router.scheduler = sched
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tt.cancel {
+				router.store = &cancelAfterAdmissionStore{Store: trackingStore, cancel: cancel}
+			}
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions",
+				strings.NewReader(`{"model":"fair-model","prompt":"hello"}`))
+			c.Request.Header.Set("Content-Type", "application/json")
+			for name, value := range tt.headers {
+				c.Request.Header.Set(name, value)
+			}
+			router.HandlerFunc()(c)
+			c.Writer.WriteHeaderNow()
+
+			assert.Equal(t, tt.wantStatus, w.Code, w.Body.String())
+			assert.Equal(t, tt.wantEnqueued, trackingStore.enqueuedSessionIDs)
+			assert.Equal(t, tt.wantScheduled, sched.sessionIDs)
+			assert.Equal(t, tt.wantCompleted, trackingStore.completedSessions)
+		})
+	}
 }
 
 func TestRouter_HandlerFunc_DoesNotReclassifyUpstreamFailureAfterClientCancellation(t *testing.T) {
