@@ -413,6 +413,7 @@ func TestUpdateMetricsKeepsReadyPodMetricsWhenAnotherPodIsUnready(t *testing.T) 
 		&workload.Target{TargetRef: corev1.ObjectReference{Namespace: "default", Name: "model"}},
 		policy,
 		algorithm.Metrics{"queue_depth": 10, "queue_depth_alt": 10},
+		nil,
 	)
 
 	unreadyCount, readyMetrics, _, err := collector.UpdateMetrics(context.Background(), podLister, map[string]workload.MetricSource{
@@ -466,6 +467,7 @@ func TestUpdateMetricsReturnsOneEntryPerReadyPod(t *testing.T) {
 		&workload.Target{TargetRef: corev1.ObjectReference{Namespace: "default", Name: "model"}},
 		policy,
 		algorithm.Metrics{"queue_depth": 10},
+		nil,
 	)
 
 	unreadyCount, readyMetrics, _, err := collector.UpdateMetrics(context.Background(), podLister, map[string]workload.MetricSource{
@@ -521,6 +523,7 @@ func TestUpdateMetricsKeepsReadyPodWithFailedScrapeAsMissing(t *testing.T) {
 		&workload.Target{TargetRef: corev1.ObjectReference{Namespace: "default", Name: "model"}},
 		policy,
 		algorithm.Metrics{"queue_depth": 10},
+		nil,
 	)
 
 	unreadyCount, readyMetrics, _, err := collector.UpdateMetrics(context.Background(), podLister, map[string]workload.MetricSource{
@@ -576,6 +579,7 @@ func TestUpdateMetricsTreatsNonFinitePodValuesAsMissing(t *testing.T) {
 				&workload.Target{TargetRef: corev1.ObjectReference{Namespace: "default", Name: "model"}},
 				policy,
 				algorithm.Metrics{"queue_depth": 10},
+				nil,
 			)
 
 			unreadyCount, readyMetrics, externalMetrics, err := collector.UpdateMetrics(context.Background(), podLister, map[string]workload.MetricSource{
@@ -642,6 +646,7 @@ func TestUpdateMetricsWithDisjointSelectors(t *testing.T) {
 		&workload.Target{TargetRef: corev1.ObjectReference{Namespace: "default", Name: "model"}},
 		policy,
 		targets,
+		nil,
 	)
 
 	sources := map[string]workload.MetricSource{

@@ -18,10 +18,6 @@ limitations under the License.
 
 package v1alpha1
 
-import (
-	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
-)
-
 // PrometheusMetricSourceApplyConfiguration represents a declarative configuration of the PrometheusMetricSource type for use
 // with apply.
 //
@@ -44,7 +40,8 @@ type PrometheusMetricSourceApplyConfiguration struct {
 	// More Query details refer to https://prometheus.io/docs/prometheus/latest/querying/basics
 	Query *string `json:"query,omitempty"`
 	// Auth holds optional authentication configuration for the Prometheus server.
-	Auth *workloadv1alpha1.PrometheusAuth `json:"auth,omitempty"`
+	// Referenced Secrets must live in the AutoscalingPolicy namespace and carry the label workload.serving.volcano.sh/prometheus-auth-credential=true.
+	Auth *PrometheusAuthApplyConfiguration `json:"auth,omitempty"`
 }
 
 // PrometheusMetricSourceApplyConfiguration constructs a declarative configuration of the PrometheusMetricSource type for use with
@@ -72,7 +69,7 @@ func (b *PrometheusMetricSourceApplyConfiguration) WithQuery(value string) *Prom
 // WithAuth sets the Auth field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the Auth field is set to the value of the last call.
-func (b *PrometheusMetricSourceApplyConfiguration) WithAuth(value workloadv1alpha1.PrometheusAuth) *PrometheusMetricSourceApplyConfiguration {
-	b.Auth = &value
+func (b *PrometheusMetricSourceApplyConfiguration) WithAuth(value *PrometheusAuthApplyConfiguration) *PrometheusMetricSourceApplyConfiguration {
+	b.Auth = value
 	return b
 }
