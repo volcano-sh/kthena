@@ -348,7 +348,8 @@ func (collector *MetricCollector) collectPodMetrics(
 		for _, policyKey := range policyKeys {
 			v, snapshot, gotValue, extractErr := extractMetricFromFamily(mf, pastHistogramMap[policyKey])
 			if extractErr != nil {
-				return extractErr
+				klog.Warningf("extract pod metric %s (policy key %s) from pod %s failed: %v", scrapeName, policyKey, metricPodKey(pod), extractErr)
+				continue
 			}
 			if gotValue {
 				if math.IsNaN(v) || math.IsInf(v, 0) {

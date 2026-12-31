@@ -683,3 +683,69 @@ func TestUpdateMetricsWithDisjointSelectors(t *testing.T) {
 	require.False(t, skip)
 	require.Equal(t, int32(4), recommended)
 }
+
+func TestUpdateMetricsKeepsValidMetricWhenSharedScrapeHasExtractionError(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		_, _ = io.WriteString(w, `# TYPE queue_depth gauge
+queue_depth 40
+# TYPE request_duration_seconds summary
+request_duration_seconds{quantile="0.9"} 0.25
+request_duration_seconds_sum 0.25
+request_duration_seconds_count 1
+`)
+	}))
+	t.Cleanup(server.Close)
+
+	serverURL, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	port, err := strconv.Atoi(serverURL.Port())
+	require.NoError(t, err)
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "pod-a", Namespace: "default", Labels: map[string]string{
+			workload.ModelServingNameLabelKey: "model",
+			workload.EntryLabelKey:            "true",
+		}},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			PodIP:      serverURL.Hostname(),
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	require.NoError(t, indexer.Add(pod))
+
+	targets := algorithm.Metrics{"queue_depth": 10, "request_duration_seconds": 1}
+	collector := NewMetricCollector(
+		&workload.Target{TargetRef: corev1.ObjectReference{Namespace: "default", Name: "model"}},
+		&workload.AutoscalingPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: "default"}},
+		targets,
+	)
+	unreadyCount, readyMetrics, externalMetrics, err := collector.UpdateMetrics(
+		context.Background(), corelister.NewPodLister(indexer), map[string]workload.MetricSource{
+			"queue_depth":              {Pod: &workload.PodMetricSource{Name: "queue_depth", Port: int32(port)}},
+			"request_duration_seconds": {Pod: &workload.PodMetricSource{Name: "request_duration_seconds", Port: int32(port)}},
+		},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), requests.Load())
+	assert.Equal(t, []algorithm.Metrics{{"queue_depth": 40}}, readyMetrics["queue_depth"])
+	require.Len(t, readyMetrics["request_duration_seconds"], 1)
+	assert.NotContains(t, readyMetrics["request_duration_seconds"][0], "request_duration_seconds")
+
+	alg := algorithm.RecommendedInstancesAlgorithm{
+		MinInstances:                  1,
+		MaxInstances:                  10,
+		CurrentInstancesCount:         1,
+		Tolerance:                     0.1,
+		MetricTargets:                 targets,
+		UnreadyInstancesCountByMetric: unreadyCount,
+		ReadyInstancesMetrics:         readyMetrics,
+		ExternalMetrics:               externalMetrics,
+	}
+	recommended, skip := alg.GetRecommendedInstances()
+	assert.False(t, skip)
+	assert.Equal(t, int32(4), recommended)
+}
