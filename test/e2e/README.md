@@ -162,7 +162,8 @@ Replace `gateway-api` with the category that failed in CI.
 - `CLUSTER_NAME`: Override Kind cluster name (default: `kthena-e2e`)
 - `TEST_CATEGORY`: Specify which CRDs to install (used by setup.sh)
 - `HUB`: Docker image registry (default: `ghcr.io/volcano-sh`)
-- `TAG`: Docker image tag (default: `latest`)
+- `TAG`: Docker image tag (default: `e2e` for `make test-e2e` and `make test-e2e-controller-manager`, `latest` otherwise). Use a non-`latest` tag so registry pulls cannot replace images loaded into Kind.
+- `E2E_RUNTIME_IMAGE`: Internal image reference passed by Make to the Kind setup and Router KV-cache fixture so both use the same locally built Runtime image.
 - `E2E_EXTERNAL_PROVIDER_MOCK_IMAGE`: Internal image reference supplied by `make test-e2e-router`; it is not an API key or other credential
 
 ## Local Testing Considerations

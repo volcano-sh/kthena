@@ -27,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 )
@@ -163,6 +164,51 @@ func TestUnexpectedRestartInitContainer(t *testing.T) {
 
 	pod.Status.Phase = corev1.PodSucceeded
 	assert.False(t, UnexpectedRestart(pod))
+}
+
+func TestNativeSidecarRestartBaseline(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		prior      *State
+		atStart    int32
+		afterPatch int32
+		wantCrash  bool
+	}{
+		{name: "recovered before update", atStart: 2, afterPatch: 2},
+		{name: "first restart during update", afterPatch: 1, wantCrash: true},
+		{name: "additional restart during update", atStart: 2, afterPatch: 3, wantCrash: true},
+		{name: "new update refreshes baseline", prior: &State{Revision: "v1", Done: true, Expected: map[string]int32{"proxy": 1}}, atStart: 2, afterPatch: 2},
+		{name: "retarget preserves original baseline", prior: &State{Revision: "v1", Expected: map[string]int32{"proxy": 1}}, atStart: 2, afterPatch: 2, wantCrash: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			pod := podWithState(t, tc.prior, true, corev1.ContainerStatus{ContainerID: "old", Image: "app:v1"})
+			pod.Name, pod.Namespace = "p", "ns"
+			pod.Spec.Containers = []corev1.Container{{Name: "main", Image: "app:v1"}}
+			pod.Spec.InitContainers = []corev1.Container{
+				{Name: "setup"},
+				{Name: "proxy", RestartPolicy: ptr.To(corev1.ContainerRestartPolicyAlways)},
+			}
+			pod.Status.InitContainerStatuses = []corev1.ContainerStatus{
+				{Name: "proxy", RestartCount: tc.atStart, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+				{Name: "setup", RestartCount: 1, State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}}},
+			}
+			client := kubefake.NewSimpleClientset(pod)
+			started, err := Start(ctx, client, pod, map[string]string{"main": "app:v2"}, "v2", time.Now())
+			require.NoError(t, err)
+			require.True(t, started)
+			got, err := client.CoreV1().Pods("ns").Get(ctx, "p", metav1.GetOptions{})
+			require.NoError(t, err)
+			got.Status.InitContainerStatuses[0].RestartCount = tc.afterPatch
+			got.Status.ContainerStatuses[0] = corev1.ContainerStatus{Name: "main", Image: "app:v2", ContainerID: "new", RestartCount: 1}
+			require.True(t, OnTarget(got))
+			assert.Equal(t, tc.wantCrash, UnexpectedRestart(got))
+			assert.Equal(t, !tc.wantCrash, Completed(got))
+
+			got.Status.InitContainerStatuses[1].State.Terminated.ExitCode = 1
+			assert.True(t, UnexpectedRestart(got), "ordinary init container failures still trigger recovery")
+		})
+	}
 }
 
 func TestTargetImages(t *testing.T) {

@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -85,6 +86,9 @@ func setupKVCacheFixture(t *testing.T, kube kubernetes.Interface, namespace, red
 		container := &statefulSet.Spec.Template.Spec.Containers[i]
 		if container.Name != "kthena-runtime" {
 			continue
+		}
+		if image := os.Getenv("E2E_RUNTIME_IMAGE"); image != "" {
+			container.Image = image
 		}
 		for j := range container.Env {
 			if container.Env[j].Name == "REDIS_HOST" {

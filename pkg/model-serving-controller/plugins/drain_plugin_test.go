@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 )
@@ -72,13 +73,10 @@ func TestDrainPluginOnPodCreate(t *testing.T) {
 		container := pod.Spec.Containers[0]
 		require.NotNil(t, container.Lifecycle)
 		require.NotNil(t, container.Lifecycle.PreStop)
-		assert.Contains(t, container.Lifecycle.PreStop.Exec.Command, "python3")
-		env := map[string]string{}
-		for _, e := range container.Env {
-			env[e.Name] = e.Value
-		}
-		assert.Equal(t, "300", env["DRAIN_TIMEOUT"])
-		assert.Equal(t, "8000", env["DRAIN_METRICS_PORT"])
+		require.NotNil(t, container.Lifecycle.PreStop.HTTPGet)
+		assert.Equal(t, "/drain", container.Lifecycle.PreStop.HTTPGet.Path)
+		require.Len(t, pod.Spec.InitContainers, 1)
+		assert.Contains(t, pod.Spec.InitContainers[0].Args, "http://localhost:8000")
 	})
 
 	t.Run("reads the KV buffer from the Role", func(t *testing.T) {
@@ -89,7 +87,7 @@ func TestDrainPluginOnPodCreate(t *testing.T) {
 		require.NoError(t, plugin.OnPodCreate(context.Background(), &HookRequest{ModelServing: ms, Pod: pod, Role: role}))
 
 		env := map[string]string{}
-		for _, e := range pod.Spec.Containers[0].Env {
+		for _, e := range pod.Spec.InitContainers[0].Env {
 			env[e.Name] = e.Value
 		}
 		assert.Equal(t, "20", env["DRAIN_BUFFER_SECONDS"])
@@ -101,11 +99,27 @@ func TestDrainPluginOnPodCreate(t *testing.T) {
 		assert.NotNil(t, pod.Spec.Containers[0].Lifecycle.PreStop)
 	})
 
+	t.Run("warns instead of reserving a shared host port", func(t *testing.T) {
+		pod := drainTestPod()
+		pod.Spec.HostNetwork = true
+		before := pod.DeepCopy()
+		recorder := record.NewFakeRecorder(1)
+		require.NoError(t, plugin.OnPodCreate(context.Background(), &HookRequest{ModelServing: ms, Pod: pod, Recorder: recorder}))
+		assert.Equal(t, before, pod)
+		require.Len(t, recorder.Events, 1)
+		event := <-recorder.Events
+		assert.Contains(t, event, "Warning DrainSkipped")
+		assert.Contains(t, event, "hostNetwork")
+	})
+
 	t.Run("keeps a preStop hook declared earlier", func(t *testing.T) {
 		pod := drainTestPod()
 		existing := &corev1.LifecycleHandler{Exec: &corev1.ExecAction{Command: []string{"sleep", "5"}}}
 		pod.Spec.Containers[0].Lifecycle = &corev1.Lifecycle{PreStop: existing}
-		require.NoError(t, plugin.OnPodCreate(context.Background(), &HookRequest{ModelServing: ms, Pod: pod, Role: &workloadv1alpha1.Role{}}))
+		recorder := record.NewFakeRecorder(1)
+		require.NoError(t, plugin.OnPodCreate(context.Background(), &HookRequest{ModelServing: ms, Pod: pod, Recorder: recorder}))
+		require.Len(t, recorder.Events, 1)
+		assert.Contains(t, <-recorder.Events, "DrainSkipped")
 		assert.Equal(t, existing, pod.Spec.Containers[0].Lifecycle.PreStop)
 	})
 

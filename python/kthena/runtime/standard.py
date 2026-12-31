@@ -29,6 +29,7 @@ class EngineType(Enum):
 class StandardMetricNames:
     GENERATION_TOKENS = "kthena:generation_tokens"
     NUM_REQUESTS_WAITING = "kthena:num_requests_waiting"
+    NUM_REQUESTS_RUNNING = "kthena:num_requests_running"
     TIME_TO_FIRST_TOKEN_SECONDS = "kthena:time_to_first_token_seconds"
     TIME_PER_OUTPUT_TOKEN_SECONDS = "kthena:time_per_output_token_seconds"
     E2E_REQUEST_LATENCY_SECONDS = "kthena:e2e_request_latency_seconds"
@@ -36,6 +37,7 @@ class StandardMetricNames:
 
 STANDARD_RULES: Dict[str, List[MetricOperator]] = {
     EngineType.VLLM.value: [
+        RenameMetric("vllm:num_requests_running", StandardMetricNames.NUM_REQUESTS_RUNNING),
         RenameMetric(
             "vllm:generation_tokens",
             StandardMetricNames.GENERATION_TOKENS,
@@ -66,6 +68,7 @@ STANDARD_RULES: Dict[str, List[MetricOperator]] = {
         ),
     ],
     EngineType.SGLANG.value: [
+        RenameMetric("sglang:num_running_reqs", StandardMetricNames.NUM_REQUESTS_RUNNING),
         RenameMetric(
             "sglang:generation_tokens",
             StandardMetricNames.GENERATION_TOKENS,
