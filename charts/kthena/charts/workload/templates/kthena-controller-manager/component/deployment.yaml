@@ -22,7 +22,9 @@ spec:
         - name: kthena-controller-manager
           image: "{{ .Values.controllerManager.image.repository }}:{{ .Values.controllerManager.image.tag }}"
           args:
-            {{- toYaml .Values.controllerManager.image.args | nindent 12 }}
+            {{- with .Values.controllerManager.image.args }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
             - --enable-webhook={{ .Values.controllerManager.webhook.enabled }}
             - --enable-eviction-webhook={{ .Values.controllerManager.evictionWebhook.enabled }}
             - --eviction-tracker-ttl={{ .Values.controllerManager.evictionWebhook.trackerTTLSeconds }}s
