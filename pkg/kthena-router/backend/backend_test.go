@@ -166,3 +166,22 @@ func TestGetPodMetrics(t *testing.T) {
 		})
 	}
 }
+
+func TestWarnIfTooLarge(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "too-large"}}
+	key := "default/too-large /metrics"
+	t.Cleanup(func() { tooLargeWarnings.Delete(key) })
+
+	warnIfTooLarge("/metrics", pod, fmt.Errorf("connection refused"))
+	_, warned := tooLargeWarnings.Load(key)
+	assert.False(t, warned, "only a response over the limit is reported")
+
+	tooLarge := fmt.Errorf("error parsing metric families: %w", &http.MaxBytesError{Limit: 1})
+	warnIfTooLarge("/metrics", pod, tooLarge)
+	first, warned := tooLargeWarnings.Load(key)
+	require.True(t, warned)
+
+	warnIfTooLarge("/metrics", pod, tooLarge)
+	second, _ := tooLargeWarnings.Load(key)
+	assert.Equal(t, first, second, "the next scrape does not repeat the warning")
+}

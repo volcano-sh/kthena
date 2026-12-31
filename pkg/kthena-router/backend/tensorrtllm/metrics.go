@@ -91,7 +91,7 @@ func fetchJSONMetrics(url string) (map[string]*dto.MetricFamily, error) {
 		return nil, fmt.Errorf("failed to fetch metrics from %s: HTTP %d", url, resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(metrics.LimitResponse(resp.Body))
 	if err != nil {
 		return nil, err
 	}

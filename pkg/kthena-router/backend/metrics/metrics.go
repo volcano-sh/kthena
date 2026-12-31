@@ -18,11 +18,14 @@ package metrics
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	dto "github.com/prometheus/client_model/go"
@@ -43,6 +46,37 @@ func PodEndpointURL(podIP string, port uint32, path string) string {
 	return "http://" + net.JoinHostPort(podIP, strconv.FormatUint(uint64(port), 10)) + path
 }
 
+// MaxResponseBytesEnv overrides how much of one backend /metrics or /v1/models
+// response the router reads.
+const MaxResponseBytesEnv = "BACKEND_MAX_RESPONSE_BYTES"
+
+// defaultMaxResponseBytes is far above a normal response, but parsed metrics can
+// take almost 20 times the memory of their text, and the router chart limits the
+// router to 512Mi.
+const defaultMaxResponseBytes int64 = 10 << 20 // 10 MiB
+
+var maxResponseBytes = sync.OnceValue(func() int64 {
+	return parseMaxResponseBytes(os.Getenv(MaxResponseBytesEnv))
+})
+
+func parseMaxResponseBytes(value string) int64 {
+	if value == "" {
+		return defaultMaxResponseBytes
+	}
+	limit, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || limit <= 0 {
+		klog.Warningf("Invalid %s: %q, using default %d", MaxResponseBytesEnv, value, defaultMaxResponseBytes)
+		return defaultMaxResponseBytes
+	}
+	return limit
+}
+
+// LimitResponse returns body with the configured limit. Reading past the limit
+// fails with an *http.MaxBytesError.
+func LimitResponse(body io.ReadCloser) io.ReadCloser {
+	return http.MaxBytesReader(nil, body, maxResponseBytes())
+}
+
 // This function refers to aibrix(https://github.com/vllm-project/aibrix/blob/main/pkg/metrics/utils.go)
 func ParseMetricsURL(url string) (map[string]*dto.MetricFamily, error) {
 	resp, err := httpClient.Get(url)
@@ -60,9 +94,9 @@ func ParseMetricsURL(url string) (map[string]*dto.MetricFamily, error) {
 	}
 
 	parser := expfmt.NewTextParser(model.UTF8Validation)
-	allMetrics, err := parser.TextToMetricFamilies(resp.Body)
+	allMetrics, err := parser.TextToMetricFamilies(LimitResponse(resp.Body))
 	if err != nil {
-		return nil, fmt.Errorf("error parsing metric families: %v", err)
+		return nil, fmt.Errorf("error parsing metric families: %w", err)
 	}
 	return allMetrics, nil
 }

@@ -17,6 +17,7 @@ limitations under the License.
 package metrics
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -342,5 +343,61 @@ func TestSeriesPeriodAvg(t *testing.T) {
 				t.Fatalf("SeriesPeriodAvg() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestParseMetricsURLLimitsTheResponse(t *testing.T) {
+	const limit = 1024
+	previous := maxResponseBytes
+	maxResponseBytes = func() int64 { return limit }
+	t.Cleanup(func() { maxResponseBytes = previous })
+
+	// A valid exposition of exactly size bytes, padded with a comment.
+	payload := func(size int) string {
+		const sample = "metric_a 1\n"
+		return "# " + strings.Repeat("a", size-len("# \n")-len(sample)) + "\n" + sample
+	}
+	tests := []struct {
+		name    string
+		size    int
+		wantErr bool
+	}{
+		{name: "one byte under", size: limit - 1},
+		{name: "exactly the limit", size: limit},
+		{name: "one byte over", size: limit + 1, wantErr: true},
+		{name: "far over", size: 100 * limit, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(payload(tt.size)))
+			}))
+			defer server.Close()
+
+			families, err := ParseMetricsURL(server.URL)
+			var tooLarge *http.MaxBytesError
+			if got := errors.As(err, &tooLarge); got != tt.wantErr {
+				t.Fatalf("ParseMetricsURL() err = %v, want over the limit: %v", err, tt.wantErr)
+			}
+			if !tt.wantErr && families["metric_a"] == nil {
+				t.Errorf("metric_a is missing from %v", families)
+			}
+		})
+	}
+}
+
+func TestParseMaxResponseBytes(t *testing.T) {
+	tests := map[string]int64{
+		"":          10 << 20,
+		"134217728": 134217728,
+		"1":         1,
+		"0":         defaultMaxResponseBytes,
+		"-1":        defaultMaxResponseBytes,
+		"10MiB":     defaultMaxResponseBytes,
+	}
+	for value, want := range tests {
+		if got := parseMaxResponseBytes(value); got != want {
+			t.Errorf("parseMaxResponseBytes(%q) = %d, want %d", value, got, want)
+		}
 	}
 }

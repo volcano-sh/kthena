@@ -47,7 +47,7 @@ func FetchPodModels(podIP string, port uint32) ([]string, error) {
 		return nil, fmt.Errorf("failed to get models from pod IP %s: HTTP %d", podIP, resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(metrics.LimitResponse(resp.Body))
 	if err != nil {
 		return nil, err
 	}
