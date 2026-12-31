@@ -95,6 +95,7 @@ func main() {
 		"Reconcile interval in seconds for the autoscaler. Smaller values react faster to traffic spikes but increase API server load. 0 falls back to the default (15).")
 	pflag.StringVar(&cc.ModelExpressServerAddress, "modelexpress-server-address", "",
 		"host:port of the ModelExpress server injected as MX_SERVER_ADDRESS into engine containers of ModelServings using bootstrapAccelerateStrategy. Empty leaves the variable unset.")
+	addConfiguratorFeatureGateFlags(pflag.CommandLine, &cc)
 	pflag.Parse()
 
 	cc.Controllers = parseControllers(controllers)
@@ -121,6 +122,14 @@ func main() {
 		}()
 	}
 	controller.SetupController(ctx, cc)
+}
+
+// addConfiguratorFeatureGateFlags registers independent, currently inactive feature gates.
+func addConfiguratorFeatureGateFlags(flags *pflag.FlagSet, cc *controller.Config) {
+	flags.BoolVar(&cc.ConfiguratorHintsEnabled, "configurator-hints-enabled", false,
+		"Enable configurator hints feature gate (not yet implemented). Default is false.")
+	flags.BoolVar(&cc.CorrectionFeedbackEnabled, "correction-feedback-enabled", false,
+		"Enable correction feedback feature gate (not yet implemented). Default is false.")
 }
 
 const validatingWebhookName = "kthena-controller-manager-validating-webhook"

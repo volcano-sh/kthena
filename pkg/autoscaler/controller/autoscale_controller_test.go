@@ -115,7 +115,7 @@ func TestNewAutoscaleControllerSyncPeriodFallback(t *testing.T) {
 	client := clientfake.NewSimpleClientset()
 
 	// 0 falls back to the compiled default (15s).
-	ac := NewAutoscaleController(kubeClient, client, 0)
+	ac := NewAutoscaleController(kubeClient, client, 0, false, false)
 	if ac == nil {
 		t.Fatal("expected non-nil controller for zero period")
 	}
@@ -124,7 +124,7 @@ func TestNewAutoscaleControllerSyncPeriodFallback(t *testing.T) {
 	}
 
 	// Explicit positive value is respected.
-	ac2 := NewAutoscaleController(kubeClient, client, 5)
+	ac2 := NewAutoscaleController(kubeClient, client, 5, false, false)
 	if ac2 == nil {
 		t.Fatal("expected non-nil controller for explicit period")
 	}
@@ -785,7 +785,7 @@ func TestRunGoroutineStopsOnContextCancel(t *testing.T) {
 	kubeClient := k8sfake.NewSimpleClientset()
 	client := clientfake.NewSimpleClientset()
 	// Use a 1-second period so reconcile rarely fires during the test.
-	ac := NewAutoscaleController(kubeClient, client, 1)
+	ac := NewAutoscaleController(kubeClient, client, 1, false, false)
 
 	// Measure goroutines before Run starts to establish a baseline.
 	baseline := runtime.NumGoroutine()
