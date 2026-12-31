@@ -1214,22 +1214,6 @@ func TestModelServerController_TerminatingPodTracked(t *testing.T) {
 		context.Background(), ms, metav1.CreateOptions{})
 	require.NoError(t, err)
 
-	ms2 := &aiv1alpha1.ModelServer{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: "default",
-			Name:      "test-modelserver-terminating-secondary",
-		},
-		Spec: aiv1alpha1.ModelServerSpec{
-			InferenceEngine: aiv1alpha1.VLLM,
-			WorkloadSelector: &aiv1alpha1.WorkloadSelector{
-				MatchLabels: map[string]string{"app": "terminating-test"},
-			},
-		},
-	}
-	_, err = kthenaClient.NetworkingV1alpha1().ModelServers("default").Create(
-		context.Background(), ms2, metav1.CreateOptions{})
-	require.NoError(t, err)
-
 	kubeInformerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
 	kthenaInformerFactory := informersv1alpha1.NewSharedInformerFactory(kthenaClient, 0)
 	store := newStoreWithMockBackend()
@@ -1243,12 +1227,6 @@ func TestModelServerController_TerminatingPodTracked(t *testing.T) {
 	kthenaInformerFactory.Start(stop)
 	kubeInformerFactory.Start(stop)
 	waitForCacheSync(t, 5*time.Second, controller.modelServerSynced, controller.podSynced)
-
-	ms2Name := types.NamespacedName{Namespace: "default", Name: ms2.Name}
-	assert.True(t, waitForObjectInCache(t, 5*time.Second, func() bool {
-		_, err := controller.modelServerLister.ModelServers("default").Get(ms2.Name)
-		return err == nil
-	}), "second ModelServer should be available in the informer cache")
 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1291,10 +1269,16 @@ func TestModelServerController_TerminatingPodTracked(t *testing.T) {
 		return info != nil && info.IsDraining()
 	}), "terminating pod must stay tracked in the store for the drain")
 
-	// A ModelServer resync must not remove a terminating Pod from the store.
+	// A ModelServer resync must preserve the existing PodInfo.
+	before := store.GetPodInfo(podName)
+	require.NotNil(t, before)
+
 	require.NoError(t, controller.syncModelServerHandler(
 		"default/test-modelserver-terminating",
 	))
+
+	require.Same(t, before, store.GetPodInfo(podName),
+		"ModelServer resync must preserve the existing PodInfo")
 
 	pods, err := store.GetPodsByModelServer(msName)
 	require.NoError(t, err)
@@ -1304,9 +1288,42 @@ func TestModelServerController_TerminatingPodTracked(t *testing.T) {
 	require.NotNil(t, info, "ModelServer resync must not remove the terminating pod")
 	assert.True(t, info.IsDraining(), "terminating pod must remain draining after ModelServer resync")
 
-	require.NoError(t, controller.syncModelServerHandler(
-		"default/test-modelserver-terminating-secondary",
-	))
+	ms2Name := types.NamespacedName{
+		Namespace: "default",
+		Name:      "test-modelserver-terminating-secondary",
+	}
+	info = store.GetPodInfo(podName)
+	require.NotNil(t, info)
+	assert.True(t, info.HasModelServer(msName))
+	assert.False(t, info.HasModelServer(ms2Name))
+
+	ms2 := &aiv1alpha1.ModelServer{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      ms2Name.Name,
+		},
+		Spec: aiv1alpha1.ModelServerSpec{
+			InferenceEngine: aiv1alpha1.VLLM,
+			WorkloadSelector: &aiv1alpha1.WorkloadSelector{
+				MatchLabels: map[string]string{"app": "terminating-test"},
+			},
+		},
+	}
+	_, err = kthenaClient.NetworkingV1alpha1().ModelServers("default").Create(
+		context.Background(), ms2, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	assert.True(t, waitForObjectInCache(t, 5*time.Second, func() bool {
+		_, err := controller.modelServerLister.ModelServers("default").Get(ms2.Name)
+		return err == nil
+	}), "second ModelServer should be available in the informer cache")
+
+	// Wait for the controller worker to bind the second ModelServer.
+	// No additional Pod update should be needed.
+	assert.True(t, waitForObjectInCache(t, 5*time.Second, func() bool {
+		info := store.GetPodInfo(podName)
+		return info != nil && info.HasModelServer(ms2Name)
+	}), "second ModelServer should bind the already-draining Pod without another Pod update")
 
 	info = store.GetPodInfo(podName)
 	require.NotNil(t, info)
