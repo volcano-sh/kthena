@@ -23,7 +23,6 @@ import (
 	"reflect"
 	"slices"
 	"sync"
-	"sync/atomic"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -61,14 +60,6 @@ type PluginChainManager struct {
 	chains      map[types.NamespacedName]*PluginChain
 	buildErrs   map[types.NamespacedName]error
 	globalChain *PluginChain
-
-	// notifyMu guards pendingNotifies: the profiles whose build status
-	// changed and still need their ModelServer condition re-reported.
-	// statusNotify coalesces the wake; disabled means no wake is ever sent.
-	notifyMu             sync.Mutex
-	pendingNotifies      map[types.NamespacedName]struct{}
-	statusNotify         chan struct{}
-	notificationsEnabled atomic.Bool
 }
 
 // reconcileStripe returns the stripe serializing decisions for key.
@@ -89,73 +80,14 @@ func NewPluginChainManager(store datastore.Store, routerConfig *conf.RouterConfi
 	}
 
 	m := &PluginChainManager{
-		store:           store,
-		chains:          make(map[types.NamespacedName]*PluginChain),
-		buildErrs:       make(map[types.NamespacedName]error),
-		pendingNotifies: make(map[types.NamespacedName]struct{}),
-		statusNotify:    make(chan struct{}, 1),
-		globalChain:     globalChain,
+		store:       store,
+		chains:      make(map[types.NamespacedName]*PluginChain),
+		buildErrs:   make(map[types.NamespacedName]error),
+		globalChain: globalChain,
 	}
-	m.notificationsEnabled.Store(true)
 	store.RegisterCallback("SchedulerProfile", m.onProfileEvent)
 	store.RegisterCallback("SchedulerProfileReference", m.onProfileReferenceEvent)
 	return m, nil
-}
-
-// DisableNotifications stops signaling build-status changes; the file source
-// only builds chains and nothing would consume them. Must not be called
-// concurrently with itself.
-func (m *PluginChainManager) DisableNotifications() {
-	m.notificationsEnabled.Store(false)
-}
-
-// StatusNotify signals that at least one profile's build status changed;
-// nothing is sent while notifications are disabled.
-func (m *PluginChainManager) StatusNotify() <-chan struct{} {
-	return m.statusNotify
-}
-
-// TakePendingNotifies returns and clears the profiles whose build status
-// changed.
-func (m *PluginChainManager) TakePendingNotifies() []types.NamespacedName {
-	m.notifyMu.Lock()
-	defer m.notifyMu.Unlock()
-	if len(m.pendingNotifies) == 0 {
-		return nil
-	}
-	keys := make([]types.NamespacedName, 0, len(m.pendingNotifies))
-	for key := range m.pendingNotifies {
-		keys = append(keys, key)
-	}
-	clear(m.pendingNotifies)
-	return keys
-}
-
-// notifyStatusNotify marks the profile and wakes the reporter; a full channel
-// only coalesces the wake, the key is never dropped.
-func (m *PluginChainManager) notifyStatusNotify(key types.NamespacedName) {
-	if !m.notificationsEnabled.Load() {
-		return
-	}
-	m.notifyMu.Lock()
-	m.pendingNotifies[key] = struct{}{}
-	m.notifyMu.Unlock()
-	select {
-	case m.statusNotify <- struct{}{}:
-	default:
-	}
-}
-
-// BuildStatus returns the profile's build outcome: built, or the last build
-// error. A failed rebuild is reported even while the previous chain serves.
-func (m *PluginChainManager) BuildStatus(key types.NamespacedName) (built bool, buildErr error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if err, ok := m.buildErrs[key]; ok {
-		return false, err
-	}
-	_, ok := m.chains[key]
-	return ok, nil
 }
 
 // onProfileEvent reconciles only this profile. A profile is built only while
@@ -217,17 +149,13 @@ func (m *PluginChainManager) removeCachedChain(key types.NamespacedName) {
 		return
 	}
 	m.mu.Lock()
-	old, hadChain := m.chains[key]
-	_, hadErr := m.buildErrs[key]
+	old := m.chains[key]
 	delete(m.chains, key)
 	delete(m.buildErrs, key)
 	m.mu.Unlock()
 	// Unreachable once deleted — must retire unconditionally.
 	if old != nil {
 		old.retire()
-	}
-	if hadChain || hadErr {
-		m.notifyStatusNotify(key)
 	}
 }
 
@@ -257,7 +185,6 @@ func (m *PluginChainManager) keepServingChainIfSpecMatches(key types.NamespacedN
 		m.mu.Lock()
 		delete(m.buildErrs, key)
 		m.mu.Unlock()
-		m.notifyStatusNotify(key)
 	}
 	return true
 }
@@ -300,12 +227,10 @@ func (m *PluginChainManager) buildAndCommit(key types.NamespacedName, profile *a
 
 	if err != nil {
 		klog.Warningf("SchedulerPluginChain %s: failed to build plugin chain: %v", key.String(), err)
-		m.notifyStatusNotify(key)
 		return
 	}
 	klog.Infof("SchedulerPluginChain %s: chain built (filters: [%s], scores: [%s])",
 		key.String(), pluginNames(chain.filters), scorePluginNames(chain.scores))
-	m.notifyStatusNotify(key)
 }
 
 // buildChain instantiates the profile's plugin chain. The webhook owns spec

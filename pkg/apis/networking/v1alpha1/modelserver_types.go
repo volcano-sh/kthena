@@ -289,15 +289,15 @@ type Retry struct {
 	RetryInterval *metav1.Duration `json:"retryInterval,omitempty"`
 }
 
-// SchedulerProfileResolvedConditionType is the condition type reporting the
-// resolution state of a ModelServer's referenced SchedulerProfile.
+// SchedulerProfileResolvedConditionType is the condition type reporting
+// whether a ModelServer's referenced SchedulerProfile exists in the
+// ModelServer's namespace.
 const SchedulerProfileResolvedConditionType = "SchedulerProfileResolved"
 
 // Reasons for the SchedulerProfileResolved condition.
 const (
-	SchedulerProfileResolvedReasonResolved         = "Resolved"
-	SchedulerProfileResolvedReasonNotFound         = "ProfileNotFound"
-	SchedulerProfileResolvedReasonResolutionFailed = "ProfileResolutionFailed"
+	SchedulerProfileResolvedReasonResolved = "Resolved"
+	SchedulerProfileResolvedReasonNotFound = "ProfileNotFound"
 )
 
 // ModelServerStatus defines the observed state of ModelServer.

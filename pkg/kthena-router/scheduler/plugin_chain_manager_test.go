@@ -44,10 +44,22 @@ func newTestChainManager(t *testing.T, store datastore.Store) *PluginChainManage
 	return m
 }
 
-// TestPluginChainManager_BuildStatusOnProfileEvents drives events through
+// buildStatusOf reports the profile's build outcome by reading the manager
+// state; tests use it to wait for the async chain build to settle.
+func buildStatusOf(m *PluginChainManager, key types.NamespacedName) (bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if err, ok := m.buildErrs[key]; ok {
+		return false, err
+	}
+	_, ok := m.chains[key]
+	return ok, nil
+}
+
+// TestPluginChainManager_ProfileEventsLifecycle drives events through
 // the store (as in production: the controller writes the store, the async
-// callback builds) and checks the reported build outcome.
-func TestPluginChainManager_BuildStatusOnProfileEvents(t *testing.T) {
+// callback builds) and checks the build outcome at each step.
+func TestPluginChainManager_ProfileEventsLifecycle(t *testing.T) {
 	store := datastore.New()
 	m := newTestChainManager(t, store)
 	key := types.NamespacedName{Namespace: "default", Name: "p1"}
@@ -57,14 +69,14 @@ func TestPluginChainManager_BuildStatusOnProfileEvents(t *testing.T) {
 	store.AddOrUpdateModelServer(newModelServerWithProfileRef("default", "ms", "p1"), nil)
 
 	// Nothing built yet.
-	built, buildErr := m.BuildStatus(key)
+	built, buildErr := buildStatusOf(m, key)
 	assert.False(t, built)
 	assert.NoError(t, buildErr)
 
 	// Add builds the chain.
 	store.AddOrUpdateSchedulerProfile(validProfile("p1"))
 	waitUntil(t, 2*time.Second, func() bool {
-		built, _ = m.BuildStatus(key)
+		built, _ = buildStatusOf(m, key)
 		return built
 	}, "add must build the chain")
 	assert.NoError(t, buildErr)
@@ -78,10 +90,10 @@ func TestPluginChainManager_BuildStatusOnProfileEvents(t *testing.T) {
 
 	store.AddOrUpdateSchedulerProfile(failedProfile("p1"))
 	waitUntil(t, 2*time.Second, func() bool {
-		_, err := m.BuildStatus(key)
+		_, err := buildStatusOf(m, key)
 		return err != nil
 	}, "failed rebuild must settle")
-	built, buildErr = m.BuildStatus(key)
+	built, buildErr = buildStatusOf(m, key)
 	assert.False(t, built, "a failed rebuild must be reported even while the old chain serves")
 	require.Error(t, buildErr, "the current spec failed to build; status must expose it")
 	assert.Contains(t, buildErr.Error(), "no-such-plugin")
@@ -97,7 +109,7 @@ func TestPluginChainManager_BuildStatusOnProfileEvents(t *testing.T) {
 	// reports success again instead of lingering on the old failure.
 	store.AddOrUpdateSchedulerProfile(validProfile("p1"))
 	waitUntil(t, 2*time.Second, func() bool {
-		ok, err := m.BuildStatus(key)
+		ok, err := buildStatusOf(m, key)
 		return ok && err == nil
 	}, "restored spec must clear the build error")
 	restored, acquireErr := m.AcquireProfile(newModelServerWithProfileRef("default", "ms", "p1"))
@@ -109,30 +121,9 @@ func TestPluginChainManager_BuildStatusOnProfileEvents(t *testing.T) {
 	// Delete removes the chain.
 	store.DeleteSchedulerProfile(key)
 	waitUntil(t, 2*time.Second, func() bool {
-		built, buildErr = m.BuildStatus(key)
+		built, buildErr = buildStatusOf(m, key)
 		return !built && buildErr == nil
 	}, "delete must remove the chain")
-}
-
-func TestPluginChainManager_BuildStatusReportsBuildError(t *testing.T) {
-	store := datastore.New()
-	m := newTestChainManager(t, store)
-	key := types.NamespacedName{Namespace: "default", Name: "p1"}
-
-	// Lazy: a build failure is only reached once something references the
-	// profile.
-	store.AddOrUpdateModelServer(newModelServerWithProfileRef("default", "ms", "p1"), nil)
-	store.AddOrUpdateSchedulerProfile(failedProfile("p1"))
-	var buildErr error
-	waitUntil(t, 2*time.Second, func() bool {
-		_, buildErr = m.BuildStatus(key)
-		return buildErr != nil
-	}, "build failure must be recorded")
-
-	built, buildErr := m.BuildStatus(key)
-	assert.False(t, built)
-	require.Error(t, buildErr)
-	assert.Contains(t, buildErr.Error(), "no-such-plugin")
 }
 
 // Covers buildChain's own rejection of specs referencing plugins it cannot
@@ -217,8 +208,8 @@ func TestPluginChainManager_AcquireProfile(t *testing.T) {
 	store.AddOrUpdateSchedulerProfile(validProfile("built"))
 	store.AddOrUpdateSchedulerProfile(failedProfile("failed"))
 	waitUntil(t, 2*time.Second, func() bool {
-		_, builtErr := m.BuildStatus(types.NamespacedName{Namespace: "default", Name: "failed"})
-		built, _ := m.BuildStatus(types.NamespacedName{Namespace: "default", Name: "built"})
+		_, builtErr := buildStatusOf(m, types.NamespacedName{Namespace: "default", Name: "failed"})
+		built, _ := buildStatusOf(m, types.NamespacedName{Namespace: "default", Name: "built"})
 		return built && builtErr != nil
 	}, "both profiles must settle")
 
@@ -329,47 +320,6 @@ func TestPluginChainManager_AcquireProfile(t *testing.T) {
 	})
 }
 
-// TestPluginChainManager_StatusNotifyCarriesKeys verifies the manager signals
-// a changed profile key once its build status changes.
-func TestPluginChainManager_StatusNotifyCarriesKeys(t *testing.T) {
-	store := datastore.New()
-	m := newTestChainManager(t, store)
-
-	store.AddOrUpdateModelServer(newModelServerWithProfileRef("default", "ms", "built"), nil)
-	store.AddOrUpdateSchedulerProfile(validProfile("built"))
-
-	select {
-	case <-m.StatusNotify():
-	case <-time.After(2 * time.Second):
-		t.Fatal("status change signal not delivered")
-	}
-	assert.Contains(t, m.TakePendingNotifies(), types.NamespacedName{Namespace: "default", Name: "built"})
-}
-
-// TestPluginChainManager_StatusNotifyNeverDrops verifies a burst of status
-// changes coalesce in the pending set instead of being dropped.
-func TestPluginChainManager_StatusNotifyNeverDrops(t *testing.T) {
-	m := newTestChainManager(t, datastore.New())
-
-	const burst = 500
-	done := make(chan struct{})
-	go func() {
-		for i := 0; i < burst; i++ {
-			m.notifyStatusNotify(types.NamespacedName{Namespace: "default", Name: fmt.Sprintf("p%d", i)})
-		}
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("notifyStatusNotify blocked; it must never block the store callback")
-	}
-
-	keys := m.TakePendingNotifies()
-	assert.Len(t, keys, burst, "no status change may be lost")
-	assert.Empty(t, m.TakePendingNotifies(), "a drain clears the pending statuses")
-}
-
 type closerSpy struct {
 	closes atomic.Int32
 	closed atomic.Bool
@@ -403,7 +353,7 @@ func (f *filterCloserSpy) Close() error {
 // TestPluginChainManager_StaleSuccessDiscarded verifies a delayed event for
 // an older profile version cannot disturb the current chain: reconcile reads
 // the store's current object, sees the chain already built from it, and
-// skips — no rebuild, no settle hint.
+// skips — no rebuild.
 func TestPluginChainManager_StaleSuccessDiscarded(t *testing.T) {
 	store := datastore.New()
 	m := newTestChainManager(t, store)
@@ -414,18 +364,13 @@ func TestPluginChainManager_StaleSuccessDiscarded(t *testing.T) {
 	newer.ResourceVersion = "200"
 	store.AddOrUpdateSchedulerProfile(newer)
 	waitUntil(t, 2*time.Second, func() bool {
-		built, _ := m.BuildStatus(key)
+		built, _ := buildStatusOf(m, key)
 		return built
 	}, "newer version must build")
-	select {
-	case <-m.StatusNotify():
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected the newer build to settle")
-	}
 
 	// An older event (rv 100, different spec) settles late: reconcile reads
 	// the store's current version (rv 200), which the cached chain is
-	// already built from — no rebuild, no replacement, no settle. Events
+	// already built from — no rebuild, no replacement. Events
 	// carry only the key; the stale payload cannot leak into the chain.
 	m.onProfileEvent(datastore.EventData{EventType: datastore.EventUpdate, SchedulerProfileKey: key})
 
@@ -436,11 +381,6 @@ func TestPluginChainManager_StaleSuccessDiscarded(t *testing.T) {
 	require.NotEmpty(t, chain.filters)
 	assert.Equal(t, plugins.LeastRequestPluginName, chain.filters[0].Name(),
 		"the stale build must not replace the current chain")
-	select {
-	case <-m.StatusNotify():
-		t.Fatal("stale build must not settle")
-	case <-time.After(100 * time.Millisecond):
-	}
 }
 
 // TestPluginChainManager_StaleFailureDiscarded verifies a stale build
@@ -456,14 +396,9 @@ func TestPluginChainManager_StaleFailureDiscarded(t *testing.T) {
 	// store, finds nothing, and records no build outcome.
 	m.onProfileEvent(datastore.EventData{EventType: datastore.EventAdd, SchedulerProfileKey: key})
 
-	built, buildErr := m.BuildStatus(key)
+	built, buildErr := buildStatusOf(m, key)
 	assert.False(t, built)
 	assert.NoError(t, buildErr, "the stale failure must not be recorded")
-	select {
-	case <-m.StatusNotify():
-		t.Fatal("stale build must not settle")
-	case <-time.After(100 * time.Millisecond):
-	}
 }
 
 // TestPluginChainManager_UpdateReplacesChain verifies a successful update
@@ -478,7 +413,7 @@ func TestPluginChainManager_UpdateReplacesChain(t *testing.T) {
 	first.ResourceVersion = "100"
 	store.AddOrUpdateSchedulerProfile(first)
 	waitUntil(t, 2*time.Second, func() bool {
-		built, _ := m.BuildStatus(key)
+		built, _ := buildStatusOf(m, key)
 		return built
 	}, "first version must build")
 	m.mu.RLock()
@@ -515,7 +450,7 @@ func TestPluginChainManager_LazyCreation(t *testing.T) {
 
 	store.AddOrUpdateSchedulerProfile(validProfile("p1"))
 	time.Sleep(100 * time.Millisecond)
-	built, buildErr := m.BuildStatus(key)
+	built, buildErr := buildStatusOf(m, key)
 	assert.False(t, built, "an unreferenced profile must not build")
 	assert.NoError(t, buildErr)
 	m.mu.RLock()
@@ -525,7 +460,7 @@ func TestPluginChainManager_LazyCreation(t *testing.T) {
 	// The reference appears: the ModelServer's reference event builds.
 	store.AddOrUpdateModelServer(newModelServerWithProfileRef("default", "ms", "p1"), nil)
 	waitUntil(t, 2*time.Second, func() bool {
-		built, _ := m.BuildStatus(key)
+		built, _ := buildStatusOf(m, key)
 		return built
 	}, "referencing the profile must build its chain")
 
