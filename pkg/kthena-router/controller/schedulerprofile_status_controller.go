@@ -269,7 +269,7 @@ func (c *ProfileStatusController) clearSchedulerProfileCondition(ms *aiv1alpha1.
 func (c *ProfileStatusController) onModelServerUpdate(oldObj, newObj interface{}) {
 	oldMS, okO := oldObj.(*aiv1alpha1.ModelServer)
 	newMS, okN := newObj.(*aiv1alpha1.ModelServer)
-	if okO && okN && oldMS.Generation == newMS.Generation &&
+	if okO && okN && oldMS.UID == newMS.UID && oldMS.Generation == newMS.Generation &&
 		!schedulerProfileResolvedChanged(oldMS, newMS) {
 		return
 	}
