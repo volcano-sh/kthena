@@ -19,6 +19,8 @@ package podgroupmanager
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"testing"
 
@@ -1938,4 +1940,535 @@ func TestPodGroupComparisonIncludesPolicies(t *testing.T) {
 			require.True(t, hasPodGroupChanged(current, updated))
 		})
 	}
+}
+
+// newMSWithPriorityClasses builds a ModelServing whose roles use the given
+// entry and worker priority class names. A nil worker entry means the role has
+// no worker template.
+func newMSWithPriorityClasses(roles ...[2]*string) *workloadv1alpha1.ModelServing {
+	ms := newMinimalMS("")
+	ms.Spec.Template.Roles = nil
+	for i, classes := range roles {
+		role := workloadv1alpha1.Role{
+			Name:     fmt.Sprintf("role%d", i),
+			Replicas: ptr.To[int32](1),
+			EntryTemplate: workloadv1alpha1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					PriorityClassName: ptr.Deref(classes[0], ""),
+					Containers:        []corev1.Container{{Name: "c", Image: "img"}},
+				},
+			},
+		}
+		if classes[1] != nil {
+			role.WorkerReplicas = 2
+			role.WorkerTemplate = &workloadv1alpha1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					PriorityClassName: *classes[1],
+					Containers:        []corev1.Container{{Name: "c", Image: "img"}},
+				},
+			}
+		}
+		ms.Spec.Template.Roles = append(ms.Spec.Template.Roles, role)
+	}
+	return ms
+}
+
+// TestCreatePodGroupPriorityClassName verifies that the PodGroup created for a
+// ServingGroup carries the priority class of the pods in that gang. Volcano
+// derives a job's priority from PodGroup.Spec.PriorityClassName, not from the
+// pods, so without it every serving gang is scheduled and preempted as
+// priority 0.
+func TestCreatePodGroupPriorityClassName(t *testing.T) {
+	high, low := ptr.To("high-priority"), ptr.To("low-priority")
+	empty := ptr.To("")
+
+	tests := []struct {
+		name     string
+		ms       *workloadv1alpha1.ModelServing
+		expected string
+	}{
+		{
+			name:     "entry-only role propagates its priority class",
+			ms:       newMSWithPriorityClasses([2]*string{high, nil}),
+			expected: "high-priority",
+		},
+		{
+			name:     "entry and worker with the same priority class",
+			ms:       newMSWithPriorityClasses([2]*string{high, high}),
+			expected: "high-priority",
+		},
+		{
+			name:     "multiple roles with the same priority class",
+			ms:       newMSWithPriorityClasses([2]*string{high, high}, [2]*string{high, nil}),
+			expected: "high-priority",
+		},
+		{
+			name:     "no priority class leaves the field empty",
+			ms:       newMSWithPriorityClasses([2]*string{nil, nil}),
+			expected: "",
+		},
+		{
+			name:     "entry and worker disagree leaves the field empty",
+			ms:       newMSWithPriorityClasses([2]*string{high, low}),
+			expected: "",
+		},
+		{
+			name:     "roles disagree leaves the field empty",
+			ms:       newMSWithPriorityClasses([2]*string{high, nil}, [2]*string{low, nil}),
+			expected: "",
+		},
+		{
+			name:     "worker without priority class disagrees with entry",
+			ms:       newMSWithPriorityClasses([2]*string{high, empty}),
+			expected: "",
+		},
+		{
+			name: "role scaled to zero replicas is ignored",
+			ms: func() *workloadv1alpha1.ModelServing {
+				ms := newMSWithPriorityClasses([2]*string{high, nil}, [2]*string{low, nil})
+				ms.Spec.Template.Roles[1].Replicas = ptr.To[int32](0)
+				return ms
+			}(),
+			expected: "high-priority",
+		},
+		{
+			name: "worker template with zero worker replicas is ignored",
+			ms: func() *workloadv1alpha1.ModelServing {
+				ms := newMSWithPriorityClasses([2]*string{high, low})
+				ms.Spec.Template.Roles[0].WorkerReplicas = 0
+				return ms
+			}(),
+			expected: "high-priority",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeVolcano := volcanofake.NewSimpleClientset()
+			mgr := &Manager{volcanoClient: fakeVolcano}
+			mgr.hasPodGroupCRD.Store(true)
+
+			require.NoError(t, mgr.createPodGroup(context.Background(), tt.ms, "test-pg"))
+
+			pg, err := fakeVolcano.SchedulingV1beta1().PodGroups(tt.ms.Namespace).Get(context.Background(), "test-pg", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, pg.Spec.PriorityClassName)
+			assertManagedPriorityClassName(t, pg, false)
+		})
+	}
+}
+
+// newGroupPod returns a running pod of the given ServingGroup role with the given priority.
+func newGroupPod(ms *workloadv1alpha1.ModelServing, name, role, priorityClassName string, priority int32) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: ms.Namespace,
+			Labels: map[string]string{
+				workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
+				workloadv1alpha1.GroupNameLabelKey:        "test-pg",
+				workloadv1alpha1.RoleLabelKey:             role,
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: workloadv1alpha1.GroupVersion.String(),
+				Kind:       workloadv1alpha1.ModelServingKind.Kind,
+				Name:       ms.Name,
+				UID:        ms.UID,
+				Controller: ptr.To(true),
+			}},
+		},
+		Spec: corev1.PodSpec{PriorityClassName: priorityClassName, Priority: ptr.To(priority)},
+	}
+}
+
+// newPriorityTestManager returns a Manager whose lister and fake client hold the given
+// PodGroup (if any), and whose pod lister returns pods.
+func newPriorityTestManager(t *testing.T, existing *schedulingv1beta1.PodGroup, pods []*corev1.Pod, listErr error) (*Manager, *volcanofake.Clientset) {
+	t.Helper()
+	var client *volcanofake.Clientset
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	if existing != nil {
+		client = volcanofake.NewSimpleClientset(existing)
+		require.NoError(t, indexer.Add(existing))
+	} else {
+		client = volcanofake.NewSimpleClientset()
+	}
+	mgr := &Manager{volcanoClient: client, PodGroupLister: volcanoschedulerlister.NewPodGroupLister(indexer)}
+	mgr.hasPodGroupCRD.Store(true)
+	mgr.SetGroupPodsLister(func(namespace, groupName string) ([]*corev1.Pod, error) {
+		require.Equal(t, "default", namespace)
+		require.Equal(t, "test-pg", groupName)
+		return pods, listErr
+	})
+	return mgr, client
+}
+
+// existingPodGroupFor returns a PodGroup whose spec already matches ms, apart from the
+// given priority class, which is recorded as set by Kthena.
+func existingPodGroupFor(ms *workloadv1alpha1.ModelServing, priorityClassName string) *schedulingv1beta1.PodGroup {
+	pg := externalPodGroupFor(ms, priorityClassName)
+	if priorityClassName != "" {
+		pg.Annotations = map[string]string{managedPriorityClassNameAnnotationKey: priorityClassName}
+	}
+	return pg
+}
+
+// externalPodGroupFor is existingPodGroupFor with the priority class set by someone else.
+func externalPodGroupFor(ms *workloadv1alpha1.ModelServing, priorityClassName string) *schedulingv1beta1.PodGroup {
+	minMember, _, minResources := (&Manager{}).calculateRequirements(ms)
+	return &schedulingv1beta1.PodGroup{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "test-pg",
+			Namespace:       ms.Namespace,
+			OwnerReferences: (&Manager{}).buildOwnerReference(ms),
+		},
+		Spec: schedulingv1beta1.PodGroupSpec{
+			MinMember:         int32(minMember),
+			MinResources:      &minResources,
+			PriorityClassName: priorityClassName,
+		},
+	}
+}
+
+// TestUpdatePodGroupPriorityClassName verifies that an existing PodGroup follows the pod
+// templates once the group's pods match them: it is backfilled (PodGroups created before the
+// field was propagated), changed, and cleared when the templates no longer set one.
+func TestUpdatePodGroupPriorityClassName(t *testing.T) {
+	high, low := ptr.To("high-priority"), ptr.To("low-priority")
+
+	tests := []struct {
+		name     string
+		existing string
+		// external marks the existing priority class as set by someone other than Kthena.
+		external     bool
+		ms           *workloadv1alpha1.ModelServing
+		pods         func(ms *workloadv1alpha1.ModelServing) []*corev1.Pod
+		expected     string
+		expectUpdate bool
+	}{
+		{
+			name:         "existing PodGroup without priority class is backfilled",
+			existing:     "",
+			ms:           newMSWithPriorityClasses([2]*string{high, high}),
+			expected:     "high-priority",
+			expectUpdate: true,
+		},
+		{
+			name:         "changed priority class is synced",
+			existing:     "low-priority",
+			ms:           newMSWithPriorityClasses([2]*string{high, nil}),
+			expected:     "high-priority",
+			expectUpdate: true,
+		},
+		{
+			name:         "matching priority class issues no update",
+			existing:     "high-priority",
+			ms:           newMSWithPriorityClasses([2]*string{high, nil}),
+			expected:     "high-priority",
+			expectUpdate: false,
+		},
+		{
+			name:         "removed priority class is cleared",
+			existing:     "high-priority",
+			ms:           newMSWithPriorityClasses([2]*string{nil, nil}),
+			expected:     "",
+			expectUpdate: true,
+		},
+		{
+			name:         "priority class is cleared when templates come to disagree",
+			existing:     "high-priority",
+			ms:           newMSWithPriorityClasses([2]*string{high, nil}, [2]*string{low, nil}),
+			expected:     "",
+			expectUpdate: true,
+		},
+		{
+			name:         "priority class set by someone else is kept when templates set none",
+			existing:     "external-priority",
+			external:     true,
+			ms:           newMSWithPriorityClasses([2]*string{nil, nil}),
+			expected:     "external-priority",
+			expectUpdate: false,
+		},
+		{
+			name:         "priority class set by someone else is kept when templates disagree",
+			existing:     "external-priority",
+			external:     true,
+			ms:           newMSWithPriorityClasses([2]*string{high, nil}, [2]*string{low, nil}),
+			expected:     "external-priority",
+			expectUpdate: false,
+		},
+		{
+			name:         "templates that set a priority class override one set by someone else",
+			existing:     "external-priority",
+			external:     true,
+			ms:           newMSWithPriorityClasses([2]*string{high, nil}),
+			expected:     "high-priority",
+			expectUpdate: true,
+		},
+		{
+			name:     "removed priority class is cleared once every pod runs without it",
+			existing: "high-priority",
+			ms:       newMSWithPriorityClasses([2]*string{nil, nil}),
+			pods: func(ms *workloadv1alpha1.ModelServing) []*corev1.Pod {
+				return []*corev1.Pod{newGroupPod(ms, "p0", "role0", "", 0)}
+			},
+			expected:     "",
+			expectUpdate: true,
+		},
+		{
+			name:     "disagreeing roles clear the priority class once their pods match them",
+			existing: "high-priority",
+			ms:       newMSWithPriorityClasses([2]*string{high, nil}, [2]*string{low, nil}),
+			pods: func(ms *workloadv1alpha1.ModelServing) []*corev1.Pod {
+				return []*corev1.Pod{
+					newGroupPod(ms, "p0", "role0", "high-priority", 10000),
+					newGroupPod(ms, "p1", "role1", "low-priority", 100),
+				}
+			},
+			expected:     "",
+			expectUpdate: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var pods []*corev1.Pod
+			if tt.pods != nil {
+				pods = tt.pods(tt.ms)
+			}
+			existing := existingPodGroupFor(tt.ms, tt.existing)
+			if tt.external {
+				existing = externalPodGroupFor(tt.ms, tt.existing)
+			}
+			mgr, client := newPriorityTestManager(t, existing, pods, nil)
+
+			require.NoError(t, mgr.updatePodGroupIfNeeded(context.Background(), existing, tt.ms))
+			if tt.expectUpdate {
+				require.Len(t, client.Actions(), 1)
+			} else {
+				require.Empty(t, client.Actions())
+			}
+
+			pg, err := client.SchedulingV1beta1().PodGroups(tt.ms.Namespace).Get(context.Background(), "test-pg", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, pg.Spec.PriorityClassName)
+			assertManagedPriorityClassName(t, pg, tt.external && tt.expected == tt.existing)
+		})
+	}
+}
+
+// assertManagedPriorityClassName checks that the PodGroup records its priority class as set by
+// Kthena exactly when it has one that Kthena set.
+func assertManagedPriorityClassName(t *testing.T, pg *schedulingv1beta1.PodGroup, external bool) {
+	t.Helper()
+	managed, ok := pg.Annotations[managedPriorityClassNameAnnotationKey]
+	if external || pg.Spec.PriorityClassName == "" {
+		assert.False(t, ok, "unexpected %s annotation %q", managedPriorityClassNameAnnotationKey, managed)
+		return
+	}
+	assert.Equal(t, pg.Spec.PriorityClassName, managed)
+}
+
+// TestManagedPriorityClassNameLifecycle verifies that Kthena clears only a priority class it set:
+// a value someone else wrote over Kthena's is kept, and the record of Kthena's value is backfilled
+// when the PodGroup already carries the templates' priority class.
+func TestManagedPriorityClassNameLifecycle(t *testing.T) {
+	high := ptr.To("high-priority")
+
+	t.Run("value written over Kthena's is kept when templates drop theirs", func(t *testing.T) {
+		ms := newMSWithPriorityClasses([2]*string{nil, nil})
+		existing := existingPodGroupFor(ms, "high-priority")
+		existing.Spec.PriorityClassName = "operator-priority"
+		mgr, client := newPriorityTestManager(t, existing, nil, nil)
+
+		require.NoError(t, mgr.updatePodGroupIfNeeded(context.Background(), existing, ms))
+		pg, err := client.SchedulingV1beta1().PodGroups(ms.Namespace).Get(context.Background(), "test-pg", metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, "operator-priority", pg.Spec.PriorityClassName)
+		assertManagedPriorityClassName(t, pg, true)
+	})
+
+	t.Run("matching value without a record is adopted, then cleared on removal", func(t *testing.T) {
+		ms := newMSWithPriorityClasses([2]*string{high, nil})
+		existing := externalPodGroupFor(ms, "high-priority")
+		mgr, client := newPriorityTestManager(t, existing, nil, nil)
+
+		require.NoError(t, mgr.updatePodGroupIfNeeded(context.Background(), existing, ms))
+		require.Len(t, client.Actions(), 1, "recording the managed value must issue an UPDATE")
+		pg, err := client.SchedulingV1beta1().PodGroups(ms.Namespace).Get(context.Background(), "test-pg", metav1.GetOptions{})
+		require.NoError(t, err)
+		assertManagedPriorityClassName(t, pg, false)
+
+		indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+		require.NoError(t, indexer.Add(pg))
+		mgr.PodGroupLister = volcanoschedulerlister.NewPodGroupLister(indexer)
+		require.NoError(t, mgr.updatePodGroupIfNeeded(context.Background(), pg, newMSWithPriorityClasses([2]*string{nil, nil})))
+		cleared, err := client.SchedulingV1beta1().PodGroups(ms.Namespace).Get(context.Background(), "test-pg", metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Empty(t, cleared.Spec.PriorityClassName)
+		assertManagedPriorityClassName(t, cleared, false)
+	})
+}
+
+// TestPodGroupPriorityClassNameDuringRollout verifies that while a ServingGroup still runs pods of
+// an older template, its PodGroup carries the priority class of its highest-priority running pod.
+// Lowering a priority therefore never exposes pods that are still serving at the old priority, and
+// raising one protects the new pods as soon as they run.
+func TestPodGroupPriorityClassNameDuringRollout(t *testing.T) {
+	high, low := ptr.To("high-priority"), ptr.To("low-priority")
+	otherMS := newMinimalMS("")
+	otherMS.UID = types.UID("uid-other")
+
+	terminating := func(pod *corev1.Pod) *corev1.Pod {
+		pod.DeletionTimestamp = ptr.To(metav1.Now())
+		return pod
+	}
+
+	tests := []struct {
+		name     string
+		existing *string
+		ms       *workloadv1alpha1.ModelServing
+		pods     func(ms *workloadv1alpha1.ModelServing) []*corev1.Pod
+		expected string
+	}{
+		{
+			name:     "lowering keeps the old priority while old pods still run",
+			existing: high,
+			ms:       newMSWithPriorityClasses([2]*string{low, nil}),
+			pods: func(ms *workloadv1alpha1.ModelServing) []*corev1.Pod {
+				return []*corev1.Pod{
+					newGroupPod(ms, "old", "role0", "high-priority", 10000),
+					newGroupPod(ms, "new", "role0", "low-priority", 100),
+				}
+			},
+			expected: "high-priority",
+		},
+		{
+			name:     "lowering applies once the old pods are gone",
+			existing: high,
+			ms:       newMSWithPriorityClasses([2]*string{low, nil}),
+			pods: func(ms *workloadv1alpha1.ModelServing) []*corev1.Pod {
+				return []*corev1.Pod{newGroupPod(ms, "new", "role0", "low-priority", 100)}
+			},
+			expected: "low-priority",
+		},
+		{
+			name:     "terminating old pods do not hold the old priority",
+			existing: high,
+			ms:       newMSWithPriorityClasses([2]*string{low, nil}),
+			pods: func(ms *workloadv1alpha1.ModelServing) []*corev1.Pod {
+				return []*corev1.Pod{
+					terminating(newGroupPod(ms, "old", "role0", "high-priority", 10000)),
+					newGroupPod(ms, "new", "role0", "low-priority", 100),
+				}
+			},
+			expected: "low-priority",
+		},
+		{
+			name:     "removing keeps the old priority while old pods still run",
+			existing: high,
+			ms:       newMSWithPriorityClasses([2]*string{nil, nil}),
+			pods: func(ms *workloadv1alpha1.ModelServing) []*corev1.Pod {
+				return []*corev1.Pod{
+					newGroupPod(ms, "old", "role0", "high-priority", 10000),
+					newGroupPod(ms, "new", "role0", "", 0),
+				}
+			},
+			expected: "high-priority",
+		},
+		{
+			name:     "raising protects the new pods as soon as they run",
+			existing: low,
+			ms:       newMSWithPriorityClasses([2]*string{high, nil}),
+			pods: func(ms *workloadv1alpha1.ModelServing) []*corev1.Pod {
+				return []*corev1.Pod{
+					newGroupPod(ms, "old", "role0", "low-priority", 100),
+					newGroupPod(ms, "new", "role0", "high-priority", 10000),
+				}
+			},
+			expected: "high-priority",
+		},
+		{
+			name:     "role-by-role rollout with an old template still projected for the role",
+			existing: high,
+			// The controller may project the old template while the role has both revisions.
+			ms: newMSWithPriorityClasses([2]*string{high, nil}),
+			pods: func(ms *workloadv1alpha1.ModelServing) []*corev1.Pod {
+				return []*corev1.Pod{
+					newGroupPod(ms, "old", "role0", "high-priority", 10000),
+					newGroupPod(ms, "new", "role0", "low-priority", 100),
+				}
+			},
+			expected: "high-priority",
+		},
+		{
+			name:     "pods owned by another ModelServing are ignored",
+			existing: high,
+			ms:       newMSWithPriorityClasses([2]*string{low, nil}),
+			pods: func(ms *workloadv1alpha1.ModelServing) []*corev1.Pod {
+				return []*corev1.Pod{
+					newGroupPod(otherMS, "foreign", "role0", "high-priority", 10000),
+					newGroupPod(ms, "new", "role0", "low-priority", 100),
+				}
+			},
+			expected: "low-priority",
+		},
+		{
+			name:     "pods of a role no longer in the template hold their priority",
+			existing: high,
+			ms:       newMSWithPriorityClasses([2]*string{low, nil}),
+			pods: func(ms *workloadv1alpha1.ModelServing) []*corev1.Pod {
+				return []*corev1.Pod{
+					newGroupPod(ms, "removed-role", "gone", "high-priority", 10000),
+					newGroupPod(ms, "new", "role0", "low-priority", 100),
+				}
+			},
+			expected: "high-priority",
+		},
+		{
+			name: "a new PodGroup for a group with old pods carries their priority",
+			ms:   newMSWithPriorityClasses([2]*string{low, nil}),
+			pods: func(ms *workloadv1alpha1.ModelServing) []*corev1.Pod {
+				return []*corev1.Pod{newGroupPod(ms, "old", "role0", "high-priority", 10000)}
+			},
+			expected: "high-priority",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var existing *schedulingv1beta1.PodGroup
+			if tt.existing != nil {
+				existing = existingPodGroupFor(tt.ms, *tt.existing)
+			}
+			mgr, client := newPriorityTestManager(t, existing, tt.pods(tt.ms), nil)
+
+			err, _ := mgr.CreateOrUpdatePodGroup(context.Background(), tt.ms, "test-pg")
+			require.NoError(t, err)
+
+			pg, err := client.SchedulingV1beta1().PodGroups(tt.ms.Namespace).Get(context.Background(), "test-pg", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, pg.Spec.PriorityClassName)
+		})
+	}
+}
+
+// TestPodGroupPriorityClassNamePodListError verifies that a failure to list the group's pods
+// fails the sync instead of guessing a priority.
+func TestPodGroupPriorityClassNamePodListError(t *testing.T) {
+	ms := newMSWithPriorityClasses([2]*string{ptr.To("low-priority"), nil})
+	listErr := errors.New("informer not synced")
+
+	t.Run("create", func(t *testing.T) {
+		mgr, client := newPriorityTestManager(t, nil, nil, listErr)
+		require.ErrorIs(t, mgr.createPodGroup(context.Background(), ms, "test-pg"), listErr)
+		require.Empty(t, client.Actions())
+	})
+
+	t.Run("update", func(t *testing.T) {
+		existing := existingPodGroupFor(ms, "high-priority")
+		mgr, client := newPriorityTestManager(t, existing, nil, listErr)
+		require.ErrorIs(t, mgr.updatePodGroupIfNeeded(context.Background(), existing, ms), listErr)
+		require.Empty(t, client.Actions())
+	})
 }
