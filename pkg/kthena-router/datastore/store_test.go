@@ -4122,3 +4122,100 @@ func TestSchedulerProfileReferenceEventsFireOnChangeOnly(t *testing.T) {
 	s.DeleteModelServer(msName)
 	assert.Equal(t, 1, drain(), "the delete must notify the lost reference")
 }
+
+// TestStoreSessionBoost_CancelledOnlyQueueRespectsBackpressure is a store-level
+// integration test exercising store.Enqueue, makeBackendWaitingChecker,
+// makeBackendPodCounter, tokenTracker, and recheckSessionBoostQueues end-to-end.
+// When a queued request is cancelled and drained during a brief idle window, a
+// subsequent arrival while the pod is busy again must remain held until capacity
+// returns.
+func TestStoreSessionBoost_CancelledOnlyQueueRespectsBackpressure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	msName := types.NamespacedName{Namespace: "default", Name: "ms1"}
+	podKey := types.NamespacedName{Namespace: "default", Name: "pod-1"}
+	podInfo := &PodInfo{
+		Pod: &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "pod-1"},
+			Status:     corev1.PodStatus{PodIP: "10.0.0.1"},
+		},
+		engine:            "vLLM",
+		modelServer:       sets.New(msName),
+		models:            sets.New("llama"),
+		RequestWaitingNum: 5, // initially busy
+	}
+	setWaiting := func(v float64) {
+		podInfo.mutex.Lock()
+		podInfo.RequestWaitingNum = v
+		podInfo.mutex.Unlock()
+	}
+
+	s := &store{
+		rootCtx:             ctx,
+		fairnessQueueConfig: newSessionBoostStoreConfig(),
+		tokenTracker:        createTokenTracker(),
+		routes: map[string][]*aiv1alpha1.ModelRoute{
+			"llama": {sessionBoostTestRoute("llama", nil, sessionBoostTestRule(nil, "ms1"))},
+		},
+	}
+	s.pods.Store(podKey, podInfo)
+	s.modelServer.Store(msName, &modelServer{pods: sets.New(podKey)})
+
+	// 1. Enqueue req1 while pod-1 is busy; it stays queued.
+	req1Ctx, cancelReq1 := context.WithCancel(context.Background())
+	req1 := &Request{
+		UserID:      "user-1",
+		ModelName:   "llama",
+		RequestTime: time.Now(),
+		NotifyChan:  make(chan struct{}),
+		CancelCh:    req1Ctx.Done(),
+	}
+	assert.NoError(t, s.Enqueue(req1))
+
+	val, ok := s.requestWaitingQueue.Load("llama")
+	assert.True(t, ok, "store.Enqueue must register the session-boost queue")
+	q := val.(*RequestPriorityQueue)
+	assert.NotNil(t, q.backendChecker, "store.Enqueue must wire a non-nil backendChecker in session-boost mode")
+	t.Cleanup(q.Close)
+
+	// Wait until req1's arrival notification has been consumed while pod-1 is busy.
+	assert.Eventually(t, func() bool {
+		return len(q.notifyCh) == 0
+	}, 2*time.Second, time.Millisecond)
+	assert.False(t, isClosed(req1.NotifyChan), "req1 must stay held while pod-1 is busy")
+
+	// 2. Client cancels req1; pod-1 briefly becomes idle and recheck drains req1.
+	cancelReq1()
+	setWaiting(0)
+	s.recheckSessionBoostQueues()
+
+	assert.Eventually(t, func() bool {
+		q.mu.RLock()
+		defer q.mu.RUnlock()
+		return len(q.heap) == 0
+	}, 2*time.Second, time.Millisecond)
+
+	// 3. pod-1 becomes busy again before req2 arrives.
+	setWaiting(5)
+	req2 := &Request{
+		UserID:      "user-2",
+		ModelName:   "llama",
+		RequestTime: time.Now(),
+		NotifyChan:  make(chan struct{}),
+	}
+	assert.NoError(t, s.Enqueue(req2))
+
+	select {
+	case <-req2.NotifyChan:
+		t.Fatal("req2 was admitted while pod-1 had RequestWaitingNum=5")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// 4. Once pod-1 becomes idle again, recheck admits req2 cleanly.
+	setWaiting(0)
+	s.recheckSessionBoostQueues()
+	assert.Eventually(t, func() bool {
+		return isClosed(req2.NotifyChan)
+	}, 2*time.Second, time.Millisecond)
+}

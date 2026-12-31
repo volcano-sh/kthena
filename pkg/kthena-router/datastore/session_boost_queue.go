@@ -349,7 +349,7 @@ func (pq *RequestPriorityQueue) drainCancelledLocked() int {
 // stopping when the inflight limit is reached, backends report no capacity, or
 // the queue is empty. This avoids the one-request-per-tick bottleneck during
 // initial ramp-up and whenever spare capacity exists.
-func (pq *RequestPriorityQueue) tryBackpressureDequeue(ctx context.Context) {
+func (pq *RequestPriorityQueue) tryBackpressureDequeue(_ context.Context) {
 	// In session-boost mode, the total inflight limit is InflightPerPod scaled by
 	// the number of backend pods serving the model.
 	perPod := pq.config.InflightPerPod
@@ -387,15 +387,8 @@ func (pq *RequestPriorityQueue) tryBackpressureDequeue(ctx context.Context) {
 			return
 		}
 
-		pq.mu.RLock()
-		queueLen := len(pq.heap)
-		pq.mu.RUnlock()
-		if queueLen == 0 {
-			return
-		}
-
-		req, err := pq.popWhenAvailable(ctx)
-		if err != nil || req == nil {
+		req := pq.popNonBlocking()
+		if req == nil {
 			return
 		}
 
