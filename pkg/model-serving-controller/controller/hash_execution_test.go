@@ -30,6 +30,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apiextfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -1859,5 +1860,96 @@ func TestHashSettledReconcileRunsSyncHook(t *testing.T) {
 	assert.Equal(t, settled+1, calls)
 	for _, a := range kube.Actions() {
 		assert.Contains(t, []string{"get", "list"}, a.GetVerb(), "a settled reconcile must stay read-only")
+	}
+}
+
+// A Service or PodGroup kept by a foreign finalizer can stay in cleanup
+// forever. It must not keep a fully Ready rollout from becoming Available and
+// promoting its revision; an unbound revision still does.
+func TestHashOrphanCleanupDoesNotBlockPromotion(t *testing.T) {
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name      string
+		unsettled bool
+		available bool
+		current   string
+	}{
+		{name: "cleanup pending", available: true, current: "B"},
+		{name: "revision not bound", unsettled: true, current: "A"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := hashTestMS("d")
+			ms.Status.CurrentRevision = "A"
+			c, _, _ := newHashExecutionTest(t, ms)
+			r := hashRound{ms: ms, ctx: ctx, state: &hashState{}, ModelServingController: c, roles: &roleRolloutPolicy{}, target: "B",
+				history: c.revisionHistory(ctx, ms), pool: hashPool{n: 1, target: "B", stable: "A", distinct: true},
+				aux: hashAuxiliary{serviceTail: true, pgTail: true}}
+			g := &hashGroup{complete: true, updated: true, hashUnit: hashUnit{id: "g", version: hashTarget, ready: true, pods: []*corev1.Pod{{}}}}
+			r.pool.add(&g.hashUnit)
+			r.groups = []*hashGroup{g}
+			status := ms.DeepCopy()
+			require.NoError(t, r.publish(status, tc.unsettled))
+			assert.Equal(t, tc.available, meta.IsStatusConditionTrue(status.Status.Conditions, string(api.ModelServingAvailable)))
+			assert.Equal(t, tc.current, status.Status.CurrentRevision)
+		})
+	}
+}
+
+// After a controller restart a copy with a missing rank falls back to
+// recoveryPolicy. While another member is still exiting, a recreating policy
+// waits instead of creating a rank that the full recovery would delete again.
+func TestHashMissingRankWaitsForExitingSibling(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		policy       api.RecoveryPolicy
+		exiting      bool
+		fault        bool
+		awaitingExit bool
+		refill       bool
+	}{
+		{name: "RoleRecreate waits for the exit", policy: api.RoleRecreate, exiting: true, awaitingExit: true},
+		{name: "RoleRecreate recovers after the exit", policy: api.RoleRecreate, fault: true},
+		{name: "ServingGroupRecreate waits for the exit", policy: api.ServingGroupRecreate, exiting: true, awaitingExit: true},
+		{name: "None refills the missing rank", policy: api.NoneRestartPolicy, exiting: true, refill: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := hashTestMS("d")
+			ms.Spec.RecoveryPolicy = tc.policy
+			ms.Spec.Template.Roles[0].WorkerReplicas = 2
+			ms.Spec.Template.Roles[0].WorkerTemplate = ms.Spec.Template.Roles[0].EntryTemplate.DeepCopy()
+			c, _, _ := newHashExecutionTest(t, ms)
+			member := func(name string, exiting bool) *corev1.Pod {
+				p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name)}}
+				setPodReady(p, true)
+				if exiting {
+					p.DeletionTimestamp = ptr.To(metav1.Now())
+				}
+				return p
+			}
+			// Rank 1 is missing; rank 2 may still be terminating.
+			x := &hashReplica{hashUnit: hashUnit{id: "r1"}, role: "d", revision: "A", ranks: map[int]*corev1.Pod{0: member("entry", false)}}
+			if tc.exiting {
+				x.ranks[2] = member("worker-2", true)
+			}
+			for _, p := range x.ranks {
+				x.pods = append(x.pods, p)
+			}
+			g := &hashGroup{hashUnit: hashUnit{id: "g1"}, name: utils.HashGroupName(ms.Name, "g1"), revision: "A",
+				instances: []*hashReplica{x}, pools: map[string]*hashPool{"d": {n: 1, stable: "A", target: "A"}}}
+			r := &hashRound{ctx: t.Context(), now: time.Now(), ms: ms, ModelServingController: c, target: "A",
+				state:    &hashState{failures: map[types.UID]time.Time{}, losses: map[string]hashMember{}, sealed: map[types.UID]string{}, creating: map[string]bool{}},
+				reserved: func(*corev1.Pod) bool { return false }, pool: hashPool{n: 1, stable: "A", target: "A"},
+				groups: []*hashGroup{g}, fates: map[string]hashFate{"g1": fateRetained},
+				workloads: map[string]*api.ModelServing{"A": ms}, comparisons: map[[3]string]bool{}}
+			require.NoError(t, r.evaluateReplica(g, x))
+			assert.Equal(t, tc.fault, x.fault)
+			assert.Equal(t, tc.awaitingExit, x.awaitingExit)
+
+			g.pools["d"].add(&x.hashUnit)
+			r.pool.add(&g.hashUnit)
+			require.NoError(t, r.collectCandidates())
+			refill := slices.ContainsFunc(r.candidates, func(a hashCandidate) bool { return a.op == ensureReplica })
+			assert.Equal(t, tc.refill, refill)
+		})
 	}
 }

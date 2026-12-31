@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -155,6 +156,45 @@ func TestHashEvictionAllowsPodInUnreadyUnitAtMinimum(t *testing.T) {
 			require.False(t, resp.Allowed)
 			require.Contains(t, resp.Result.Message, "minAvailable")
 		})
+	}
+}
+
+// An eviction admitted for an unready unit must still be reserved. The unit can
+// become Ready before the deletion is visible, and a second eviction would then
+// count it as healthy and take the last available unit.
+func TestHashEvictionReservesUnreadyUnit(t *testing.T) {
+	for _, level := range []workload.ProtectionLevelType{workload.ProtectionLevelServingGroup, workload.ProtectionLevelRole} {
+		for _, tc := range []struct {
+			name string
+			// evicted is the index of the Pod evicted from the unready unit; pods[1] is its unready worker.
+			evicted int
+		}{
+			{name: "ready Pod of an unready unit", evicted: 0},
+			{name: "unready Pod", evicted: 1},
+		} {
+			t.Run(string(level)+"/"+tc.name, func(t *testing.T) {
+				ms, pods, cr := hashEvictionFixture(t, level)
+				pods[1].Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
+				h, client := newTestEvictionHandlerWithLivePods(ms, pods, pods, cr)
+
+				resp := handleEvictionRequest(h, pods[tc.evicted].Name)
+				require.True(t, resp.Allowed, "%+v", resp.Result)
+				reserved, err := HashReservations(t.Context(), client, ms)
+				require.NoError(t, err)
+				assert.True(t, reserved(pods[0]), "the unready unit is reserved")
+				assert.False(t, reserved(pods[2]))
+
+				// The worker recovers while the evicted Pod is still listed without a deletion timestamp.
+				recovered := pods[1].DeepCopy()
+				recovered.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+				_, err = client.CoreV1().Pods(ms.Namespace).UpdateStatus(t.Context(), recovered, metav1.UpdateOptions{})
+				require.NoError(t, err)
+
+				resp = handleEvictionRequest(h, pods[2].Name)
+				require.False(t, resp.Allowed, "the reserved unit must not count as available")
+				assert.Contains(t, resp.Result.Message, "minAvailable")
+			})
+		}
 	}
 }
 

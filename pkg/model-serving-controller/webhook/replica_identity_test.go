@@ -19,6 +19,7 @@ package webhook
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -725,6 +726,14 @@ func TestHashCoordinatedDependencySurgeCapacity(t *testing.T) {
 	rollbackNew.Spec.Template.Roles[0].Partition = ptr.To(intstr.FromInt(1))
 	rollbackNew.Spec.Template.Roles[1].Partition = ptr.To(intstr.FromInt(1))
 	require.True(t, admitPlugins(t, admissionv1.Update, inProgressOld, rollbackNew).Allowed)
+
+	// Without surge a single-replica dependency has no slot for the stable copy next to
+	// the target copy that an unfinished caller still depends on, so the rollback would stall.
+	noSlot := rollbackNew.DeepCopy()
+	noSlot.Spec.Template.Roles[1].MaxSurge = ptr.To(intstr.FromInt(0))
+	resp = admitPlugins(t, admissionv1.Update, inProgressOld, noSlot)
+	require.False(t, resp.Allowed)
+	require.Contains(t, resp.Result.Message, "one stable and one target replica")
 }
 
 // A Hash partition is a stable-version quota. A dependency needs no
@@ -933,6 +942,48 @@ func TestHashEvictionBudgetLevel(t *testing.T) {
 	unrelated.Spec.Replicas = ptr.To(*ms.Spec.Replicas + 1)
 	assert.True(t, admitPlugins(t, admissionv1.Update, ms, unrelated).Allowed, "an unchanged legacy strategy stays admissible")
 	assert.NoError(t, ValidateHashReconcile(ms).Fatal)
+}
+
+// Template metadata is applied on top of the controller's labels. An Index
+// template must not carry the keys that authorize Hash work, or its Pods could
+// pose as the /scale representative of a Hash workload in the same namespace.
+func TestIndexTemplateRejectsHashAuthorizationKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		labels      map[string]string
+		annotations map[string]string
+		allowed     bool
+	}{
+		{name: "scale representative label", labels: map[string]string{workload.ScaleRepresentativeLabelKey: "other-uid"}},
+		{name: "deletion marker annotation", annotations: map[string]string{workload.HashDeletionAnnotationKey: "marker"}},
+		{name: "user metadata", labels: map[string]string{"app": "demo"}, annotations: map[string]string{"note": "x"}, allowed: true},
+		{name: "rank stays usable for Index", labels: map[string]string{workload.RankLabelKey: "0"}, allowed: true},
+	} {
+		for _, worker := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/worker=%t", tc.name, worker), func(t *testing.T) {
+				ms := immutableAdmissionModelServing(workload.ServingGroupRollingUpdate)
+				ms.Spec.ReplicaIdentity = workload.ReplicaIdentityIndex
+				old := ms.DeepCopy()
+				metadata := &workload.Metadata{Labels: tc.labels, Annotations: tc.annotations}
+				if worker {
+					ms.Spec.Template.Roles[0].WorkerReplicas = 1
+					ms.Spec.Template.Roles[0].WorkerTemplate = ms.Spec.Template.Roles[0].EntryTemplate.DeepCopy()
+					ms.Spec.Template.Roles[0].WorkerTemplate.Metadata = metadata
+				} else {
+					ms.Spec.Template.Roles[0].EntryTemplate.Metadata = metadata
+				}
+				for _, resp := range []*admissionv1.AdmissionResponse{
+					admitPlugins(t, admissionv1.Create, nil, ms),
+					admitPlugins(t, admissionv1.Update, old, ms),
+				} {
+					require.Equal(t, tc.allowed, resp.Allowed, "%+v", resp.Result)
+					if !tc.allowed {
+						assert.Contains(t, resp.Result.Message, "reserved for controller-managed workload metadata")
+					}
+				}
+			})
+		}
+	}
 }
 
 func TestHashLongModelServingName(t *testing.T) {
