@@ -75,6 +75,7 @@ webhooks:
         operations: [ "CREATE", "UPDATE" ]
         scope: "Namespaced"
   - name: validate-schedulerprofile.volcano.sh
+    {{- include "kthena.router.webhookSelectors" . | trim | nindent 4 }}
     admissionReviewVersions: [ "v1" ]
     sideEffects: None
     failurePolicy: Fail
