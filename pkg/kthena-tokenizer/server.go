@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"k8s.io/klog/v2"
 )
 
@@ -65,11 +66,12 @@ func NewServer(config Config, manager *RendererManager, ready readyChecker) *Ser
 // Handler returns the HTTP handler of the frontend.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/tokenize", s.proxy("/tokenize"))
-	mux.HandleFunc("/detokenize", s.proxy("/detokenize"))
+	mux.HandleFunc("/tokenize", s.instrument("/tokenize", s.proxy("/tokenize")))
+	mux.HandleFunc("/detokenize", s.instrument("/detokenize", s.proxy("/detokenize")))
 	for _, path := range renderPaths {
-		mux.HandleFunc(path, s.proxy(path))
+		mux.HandleFunc(path, s.instrument(path, s.proxy(path)))
 	}
+	mux.Handle("/metrics", promhttp.Handler())
 	mux.HandleFunc("/models", s.models)
 	mux.HandleFunc("/healthz", s.healthz)
 	mux.HandleFunc("/readyz", s.readyz)
@@ -119,7 +121,7 @@ func (s *Server) proxy(path string) http.HandlerFunc {
 			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.maxRequestBody()))
+		body, err := io.ReadAll(http.MaxBytesReader(unwrapWriter(w), r.Body, s.maxRequestBody()))
 		if err != nil {
 			var tooLarge *http.MaxBytesError
 			if errors.As(err, &tooLarge) {
@@ -141,6 +143,7 @@ func (s *Server) proxy(path string) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "missing 'model' field")
 			return
 		}
+		setRequestModel(w, payload.Model)
 
 		endpoint, ok := s.manager.EndpointFor(payload.Model)
 		if !ok {
