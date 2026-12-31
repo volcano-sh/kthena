@@ -242,7 +242,14 @@ func (s *FSStore) Remove(_ context.Context, tenant, id string) error {
 // Probe writes, syncs, renames and removes a file of its own, so replicas never collide.
 func (s *FSStore) Probe(_ context.Context) error {
 	dir := filepath.Join(s.root, reservedDir)
-	if err := os.MkdirAll(dir, dirMode); err != nil {
+	// MkdirAll looks first, and NFS may keep that "not found" after another replica made the folder.
+	err := ensureDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		if err = os.MkdirAll(s.root, dirMode); err == nil {
+			err = ensureDir(dir)
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("batch: storage %s is not writable: %w", s.root, err)
 	}
 	temp, err := os.CreateTemp(dir, "probe-*")
