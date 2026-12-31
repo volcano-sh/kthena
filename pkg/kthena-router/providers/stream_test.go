@@ -17,6 +17,7 @@ limitations under the License.
 package providers
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/volcano-sh/kthena/pkg/kthena-router/common"
 )
@@ -240,4 +242,28 @@ func TestForwardStreamCancellationAtEOF(t *testing.T) {
 			}}, got)
 		})
 	}
+}
+
+func TestForwardStreamTruncatedUsageOnlyLine(t *testing.T) {
+	// The backend closes before the final newline. The HTTP body reports
+	// unexpected EOF once, then EOF on subsequent reads.
+	content := chatChunk("a", -1)
+	body := content + strings.TrimRight(finalUsageChunk, "\n")
+	raw := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: %d\r\n\r\n%s", len(body)+1, body)
+	resp, err := http.ReadResponse(bufio.NewReader(strings.NewReader(raw)), nil)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	w := &streamTestRecorder{httptest.NewRecorder()}
+	c, _ := gin.CreateTestContext(w)
+	c.Set(common.TokenUsageKey, true)
+	parser := DefaultAdapter().ResponseParser(c, "/v1/chat/completions")
+	var got []TokenUsage
+	_, err = ForwardStream(c, resp.Body, parser, func(usage TokenUsage) {
+		got = append(got, usage)
+	})
+
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	assert.Equal(t, content, w.Body.String())
+	assert.Equal(t, []TokenUsage{{PromptTokens: 10, CompletionTokens: 3, TotalTokens: 13, PromptTokensReported: true}}, got)
 }
