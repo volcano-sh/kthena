@@ -87,7 +87,10 @@ webhooks:
       {{- end }}
     # Never intercept unrelated workloads, Pod deletions, or the manager's own writes.
     # Match either side of an UPDATE so dropping a protected label cannot bypass validation,
-    # and skip status-only updates that leave protected metadata unchanged.
+    # and skip updates that leave every protected field unchanged. Only the protected label
+    # and annotation keys are compared, so status updates and unrelated metadata edits on
+    # Index children do not depend on this fail-closed webhook. The key lists must match
+    # hashManagedLabels and hashManagedAnnotations in the webhook package.
     matchConditions:
       - name: external-writer
         expression: "request.userInfo.username != 'system:serviceaccount:{{ .Release.Namespace }}:kthena-controller-manager'"
@@ -108,9 +111,20 @@ webhooks:
           request.resource.resource == 'modelservings' ||
           request.resource.resource == 'controllerrevisions' ||
           oldObject == null || object == null ||
-          (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) != (has(object.metadata.labels) ? object.metadata.labels : {}) ||
-          (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}) != (has(object.metadata.annotations) ? object.metadata.annotations : {}) ||
+          ['modelserving.volcano.sh/name', 'modelserving.volcano.sh/group-name', 'modelserving.volcano.sh/role',
+           'modelserving.volcano.sh/role-id', 'modelserving.volcano.sh/rank', 'modelserving.volcano.sh/entry',
+           'modelserving.volcano.sh/revision', 'modelserving.volcano.sh/role-template-hash',
+           'modelserving.volcano.sh/scale-owner', 'workload.serving.volcano.sh/model-uid',
+           'modelserving.volcano.sh/plugin'].exists(key,
+            (has(oldObject.metadata.labels) && key in oldObject.metadata.labels ? oldObject.metadata.labels[key] : null) !=
+            (has(object.metadata.labels) && key in object.metadata.labels ? object.metadata.labels[key] : null)) ||
+          ['modelserving.volcano.sh/deletion-target', 'modelserving.volcano.sh/inplace-update-state',
+           'modelserving.volcano.sh/revision-data-version', 'modelserving.volcano.sh/coordinated-role-replica-baseline',
+           'scheduling.k8s.io/group-name', 'volcano.sh/task-spec', 'modelserving.volcano.sh/surge'].exists(key,
+            (has(oldObject.metadata.annotations) && key in oldObject.metadata.annotations ? oldObject.metadata.annotations[key] : null) !=
+            (has(object.metadata.annotations) && key in object.metadata.annotations ? object.metadata.annotations[key] : null)) ||
           (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : []) != (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) ||
+          (request.resource.resource == 'podgroups' && (has(oldObject.spec) ? oldObject.spec : {}) != (has(object.spec) ? object.spec : {})) ||
           (request.resource.resource == 'pods' && request.subResource == '' &&
             (oldObject.spec.containers.map(c, c.image) != object.spec.containers.map(c, c.image) ||
               (has(oldObject.spec.initContainers) ? oldObject.spec.initContainers.map(c, c.image) : []) != (has(object.spec.initContainers) ? object.spec.initContainers.map(c, c.image) : []))) ||
