@@ -38,7 +38,10 @@ func NewFileLoader() Loader {
 	return &fileLoader{}
 }
 
-func (l *fileLoader) Load(_ context.Context, inputPath string) (*ProfileBundle, error) {
+func (l *fileLoader) Load(ctx context.Context, inputPath string) (*ProfileBundle, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(inputPath) == "" {
 		return nil, fmt.Errorf("strategy input path is empty")
 	}
@@ -48,9 +51,15 @@ func (l *fileLoader) Load(_ context.Context, inputPath string) (*ProfileBundle, 
 		return nil, fmt.Errorf("read strategy input %q: %w", inputPath, err)
 	}
 
-	bundle := &ProfileBundle{}
-	if err := json.Unmarshal(data, bundle); err != nil {
+	var bundle *ProfileBundle
+	if err := json.Unmarshal(data, &bundle); err != nil {
 		return nil, fmt.Errorf("decode strategy input %q: %w", inputPath, err)
+	}
+	if bundle == nil {
+		return nil, fmt.Errorf("decode strategy input %q: profile bundle is null", inputPath)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	klog.Infof("Loaded profile bundle %q version %q with %d hints", bundle.Name, bundle.Version, len(bundle.Hints))

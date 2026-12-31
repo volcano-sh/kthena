@@ -18,6 +18,7 @@ package configurator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -59,15 +60,29 @@ func (s *Service) RunOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if bundle == nil {
+		return fmt.Errorf("loader returned nil profile bundle")
+	}
 
 	if s.config.DryRun {
-		klog.Infof("[dry-run] profile bundle %q/%q accepted; hints=%d", bundle.Name, bundle.Version, len(bundle.Hints))
+		klog.Infof("[dry-run] profile bundle %q/%q loaded; not validated or published (placeholder); hints=%d", bundle.Name, bundle.Version, len(bundle.Hints))
 		return nil
 	}
 
 	// Placeholder for future write-back to policy artifacts.
-	klog.Infof("Applied profile bundle %q/%q (placeholder); hints=%d", bundle.Name, bundle.Version, len(bundle.Hints))
+	klog.Infof("Profile bundle %q/%q loaded; not published (placeholder); hints=%d", bundle.Name, bundle.Version, len(bundle.Hints))
 	return nil
+}
+
+// Run executes the configured mode, treating cancellation of ctx as shutdown.
+func (s *Service) Run(ctx context.Context) error {
+	if s.config.RunOnceOnly {
+		return shutdownError(ctx, s.RunOnce(ctx))
+	}
+	return s.RunLoop(ctx)
 }
 
 // RunLoop repeats RunOnce on an interval until shutdown.
@@ -81,14 +96,46 @@ func (s *Service) RunLoop(ctx context.Context) error {
 
 	for {
 		if err := s.RunOnce(ctx); err != nil {
-			return err
+			return shutdownError(ctx, err)
 		}
 
 		select {
 		case <-ctx.Done():
 			klog.Info("Configurator loop stopped")
-			return nil
+			return shutdownError(ctx, ctx.Err())
 		case <-ticker.C:
 		}
 	}
+}
+
+// shutdownError suppresses only cancellation attributable to the parent context.
+func shutdownError(ctx context.Context, err error) error {
+	if ctx.Err() == context.Canceled && cancellationOnly(err) {
+		return nil
+	}
+	return err
+}
+
+// cancellationOnly also checks every branch of a joined error so that a real
+// failure cannot be hidden by an accompanying cancellation.
+func cancellationOnly(err error) bool {
+	if err == nil || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		children := joined.Unwrap()
+		if len(children) == 0 {
+			return false
+		}
+		for _, child := range children {
+			if !cancellationOnly(child) {
+				return false
+			}
+		}
+		return true
+	}
+	if unwrapped := errors.Unwrap(err); unwrapped != nil {
+		return cancellationOnly(unwrapped)
+	}
+	return errors.Is(err, context.Canceled)
 }

@@ -139,10 +139,9 @@ func (ac *AutoscaleController) Reconcile(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, util.AutoscaleCtxTimeoutSeconds*time.Second)
 	defer cancel()
 
-	if ac.configuratorHintsEnabled || ac.correctionFeedbackEnabled {
-		// Placeholder branch for future configurator/correction integration.
-		// Keep this no-op so default and enabled paths preserve current behavior.
-	}
+	// Both feature gates are reserved for future integration. Until implemented,
+	// every gate combination uses the existing scaling paths without profile reads
+	// or feedback writes.
 
 	policies, err := ac.autoscalingPoliciesLister.List(labels.Everything())
 	if err != nil {

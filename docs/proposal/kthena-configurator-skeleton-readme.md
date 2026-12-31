@@ -15,7 +15,7 @@ This document describes the minimal standalone skeleton for `kthena-configurator
 ## Runtime Flags
 
 - `--strategy-input`: path to a JSON strategy input file.
-- `--dry-run`: validate and log loaded profile bundle without applying.
+- `--dry-run`: load and log the input without publishing; it does not validate strategy compatibility.
 - `--once`: run one iteration and exit.
 - `--interval`: loop period when `--once=false`.
 
@@ -35,6 +35,6 @@ go run ./cmd/kthena-configurator --strategy-input /path/to/profile.json --interv
 
 ## Current Scope
 
-- `RunOnce` and `RunLoop` are placeholders with clear logging behavior.
+- `RunOnce` and `RunLoop` are placeholders; neither mode validates or publishes a strategy.
 - `Loader` currently supports file-based JSON input.
 - No integration with existing controller-manager or autoscaler execution paths.

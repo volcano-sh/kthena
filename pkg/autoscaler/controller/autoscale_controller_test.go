@@ -785,7 +785,7 @@ func TestRunGoroutineStopsOnContextCancel(t *testing.T) {
 	kubeClient := k8sfake.NewSimpleClientset()
 	client := clientfake.NewSimpleClientset()
 	// Use a 1-second period so reconcile rarely fires during the test.
-	ac := NewAutoscaleController(kubeClient, client, 1)
+	ac := NewAutoscaleController(kubeClient, client, 1, false, false)
 
 	// Measure goroutines before Run starts to establish a baseline.
 	baseline := runtime.NumGoroutine()

@@ -61,16 +61,16 @@ func main() {
 	defer cancel()
 
 	svc := configurator.NewService(configurator.Config{
-		DryRun:     dryRun,
-		InputPath:  strategyInput,
-		Interval:   interval,
-		Loader:     configurator.NewFileLoader(),
+		DryRun:      dryRun,
+		InputPath:   strategyInput,
+		Interval:    interval,
+		Loader:      configurator.NewFileLoader(),
 		RunOnceOnly: once,
 	})
 
 	if once {
 		klog.Info("Starting configurator in once mode")
-		if err := svc.RunOnce(ctx); err != nil {
+		if err := svc.Run(ctx); err != nil {
 			klog.Fatalf("Configurator once run failed: %v", err)
 		}
 		klog.Info("Configurator once run completed")
@@ -78,7 +78,7 @@ func main() {
 	}
 
 	klog.Infof("Starting configurator run loop (interval=%s)", interval)
-	if err := svc.RunLoop(ctx); err != nil {
+	if err := svc.Run(ctx); err != nil {
 		klog.Fatalf("Configurator run loop stopped with error: %v", err)
 	}
 }
@@ -88,6 +88,7 @@ func signalContext() (context.Context, context.CancelFunc) {
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
 	go func() {
+		defer signal.Stop(ch)
 		select {
 		case <-ctx.Done():
 			return
@@ -96,5 +97,8 @@ func signalContext() (context.Context, context.CancelFunc) {
 			cancel()
 		}
 	}()
-	return ctx, cancel
+	return ctx, func() {
+		signal.Stop(ch)
+		cancel()
+	}
 }
