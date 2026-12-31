@@ -499,6 +499,22 @@ Expected messages:
 - `vLLM ZMQ subscriber initialized successfully` (or `SGLang ZMQ subscriber initialized successfully`, or `TensorRT-LLM KV event poller initialized successfully`)
 - `vLLM KV-cache event handler registered` (or `SGLang KV-cache event handler registered`, or `TensorRT-LLM KV-cache event handler registered (vLLM-compatible)`)
 
+If the subscriber initializes but the index stays empty after inference
+requests, check that the engine publishes KV events and that the Runtime
+subscribes to the same endpoint and topic. Initialization alone does not
+confirm that any events were received.
+
+| Engine | Runtime endpoint (default) | Runtime topic filter (default) |
+| --- | --- | --- |
+| vLLM | `VLLM_ZMQ_ENDPOINT` (`tcp://localhost:5557`) | `VLLM_ZMQ_TOPIC_FILTER` (`kv-events`) |
+| SGLang | `SGLANG_ZMQ_ENDPOINT` (`tcp://localhost:5557`) | `SGLANG_ZMQ_TOPIC_FILTER` (empty, accepts any topic) |
+
+Set these variables on the **Runtime sidecar** if the engine uses a different
+port or topic. A non-empty topic filter must match the full topic sent by the
+engine. For example, a vLLM engine configured with `"topic":"model-events"`
+needs `VLLM_ZMQ_TOPIC_FILTER=model-events` on the sidecar. This check applies
+to both Redis and memory indexing. TensorRT-LLM uses HTTP polling instead.
+
 ### 3. Inspect Redis Keys
 
 Skip this step if the plugin uses `indexMode: memory`. There is no Redis block index in that mode.
