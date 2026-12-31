@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	kubeinformers "k8s.io/client-go/informers"
@@ -34,6 +35,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 	lwsv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 	lwsclientset "sigs.k8s.io/lws/client-go/clientset/versioned"
 	lwsinformers "sigs.k8s.io/lws/client-go/informers/externalversions"
@@ -388,7 +390,8 @@ func (c *LWSController) constructModelServing(lws *lwsv1.LeaderWorkerSet) *workl
 			},
 		},
 		Spec: workloadv1alpha1.ModelServingSpec{
-			Replicas: &replicas,
+			Replicas:        &replicas,
+			RolloutStrategy: convertRolloutStrategy(lws.Spec.RolloutStrategy, replicas),
 			Plugins: []workloadv1alpha1.PluginSpec{
 				{
 					Name: msplugins.LWSLabelsPluginName,
@@ -407,6 +410,28 @@ func (c *LWSController) constructModelServing(lws *lwsv1.LeaderWorkerSet) *workl
 	// Keep the plugin chain stable through size=1 transitions. LWS retains a
 	// worker template at size=1, so discovery also applies to its single Pod.
 	return ms
+}
+
+func convertRolloutStrategy(strategy lwsv1.RolloutStrategy, replicas int32) *workloadv1alpha1.RolloutStrategy {
+	config := strategy.RollingUpdateConfiguration
+	if config == nil {
+		return nil
+	}
+	maxUnavailable, maxSurge := config.MaxUnavailable, config.MaxSurge
+	if replicas > 0 && maxUnavailable.Type == intstr.Int {
+		maxUnavailable.IntVal = min(maxUnavailable.IntVal, replicas)
+	}
+	converted := &workloadv1alpha1.RollingUpdateConfiguration{
+		MaxUnavailable: &maxUnavailable,
+		MaxSurge:       &maxSurge,
+	}
+	if partition := ptr.Deref(config.Partition, 0); partition > 0 {
+		converted.Partition = ptr.To(intstr.FromInt32(min(partition, replicas)))
+	}
+	return &workloadv1alpha1.RolloutStrategy{
+		Type:                       workloadv1alpha1.ServingGroupRollingUpdate,
+		RollingUpdateConfiguration: converted,
+	}
 }
 
 func (c *LWSController) updateLWSStatus(ctx context.Context, lws *lwsv1.LeaderWorkerSet, ms *workloadv1alpha1.ModelServing) error {

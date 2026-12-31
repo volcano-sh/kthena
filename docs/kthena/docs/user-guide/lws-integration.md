@@ -38,6 +38,7 @@ When Kthena's LWS integration is enabled:
 | `spec.leaderWorkerTemplate.leaderTemplate` | `spec.template.roles.EntryTemplate` | Parsed as Leader role definition. If nil, `workerTemplate` is used as Entry Pod. |
 | `spec.leaderWorkerTemplate.workerTemplate` | `spec.template.roles.WorkerTemplate` | Parsed as Worker role definition. |
 | `spec.leaderWorkerTemplate.size` | `spec.template.roles[].workerReplicas` | Worker count is `Size - 1`. Newly generated ModelServings declare `headless-service` at creation, including size 1, and retain that declaration when size changes. |
+| `spec.rolloutStrategy.rollingUpdateConfiguration` | `spec.rolloutStrategy.rollingUpdateConfiguration` | Maps `partition`, `maxUnavailable` and `maxSurge`. Integer `partition` and `maxUnavailable` values above `replicas` are capped at `replicas`. |
 | `spec.startupPolicy` | Startup Policy | Maps startup order policy (e.g., `LeaderFirst`). |
 
 </div>
