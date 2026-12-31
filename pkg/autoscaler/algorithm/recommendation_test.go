@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 func TestGetRecommendedInstances(t *testing.T) {
@@ -514,6 +515,36 @@ func TestGetRecommendedInstancesWithUnavailableMetric(t *testing.T) {
 				CurrentInstancesCount: 4,
 				MetricTargets:         Metrics{"queue": 10, "cache": 0.8},
 				ExternalMetrics:       Metrics{"queue": tt.load},
+			}
+			recommended, skip := alg.GetRecommendedInstances()
+			assert.False(t, skip)
+			assert.Equal(t, tt.want, recommended)
+		})
+	}
+}
+
+// The partial value counts as an unavailable metric for scale-down, even when
+// every metric yields a recommendation.
+func TestGetRecommendedInstancesWithPartialExternalMetric(t *testing.T) {
+	tests := []struct {
+		name    string
+		load    float64
+		partial sets.Set[string]
+		want    int32
+	}{
+		{name: "hold on a downscale signal", load: 10, partial: sets.New("queue"), want: 4},
+		{name: "allow an upscale signal", load: 60, partial: sets.New("queue"), want: 6},
+		{name: "scale down on a complete value", load: 10, want: 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			alg := RecommendedInstancesAlgorithm{
+				MinInstances:           1,
+				MaxInstances:           10,
+				CurrentInstancesCount:  4,
+				MetricTargets:          Metrics{"queue": 10, "requests": 10},
+				ExternalMetrics:        Metrics{"queue": tt.load, "requests": 20},
+				PartialExternalMetrics: tt.partial,
 			}
 			recommended, skip := alg.GetRecommendedInstances()
 			assert.False(t, skip)
