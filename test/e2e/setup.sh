@@ -61,6 +61,17 @@ case "${TEST_CATEGORY}" in
     ;;
 esac
 
+case "${TEST_CATEGORY}" in
+  tokenizer|all)
+    # Tagged like the release image so the chart's default repository deploys it.
+    TOKENIZER_IMAGE="${HUB}/kthena-tokenizer:${TAG}"
+    echo "Building tokenizer E2E image"
+    make docker-build-e2e-tokenizer IMG_TOKENIZER="${TOKENIZER_IMAGE}"
+    echo "Loading tokenizer E2E image into Kind cluster"
+    kind load docker-image "${TOKENIZER_IMAGE}" --name "${CLUSTER_NAME}"
+    ;;
+esac
+
 echo "Start to install cert-manager"
 helm upgrade --install cert-manager oci://quay.io/jetstack/charts/cert-manager \
     --version v1.18.2 --namespace cert-manager --create-namespace \
@@ -87,8 +98,8 @@ case "${TEST_CATEGORY}" in
     echo "Start to install LeaderWorkerSet CRDs"
     kubectl_from_url create https://raw.githubusercontent.com/kubernetes-sigs/lws/refs/tags/v0.8.0/charts/lws/crds/leaderworkerset.x-k8s.io_leaderworkersets.yaml
     ;;
-  router)
-    echo "Router tests: no additional CRDs needed"
+  router|tokenizer)
+    echo "${TEST_CATEGORY} tests: no additional CRDs needed"
     ;;
   all|*)
     echo "Start to install Gateway API CRDs"

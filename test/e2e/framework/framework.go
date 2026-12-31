@@ -17,6 +17,7 @@ limitations under the License.
 package framework
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -43,6 +44,10 @@ type KthenaConfig struct {
 	ModelExpressServerAddress string
 	ImageTag                  string
 	ChartPath                 string
+	// TokenizerMode deploys the tokenizer service in "sidecar" or "standalone" mode when set.
+	TokenizerMode string
+	// TokenizerModels maps served model names to their tokenizer sources.
+	TokenizerModels map[string]string
 }
 
 // NewDefaultConfig returns a default configuration for kthena installation
@@ -87,6 +92,18 @@ func InstallKthena(cfg *KthenaConfig) error {
 	}
 	if cfg.ModelExpressServerAddress != "" {
 		args = append(args, "--set", fmt.Sprintf("workload.controllerManager.modelExpressServerAddress=%s", cfg.ModelExpressServerAddress))
+	}
+	if cfg.TokenizerMode != "" {
+		models, err := json.Marshal(cfg.TokenizerModels)
+		if err != nil {
+			return fmt.Errorf("failed to encode tokenizer models: %v", err)
+		}
+		args = append(args,
+			"--set", "networking.kthenaRouter.tokenizerService.enabled=true",
+			"--set", fmt.Sprintf("networking.kthenaRouter.tokenizerService.mode=%s", cfg.TokenizerMode),
+			"--set", fmt.Sprintf("networking.kthenaRouter.tokenizerService.image.tag=%s", cfg.ImageTag),
+			"--set-json", fmt.Sprintf("networking.kthenaRouter.tokenizerService.models=%s", models),
+		)
 	}
 
 	cmd := exec.Command("helm", args...)
@@ -202,12 +219,15 @@ func waitForKthenaDeployments(cfg *KthenaConfig) error {
 }
 
 func kthenaDeployments(cfg *KthenaConfig) []string {
-	deployments := make([]string, 0, 2)
+	deployments := make([]string, 0, 3)
 	if cfg.WorkloadEnabled {
 		deployments = append(deployments, "kthena-controller-manager")
 	}
 	if cfg.NetworkingEnabled {
 		deployments = append(deployments, "kthena-router")
+	}
+	if cfg.TokenizerMode == "standalone" {
+		deployments = append(deployments, "kthena-tokenizer")
 	}
 	return deployments
 }
