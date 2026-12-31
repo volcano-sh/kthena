@@ -26,6 +26,7 @@ import (
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/klog/v2"
 )
@@ -180,9 +181,17 @@ func validateMetricSourceKeys(sources map[string]registryv1.MetricSource, metric
 	return allErrs
 }
 
-// validateTargetRef ensures the target ref kind is ModelServing (or empty) and name is set.
+// validateTargetRef checks that the named target can be resolved as a ModelServing.
 func validateTargetRef(targetRef *corev1.ObjectReference, path *field.Path) field.ErrorList {
 	var allErrs field.ErrorList
+	// As in the autoscaler controller, an omitted apiVersion implies the workload group.
+	if targetRef.APIVersion != "" {
+		gv, err := schema.ParseGroupVersion(targetRef.APIVersion)
+		if err != nil || gv.Group != registryv1.ModelServingKind.Group {
+			allErrs = append(allErrs, field.Invalid(path.Child("apiVersion"), targetRef.APIVersion,
+				fmt.Sprintf("must be a group/version in the %q API group", registryv1.ModelServingKind.Group)))
+		}
+	}
 	if targetRef.Kind != "" && targetRef.Kind != registryv1.ModelServingKind.Kind {
 		allErrs = append(allErrs, field.Invalid(
 			path.Child("kind"),

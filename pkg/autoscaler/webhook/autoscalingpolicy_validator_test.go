@@ -252,6 +252,38 @@ func TestValidateAutoscalingPolicy_DisaggregatedTarget(t *testing.T) {
 	assert.Contains(t, msg, "metricSources must be set on every non-fixed role when metrics are configured")
 }
 
+func TestValidateTargetRefAPIVersion(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		apiVersion string
+		wantErr    bool
+	}{
+		{name: "omitted for backward compatibility"},
+		{name: "ModelServing API group", apiVersion: registryv1.SchemeGroupVersion.String()},
+		{name: "another version in the same group", apiVersion: "workload.serving.volcano.sh/v1beta1"},
+		{name: "core API group", apiVersion: "v1", wantErr: true},
+		{name: "wrong API group", apiVersion: "networking.serving.volcano.sh/v1alpha1", wantErr: true},
+		{name: "malformed API version", apiVersion: "workload.serving.volcano.sh/v1/extra", wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := &registryv1.AutoscalingPolicy{Spec: registryv1.AutoscalingPolicySpec{
+				HomogeneousTarget: &registryv1.HomogeneousTarget{
+					Target: registryv1.Target{TargetRef: corev1.ObjectReference{
+						APIVersion: tt.apiVersion, Kind: registryv1.ModelServingKind.Kind, Name: "model",
+					}},
+				},
+			}}
+			errs := NewAutoscalingPolicyValidator().validateTarget(policy)
+			if tt.wantErr {
+				require.Len(t, errs, 1)
+				assert.Equal(t, "spec.homogeneousTarget.target.targetRef.apiVersion", errs[0].Field)
+			} else {
+				assert.Empty(t, errs)
+			}
+		})
+	}
+}
+
 func TestValidateAutoscalingPolicy_MinMaxReplicas(t *testing.T) {
 	// minReplicas <= maxReplicas is enforced by CRD XValidation
 	// (autoscalingpolicy_types.go + generated CRD), not the webhook.
