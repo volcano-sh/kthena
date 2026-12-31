@@ -79,7 +79,7 @@ func NewMetricCollector(target *v1alpha1.Target, policy *v1alpha1.AutoscalingPol
 
 type HistogramInfo struct {
 	PodStartTime *metav1.Time
-	HistogramMap map[string]*histogram.Snapshot
+	HistogramMap map[string]histogram.Series
 }
 
 type Scope struct {
@@ -118,10 +118,7 @@ func (collector *MetricCollector) UpdateMetrics(
 	unreadyInstancesCountByMetric = make(map[string]int32)
 	readyInstancesMetrics = make(map[string][]algorithm.Metrics)
 
-	pastHistograms, ok := collector.PastHistograms.GetLastUnfreshSnapshot()
-	if !ok {
-		pastHistograms = make(map[string]HistogramInfo)
-	}
+	pastHistograms := collector.PastHistograms.Snapshots()
 	currentHistograms := make(map[string]HistogramInfo)
 
 	// Group pod metrics by identical PodMetricSource (uri/port/selector) so we
@@ -245,7 +242,7 @@ func (collector *MetricCollector) collectPodMetricsGroup(
 	podLister listerv1.PodLister,
 	podSource *v1alpha1.PodMetricSource,
 	specs []podMetricSpec,
-	pastHistograms map[string]HistogramInfo,
+	pastHistograms []map[string]HistogramInfo,
 	currentHistograms map[string]HistogramInfo,
 ) (values map[string]algorithm.Metrics, unreadyPods sets.Set[string], failed bool, err error) {
 	pods, err := util.GetMetricPods(podLister, collector.Scope.Namespace, collector.Target, podSource)
@@ -320,14 +317,12 @@ func (collector *MetricCollector) collectPodMetrics(
 	podSource *v1alpha1.PodMetricSource,
 	wanted map[string][]string,
 	values map[string]float64,
-	pastHistograms map[string]HistogramInfo,
+	pastHistograms []map[string]HistogramInfo,
 	currentHistograms map[string]HistogramInfo,
 ) error {
-	pastHistogramMap := pastHistogramMapForPod(pod, pastHistograms)
-
 	currentHistogramMap := currentHistograms[pod.Name].HistogramMap
 	if currentHistogramMap == nil {
-		currentHistogramMap = make(map[string]*histogram.Snapshot)
+		currentHistogramMap = make(map[string]histogram.Series)
 	}
 
 	body, err := collector.scrapePod(ctx, pod, podSource)
@@ -346,7 +341,11 @@ func (collector *MetricCollector) collectPodMetrics(
 			continue
 		}
 		for _, policyKey := range policyKeys {
-			v, snapshot, gotValue, extractErr := extractMetricFromFamily(mf, pastHistogramMap[policyKey])
+			var history []histogram.Series
+			if mf.GetType() == io_prometheus_client.MetricType_HISTOGRAM {
+				history = pastHistogramSeriesForPod(pod, policyKey, pastHistograms)
+			}
+			v, snapshot, gotValue, extractErr := extractMetricFromFamily(mf, history)
 			if extractErr != nil {
 				return extractErr
 			}
@@ -370,14 +369,19 @@ func (collector *MetricCollector) collectPodMetrics(
 	return nil
 }
 
-// pastHistogramMapForPod returns the previous histogram snapshots for pod, but
-// only when the pod has not restarted since they were recorded.
-func pastHistogramMapForPod(pod *corev1.Pod, pastHistograms map[string]HistogramInfo) map[string]*histogram.Snapshot {
-	pastValue, ok := pastHistograms[pod.Name]
-	if ok && pod.Status.StartTime != nil && pastValue.PodStartTime != nil && pod.Status.StartTime.Equal(pastValue.PodStartTime) {
-		return pastValue.HistogramMap
+// pastHistogramSeriesForPod returns valid scrapes of this metric from the same pod lifetime.
+func pastHistogramSeriesForPod(pod *corev1.Pod, policyKey string, past []map[string]HistogramInfo) []histogram.Series {
+	if pod.Status.StartTime == nil {
+		return nil
 	}
-	return map[string]*histogram.Snapshot{}
+	var history []histogram.Series
+	for _, scrape := range past {
+		info := scrape[pod.Name]
+		if series := info.HistogramMap[policyKey]; series != nil && pod.Status.StartTime.Equal(info.PodStartTime) {
+			history = append(history, series)
+		}
+	}
+	return history
 }
 
 func (collector *MetricCollector) scrapePod(ctx context.Context, pod *corev1.Pod, podSource *v1alpha1.PodMetricSource) (string, error) {
@@ -442,7 +446,7 @@ func parsePrometheusFamilies(body string, wanted map[string][]string) (map[strin
 // extractMetricFromFamily returns the scalar value (and histogram snapshot, when
 // applicable) for mf. Counter and gauge families may contain multiple labeled
 // samples, so their values are summed.
-func extractMetricFromFamily(mf *io_prometheus_client.MetricFamily, pastHistogram *histogram.Snapshot) (value float64, histSnapshot *histogram.Snapshot, found bool, err error) {
+func extractMetricFromFamily(mf *io_prometheus_client.MetricFamily, history []histogram.Series) (value float64, histSnapshot histogram.Series, found bool, err error) {
 	if len(mf.Metric) < 1 {
 		return 0, nil, false, nil
 	}
@@ -471,23 +475,7 @@ func extractMetricFromFamily(mf *io_prometheus_client.MetricFamily, pastHistogra
 		}
 		return value, nil, validSamples > 0, nil
 	case io_prometheus_client.MetricType_HISTOGRAM:
-		// Histogram samples are cumulative bucket sets. Unlike counters/gauges,
-		// labeled histogram series cannot be safely summed after decoding here.
-		metric := mf.Metric[0]
-		hist := metric.GetHistogram()
-		if hist == nil {
-			return 0, nil, false, nil
-		}
-		snapshot := histogram.NewSnapshotOfHistogram(hist)
-		past := histogram.NewDefaultSnapshot()
-		if pastHistogram != nil {
-			past = pastHistogram
-		}
-		quantile, qErr := histogram.QuantileInDiff(util.SloQuantilePercentile, snapshot, past)
-		if qErr != nil {
-			return 0, snapshot, false, qErr
-		}
-		return quantile, snapshot, true, nil
+		return histogram.QuantileForSeries(util.SloQuantilePercentile, mf.Metric, history)
 	default:
 		return 0, nil, false, fmt.Errorf("unsupported metric type %v", mf.GetType())
 	}

@@ -281,6 +281,7 @@ func Test_snapshotSlidingWindow(t *testing.T) {
 	window.getCurrentTimestamp = dateFunc(7)
 	window.Append("abc")
 
+	assert.Equal([]string{"foo", "bar", "quz", "abc"}, window.Snapshots())
 	_, ok = window.GetLastUnfreshSnapshot()
 	assert.False(ok)
 
@@ -290,6 +291,7 @@ func Test_snapshotSlidingWindow(t *testing.T) {
 	assert.True(ok)
 
 	window.getCurrentTimestamp = dateFunc(14)
+	assert.Equal([]string{"bar", "quz", "abc"}, window.Snapshots())
 	last, ok = window.GetLastUnfreshSnapshot()
 	assert.Equal("bar", last)
 	assert.True(ok)
@@ -310,6 +312,7 @@ func Test_snapshotSlidingWindow(t *testing.T) {
 	assert.True(ok)
 
 	window.getCurrentTimestamp = dateFunc(23)
+	assert.Empty(window.Snapshots())
 	_, ok = window.GetLastUnfreshSnapshot()
 	assert.False(ok)
 }
@@ -325,6 +328,7 @@ func Test_snapshotSlidingWindowWithZeroTTL(t *testing.T) {
 	window.getCurrentTimestamp = dateFunc(1)
 	window.Append("foo")
 
+	assert.Empty(window.Snapshots())
 	_, ok = window.GetLastUnfreshSnapshot()
 	assert.False(ok)
 

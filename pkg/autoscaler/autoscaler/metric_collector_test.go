@@ -18,6 +18,7 @@ package autoscaler
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -33,6 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/autoscaler/algorithm"
+	"github.com/volcano-sh/kthena/pkg/autoscaler/histogram"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	corelister "k8s.io/client-go/listers/core/v1"
@@ -329,6 +331,149 @@ request_duration_seconds_count 1
 	// All observations are in the le="1" bucket, so the SLO percentile
 	// extracted from the histogram diff resolves to that upper bound.
 	assert.InDelta(t, 1.0, got, 1e-9)
+}
+
+func durationHistogram(model string, oneSecond, threeSeconds int) string {
+	return fmt.Sprintf(`request_duration_seconds_bucket{model=%[1]q,le="1"} %[2]d
+request_duration_seconds_bucket{model=%[1]q,le="3"} %[3]d
+request_duration_seconds_bucket{model=%[1]q,le="+Inf"} %[3]d
+request_duration_seconds_count{model=%[1]q} %[3]d
+request_duration_seconds_sum{model=%[1]q} %[4]d
+`, model, oneSecond, oneSecond+threeSeconds, oneSecond+3*threeSeconds)
+}
+
+func TestExtractMetricFromFamilyLabeledHistograms(t *testing.T) {
+	const name = "request_duration_seconds"
+	fast := func(count int) string { return durationHistogram("fast", count, 0) }
+	slow := durationHistogram("slow", 0, 1)
+	parse := func(t *testing.T, samples string) *io_prometheus_client.MetricFamily {
+		t.Helper()
+		families, err := parsePrometheusFamilies("# TYPE "+name+" histogram\n"+samples, map[string][]string{name: {name}})
+		require.NoError(t, err)
+		require.NotEmpty(t, families[name].GetMetric())
+		return families[name]
+	}
+
+	for _, tt := range []struct {
+		name, samples string
+	}{
+		{"fast first", fast(1) + slow},
+		{"slow first", slow + fast(1)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, snapshot, found, err := extractMetricFromFamily(parse(t, tt.samples), nil)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.NotNil(t, snapshot)
+			// The 95th percentile of two observations falls in the second bucket.
+			assert.InDelta(t, 3.0, got, 1e-9)
+
+			// Only the fast series gains an observation in the next scrape.
+			got, _, found, err = extractMetricFromFamily(parse(t, slow+fast(2)), []histogram.Series{snapshot})
+			require.NoError(t, err)
+			require.True(t, found)
+			assert.InDelta(t, 1.0, got, 1e-9)
+		})
+	}
+
+	t.Run("weight observations by count", func(t *testing.T) {
+		// The slow series has just one of 21 observations, so p95 is in the fast bucket.
+		got, _, found, err := extractMetricFromFamily(parse(t, slow+fast(20)), nil)
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.InDelta(t, 1.0, got, 1e-9)
+	})
+
+	t.Run("different bucket boundaries", func(t *testing.T) {
+		other := strings.Replace(slow, `le="3"`, `le="4"`, 1)
+		_, snapshot, found, err := extractMetricFromFamily(parse(t, fast(1)+other), nil)
+		require.NoError(t, err)
+		assert.False(t, found)
+		assert.Nil(t, snapshot)
+	})
+
+	t.Run("new label starts with a baseline", func(t *testing.T) {
+		_, past, _, err := extractMetricFromFamily(parse(t, fast(1)), nil)
+		require.NoError(t, err)
+		got, next, found, err := extractMetricFromFamily(parse(t, slow+fast(2)), []histogram.Series{past})
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.InDelta(t, 1.0, got, 1e-9)
+
+		// The new slow observation still counts even though the fast series disappeared.
+		got, _, found, err = extractMetricFromFamily(parse(t, durationHistogram("slow", 0, 2)), []histogram.Series{past, next})
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.InDelta(t, 3.0, got, 1e-9)
+	})
+
+	t.Run("all labels replaced", func(t *testing.T) {
+		_, past, _, err := extractMetricFromFamily(parse(t, slow), nil)
+		require.NoError(t, err)
+		_, next, found, err := extractMetricFromFamily(parse(t, fast(10)), []histogram.Series{past})
+		require.NoError(t, err)
+		assert.False(t, found)
+		require.NotEmpty(t, next)
+		got, _, found, err := extractMetricFromFamily(parse(t, fast(11)), []histogram.Series{past, next})
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.InDelta(t, 1.0, got, 1e-9)
+	})
+
+	t.Run("counter reset within the window", func(t *testing.T) {
+		_, first, _, err := extractMetricFromFamily(parse(t, fast(10)+slow), nil)
+		require.NoError(t, err)
+		slowTwo := durationHistogram("slow", 0, 2)
+		got, second, found, err := extractMetricFromFamily(parse(t, fast(1)+slowTwo), []histogram.Series{first})
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.InDelta(t, 3.0, got, 1e-9)
+		// Count the fast observations after the reset, even though its total now exceeds the old one.
+		got, _, found, err = extractMetricFromFamily(parse(t, fast(21)+slowTwo), []histogram.Series{first, second})
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.InDelta(t, 1.0, got, 1e-9)
+	})
+}
+
+func TestUpdateMetricsLabeledHistogramDuringWindowWarmup(t *testing.T) {
+	const name = "request_duration_seconds"
+	scrapes := []string{
+		durationHistogram("fast", 1, 0),
+		durationHistogram("fast", 2, 0) + durationHistogram("slow", 0, 100),
+		durationHistogram("fast", 2, 0) + durationHistogram("slow", 0, 101),
+	}
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "# TYPE "+name+" histogram\n"+scrapes[requests.Add(1)-1])
+	}))
+	t.Cleanup(server.Close)
+	u, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	port, err := strconv.Atoi(u.Port())
+	require.NoError(t, err)
+
+	start := metav1.Now()
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "default", Labels: map[string]string{
+			workload.ModelServingNameLabelKey: "model", workload.EntryLabelKey: "true",
+		}},
+		Status: corev1.PodStatus{StartTime: &start, Phase: corev1.PodRunning, PodIP: u.Hostname(),
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+	}
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	require.NoError(t, indexer.Add(pod))
+	lister := corelister.NewPodLister(indexer)
+	collector := NewMetricCollector(
+		&workload.Target{TargetRef: corev1.ObjectReference{Namespace: "default", Name: "model"}},
+		&workload.AutoscalingPolicy{}, algorithm.Metrics{name: 1},
+	)
+	sources := map[string]workload.MetricSource{name: {Pod: &workload.PodMetricSource{Name: name, Port: int32(port)}}}
+	for i, want := range []float64{1, 1, 3} {
+		_, ready, _, err := collector.UpdateMetrics(context.Background(), lister, sources)
+		require.NoError(t, err)
+		require.Equal(t, []algorithm.Metrics{{name: want}}, ready[name], "scrape %d", i+1)
+	}
 }
 
 func TestParsePrometheusFamiliesReturnsErrorOnMalformedPayload(t *testing.T) {
