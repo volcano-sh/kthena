@@ -49,6 +49,8 @@ class BlockStored(KVCacheEvent):
     token_ids: list[int]
     block_size: int
     lora_id: Optional[int]
+    medium: Optional[str] = None
+    lora_name: Optional[str] = None
 
 
 class BlockRemoved(KVCacheEvent):
@@ -73,6 +75,7 @@ class MapBlockStored(msgspec.Struct, omit_defaults=True, gc=False, tag="BlockSto
     block_size: int = 0
     lora_id: Optional[int] = None
     medium: Optional[str] = None
+    lora_name: Optional[str] = None
     extra_keys: Optional[list[Any]] = None
 
 
@@ -282,6 +285,7 @@ class VLLMZMQSubscriber:
                     block_size=event.block_size,
                     lora_id=event.lora_id,
                     extra_keys=getattr(event, "extra_keys", None),
+                    lora_name=event.lora_name,
                 )
                 event_type = EventType.VLLM_BLOCK_STORED
 

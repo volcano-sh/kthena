@@ -49,6 +49,7 @@ class VLLMBlockStoredEvent:
     # One entry per block: the extra keys the engine hashes the block with,
     # such as the media items it holds, or None.
     extra_keys: Optional[List[Any]] = None
+    lora_name: Optional[str] = None
 
 
 @dataclass

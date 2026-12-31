@@ -106,9 +106,9 @@ Inference engines emit three event types over ZMQ, which the Kthena Runtime side
 
 | Event | vLLM Payload Fields | SGLang Payload Fields | Runtime Action |
 | --- | --- | --- | --- |
-| **`BlockStored`** | `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`, `lora_id`, `extra_keys` (one entry per block, carrying media items, LoRA names, etc.) | `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`, `lora_id`, `medium` | Resolve parent standardized hash, compute chained standardized hashes, record `engine_hash -> std_hash` mapping, and publish ownership (`stored`). |
+| **`BlockStored`** | `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`, `lora_id`, `lora_name`, `extra_keys` (one entry per block, carrying media items, LoRA names, etc.) | `block_hashes`, `parent_block_hash`, `token_ids`, `block_size`, `lora_id`, `medium` | Resolve parent standardized hash, compute chained standardized hashes, record `engine_hash -> std_hash` mapping, and publish ownership (`stored`). |
 | **`BlockRemoved`** | `block_hashes` | `block_hashes`, `medium` | Translate each `engine_hash` back to its `std_hash` via local/Redis mapping and remove ownership (`removed`). |
-| **`AllBlocksCleared`** | *(none)* | *(none)* | Clear all indexed blocks owned by this pod for the model (`cleared`) and drop mappings. |
+| **`AllBlocksCleared`** | *(none)* | *(none)* | Clear all indexed blocks owned by this pod (`cleared`) and drop mappings. |
 
 #### How the Runtime Converts `BlockStored` Events
 
@@ -118,6 +118,7 @@ Because each inference engine computes its own internal `block_hashes` (with eng
    - **SGLang Version Requirement**: Prefix-chained matching requires **SGLang v0.5.6 or later**. From v0.4.7.post1 through v0.5.5, SGLang emits `parent_block_hash = None` for the first page of every radix tree node (fixed in `sgl-project/sglang#13488`), which causes the sidecar to start a fresh chain at each node so only the first radix node of a prompt can match.
 2. **Multimodal Key Extraction**: For each block, `multimodal_block_keys` extracts `(identifier, offset)` pairs from `extra_keys` (accepting both tagged `("mm", identifier, offset)` and untagged `(identifier, offset)` formats while ignoring non-media keys such as LoRA names or cache salts).
 3. **Chained Standardization & Mapping**: `standardize_block_hashes` splits `token_ids` evenly across `engine_hashes`, computes the chained `std_hash` for each block (Section 3), and records `engine_hash -> std_hash` so subsequent continuations and `BlockRemoved` events can be translated cleanly.
+4. **LoRA Adapters (vLLM)**: The router looks up LoRA requests by adapter name, so blocks with a `lora_name` are indexed under that name instead of the base model. vLLM before v0.14.0 only sends `lora_id`; its LoRA blocks are not indexed.
 
 Both coordination backends below expose the exact same ownership shape (`blockHash -> owner(podName.namespace) -> unixSeconds`) to the router's scoring path, so freshness filtering and scoring logic are completely shared.
 
@@ -141,7 +142,7 @@ In Redis mode (`KV_EVENT_SYNC_MODE=redis` on the sidecar), Redis acts as the sha
      }
      ```
 2. **Engine-to-Standardized Hash Mapping (Redis String, TTL = 24h / `86400s`)** — private to the runtime sidecar (routers never read these keys; they only query `matrix:kv:block:*`):
-   - **vLLM Key**: `vllm:kv:block:{pod_identifier}@{engine_hash}` -> `"{std_hash}"`
+   - **vLLM Key**: `vllm:kv:block:{pod_identifier}@{engine_hash}` -> `"{std_hash}"`, or `"{std_hash}@{lora_name}"` for blocks of a LoRA adapter
    - **SGLang Key**: `sglang:kv:block:{pod_identifier}@{engine_hash}` -> `"{std_hash}"`
    - **Why this mapping is needed**: Engines only report their internal `engine_hash` in subsequent events, not the full token history:
      - On **`BlockRemoved`**, the engine sends only `block_hashes` (no `token_ids`), so the sidecar cannot recompute `std_hash` and must look it up to `HDEL` the pod from `matrix:kv:block:{model}@{std_hash}`.
@@ -153,7 +154,7 @@ In Redis mode (`KV_EVENT_SYNC_MODE=redis` on the sidecar), Redis acts as the sha
 - **Write Path (Sidecar)**:
   - `BlockStored`: Single Redis pipeline executing `SET` + `EXPIRE 86400` on mapping keys and `HSET` on matrix keys.
   - `BlockRemoved`: Resolves each `engine_hash` to `std_hash` and pipelines `HDEL` (matrix) + `DEL` (mapping).
-  - `AllBlocksCleared`: Scans `matrix:kv:block:{model}@*` and removes the pod's field via `HDEL`.
+  - `AllBlocksCleared`: Scans `matrix:kv:block:*` and removes the pod's field via `HDEL`, which covers the base model and its LoRA adapters.
 - **Read Path (Router)**:
   - `queryRedisForBlocks` executes a single Redis pipeline of `HGETALL` commands for all prompt block hashes with a `5s` timeout.
 - **Stale Field GC (Router)**:
@@ -210,10 +211,6 @@ sequenceDiagram
    - **Reverse index**: `ownerBlocks[{owner, model}][std_hash] = unix_ts` for fast `cleared`, pod removal, and eviction.
    - **Timestamp Clamping**: `clampStoreTime` caps incoming timestamps at router receive time (`now`) to bound future retention so a skewed or future timestamp cannot pin entries past the 24h GC window. Note that clamping is a retention bound rather than a restart-safety guarantee: if an old block is reported after a restart with a future timestamp, clamping replaces it with `now`, which still satisfies `now > startedAt` in `freshOwners`.
    - **Per-Pod Cap & Oldest-First Eviction**: `ownerTotals[owner]` is bounded by `maxBlocksPerPod` (default `1,048,576` = $2^{20}$ blocks, ~16.7M tokens at block size 16). At capacity, `evictOldestLocked` evicts the oldest 10% (`max(1, cap/10)`) across all models for that pod in a single pass.
-   - **LoRA Known Limitation (Both Modes)**: Although `MemoryKVCacheManager._std_refs` reference-counts engine hashes per `(model, std_hash)` so overlapping prefixes are not removed prematurely on eviction, LoRA-aware KV routing is currently a **known limitation** in both Redis and memory modes:
-     - The runtime sidecar indexes every block under `state.model_name` (the base model) and ignores `lora_id`.
-     - For LoRA requests, the router queries the index with `UpstreamModel` set to the LoRA adapter name, so LoRA requests never match and always score `0`.
-     - Conversely, blocks cached by LoRA requests are indexed under the base model with an adapter-agnostic hash even though vLLM keys them by LoRA adapter name, so base-model requests can match LoRA-cached blocks as false hits.
    - **Hourly GC**: `runGC` sweeps entries older than `24h` every `1h`, pruning emptied inner maps.
 
 ### 2.4 Redis Mode vs. Memory Mode Comparison
@@ -506,7 +503,7 @@ Additionally, `TokenizerManager` emits an unsupported-engine failure metric when
 ## 8. Future Enhancements
 
 - **SGLang Multimodal Rendering**: Extend `RenderPrompt` beyond vLLM once SGLang exposes an equivalent prompt-rendering API with multimodal placeholder metadata.
-- **LoRA-Aware Block Indexing and Hashing**: Currently a known limitation in both Redis and memory modes—the sidecar indexes all blocks under the base model name while ignoring `lora_id`, so LoRA requests (queried under the adapter name) always score `0` and base-model requests can falsely hit LoRA-cached blocks. Keying indexed blocks by adapter identity (or incorporating adapter identity into the standardized hash and aligning the lookup model name) is needed to support LoRA workloads accurately.
+- **SGLang LoRA Indexing**: SGLang LoRA blocks are still indexed under the base model name, so LoRA requests score `0` and base-model requests can falsely match them.
 - **Text-Path Prompt-Shaping Fields**: Forward `tools`, `chat_template_kwargs`, and related prompt-shaping fields on the text `/tokenize` path (or route such text requests through `/render`) so text-only requests using them align with engine tokenization.
 - **Faster Redis Matrix GC**: Add key-level TTL renewal or scan more aggressively per GC tick so stale Redis matrix fields from deleted pods are reclaimed predictably at scale.
 - **Incremental Memory-Index GC**: The hourly memory-index GC currently holds the write lock for a full in-memory map sweep (milliseconds at typical scale). If router memory indexes ever grow to tens of millions of entries, this can be evolved to an incremental or sharded sweep.
