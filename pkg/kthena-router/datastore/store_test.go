@@ -33,6 +33,7 @@ import (
 
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -2284,6 +2285,7 @@ func TestAddOrUpdatePod_MetricsPreservedOnUpdate(t *testing.T) {
 			pod.Annotations["kthena.io/engine"] = "vLLM"
 			err := s.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{ms})
 			assert.NoError(t, err)
+			waitForPodScrape(t, s, pod)
 			assert.Equal(t, int64(1), inspector.metricsCalls.Load(), "backend metrics should be fetched on initial pod add")
 			assert.Equal(t, int64(1), inspector.modelsCalls.Load(), "backend models should be fetched on initial pod add")
 			inspector.metricsCalls.Store(0)
@@ -2357,6 +2359,7 @@ func TestAddOrUpdatePod_NewPodStillFetchesMetrics(t *testing.T) {
 	pod.Annotations["kthena.io/engine"] = "vLLM"
 	err := s.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{ms})
 	assert.NoError(t, err)
+	waitForPodScrape(t, s, pod)
 
 	assert.Equal(t, int64(1), inspector.metricsCalls.Load(), "backend.GetPodMetrics must be called for new pods")
 	assert.Equal(t, int64(1), inspector.modelsCalls.Load(), "backend.GetPodModels must be called for new pods")
@@ -2398,6 +2401,7 @@ func TestAddOrUpdatePod_ModelServerChangePreservesMetrics(t *testing.T) {
 	pod.Annotations["kthena.io/engine"] = "vLLM"
 	err := s.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{ms1})
 	assert.NoError(t, err)
+	waitForPodScrape(t, s, pod)
 	assert.Equal(t, int64(1), inspector.metricsCalls.Load(), "backend metrics should be fetched on initial pod add")
 	assert.Equal(t, int64(1), inspector.modelsCalls.Load(), "backend models should be fetched on initial pod add")
 	inspector.metricsCalls.Store(0)
@@ -3587,6 +3591,7 @@ func TestStoreAddOrUpdatePodRecheck(t *testing.T) {
 			err := s.AddOrUpdatePod(pod, []*aiv1alpha1.ModelServer{ms})
 
 			assert.NoError(t, err)
+			waitForPodScrape(t, s, pod)
 			assert.Equal(t, tt.wantRecheck, len(held.recheckCh))
 		})
 	}
@@ -4121,4 +4126,13 @@ func TestSchedulerProfileReferenceEventsFireOnChangeOnly(t *testing.T) {
 	// Deleting the ModelServer fires for the profile it referenced.
 	s.DeleteModelServer(msName)
 	assert.Equal(t, 1, drain(), "the delete must notify the lost reference")
+}
+
+// waitForPodScrape waits for the first scrape that AddOrUpdatePod starts in the
+// background for a new pod.
+func waitForPodScrape(t *testing.T, s Store, pod *corev1.Pod) {
+	t.Helper()
+	info := s.GetPodInfo(utils.GetNamespaceName(pod))
+	require.NotNil(t, info)
+	require.Eventually(t, func() bool { return !info.scraping.Load() }, 5*time.Second, time.Millisecond)
 }
