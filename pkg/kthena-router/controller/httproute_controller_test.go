@@ -662,3 +662,89 @@ func TestHTTPRouteController_SyncHandler_IgnoresStaleGatewayInStore(t *testing.T
 		})
 	}
 }
+
+func TestHTTPRouteController_SyncHandler_ReportsRejectedParents(t *testing.T) {
+	ctx := context.Background()
+	toGateway := func(section string) gatewayv1.ParentReference {
+		return gatewayv1.ParentReference{
+			Namespace:   ptr(gatewayv1.Namespace("default")),
+			Name:        "gateway",
+			SectionName: ptr(gatewayv1.SectionName(section)),
+		}
+	}
+
+	tests := []struct {
+		name       string
+		parentRefs []gatewayv1.ParentReference
+		reasons    []string
+		served     bool
+	}{
+		{
+			name:       "listener does not allow the namespace of the route",
+			parentRefs: []gatewayv1.ParentReference{toGateway("same")},
+			reasons:    []string{"NotAllowedByListeners"},
+		},
+		{
+			name:       "Gateway has no such listener",
+			parentRefs: []gatewayv1.ParentReference{toGateway("missing")},
+			reasons:    []string{"NoMatchingParent"},
+		},
+		{
+			name:       "one listener accepts the route and the other does not",
+			parentRefs: []gatewayv1.ParentReference{toGateway("all"), toGateway("same")},
+			reasons:    []string{"Accepted", "NotAllowedByListeners"},
+			served:     true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gw := newTestGateway("gateway", "default", DefaultGatewayClassName)
+			gw.Spec.Listeners = nil
+			for name, from := range map[string]gatewayv1.FromNamespaces{"all": gatewayv1.NamespacesFromAll, "same": gatewayv1.NamespacesFromSame} {
+				gw.Spec.Listeners = append(gw.Spec.Listeners, gatewayv1.Listener{
+					Name: gatewayv1.SectionName(name), Port: 80, Protocol: gatewayv1.HTTPProtocolType,
+					AllowedRoutes: &gatewayv1.AllowedRoutes{Namespaces: &gatewayv1.RouteNamespaces{From: ptr(from)}},
+				})
+			}
+			httpRoute := &gatewayv1.HTTPRoute{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "route"},
+				Spec:       gatewayv1.HTTPRouteSpec{CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: tt.parentRefs}},
+				Status: gatewayv1.HTTPRouteStatus{RouteStatus: gatewayv1.RouteStatus{Parents: []gatewayv1.RouteParentStatus{{
+					ParentRef:      tt.parentRefs[0],
+					ControllerName: gatewayv1.GatewayController(ControllerName),
+					Conditions: []metav1.Condition{{
+						Type: string(gatewayv1.RouteConditionAccepted), Status: metav1.ConditionTrue, Reason: string(gatewayv1.RouteReasonAccepted),
+					}},
+				}}}},
+			}
+			gatewayClient := gatewayfake.NewSimpleClientset() //nolint:staticcheck
+			_, err := gatewayClient.GatewayV1().Gateways("default").Create(ctx, gw, metav1.CreateOptions{})
+			require.NoError(t, err)
+			_, err = gatewayClient.GatewayV1().HTTPRoutes("team-a").Create(ctx, httpRoute, metav1.CreateOptions{})
+			require.NoError(t, err)
+
+			gatewayInformerFactory := gatewayinformers.NewSharedInformerFactory(gatewayClient, 0)
+			store := datastore.New()
+			ctrl, err := NewHTTPRouteController(gatewayInformerFactory, kubeinformers.NewSharedInformerFactory(kubefake.NewSimpleClientset(), 0), store, gatewayClient)
+			require.NoError(t, err)
+			stop := make(chan struct{})
+			defer close(stop)
+			gatewayInformerFactory.Start(stop)
+			require.True(t, cache.WaitForCacheSync(stop, ctrl.httpRouteSynced, ctrl.gatewaySynced))
+
+			require.NoError(t, ctrl.syncHandler("team-a/route"))
+			assert.Equal(t, tt.served, store.GetHTTPRoute("team-a/route") != nil)
+
+			updated, err := gatewayClient.GatewayV1().HTTPRoutes("team-a").Get(ctx, "route", metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Len(t, updated.Status.Parents, len(tt.parentRefs))
+			got := map[string]string{}
+			for _, parent := range updated.Status.Parents {
+				got[string(*parent.ParentRef.SectionName)] = parent.Conditions[0].Reason
+			}
+			for i, parentRef := range tt.parentRefs {
+				assert.Equal(t, tt.reasons[i], got[string(*parentRef.SectionName)])
+			}
+		})
+	}
+}
