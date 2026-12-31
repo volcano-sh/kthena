@@ -20,6 +20,8 @@ import (
 	"container/heap"
 	"context"
 	"errors"
+	"math"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -122,13 +124,45 @@ type FairnessPrioritySource interface {
 	GetRequestCount(user, model string) (int, error)
 }
 
+// MaxAuthenticatedFairnessPriority bounds finite authenticated fairness scores and
+// per-request cost offsets strictly below the unauthenticated sentinel (math.MaxFloat64).
+const MaxAuthenticatedFairnessPriority = math.MaxFloat64 / 2
+
+// ClampNonNegativePriority clamps non-finite or negative priority values into
+// [0, MaxAuthenticatedFairnessPriority]. NaN, negative values, and -Inf clamp to 0;
+// +Inf and finite values exceeding the cap saturate at MaxAuthenticatedFairnessPriority.
+func ClampNonNegativePriority(v float64) float64 {
+	if math.IsNaN(v) || v < 0 {
+		return 0
+	}
+	if math.IsInf(v, 1) || v > MaxAuthenticatedFairnessPriority {
+		return MaxAuthenticatedFairnessPriority
+	}
+	return v
+}
+
+// AddBoundedPriority sums two priority terms and saturates at MaxAuthenticatedFairnessPriority.
+func AddBoundedPriority(a, b float64) float64 {
+	return ClampNonNegativePriority(ClampNonNegativePriority(a) + ClampNonNegativePriority(b))
+}
+
+// MulBoundedPriority multiplies two priority factors and saturates at MaxAuthenticatedFairnessPriority.
+func MulBoundedPriority(a, b float64) float64 {
+	a = ClampNonNegativePriority(a)
+	b = ClampNonNegativePriority(b)
+	if a == 0 || b == 0 {
+		return 0
+	}
+	return ClampNonNegativePriority(a * b)
+}
+
 func CalculateFairnessPriority(source FairnessPrioritySource, userID, modelName string, tokenWeight, requestNumWeight float64) (float64, error) {
 	tokenCount, err := source.GetTokenCount(userID, modelName)
 	if err != nil {
 		return 0, err
 	}
 
-	priority := tokenWeight * tokenCount
+	priority := MulBoundedPriority(tokenWeight, tokenCount)
 	if requestNumWeight == 0 {
 		return priority, nil
 	}
@@ -138,16 +172,17 @@ func CalculateFairnessPriority(source FairnessPrioritySource, userID, modelName 
 		return 0, err
 	}
 
-	return priority + requestNumWeight*float64(requestCount), nil
+	return AddBoundedPriority(priority, MulBoundedPriority(requestNumWeight, float64(requestCount))), nil
 }
 
 // Request represents a request item in the priority queue
 type Request struct {
-	UserID       string  // User ID for fairness scheduling
-	ModelName    string  // Target model for per-model fair queuing
-	SessionID    string  // Session identifier for multi-turn conversations
-	Priority     float64 // Priority (lower value means higher priority)
-	SessionBoost bool    // Whether this request has session priority boost (recently completed session)
+	UserID         string  // User ID for fairness scheduling
+	ModelName      string  // Target model for per-model fair queuing
+	SessionID      string  // Session identifier for multi-turn conversations
+	Priority       float64 // Priority (lower value means higher priority)
+	PriorityOffset float64 // Per-request priority offset (e.g., estimated request cost) preserved across refreshes
+	SessionBoost   bool    // Whether this request has session priority boost (recently completed session)
 	// LastTurnCompletedAt is the time the session's previous turn completed, captured
 	// when the request is boosted. Boosted requests are ordered by this timestamp
 	// (most recent first) so the session with the warmest prefix cache runs first.
@@ -225,6 +260,13 @@ type RequestPriorityQueue struct {
 	// Priority refresh (Phase 2)
 	tokenTracker TokenTracker // Optional; when set, enables dequeue-time priority refresh
 
+	// Per-user FIFO queues in fairness mode (!sessionBoost). At most one head request
+	// per UserID sits in heap so cross-user priority comparisons remain strictly transitive
+	// while same-user requests stay FIFO by arrival time.
+	userHeads   map[string]*Request
+	userTails   map[string][]*Request
+	queuedCount atomic.Int64
+
 	// Session-boost mode (enabled via FairnessQueueConfig.SessionBoostEnabled).
 	// When sessionBoost is true the queue orders requests by session boost instead
 	// of per-user fairness, and dequeues using backend backpressure.
@@ -272,14 +314,61 @@ func NewRequestPriorityQueueWithConfig(metricsInstance *metrics.Metrics, cfg Fai
 		pq.releaseCh = make(chan struct{}, 1)
 		pq.recheckCh = make(chan struct{}, 1)
 		pq.backendChecker = checker
-	} else if cfg.MaxConcurrent > 0 {
-		pq.sem = make(chan struct{}, cfg.MaxConcurrent)
+	} else {
+		pq.userHeads = make(map[string]*Request)
+		pq.userTails = make(map[string][]*Request)
+		if cfg.MaxConcurrent > 0 {
+			pq.sem = make(chan struct{}, cfg.MaxConcurrent)
+		}
 	}
 	return pq
 }
 
-// Implement heap.Interface methods
-func (pq *RequestPriorityQueue) Len() int { return len(pq.heap) }
+// fairnessHeapAdapter implements heap.Interface over pq.heap for fairness mode, where
+// pq.heap contains at most one head request per UserID so Less is strictly transitive.
+type fairnessHeapAdapter struct {
+	pq *RequestPriorityQueue
+}
+
+func (h fairnessHeapAdapter) Len() int { return len(h.pq.heap) }
+
+func (h fairnessHeapAdapter) Less(i, j int) bool {
+	a, b := h.pq.heap[i], h.pq.heap[j]
+	if a.Priority != b.Priority {
+		return a.Priority < b.Priority
+	}
+	if !a.RequestTime.Equal(b.RequestTime) {
+		return a.RequestTime.Before(b.RequestTime)
+	}
+	return a.UserID < b.UserID
+}
+
+func (h fairnessHeapAdapter) Swap(i, j int) {
+	h.pq.heap[i], h.pq.heap[j] = h.pq.heap[j], h.pq.heap[i]
+}
+
+func (h fairnessHeapAdapter) Push(x interface{}) {
+	h.pq.heap = append(h.pq.heap, x.(*Request))
+}
+
+func (h fairnessHeapAdapter) Pop() interface{} {
+	n := len(h.pq.heap)
+	if n == 0 {
+		return nil
+	}
+	item := h.pq.heap[n-1]
+	h.pq.heap[n-1] = nil
+	h.pq.heap = h.pq.heap[:n-1]
+	return item
+}
+
+// Implement heap.Interface methods (used directly by session-boost mode; Len returns total waiting items).
+func (pq *RequestPriorityQueue) Len() int {
+	if pq.sessionBoost {
+		return len(pq.heap)
+	}
+	return int(pq.queuedCount.Load())
+}
 
 func (pq *RequestPriorityQueue) Less(i, j int) bool {
 	// Session-boost mode: boosted requests outrank others. Among boosted requests,
@@ -330,7 +419,95 @@ func (pq *RequestPriorityQueue) Pop() interface{} {
 	return item
 }
 
+func (pq *RequestPriorityQueue) heapInterfaceLocked() heap.Interface {
+	if pq.sessionBoost {
+		return pq
+	}
+	return fairnessHeapAdapter{pq: pq}
+}
+
+func (pq *RequestPriorityQueue) insertTailByTimeLocked(userID string, r *Request) {
+	tails := pq.userTails[userID]
+	if len(tails) == 0 || !r.RequestTime.Before(tails[len(tails)-1].RequestTime) {
+		pq.userTails[userID] = append(tails, r)
+		return
+	}
+	idx := sort.Search(len(tails), func(i int) bool {
+		return r.RequestTime.Before(tails[i].RequestTime)
+	})
+	tails = append(tails, nil)
+	copy(tails[idx+1:], tails[idx:])
+	tails[idx] = r
+	pq.userTails[userID] = tails
+}
+
+func (pq *RequestPriorityQueue) replaceHeadLocked(oldHead, newHead *Request) {
+	pq.userHeads[newHead.UserID] = newHead
+	for idx, item := range pq.heap {
+		if item == oldHead {
+			pq.heap[idx] = newHead
+			heap.Fix(fairnessHeapAdapter{pq: pq}, idx)
+			return
+		}
+	}
+	heap.Push(fairnessHeapAdapter{pq: pq}, newHead)
+}
+
+func (pq *RequestPriorityQueue) insertFairnessLocked(r *Request, forceHead bool) {
+	if pq.userHeads == nil {
+		pq.userHeads = make(map[string]*Request)
+	}
+	if pq.userTails == nil {
+		pq.userTails = make(map[string][]*Request)
+	}
+	head, exists := pq.userHeads[r.UserID]
+	if !exists {
+		pq.userHeads[r.UserID] = r
+		heap.Push(fairnessHeapAdapter{pq: pq}, r)
+	} else if forceHead || r.RequestTime.Before(head.RequestTime) {
+		pq.userTails[r.UserID] = append([]*Request{head}, pq.userTails[r.UserID]...)
+		pq.replaceHeadLocked(head, r)
+	} else {
+		pq.insertTailByTimeLocked(r.UserID, r)
+	}
+	pq.queuedCount.Add(1)
+	pq.metricIncSize(r.ModelName, r.UserID)
+}
+
+func (pq *RequestPriorityQueue) promoteNextUserHeadLocked(userID string) {
+	tails := pq.userTails[userID]
+	for len(tails) > 0 {
+		next := tails[0]
+		tails[0] = nil
+		tails = tails[1:]
+		if !next.isCancelled() {
+			if len(tails) == 0 {
+				delete(pq.userTails, userID)
+			} else {
+				pq.userTails[userID] = tails
+			}
+			if pq.tokenTracker != nil && pq.config.MaxPriorityRefreshRetries > 0 {
+				if newPri, err := pq.refreshedRequestPriority(next); err == nil {
+					next.Priority = newPri
+				}
+			}
+			pq.userHeads[userID] = next
+			heap.Push(fairnessHeapAdapter{pq: pq}, next)
+			return
+		}
+		pq.queuedCount.Add(-1)
+		pq.metricDecSize(next.ModelName, next.UserID)
+		pq.metricRecordDuration(next.ModelName, next.UserID, time.Since(next.RequestTime))
+		pq.metricIncCancelled(next.ModelName, next.UserID)
+	}
+	delete(pq.userTails, userID)
+	delete(pq.userHeads, userID)
+}
+
 func (pq *RequestPriorityQueue) PushRequest(r *Request) error {
+	if r == nil {
+		return nil
+	}
 	pq.mu.Lock()
 	defer pq.mu.Unlock()
 
@@ -340,24 +517,26 @@ func (pq *RequestPriorityQueue) PushRequest(r *Request) error {
 	default:
 	}
 
-	// In session-boost mode, promote requests whose session recently completed.
-	// Capture the session's completion time so boosted requests can be ordered by
-	// prefix-cache warmth (most recently completed first).
-	if pq.sessionBoost && pq.sessionTracker != nil && r.SessionID != "" {
-		if completedAt, ok := pq.sessionTracker.CompletionTime(r.SessionID); ok {
-			r.SessionBoost = true
-			r.LastTurnCompletedAt = completedAt
+	if pq.sessionBoost {
+		// In session-boost mode, promote requests whose session recently completed.
+		// Capture the session's completion time so boosted requests can be ordered by
+		// prefix-cache warmth (most recently completed first).
+		if pq.sessionTracker != nil && r.SessionID != "" {
+			if completedAt, ok := pq.sessionTracker.CompletionTime(r.SessionID); ok {
+				r.SessionBoost = true
+				r.LastTurnCompletedAt = completedAt
+			}
 		}
-	}
 
-	heap.Push(pq, r)
+		heap.Push(pq, r)
+		pq.metricIncSize(r.ModelName, r.UserID)
 
-	// Update queue size metrics
-	pq.metricIncSize(r.ModelName, r.UserID)
-
-	if r.SessionBoost {
-		klog.V(4).Infof("[SessionBoost] session boost: sessionID=%s promoted, queueLen=%d",
-			r.SessionID, len(pq.heap))
+		if r.SessionBoost {
+			klog.V(4).Infof("[SessionBoost] session boost: sessionID=%s promoted, queueLen=%d",
+				r.SessionID, len(pq.heap))
+		}
+	} else {
+		pq.insertFairnessLocked(r, false)
 	}
 
 	// Signal that a new item is available
@@ -375,10 +554,15 @@ func (pq *RequestPriorityQueue) popWhenAvailable(ctx context.Context) (*Request,
 	for {
 		pq.mu.Lock()
 		if len(pq.heap) > 0 {
-			req := heap.Pop(pq).(*Request)
+			h := pq.heapInterfaceLocked()
+			req := heap.Pop(h).(*Request)
 
 			// Skip cancelled/timed-out requests
 			if req.isCancelled() {
+				if !pq.sessionBoost {
+					pq.queuedCount.Add(-1)
+					pq.promoteNextUserHeadLocked(req.UserID)
+				}
 				pq.metricDecSize(req.ModelName, req.UserID)
 				pq.metricRecordDuration(req.ModelName, req.UserID, time.Since(req.RequestTime))
 				pq.metricIncCancelled(req.ModelName, req.UserID)
@@ -388,13 +572,7 @@ func (pq *RequestPriorityQueue) popWhenAvailable(ctx context.Context) (*Request,
 
 			// Bounded priority refresh: re-evaluate root priority at dequeue time
 			if pq.tokenTracker != nil && pq.config.MaxPriorityRefreshRetries > 0 {
-				newPri, err := CalculateFairnessPriority(
-					pq.tokenTracker,
-					req.UserID,
-					req.ModelName,
-					pq.config.TokenWeight,
-					pq.config.RequestNumWeight,
-				)
+				newPri, err := pq.refreshedRequestPriority(req)
 				if err == nil && newPri != req.Priority {
 					req.Priority = newPri
 					// Check if this request should still be dequeued
@@ -404,7 +582,7 @@ func (pq *RequestPriorityQueue) popWhenAvailable(ctx context.Context) (*Request,
 							pq.metrics.IncFairnessQueuePriorityRefresh(req.ModelName)
 						}
 						if refreshRetries >= pq.config.MaxPriorityRefreshRetries {
-							heap.Push(pq, req)
+							heap.Push(h, req)
 							if pq.shouldRebuildLocked() {
 								pq.rebuildHeap()
 								if pq.metrics != nil {
@@ -416,11 +594,16 @@ func (pq *RequestPriorityQueue) popWhenAvailable(ctx context.Context) (*Request,
 							continue
 						}
 						// Reinsert with updated priority and retry
-						heap.Push(pq, req)
+						heap.Push(h, req)
 						pq.mu.Unlock()
 						continue
 					}
 				}
+			}
+
+			if !pq.sessionBoost {
+				pq.queuedCount.Add(-1)
+				pq.promoteNextUserHeadLocked(req.UserID)
 			}
 
 			// Update fairness queue size metrics and record queue duration
@@ -462,6 +645,24 @@ func (pq *RequestPriorityQueue) shouldRebuildLocked() bool {
 	return pq.config.RebuildThreshold <= 0 || len(pq.heap) <= pq.config.RebuildThreshold
 }
 
+func sanitizedPriorityOffset(offset float64) float64 {
+	return ClampNonNegativePriority(offset)
+}
+
+func (pq *RequestPriorityQueue) refreshedRequestPriority(req *Request) (float64, error) {
+	historicalPri, err := CalculateFairnessPriority(
+		pq.tokenTracker,
+		req.UserID,
+		req.ModelName,
+		pq.config.TokenWeight,
+		pq.config.RequestNumWeight,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return AddBoundedPriority(historicalPri, sanitizedPriorityOffset(req.PriorityOffset)), nil
+}
+
 // rebuildHeap refreshes priorities for all queued items and rebuilds the heap.
 // Caller must hold pq.mu.
 func (pq *RequestPriorityQueue) rebuildHeap() {
@@ -469,17 +670,22 @@ func (pq *RequestPriorityQueue) rebuildHeap() {
 		return
 	}
 	for _, req := range pq.heap {
-		if newPri, err := CalculateFairnessPriority(
-			pq.tokenTracker,
-			req.UserID,
-			req.ModelName,
-			pq.config.TokenWeight,
-			pq.config.RequestNumWeight,
-		); err == nil {
+		if newPri, err := pq.refreshedRequestPriority(req); err == nil {
 			req.Priority = newPri
 		}
 	}
-	heap.Init(pq)
+	if pq.sessionBoost {
+		heap.Init(pq)
+		return
+	}
+	for _, tails := range pq.userTails {
+		for _, req := range tails {
+			if newPri, err := pq.refreshedRequestPriority(req); err == nil {
+				req.Priority = newPri
+			}
+		}
+	}
+	heap.Init(fairnessHeapAdapter{pq: pq})
 }
 
 func (pq *RequestPriorityQueue) requeueRequest(req *Request) {
@@ -496,8 +702,12 @@ func (pq *RequestPriorityQueue) requeueRequest(req *Request) {
 		return
 	default:
 	}
-	heap.Push(pq, req)
-	pq.metricIncSize(req.ModelName, req.UserID)
+	if pq.sessionBoost {
+		heap.Push(pq, req)
+		pq.metricIncSize(req.ModelName, req.UserID)
+	} else {
+		pq.insertFairnessLocked(req, true)
+	}
 	pq.mu.Unlock()
 	select {
 	case pq.notifyCh <- struct{}{}:
@@ -613,6 +823,14 @@ func (pq *RequestPriorityQueue) Close() {
 	// concurrent PushRequest calls cannot add work after shutdown begins.
 	pending := pq.heap
 	pq.heap = nil
+	if !pq.sessionBoost {
+		for _, tails := range pq.userTails {
+			pending = append(pending, tails...)
+		}
+		pq.userHeads = nil
+		pq.userTails = nil
+		pq.queuedCount.Store(0)
+	}
 	for _, req := range pending {
 		pq.metricDecSize(req.ModelName, req.UserID)
 	}
