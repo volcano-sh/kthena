@@ -221,7 +221,7 @@ func (c *ModelServerController) syncModelServerHandler(key string) error {
 
 	pods := make(sets.Set[types.NamespacedName], len(podList))
 	for _, pod := range podList {
-		if isPodReady(pod) {
+		if isPodReady(pod) || pod.DeletionTimestamp != nil {
 			pods.Insert(utils.GetNamespaceName(pod))
 		}
 	}
@@ -237,7 +237,7 @@ func (c *ModelServerController) syncModelServerHandler(key string) error {
 	// new ones.
 	msName := utils.GetNamespaceName(ms)
 	for _, pod := range podList {
-		if !isPodReady(pod) {
+		if !isPodReady(pod) && pod.DeletionTimestamp == nil {
 			continue
 		}
 

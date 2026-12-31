@@ -66,6 +66,17 @@ func (m *modelServer) getPods() []types.NamespacedName {
 	return podNames
 }
 
+func (m *modelServer) getModelServerForPod(podName types.NamespacedName) (*aiv1alpha1.ModelServer, bool) {
+	m.mutex.RLock()
+	defer m.mutex.RUnlock()
+
+	if !m.pods.Has(podName) || m.modelServer == nil {
+		return nil, false
+	}
+
+	return m.modelServer, true
+}
+
 func (m *modelServer) addPod(podName types.NamespacedName) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
