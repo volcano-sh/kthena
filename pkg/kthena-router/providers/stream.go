@@ -55,22 +55,22 @@ func ForwardStream(c *gin.Context, body io.Reader, parser ResponseUsageParser, o
 			if parseResult.HasUsage {
 				klog.V(4).Infof("Parsed usage: %+v", parseResult.Usage)
 				latestUsage, hasLatestUsage = parseResult.Usage, true
-				if parseResult.SuppressLine {
-					return true
+			}
+			// Suppressing a usage line must not discard a read error returned with it.
+			if !parseResult.SuppressLine {
+				n, writeErr := w.Write(line)
+				if writeErr != nil {
+					klog.Errorf("error writing stream body: %v", writeErr)
+					streamErr = writeErr
+					return false
 				}
+				if n != len(line) {
+					klog.Errorf("error writing stream body: %v", io.ErrShortWrite)
+					streamErr = io.ErrShortWrite
+					return false
+				}
+				parser.RecordStreamLineWritten(string(line))
 			}
-			n, writeErr := w.Write(line)
-			if writeErr != nil {
-				klog.Errorf("error writing stream body: %v", writeErr)
-				streamErr = writeErr
-				return false
-			}
-			if n != len(line) {
-				klog.Errorf("error writing stream body: %v", io.ErrShortWrite)
-				streamErr = io.ErrShortWrite
-				return false
-			}
-			parser.RecordStreamLineWritten(string(line))
 		}
 		if err != nil {
 			if err != io.EOF {
