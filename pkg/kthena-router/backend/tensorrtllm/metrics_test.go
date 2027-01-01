@@ -145,11 +145,18 @@ func TestGetPodMetrics(t *testing.T) {
 		{
 			name:   "parses valid iter stats",
 			status: http.StatusOK,
-			body: `[{
-				"numActiveRequests": 2,
-				"numQueuedRequests": 5,
-				"kvCacheStats": {"usedNumBlocks": 20, "maxNumBlocks": 100}
-			}]`,
+			body: `[
+				{
+					"numActiveRequests": 1,
+					"numQueuedRequests": 3,
+					"kvCacheStats": {"usedNumBlocks": 10, "maxNumBlocks": 100}
+				},
+				{
+					"numActiveRequests": 2,
+					"numQueuedRequests": 5,
+					"kvCacheStats": {"usedNumBlocks": 20, "maxNumBlocks": 100}
+				}
+			]`,
 			wantValues: map[string]float64{
 				utils.RequestRunningNum: 2,
 				utils.RequestWaitingNum: 5,
