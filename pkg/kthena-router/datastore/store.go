@@ -2309,8 +2309,13 @@ func updateGaugeMetricsInfo(podinfo *PodInfo, metricsInfo map[string]float64) {
 	defer podinfo.mutex.Unlock()
 
 	for _, name := range metricsName {
+		value, exist := metricsInfo[name]
+		if !exist {
+			// Keep the last known load when a scrape reports no value for this gauge.
+			continue
+		}
 		if updateFunc, exist := gaugeUpdateFuncs[name]; exist {
-			updateFunc(podinfo, metricsInfo[name])
+			updateFunc(podinfo, value)
 		} else {
 			klog.V(4).Infof("Unknown metric: %s", name)
 		}
