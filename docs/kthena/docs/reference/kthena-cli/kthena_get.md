@@ -28,6 +28,13 @@ Examples:
   -o, --output string                 Output format (yaml|json|table)
 ```
 
+### Options inherited from parent commands
+
+```
+      --context string      Name of the kubeconfig context to use (default: current context)
+      --kubeconfig string   Path to the kubeconfig file (default: KUBECONFIG or ~/.kube/config)
+```
+
 ### SEE ALSO
 
 * [kthena](kthena.md)	 - Kthena CLI for managing AI inference workloads

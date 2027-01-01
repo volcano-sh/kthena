@@ -24,6 +24,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"k8s.io/utils/ptr"
 
 	networking "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
@@ -238,6 +240,76 @@ users:
 	_, contextNamespace, err := getKthenaClient()
 	assert.NoError(t, err)
 	assert.Equal(t, "kubeconfig-env-namespace", contextNamespace)
+}
+
+func TestKubeConfigFlags(t *testing.T) {
+	const (
+		devServer  = "https://dev.example.invalid"
+		prodServer = "https://prod.example.invalid"
+	)
+	config := clientcmdapi.Config{
+		Clusters: map[string]*clientcmdapi.Cluster{
+			"dev":  {Server: devServer},
+			"prod": {Server: prodServer},
+		},
+		Contexts: map[string]*clientcmdapi.Context{
+			"dev":  {Cluster: "dev", Namespace: "dev-workloads"},
+			"prod": {Cluster: "prod", Namespace: "prod-workloads"},
+		},
+		CurrentContext: "dev",
+	}
+	dir := t.TempDir()
+	envPath := filepath.Join(dir, "env-config")
+	explicitPath := filepath.Join(dir, "explicit-config")
+	missingPath := filepath.Join(dir, "missing")
+	require.NoError(t, clientcmd.WriteToFile(config, envPath))
+	config.CurrentContext = "prod"
+	require.NoError(t, clientcmd.WriteToFile(config, explicitPath))
+	t.Setenv("KUBECONFIG", envPath)
+
+	tests := []struct {
+		name      string
+		args      []string
+		server    string
+		namespace string
+		wantError string
+	}{
+		{name: "environment default", args: []string{"get", "model-servings"}, server: devServer, namespace: "dev-workloads"},
+		{name: "context override", args: []string{"get", "model-servings", "--context", "prod"}, server: prodServer, namespace: "prod-workloads"},
+		{name: "explicit file takes precedence", args: []string{"describe", "model-serving", "demo", "--kubeconfig", explicitPath}, server: prodServer, namespace: "prod-workloads"},
+		{name: "file and context override", args: []string{"--kubeconfig", explicitPath, "create", "manifest", "--context", "dev"}, server: devServer, namespace: "dev-workloads"},
+		{name: "missing context", args: []string{"get", "model-servings", "--context", "unknown"}, wantError: "context \"unknown\" does not exist"},
+		{name: "missing explicit file", args: []string{"get", "model-servings", "--kubeconfig", missingPath}, wantError: missingPath},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := GetRootCmd()
+			for _, name := range []string{"kubeconfig", "context"} {
+				flag := root.PersistentFlags().Lookup(name)
+				require.NotNil(t, flag)
+				value, changed := flag.Value.String(), flag.Changed
+				t.Cleanup(func() {
+					assert.NoError(t, flag.Value.Set(value))
+					flag.Changed = changed
+				})
+			}
+			cmd, args, err := root.Find(tt.args)
+			require.NoError(t, err)
+			require.NoError(t, cmd.ParseFlags(args))
+
+			kubeConfig := newKubeConfig()
+			clientConfig, err := kubeConfig.ClientConfig()
+			if tt.wantError != "" {
+				require.ErrorContains(t, err, tt.wantError)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.server, clientConfig.Host)
+			namespace, _, err := kubeConfig.Namespace()
+			require.NoError(t, err)
+			assert.Equal(t, tt.namespace, namespace)
+		})
+	}
 }
 
 func TestGetListOnlyCommandsRejectPositionalArguments(t *testing.T) {

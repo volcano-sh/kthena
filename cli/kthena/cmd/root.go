@@ -22,6 +22,11 @@ import (
 	"github.com/spf13/cobra"
 )
 
+var (
+	kubeconfigPath string
+	kubeContext    string
+)
+
 // rootCmd represents the base command when called without any subcommands
 var rootCmd = &cobra.Command{
 	Use:   "kthena",
@@ -42,6 +47,11 @@ Examples:
   kthena create manifest --name my-model --template DeepSeek-R1-Distill-Qwen-32B
   kthena get model-boosters
   kthena get model-servings --all-namespaces`,
+}
+
+func init() {
+	rootCmd.PersistentFlags().StringVar(&kubeconfigPath, "kubeconfig", "", "Path to the kubeconfig file (default: KUBECONFIG or ~/.kube/config)")
+	rootCmd.PersistentFlags().StringVar(&kubeContext, "context", "", "Name of the kubeconfig context to use (default: current context)")
 }
 
 // Execute adds all child commands to the root command and sets flags appropriately.

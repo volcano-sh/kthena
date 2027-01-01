@@ -32,6 +32,16 @@ Each subcommand supports additional resource‑specific operations. For a comple
 
 To install the Kthena CLI, see the [Installation Guide](../getting-started/installation.md#kthena-cli).
 
+### Cluster selection
+
+Use `--kubeconfig` to choose a file for a single invocation and `--context` to choose a named context from the loaded configuration. You can use either flag on its own or combine them.
+
+```bash
+kthena --kubeconfig ./clusters.yaml --context staging get model-servings
+```
+
+Without `--kubeconfig`, the CLI loads `KUBECONFIG` or `~/.kube/config`. Without `--context`, it uses the current context in the loaded configuration.
+
 ### Quick Examples
 
 ```bash

@@ -217,11 +217,12 @@ func runGetTemplate(cmd *cobra.Command, args []string) error {
 }
 
 // newKubeConfig builds the deferred client config with kubectl's precedence:
-// the KUBECONFIG path list first, then ~/.kube/config. Every CLI entry point
-// that talks to the cluster should load through this one helper.
+// --kubeconfig, the KUBECONFIG path list, then ~/.kube/config. --context
+// overrides the current context in the loaded configuration.
 func newKubeConfig() clientcmd.ClientConfig {
 	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
-	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, &clientcmd.ConfigOverrides{})
+	loadingRules.ExplicitPath = kubeconfigPath
+	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, &clientcmd.ConfigOverrides{CurrentContext: kubeContext})
 }
 
 // getKthenaClient builds a kthena clientset and also returns the namespace

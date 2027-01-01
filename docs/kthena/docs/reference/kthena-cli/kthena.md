@@ -27,7 +27,9 @@ Examples:
 ### Options
 
 ```
+      --context string      Name of the kubeconfig context to use (default: current context)
   -h, --help[=true|false]   help for kthena
+      --kubeconfig string   Path to the kubeconfig file (default: KUBECONFIG or ~/.kube/config)
 ```
 
 ### SEE ALSO
