@@ -169,6 +169,11 @@ func TestParseRouterConfigRejectsInvalidClaimFields(t *testing.T) {
 		wantErr string
 	}{
 		{
+			name:    "JWT claims must be a mapping",
+			config:  "accessLog:\n  jwtClaims: [sub]\n",
+			wantErr: "cannot unmarshal !!seq",
+		},
+		{
 			name:    "invalid field name",
 			config:  "accessLog:\n  jwtClaims:\n    User: sub\n",
 			wantErr: `invalid accessLog.jwtClaims: claim field name "User" must match ^[a-z][a-z0-9_]*$`,
