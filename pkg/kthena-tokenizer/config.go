@@ -102,7 +102,7 @@ func ConfigFromEnv() Config {
 		RendererExtraArgs:      envFields("VLLM_RENDER_EXTRA_ARGS", ""),
 		RendererStartupTimeout: time.Duration(envPositiveInt("RENDERER_STARTUP_TIMEOUT_SECONDS", 600)) * time.Second,
 		RendererMaxRestarts:    envInt("RENDERER_MAX_RESTARTS", 3),
-		RendererStableWindow:   time.Duration(envInt("RENDERER_STABLE_WINDOW_SECONDS", 600)) * time.Second,
+		RendererStableWindow:   time.Duration(envNonNegativeInt("RENDERER_STABLE_WINDOW_SECONDS", 600)) * time.Second,
 		ProxyTimeout:           time.Duration(envPositiveInt("PROXY_TIMEOUT_SECONDS", 5)) * time.Second,
 		MaxRequestBodyBytes:    int64(envInt("MAX_REQUEST_BODY_BYTES", defaultMaxRequestBody)),
 	}
@@ -123,6 +123,17 @@ func envInt(name string, def int) int {
 	n, err := strconv.Atoi(v)
 	if err != nil {
 		klog.Warningf("Invalid %s value %q, using default %d", name, v, def)
+		return def
+	}
+	return n
+}
+
+// envNonNegativeInt accepts zero but rejects negative values. A negative
+// stable window would restore the restart budget after every crash.
+func envNonNegativeInt(name string, def int) int {
+	n := envInt(name, def)
+	if n < 0 {
+		klog.Warningf("Invalid %s value %d (must be non-negative), using default %d", name, n, def)
 		return def
 	}
 	return n

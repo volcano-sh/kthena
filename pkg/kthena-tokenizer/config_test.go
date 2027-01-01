@@ -79,3 +79,19 @@ func TestConfigFromEnvAllowsZeroRestarts(t *testing.T) {
 	t.Setenv("RENDERER_MAX_RESTARTS", "0")
 	assert.Equal(t, 0, ConfigFromEnv().RendererMaxRestarts)
 }
+
+func TestConfigFromEnvRendererStableWindow(t *testing.T) {
+	for _, tc := range []struct {
+		seconds string
+		want    time.Duration
+	}{
+		{"-1", 10 * time.Minute},
+		{"0", 0},
+		{"45", 45 * time.Second},
+	} {
+		t.Run(tc.seconds, func(t *testing.T) {
+			t.Setenv("RENDERER_STABLE_WINDOW_SECONDS", tc.seconds)
+			assert.Equal(t, tc.want, ConfigFromEnv().RendererStableWindow)
+		})
+	}
+}
