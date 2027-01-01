@@ -76,6 +76,7 @@ def get_downloader(source: str, config: dict, max_workers: int = 8) -> ModelDown
                 model_uri=source,
                 access_key=config.get("access_key"),
                 secret_key=config.get("secret_key"),
+                session_token=config.get("session_token"),
                 endpoint=config.get("endpoint"),
             )
         elif source.startswith("pvc://"):

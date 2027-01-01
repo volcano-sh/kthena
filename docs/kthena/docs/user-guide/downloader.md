@@ -117,6 +117,7 @@ The downloader reads the following environment variables. Each has a correspondi
 | `MS_REVISION` | `ms_revision` | ModelScope revision to download. |
 | `ACCESS_KEY` | `access_key` | Access key for S3-compatible storage or OBS. |
 | `SECRET_KEY` | `secret_key` | Secret key for S3-compatible storage or OBS. |
+| `SESSION_TOKEN` | `session_token` | Session token for an explicitly configured temporary S3 key pair. |
 | `ENDPOINT` | `endpoint` | Object storage endpoint URL. Set this for OBS and custom S3-compatible services. |
 
 Values explicitly present in the JSON object take precedence over environment variables. Non-empty environment variables fill only missing JSON keys. If a revision is not configured, the provider SDK selects its default revision.
@@ -212,6 +213,12 @@ env:
 Replace the endpoint with your service's S3-compatible endpoint. For standard AWS S3, a custom endpoint is not required. The downloader passes credentials and the endpoint to AWS CLI as `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_ENDPOINT_URL`.
 
 If you explicitly configure `ACCESS_KEY` and `SECRET_KEY` (or their JSON equivalents), provide both. When neither is provided, AWS CLI uses its normal credential resolution, such as credentials supplied by the workload's IAM role. Configure the AWS region through the usual AWS CLI environment or configuration when required.
+
+For temporary AWS STS credentials, set `SESSION_TOKEN` alongside `ACCESS_KEY` and
+`SECRET_KEY`, or supply the JSON `session_token` with both keys. If a deployment
+previously combined these downloader-specific keys with `AWS_SESSION_TOKEN`,
+move the matching token to `SESSION_TOKEN`. Deployments using the AWS CLI's
+ambient credential chain can continue using the standard AWS variables.
 
 ## Storage configuration
 
