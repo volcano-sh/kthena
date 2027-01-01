@@ -184,3 +184,14 @@ func TestScaleOneTargetWithLargeAbsoluteScaleUpLimit(t *testing.T) {
 		})
 	}
 }
+
+func TestTolerancePercent(t *testing.T) {
+	policy := &workload.AutoscalingPolicy{}
+	if got := tolerancePercent(policy); got != 10 {
+		t.Errorf("unset tolerancePercent = %d, want the CRD default 10", got)
+	}
+	policy.Spec.TolerancePercent = ptr(int32(0))
+	if got := tolerancePercent(policy); got != 0 {
+		t.Errorf("explicit tolerancePercent = %d, want 0", got)
+	}
+}

@@ -29,6 +29,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 )
 
 const autoscaleTestDataRel = "test/e2e/controller-manager/testdata"
@@ -79,7 +80,7 @@ func createAutoscalingPolicyWithNegativeTarget() *workload.AutoscalingPolicy {
 			Namespace: testNamespace,
 		},
 		Spec: workload.AutoscalingPolicySpec{
-			TolerancePercent:  10,
+			TolerancePercent:  ptr.To(int32(10)),
 			HomogeneousTarget: webhookTestHomogeneousTarget(),
 			Metrics: []workload.AutoscalingPolicyMetric{
 				{
@@ -98,7 +99,7 @@ func createInvalidAutoscalingPolicy() *workload.AutoscalingPolicy {
 			Namespace: testNamespace,
 		},
 		Spec: workload.AutoscalingPolicySpec{
-			TolerancePercent:  10,
+			TolerancePercent:  ptr.To(int32(10)),
 			HomogeneousTarget: webhookTestHomogeneousTarget(),
 			Metrics: []workload.AutoscalingPolicyMetric{
 				{
@@ -122,7 +123,7 @@ func createAutoscalingPolicyWithEmptyBehavior() *workload.AutoscalingPolicy {
 			Namespace: testNamespace,
 		},
 		Spec: workload.AutoscalingPolicySpec{
-			TolerancePercent:  10,
+			TolerancePercent:  ptr.To(int32(10)),
 			HomogeneousTarget: webhookTestHomogeneousTarget(),
 			Metrics: []workload.AutoscalingPolicyMetric{
 				{

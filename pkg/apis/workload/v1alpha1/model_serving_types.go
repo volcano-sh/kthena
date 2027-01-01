@@ -173,9 +173,10 @@ type PluginSpec struct {
 	// Name uniquely identifies the plugin instance within the ModelServing.
 	Name string `json:"name"`
 	// Type indicates plugin category. For now, only BuiltIn is supported.
+	// +optional
 	// +kubebuilder:default=BuiltIn
 	// +kubebuilder:validation:Enum={BuiltIn}
-	Type PluginType `json:"type"`
+	Type PluginType `json:"type,omitempty"`
 	// Config is an opaque JSON blob interpreted by the plugin implementation.
 	// +optional
 	Config *apiextensionsv1.JSON `json:"config,omitempty"`
@@ -216,9 +217,10 @@ type RolloutStrategy struct {
 	// Kthena performs RoleRollingUpdate across all ServingGroups at the same time.
 	// Therefore, we recommend using it only in scenarios with a single ServingGroup.
 	//
+	// +optional
 	// +kubebuilder:default=ServingGroupRollingUpdate
 	// +kubebuilder:validation:Enum={ServingGroupRollingUpdate,RoleRollingUpdate}
-	Type RolloutStrategyType `json:"type"`
+	Type RolloutStrategyType `json:"type,omitempty"`
 
 	// UpdateMethod selects how outdated ServingGroups or Roles are moved to the desired revision.
 	// Supported values are Recreate (default) and InPlace.
@@ -270,9 +272,10 @@ type EvictionStrategySpec struct {
 	// - ServingGroup: guarantees that the number of ready ServingGroups is not below the threshold.
 	// - Role: guarantees that the number of ready instances for each role is not below the threshold.
 	//
+	// +optional
 	// +kubebuilder:default=ServingGroup
 	// +kubebuilder:validation:Enum={ServingGroup,Role}
-	ProtectionLevel ProtectionLevelType `json:"protectionLevel"`
+	ProtectionLevel ProtectionLevelType `json:"protectionLevel,omitempty"`
 
 	// MinAvailable defines the minimum number of available ServingGroup instances.
 	// It is used only when protectionLevel is ServingGroup.

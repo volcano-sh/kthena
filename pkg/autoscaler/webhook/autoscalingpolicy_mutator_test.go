@@ -93,7 +93,7 @@ func TestAutoscalingPolicyMutator_Handle_Success(t *testing.T) {
 			Namespace: "default",
 		},
 		Spec: registryv1.AutoscalingPolicySpec{
-			TolerancePercent: 10,
+			TolerancePercent: ptr.To(int32(10)),
 			Metrics: []registryv1.AutoscalingPolicyMetric{
 				{
 					Name:        "cpu",
@@ -139,7 +139,7 @@ func TestMutateAutoscalingPolicy_EmptyBehavior(t *testing.T) {
 	// Test policy with no behavior - should add complete default behavior
 	policy := &registryv1.AutoscalingPolicy{
 		Spec: registryv1.AutoscalingPolicySpec{
-			TolerancePercent: 10,
+			TolerancePercent: ptr.To(int32(10)),
 			Metrics: []registryv1.AutoscalingPolicyMetric{
 				{
 					Name:        "cpu",

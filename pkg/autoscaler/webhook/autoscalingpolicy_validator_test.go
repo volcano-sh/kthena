@@ -48,7 +48,7 @@ func TestValidateAutoscalingPolicy_ErrorFormatting(t *testing.T) {
 			Namespace: "default",
 		},
 		Spec: registryv1.AutoscalingPolicySpec{
-			TolerancePercent: 101, // This should trigger error: tolerance percent must be between 0 and 100
+			TolerancePercent: ptr.To(int32(101)), // This should trigger error: tolerance percent must be between 0 and 100
 			Metrics: []registryv1.AutoscalingPolicyMetric{
 				{
 					Name:        "cpu",
@@ -122,7 +122,7 @@ func TestValidateAutoscalingPolicy_NoErrors(t *testing.T) {
 			Namespace: "default",
 		},
 		Spec: registryv1.AutoscalingPolicySpec{
-			TolerancePercent: 10,
+			TolerancePercent: ptr.To(int32(10)),
 			Metrics: []registryv1.AutoscalingPolicyMetric{
 				{
 					Name:        "cpu",
@@ -181,7 +181,7 @@ func TestValidateAutoscalingPolicy_DisaggregatedTarget(t *testing.T) {
 	validPolicy := &registryv1.AutoscalingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "pd-policy", Namespace: "default"},
 		Spec: registryv1.AutoscalingPolicySpec{
-			TolerancePercent: 10,
+			TolerancePercent: ptr.To(int32(10)),
 			DisaggregatedTarget: &registryv1.DisaggregatedTarget{
 				TargetRef: corev1.ObjectReference{Kind: registryv1.ModelServingKind.Kind, Name: "pd-model"},
 				Roles: map[string]registryv1.RoleScalingParam{
@@ -264,7 +264,7 @@ func TestValidateAutoscalingPolicy_MinMaxReplicas(t *testing.T) {
 	homoPolicy := &registryv1.AutoscalingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "homo-policy", Namespace: "default"},
 		Spec: registryv1.AutoscalingPolicySpec{
-			TolerancePercent: 10,
+			TolerancePercent: ptr.To(int32(10)),
 			Metrics:          metrics,
 			HomogeneousTarget: &registryv1.HomogeneousTarget{
 				Target:      registryv1.Target{TargetRef: targetRef},
@@ -279,7 +279,7 @@ func TestValidateAutoscalingPolicy_MinMaxReplicas(t *testing.T) {
 	heteroPolicy := &registryv1.AutoscalingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "hetero-policy", Namespace: "default"},
 		Spec: registryv1.AutoscalingPolicySpec{
-			TolerancePercent: 10,
+			TolerancePercent: ptr.To(int32(10)),
 			Metrics:          metrics,
 			HeterogeneousTarget: &registryv1.HeterogeneousTarget{
 				Params: []registryv1.HeterogeneousTargetParam{
@@ -318,7 +318,7 @@ func TestValidateAutoscalingPolicy_DisaggregatedSingleRoleAndFixedRole(t *testin
 	singleRolePolicy := &registryv1.AutoscalingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "single-role-policy", Namespace: "default"},
 		Spec: registryv1.AutoscalingPolicySpec{
-			TolerancePercent: 10,
+			TolerancePercent: ptr.To(int32(10)),
 			DisaggregatedTarget: &registryv1.DisaggregatedTarget{
 				TargetRef: corev1.ObjectReference{Kind: registryv1.ModelServingKind.Kind, Name: "pd-model"},
 				Roles: map[string]registryv1.RoleScalingParam{
@@ -370,7 +370,7 @@ func TestAutoscalingPolicyValidator_Handle_ValidPolicy(t *testing.T) {
 			Namespace: "default",
 		},
 		Spec: registryv1.AutoscalingPolicySpec{
-			TolerancePercent: 10,
+			TolerancePercent: ptr.To(int32(10)),
 			Metrics: []registryv1.AutoscalingPolicyMetric{
 				{
 					Name:        "cpu",
