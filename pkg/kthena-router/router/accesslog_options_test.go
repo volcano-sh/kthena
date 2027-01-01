@@ -27,8 +27,8 @@ import (
 func TestInactiveAccessLogOptions(t *testing.T) {
 	const (
 		upstreamUsageNote  = "accessLog.includeUpstreamUsage is set but access logging is disabled; upstream usage is not logged"
-		claimsNoAccessNote = "accessLog.claimFields is set but access logging is disabled; claim fields are not logged"
-		claimsNoJWTNote    = "accessLog.claimFields is set but JWT authentication is disabled (auth.jwksUri is empty); claim fields are not logged"
+		claimsNoAccessNote = "accessLog.jwtClaims is set but access logging is disabled; claim fields are not logged"
+		claimsNoJWTNote    = "accessLog.jwtClaims is set but JWT authentication is disabled (auth.jwksUri is empty); claim fields are not logged"
 	)
 	claims := map[string]string{"user_id": "sub"}
 
@@ -43,31 +43,31 @@ func TestInactiveAccessLogOptions(t *testing.T) {
 		{name: "nothing configured, everything disabled", cfg: conf.AccessLogConfig{}},
 		{
 			name:             "all options active",
-			cfg:              conf.AccessLogConfig{IncludeUpstreamUsage: true, ClaimFields: claims},
+			cfg:              conf.AccessLogConfig{IncludeUpstreamUsage: true, JWTClaims: claims},
 			accessLogEnabled: true,
 			jwtEnabled:       true,
 		},
 		{
 			name:       "access logging disabled",
-			cfg:        conf.AccessLogConfig{IncludeUpstreamUsage: true, ClaimFields: claims},
+			cfg:        conf.AccessLogConfig{IncludeUpstreamUsage: true, JWTClaims: claims},
 			jwtEnabled: true,
 			want:       []string{upstreamUsageNote, claimsNoAccessNote},
 		},
 		{
 			// Upstream usage does not depend on JWT authentication.
 			name:             "JWT authentication disabled",
-			cfg:              conf.AccessLogConfig{IncludeUpstreamUsage: true, ClaimFields: claims},
+			cfg:              conf.AccessLogConfig{IncludeUpstreamUsage: true, JWTClaims: claims},
 			accessLogEnabled: true,
 			want:             []string{claimsNoJWTNote},
 		},
 		{
 			name: "both disabled",
-			cfg:  conf.AccessLogConfig{ClaimFields: claims},
+			cfg:  conf.AccessLogConfig{JWTClaims: claims},
 			want: []string{claimsNoAccessNote, claimsNoJWTNote},
 		},
 		{
 			name: "empty claim mapping",
-			cfg:  conf.AccessLogConfig{ClaimFields: map[string]string{}},
+			cfg:  conf.AccessLogConfig{JWTClaims: map[string]string{}},
 		},
 	}
 	for _, tt := range tests {
@@ -78,7 +78,7 @@ func TestInactiveAccessLogOptions(t *testing.T) {
 }
 
 func TestNewClaimFieldExtractor(t *testing.T) {
-	cfg := conf.AccessLogConfig{ClaimFields: map[string]string{"user_id": "sub"}}
+	cfg := conf.AccessLogConfig{JWTClaims: map[string]string{"user_id": "sub"}}
 	tests := []struct {
 		name             string
 		cfg              conf.AccessLogConfig

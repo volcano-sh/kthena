@@ -206,7 +206,7 @@ type Router struct {
 	// token counts in the access log (accessLog.includeUpstreamUsage).
 	includeUpstreamUsage bool
 
-	// claimFields reads accessLog.claimFields from the validated JWT; nil when
+	// claimFields reads accessLog.jwtClaims from the validated JWT; nil when
 	// no claim field is configured or none could be logged.
 	claimFields *accesslog.ClaimFieldExtractor
 
@@ -346,18 +346,18 @@ func inactiveAccessLogOptions(cfg conf.AccessLogConfig, accessLogEnabled, jwtEna
 	if cfg.IncludeUpstreamUsage && !accessLogEnabled {
 		notes = append(notes, "accessLog.includeUpstreamUsage is set but access logging is disabled; upstream usage is not logged")
 	}
-	if len(cfg.ClaimFields) > 0 {
+	if len(cfg.JWTClaims) > 0 {
 		if !accessLogEnabled {
-			notes = append(notes, "accessLog.claimFields is set but access logging is disabled; claim fields are not logged")
+			notes = append(notes, "accessLog.jwtClaims is set but access logging is disabled; claim fields are not logged")
 		}
 		if !jwtEnabled {
-			notes = append(notes, "accessLog.claimFields is set but JWT authentication is disabled (auth.jwksUri is empty); claim fields are not logged")
+			notes = append(notes, "accessLog.jwtClaims is set but JWT authentication is disabled (auth.jwksUri is empty); claim fields are not logged")
 		}
 	}
 	return notes
 }
 
-// newClaimFieldExtractor returns the extractor for cfg.ClaimFields, or nil
+// newClaimFieldExtractor returns the extractor for cfg.JWTClaims, or nil
 // when no claim field is configured or inactiveAccessLogOptions explains why
 // none can be logged; claims are then neither read nor counted as missing.
 func newClaimFieldExtractor(cfg conf.AccessLogConfig, accessLogEnabled, jwtEnabled bool,
@@ -365,7 +365,7 @@ func newClaimFieldExtractor(cfg conf.AccessLogConfig, accessLogEnabled, jwtEnabl
 	if !accessLogEnabled || !jwtEnabled {
 		return nil
 	}
-	return accesslog.NewClaimFieldExtractor(cfg.ClaimFields, onMissing)
+	return accesslog.NewClaimFieldExtractor(cfg.JWTClaims, onMissing)
 }
 
 // recordUpstreamUsage copies the upstream-reported input and cached-input

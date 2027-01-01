@@ -229,7 +229,7 @@ or long retention.
 | --- | --- | --- | --- |
 | `kthena_router_access_log_claim_missing_total` | Counter | `field` | Requests with a validated JWT whose access log record leaves out a configured claim field because the token has no usable value for its claim |
 
-`field` takes only names configured in `accessLog.claimFields`, never claim
+`field` takes only names configured in `accessLog.jwtClaims`, never claim
 values.
 
 ### Session-boost queue
@@ -385,23 +385,22 @@ Current coverage and limits:
 
 ### JWT claim fields
 
-To attribute requests to a user or tenant, map access log fields to claims of
-the JWT the router validated with `accessLog.claimFields`. Kthena does not
-assume where an issuer puts the tenant; you name the claims. With Helm, set
-`networking.kthenaRouter.accessLog.claimFields`:
+To attribute requests to a user or tenant, use `accessLog.jwtClaims` to select
+claims from the JWT validated by the router. With Helm, configure
+`networking.kthenaRouter.accessLog.jwtClaims` as shown below.
 
 ```yaml
 networking:
   kthenaRouter:
     accessLog:
-      claimFields:
+      jwtClaims:
         user_id: sub
         tenant: tid
 ```
 
-Each key is the access log field name and each value is a top-level claim name.
-Restart the router after changing the ConfigMap. With the mapping above, a JSON
-record gains the two fields after its other fields:
+Each key is the output name and each value is a top-level JWT claim name.
+Restart the router after changing the ConfigMap. With the mapping above,
+the JSON log includes a `jwt_claims` object.
 
 ```json
 {
@@ -409,12 +408,22 @@ record gains the two fields after its other fields:
   "input_tokens": 1790,
   "output_tokens": 412,
   "duration_response_processing": 5,
-  "tenant": "team-search",
-  "user_id": "u-1024"
+  "jwt_claims": {
+    "tenant": "team-search",
+    "user_id": "u-1024"
+  }
 }
 ```
 
-Values follow these rules:
+In text logs the same fields appear just before `timings`.
+
+```text
+jwt_claims.tenant=team-search jwt_claims.user_id=u-1024
+```
+
+Both formats sort mapped fields by output name. The router omits the entire
+`jwt_claims` object and all `jwt_claims.` text fields when no mapped claim has
+a usable value. The following rules determine which values appear.
 
 - Strings are written with surrounding whitespace trimmed. Numbers and booleans
   are written as strings, for example `"1024"` and `"true"`; `exp`, `iat` and
@@ -440,7 +449,7 @@ your own tokens to confirm which claims it carries:
 | In-house issuer or gateway | Any top-level claim | Nested claims cannot be mapped |
 
 The Helm values file carries the same examples, commented out under
-`claimFields`.
+`jwtClaims`.
 
 A misspelled claim name cannot be detected at startup, so the router counts the
 records that leave out a configured field in
@@ -452,7 +461,7 @@ JWT are counted, once per request.
 Claim fields put user and tenant identifiers into every access log record, so
 treat the access log as personal data where those identifiers identify people:
 
-- Only the claims named in `claimFields` are logged. The raw token and every
+- Only the claims named in `jwtClaims` are logged. The raw token and every
   other claim are never written, and there is no wildcard.
 - Map the least identifying claim that serves the purpose, for example an
   opaque subject ID rather than an email address or a name.
@@ -475,7 +484,7 @@ If access logs use a file path, they do not appear in `kubectl logs`; inspect th
 mounted file or the configured log collector instead. Access records can contain
 request IDs, routing object names, pod names, and error messages, so apply the
 same access controls and retention policy used for other potentially sensitive
-operational logs. With `accessLog.claimFields` configured, records also contain
+operational logs. With `accessLog.jwtClaims` configured, records can also contain
 the mapped user and tenant identifiers.
 
 ## Health endpoints

@@ -18,6 +18,8 @@ package accesslog
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -521,6 +523,8 @@ func TestAccessLogContext_SetUpstreamUsage(t *testing.T) {
 }
 
 func TestAccessLogEntry_ClaimFields(t *testing.T) {
+	// Keep the original log lines as literals so a change to the formatter
+	// cannot also change the expected output when no mapped claim is usable.
 	const (
 		jsonBase = `{"timestamp":"2024-01-15T10:30:45.123Z","method":"POST","path":"/v1/chat/completions","protocol":"HTTP/1.1","status_code":200,` +
 			`"model_name":"llama2-7b","model_route":"default/llama2-route-v1","model_server":"default/llama2-server",` +
@@ -533,6 +537,13 @@ func TestAccessLogEntry_ClaimFields(t *testing.T) {
 		textTimings = ` timings=2350ms(45+2180+5)`
 	)
 
+	extractor := NewClaimFieldExtractor(map[string]string{"user_id": "sub", "tenant": "tid"}, nil)
+	collisions := NewClaimFieldExtractor(map[string]string{
+		"model_name": "preferred_model",
+		"tenant_id":  "tid",
+		"tokens":     "quota",
+		"timings":    "latency",
+	}, nil)
 	tests := []struct {
 		name     string
 		fields   []ClaimField
@@ -540,8 +551,7 @@ func TestAccessLogEntry_ClaimFields(t *testing.T) {
 		wantText string
 	}{
 		{
-			// Matches the output before claim fields existed.
-			name:     "no claim fields",
+			name:     "no mappings configured",
 			wantJSON: jsonBase + `}`,
 			wantText: textBase + textTimings,
 		},
@@ -552,23 +562,60 @@ func TestAccessLogEntry_ClaimFields(t *testing.T) {
 			wantText: textBase + textTimings,
 		},
 		{
+			name:     "no validated JWT",
+			fields:   extractor.Extract(nil),
+			wantJSON: jsonBase + `}`,
+			wantText: textBase + textTimings,
+		},
+		{
+			name:     "all mapped claims missing",
+			fields:   extractor.Extract(tokenFromClaims(t, `{"other":"unmapped"}`)),
+			wantJSON: jsonBase + `}`,
+			wantText: textBase + textTimings,
+		},
+		{
+			name:     "all mapped values unusable",
+			fields:   extractor.Extract(tokenFromClaims(t, `{"sub":"  ","tid":["team-search"]}`)),
+			wantJSON: jsonBase + `}`,
+			wantText: textBase + textTimings,
+		},
+		{
+			name: "JWT values cannot overwrite built-in JSON or text fields",
+			fields: collisions.Extract(tokenFromClaims(t,
+				`{"preferred_model":"llama3","model_name":"unmapped","tid":"jwt-tenant","quota":0,"latency":false}`)),
+			wantJSON: jsonBase + `,"jwt_claims":{"model_name":"llama3","tenant_id":"jwt-tenant","timings":"false","tokens":"0"}}`,
+			wantText: textBase + ` jwt_claims.model_name=llama3 jwt_claims.tenant_id=jwt-tenant jwt_claims.timings=false jwt_claims.tokens=0` + textTimings,
+		},
+		{
+			name:     "no fallback to an unmapped claim with the same name",
+			fields:   collisions.Extract(tokenFromClaims(t, `{"model_name":"unmapped","tid":"jwt-tenant"}`)),
+			wantJSON: jsonBase + `,"jwt_claims":{"tenant_id":"jwt-tenant"}}`,
+			wantText: textBase + ` jwt_claims.tenant_id=jwt-tenant` + textTimings,
+		},
+		{
 			name:     "claim fields",
-			fields:   []ClaimField{{Name: "tenant", Value: "team-search"}, {Name: "user_id", Value: "u-1024"}},
-			wantJSON: jsonBase + `,"tenant":"team-search","user_id":"u-1024"}`,
-			wantText: textBase + ` tenant=team-search user_id=u-1024` + textTimings,
+			fields:   extractor.Extract(tokenFromClaims(t, `{"sub":"u-1024","tid":"team-search"}`)),
+			wantJSON: jsonBase + `,"jwt_claims":{"tenant":"team-search","user_id":"u-1024"}}`,
+			wantText: textBase + ` jwt_claims.tenant=team-search jwt_claims.user_id=u-1024` + textTimings,
 		},
 		{
 			// A client-controlled value cannot add fields to either format.
 			name:     "forged fields are escaped",
 			fields:   []ClaimField{{Name: "user_id", Value: `u" timings=0ms(0+0+0) model_name="x`}},
-			wantJSON: jsonBase + `,"user_id":"u\" timings=0ms(0+0+0) model_name=\"x"}`,
-			wantText: textBase + ` user_id="u\" timings=0ms(0+0+0) model_name=\"x"` + textTimings,
+			wantJSON: jsonBase + `,"jwt_claims":{"user_id":"u\" timings=0ms(0+0+0) model_name=\"x"}}`,
+			wantText: textBase + ` jwt_claims.user_id="u\" timings=0ms(0+0+0) model_name=\"x"` + textTimings,
 		},
 		{
 			name:     "control characters are escaped",
 			fields:   []ClaimField{{Name: "user_id", Value: "u\n[2024-01-15T00:00:00Z] \"GET / HTTP/1.1\" 200"}},
-			wantJSON: jsonBase + `,"user_id":"u\n[2024-01-15T00:00:00Z] \"GET / HTTP/1.1\" 200"}`,
-			wantText: textBase + ` user_id="u\n[2024-01-15T00:00:00Z] \"GET / HTTP/1.1\" 200"` + textTimings,
+			wantJSON: jsonBase + `,"jwt_claims":{"user_id":"u\n[2024-01-15T00:00:00Z] \"GET / HTTP/1.1\" 200"}}`,
+			wantText: textBase + ` jwt_claims.user_id="u\n[2024-01-15T00:00:00Z] \"GET / HTTP/1.1\" 200"` + textTimings,
+		},
+		{
+			name:     "quotes backslashes and terminal controls stay on one line",
+			fields:   []ClaimField{{Name: "user_id", Value: "组 \"A\"\\B\r\n\t\x00\x1b[31m<>&"}},
+			wantJSON: jsonBase + `,"jwt_claims":{"user_id":"组 \"A\"\\B\r\n\t\u0000\u001b[31m\u003c\u003e\u0026"}}`,
+			wantText: textBase + ` jwt_claims.user_id="组 \"A\"\\B\r\n\t\x00\x1b[31m<>&"` + textTimings,
 		},
 	}
 
@@ -577,20 +624,39 @@ func TestAccessLogEntry_ClaimFields(t *testing.T) {
 			entry := upstreamUsageTestEntry()
 			entry.ClaimFields = tt.fields
 
-			jsonOutput, err := (&accessLoggerImpl{config: &AccessLoggerConfig{Format: FormatJSON}}).formatJSON(entry)
-			require.NoError(t, err)
-			assert.Equal(t, tt.wantJSON, jsonOutput)
+			jsonOutput := writeLogLine(t, FormatJSON, entry)
+			assert.Equal(t, tt.wantJSON+"\n", jsonOutput)
+			textOutput := writeLogLine(t, FormatText, entry)
+			assert.Equal(t, tt.wantText+"\n", textOutput)
+
 			var decoded map[string]any
 			require.NoError(t, json.Unmarshal([]byte(jsonOutput), &decoded))
-			for _, field := range tt.fields {
-				assert.Equal(t, field.Value, decoded[field.Name])
+			assert.Equal(t, entry.ModelName, decoded["model_name"])
+			if len(tt.fields) > 0 {
+				claims, ok := decoded["jwt_claims"].(map[string]any)
+				require.True(t, ok)
+				assert.Len(t, claims, len(tt.fields))
+				for _, field := range tt.fields {
+					assert.Equal(t, field.Value, claims[field.Name])
+				}
+			} else {
+				assert.NotContains(t, decoded, "jwt_claims")
 			}
-
-			textOutput, err := (&accessLoggerImpl{config: &AccessLoggerConfig{Format: FormatText}}).formatText(entry)
-			require.NoError(t, err)
-			assert.Equal(t, tt.wantText, textOutput)
 		})
 	}
+}
+
+func writeLogLine(t *testing.T, format LogFormat, entry *AccessLogEntry) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "access.log")
+	logger, err := NewAccessLogger(&AccessLoggerConfig{Enabled: true, Format: format, Output: path})
+	require.NoError(t, err)
+	err = logger.Log(entry)
+	require.NoError(t, logger.Close())
+	require.NoError(t, err)
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	return string(data)
 }
 
 func TestAccessLogEntry_ClaimFieldsWithUpstreamUsage(t *testing.T) {
@@ -602,9 +668,9 @@ func TestAccessLogEntry_ClaimFieldsWithUpstreamUsage(t *testing.T) {
 	textOutput, err := (&accessLoggerImpl{config: &AccessLoggerConfig{Format: FormatText}}).formatText(entry)
 	require.NoError(t, err)
 	assert.True(t, strings.HasSuffix(textOutput,
-		` tokens=150/75 upstream_input_tokens=1830 cached_input_tokens=1536 user_id=u-1024 timings=2350ms(45+2180+5)`), textOutput)
+		` tokens=150/75 upstream_input_tokens=1830 cached_input_tokens=1536 jwt_claims.user_id=u-1024 timings=2350ms(45+2180+5)`), textOutput)
 
 	jsonOutput, err := (&accessLoggerImpl{config: &AccessLoggerConfig{Format: FormatJSON}}).formatJSON(entry)
 	require.NoError(t, err)
-	assert.True(t, strings.HasSuffix(jsonOutput, `"duration_response_processing":5,"user_id":"u-1024"}`), jsonOutput)
+	assert.True(t, strings.HasSuffix(jsonOutput, `"duration_response_processing":5,"jwt_claims":{"user_id":"u-1024"}}`), jsonOutput)
 }

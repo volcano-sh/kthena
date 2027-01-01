@@ -71,8 +71,9 @@ type AccessLogEntry struct {
 	DurationUpstreamProcessing int64 `json:"duration_upstream_processing"`
 	DurationResponseProcessing int64 `json:"duration_response_processing"`
 
-	// ClaimFields are the configured JWT claim fields, in field name order.
-	// JSON writes them after every other field and text just before timings.
+	// ClaimFields holds only usable mapped JWT values, in field name order.
+	// JSON nests them in jwt_claims. Text writes jwt_claims.<name> before timings.
+	// When empty, both formats must preserve the pre-mapping output byte for byte.
 	ClaimFields []ClaimField `json:"-"`
 }
 

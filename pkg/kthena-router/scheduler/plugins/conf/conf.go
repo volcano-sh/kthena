@@ -44,9 +44,9 @@ type AccessLogConfig struct {
 	// upstream reports in its usage as upstream_input_tokens and
 	// cached_input_tokens.
 	IncludeUpstreamUsage bool `yaml:"includeUpstreamUsage"`
-	// ClaimFields maps access log field names to top-level JWT claim names.
+	// JWTClaims maps names under jwt_claims to top-level JWT claim names.
 	// Values are taken only from a JWT the router has validated.
-	ClaimFields map[string]string `yaml:"claimFields,omitempty"`
+	JWTClaims map[string]string `yaml:"jwtClaims,omitempty"`
 }
 
 // SessionStickyConfig selects the session affinity backing store for the router.
@@ -136,8 +136,8 @@ func ParseRouterConfig(configMapPath string) (*RouterConfiguration, error) {
 		klog.Errorf("failed to Unmarshal routerConfiguration: %v", err)
 		return nil, fmt.Errorf("failed to Unmarshal routerConfiguration: %v", err)
 	}
-	if err := accesslog.ValidateClaimFields(routerConfig.AccessLog.ClaimFields); err != nil {
-		return nil, fmt.Errorf("invalid accessLog.claimFields: %w", err)
+	if err := accesslog.ValidateClaimFields(routerConfig.AccessLog.JWTClaims); err != nil {
+		return nil, fmt.Errorf("invalid accessLog.jwtClaims: %w", err)
 	}
 	if err := validateWatchScope(routerConfig.WatchScope); err != nil {
 		return nil, fmt.Errorf("invalid watchScope: %w", err)

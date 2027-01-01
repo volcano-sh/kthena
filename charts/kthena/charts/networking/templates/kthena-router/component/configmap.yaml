@@ -41,6 +41,10 @@
 {{- if and $watchScoped .Values.kthenaRouter.gatewayAPI.enabled }}
 {{- fail "kthenaRouter.watchScope is not supported together with kthenaRouter.gatewayAPI.enabled" }}
 {{- end }}
+{{- $accessLog := .Values.kthenaRouter.accessLog }}
+{{- if not (or (kindIs "map" $accessLog.jwtClaims) (kindIs "invalid" $accessLog.jwtClaims)) }}
+{{- fail "kthenaRouter.accessLog.jwtClaims must be a mapping" }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -89,13 +93,13 @@ data:
       redis:
         address: {{ required "kthenaRouter.sessionSticky.redis.address is required when sessionSticky.backend is redis" $redis.address | quote }}
       {{- end }}
-    {{- if or .Values.kthenaRouter.accessLog.includeUpstreamUsage .Values.kthenaRouter.accessLog.claimFields }}
+    {{- if or $accessLog.includeUpstreamUsage $accessLog.jwtClaims }}
     accessLog:
-      {{- if .Values.kthenaRouter.accessLog.includeUpstreamUsage }}
+      {{- if $accessLog.includeUpstreamUsage }}
       includeUpstreamUsage: true
       {{- end }}
-      {{- with .Values.kthenaRouter.accessLog.claimFields }}
-      claimFields:
+      {{- with $accessLog.jwtClaims }}
+      jwtClaims:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     {{- end }}

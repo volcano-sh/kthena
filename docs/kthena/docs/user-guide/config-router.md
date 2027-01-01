@@ -76,23 +76,22 @@ those variables; see [Router Observability](./router-observability.md#access-log
 | Parameter            | Type | Default | Description |
 | -------------------- | ---- | ------- | ----------- |
 | includeUpstreamUsage | bool | `false` | Record the input and cached-input token counts the upstream reports in its usage as `upstream_input_tokens` and `cached_input_tokens` |
-| claimFields | map[string]string | none | Map access log field names to top-level JWT claim names; each request with a validated JWT logs the mapped claims |
+| jwtClaims | map[string]string | none | Map output names under `jwt_claims` to top-level claims of a validated JWT |
 
 ```yaml
 accessLog:
   includeUpstreamUsage: true
-  claimFields:
+  jwtClaims:
     user_id: sub
     tenant: tid
 ```
 
-`claimFields` is checked at startup, and the router fails to start with the
-reason when it is invalid:
+The router fails to start if `jwtClaims` violates any of these rules.
 
 - At most 8 fields.
-- Field names must match `^[a-z][a-z0-9_]*$`, are at most 64 bytes, and cannot
-  be a name the access log already writes, such as `model_name`, `tokens`,
-  `timings`, `upstream_input_tokens` or `cached_input_tokens`.
+- Output names must match `^[a-z][a-z0-9_]*$` and be at most 64 bytes. Names
+  such as `model_name`, `tokens` and `timings` are valid because the router
+  writes mapped values under `jwt_claims`. Omit the prefix in the configuration.
 - Claim names must be non-empty, at most 64 bytes, and without leading or
   trailing whitespace. They name top-level claims exactly; nested paths are not
   supported.
@@ -103,7 +102,7 @@ router logs this at startup. See
 [JWT claim fields](./router-observability.md#jwt-claim-fields) for the value rules.
 
 When installing with Helm, set `networking.kthenaRouter.accessLog.includeUpstreamUsage`
-and `networking.kthenaRouter.accessLog.claimFields` instead of editing the
+and `networking.kthenaRouter.accessLog.jwtClaims` instead of editing the
 ConfigMap by hand.
 
 ### Watch Scope Configuration
