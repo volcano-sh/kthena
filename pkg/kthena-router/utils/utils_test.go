@@ -259,6 +259,58 @@ func TestParsePrompt(t *testing.T) {
 			want: &common.ChatMessage{Messages: []common.Message{}},
 		},
 		{
+			name: "anthropic tool results become tool messages ahead of the text of their message",
+			body: map[string]interface{}{
+				"messages": []interface{}{
+					map[string]interface{}{"role": "user", "content": "compare the files"},
+					map[string]interface{}{
+						"role": "assistant",
+						"content": []interface{}{
+							map[string]interface{}{"type": "text", "text": "Reading both."},
+							map[string]interface{}{"type": "tool_use", "id": "toolu_1", "name": "read", "input": map[string]interface{}{"path": "a"}},
+							map[string]interface{}{"type": "tool_use", "id": "toolu_2", "name": "read", "input": map[string]interface{}{"path": "b"}},
+						},
+					},
+					map[string]interface{}{
+						"role": "user",
+						"content": []interface{}{
+							map[string]interface{}{"type": "tool_result", "tool_use_id": "toolu_1", "content": "file a"},
+							map[string]interface{}{"type": "tool_result", "tool_use_id": "toolu_2", "content": []interface{}{
+								map[string]interface{}{"type": "text", "text": "file b"},
+								map[string]interface{}{"type": "image", "source": map[string]interface{}{"type": "url", "url": "https://example.com/b.png"}},
+							}},
+							map[string]interface{}{"type": "text", "text": "go on"},
+						},
+					},
+				},
+			},
+			want: &common.ChatMessage{Messages: []common.Message{
+				{Role: "user", Content: "compare the files"},
+				{Role: "assistant", Content: "Reading both.", ContentParts: []map[string]interface{}{textPart("Reading both.")}},
+				{Role: "tool", Content: "file a"},
+				{
+					Role:         "tool",
+					Content:      "file b",
+					MultiModal:   []common.MultiModalItem{image("https://example.com/b.png", 6)},
+					ContentParts: []map[string]interface{}{textPart("file b"), imagePart("https://example.com/b.png")},
+				},
+				{Role: "user", Content: "go on", ContentParts: []map[string]interface{}{textPart("go on")}},
+			}},
+		},
+		{
+			name: "anthropic tool result without content is skipped",
+			body: map[string]interface{}{
+				"messages": []interface{}{
+					map[string]interface{}{"role": "user", "content": "delete the file"},
+					map[string]interface{}{
+						"role":    "user",
+						"content": []interface{}{map[string]interface{}{"type": "tool_result", "tool_use_id": "toolu_1"}},
+					},
+				},
+			},
+			want: &common.ChatMessage{Messages: []common.Message{{Role: "user", Content: "delete the file"}}},
+		},
+		{
 			name: "anthropic top-level system with messages",
 			body: map[string]interface{}{
 				"system": "You are a helpful assistant.",
@@ -345,6 +397,25 @@ func TestParsePrompt(t *testing.T) {
 				},
 			},
 			wantErr: false,
+		},
+		{
+			name: "responses tool call outputs become tool messages",
+			body: map[string]interface{}{
+				"input": []interface{}{
+					map[string]interface{}{"role": "user", "content": "compare the files"},
+					map[string]interface{}{"type": "function_call", "call_id": "call_1", "name": "read", "arguments": `{"path":"a"}`},
+					map[string]interface{}{"type": "function_call_output", "call_id": "call_1", "output": "file a"},
+					map[string]interface{}{"type": "custom_tool_call_output", "call_id": "call_2", "output": []interface{}{
+						map[string]interface{}{"type": "input_text", "text": "file b"},
+					}},
+					map[string]interface{}{"type": "function_call_output", "call_id": "call_3"},
+				},
+			},
+			want: &common.ChatMessage{Messages: []common.Message{
+				{Role: "user", Content: "compare the files"},
+				{Role: "tool", Content: "file a"},
+				{Role: "tool", Content: "file b", ContentParts: []map[string]interface{}{textPart("file b")}},
+			}},
 		},
 		{
 			name: "responses image url input converts to an image_url part",
