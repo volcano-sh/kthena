@@ -3027,3 +3027,14 @@ func TestKVCacheAware_Close(t *testing.T) {
 		}
 	})
 }
+
+func BenchmarkKVCacheAwareBlockString(b *testing.B) {
+	block := KVCacheAwareBlock{
+		ModelName: "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
+		ChunkHash: 12345678901234567890,
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = block.String(kvCacheKeyPrefix)
+	}
+}

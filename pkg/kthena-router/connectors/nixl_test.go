@@ -693,3 +693,47 @@ func TestNIXLProxyDecodePhaseHooksAreCalledAndBalanced(t *testing.T) {
 		t.Errorf("DecrDecode called %d times, want 1 (decode cleanup must run)", decodeDecr)
 	}
 }
+
+func TestCloneReqBody(t *testing.T) {
+	t.Run("nil input returns empty non-nil map", func(t *testing.T) {
+		cloned := cloneReqBody(nil)
+		if cloned == nil || len(cloned) != 0 {
+			t.Fatalf("expected empty non-nil map, got %v", cloned)
+		}
+	})
+
+	t.Run("clones entries independently", func(t *testing.T) {
+		orig := map[string]interface{}{
+			"model":       "qwen",
+			"max_tokens":  128,
+			"temperature": 0.7,
+			"stream":      true,
+		}
+		cloned := cloneReqBody(orig)
+		cloned["stream"] = false
+		if orig["stream"] != true {
+			t.Fatalf("mutating clone affected original map")
+		}
+		if len(cloned) != len(orig) {
+			t.Fatalf("got len %d, want %d", len(cloned), len(orig))
+		}
+	})
+}
+
+func BenchmarkCloneReqBody(b *testing.B) {
+	reqBody := map[string]interface{}{
+		"model":       "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
+		"messages":    []interface{}{map[string]interface{}{"role": "user", "content": "hello"}},
+		"max_tokens":  256,
+		"temperature": 0.7,
+		"top_p":       0.9,
+		"stream":      true,
+		"user":        "bench-user",
+		"n":           1,
+		"stop":        []string{"\n"},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = cloneReqBody(reqBody)
+	}
+}
