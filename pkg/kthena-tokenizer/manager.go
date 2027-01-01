@@ -96,14 +96,18 @@ type RendererManager struct {
 
 	mu        sync.Mutex
 	renderers map[string]*renderer
-	closed    bool
+	// activePorts holds ports from scheduling a launch until its subprocess
+	// exits or fails to start, even after the model is removed from renderers.
+	activePorts map[int]struct{}
+	closed      bool
 }
 
 func NewRendererManager(config Config) *RendererManager {
 	return &RendererManager{
-		config:    config,
-		client:    &http.Client{Timeout: 5 * time.Second},
-		renderers: make(map[string]*renderer),
+		config:      config,
+		client:      &http.Client{Timeout: 5 * time.Second},
+		renderers:   make(map[string]*renderer),
+		activePorts: make(map[int]struct{}),
 	}
 }
 
@@ -173,7 +177,7 @@ func (m *RendererManager) SetModels(models map[string]struct{}) {
 			status: StatusLoading,
 		}
 		m.renderers[model] = r
-		go m.launch(r)
+		m.launchLocked(r)
 	}
 }
 
@@ -231,11 +235,19 @@ func (m *RendererManager) allocatePortLocked() int {
 	}
 	port := m.config.RendererBasePort
 	for {
-		if _, ok := used[port]; !ok {
+		_, assigned := used[port]
+		_, active := m.activePorts[port]
+		if !assigned && !active {
 			return port
 		}
 		port++
 	}
+}
+
+// launchLocked reserves the port before another SetModels call can remove r.
+func (m *RendererManager) launchLocked(r *renderer) {
+	m.activePorts[r.port] = struct{}{}
+	go m.launch(r)
 }
 
 // launch starts the renderer subprocess and waits for it to become healthy.
@@ -261,53 +273,56 @@ func (m *RendererManager) launch(r *renderer) {
 	klog.Infof("Starting renderer for model %s: %v", r.model, args)
 	if err := cmd.Start(); err != nil {
 		cancel()
-		close(done)
+		m.mu.Lock()
+		delete(m.activePorts, r.port)
+		m.mu.Unlock()
 		m.setFailed(r, fmt.Sprintf("failed to spawn renderer: %v", err))
 		return
 	}
 
 	m.mu.Lock()
-	if m.closed || m.renderers[r.model] != r {
-		// The model was removed (or the service stopped) while starting.
-		m.mu.Unlock()
-		cancel()
-		_ = cmd.Wait()
-		close(done)
-		return
+	desired := !m.closed && m.renderers[r.model] == r
+	if desired {
+		r.cmd = cmd
+		r.cancel = cancel
+		r.done = done
 	}
-	r.cmd = cmd
-	r.cancel = cancel
-	r.done = done
 	m.mu.Unlock()
 
 	go func() {
+		defer cancel()
 		err := cmd.Wait()
 		if err != nil && ctx.Err() == nil {
 			klog.Warningf("Renderer for model %s exited: %v", r.model, err)
 		}
 		m.mu.Lock()
+		delete(m.activePorts, r.port)
 		if m.renderers[r.model] == r {
 			r.exitedAt = time.Now()
 		}
-		m.mu.Unlock()
-		// Recorded before the close so restartCrashed, which only acts once
-		// done is closed, never reads a zero exit time.
+		// Release the reservation and record the exit before permitting a retry.
 		close(done)
+		m.mu.Unlock()
 	}()
 
-	m.waitReady(r)
+	if !desired {
+		// Removal during startup still needs to wait for this child to exit.
+		cancel()
+		return
+	}
+	m.waitReady(r, done, cancel)
 }
 
 // waitReady polls the renderer health endpoint until it responds, the process
 // exits, or the startup timeout elapses.
-func (m *RendererManager) waitReady(r *renderer) {
+func (m *RendererManager) waitReady(r *renderer, done <-chan struct{}, cancel context.CancelFunc) {
 	deadline := time.Now().Add(m.config.RendererStartupTimeout)
 	url := r.endpoint() + "/health"
 	ticker := time.NewTicker(healthPollInterval)
 	defer ticker.Stop()
 	for time.Now().Before(deadline) {
 		select {
-		case <-r.done:
+		case <-done:
 			m.setFailed(r, "renderer exited during startup")
 			return
 		case <-ticker.C:
@@ -330,7 +345,7 @@ func (m *RendererManager) waitReady(r *renderer) {
 		}
 	}
 	m.setFailed(r, "renderer did not become healthy before timeout")
-	r.cancel()
+	cancel()
 }
 
 func (m *RendererManager) setFailed(r *renderer, msg string) {
@@ -349,7 +364,7 @@ func (m *RendererManager) setFailed(r *renderer, msg string) {
 // budget.
 func (m *RendererManager) restartCrashed() {
 	m.mu.Lock()
-	var toRestart []*renderer
+	defer m.mu.Unlock()
 	for _, r := range m.renderers {
 		switch r.status {
 		case StatusReady:
@@ -401,13 +416,8 @@ func (m *RendererManager) restartCrashed() {
 		r.restarts++
 		r.budgetUsed++
 		r.status = StatusLoading
-		toRestart = append(toRestart, r)
-	}
-	m.mu.Unlock()
-
-	for _, r := range toRestart {
 		klog.Warningf("Restarting renderer for model %s (%d/%d)",
 			r.model, r.budgetUsed, m.config.RendererMaxRestarts)
-		go m.launch(r)
+		m.launchLocked(r)
 	}
 }

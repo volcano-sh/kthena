@@ -49,7 +49,8 @@ type Config struct {
 	// renderer via --served-model-name. Served models without a mapping are
 	// skipped and the router falls back to engine-side tokenization for them.
 	ModelTokenizers map[string]string
-	// MaxTokenizers caps the number of concurrently running renderers.
+	// MaxTokenizers caps the number of models the manager keeps renderers for.
+	// A removed model's subprocess may still be shutting down.
 	MaxTokenizers int
 	// WatchNamespace restricts the ModelServer watch; empty means all
 	// namespaces.
