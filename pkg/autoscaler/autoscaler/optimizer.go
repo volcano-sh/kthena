@@ -213,7 +213,7 @@ func (optimizer *Optimizer) Optimize(ctx context.Context, podLister listerv1.Pod
 		MinInstances:                  optimizer.Meta.MinReplicas,
 		MaxInstances:                  optimizer.Meta.MaxReplicas,
 		CurrentInstancesCount:         instancesCountSum,
-		Tolerance:                     float64(autoscalePolicy.Spec.TolerancePercent) * 0.01,
+		Tolerance:                     float64(tolerancePercent(autoscalePolicy)) * 0.01,
 		MetricTargets:                 optimizer.Meta.MetricTargets,
 		UnreadyInstancesCountByMetric: unreadyInstancesCountByMetric,
 		ReadyInstancesMetrics:         readyInstancesMetrics,

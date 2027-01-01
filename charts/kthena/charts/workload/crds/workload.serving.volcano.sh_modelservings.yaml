@@ -162,7 +162,6 @@ spec:
                       type: string
                   required:
                   - name
-                  - type
                   type: object
                 type: array
               recoveryPolicy:
@@ -257,8 +256,6 @@ spec:
                           Values can be absolute numbers (ex: 3) or percentages of total role instances (ex: 80%).
                           Percentages are rounded up.
                         type: object
-                    required:
-                    - protectionLevel
                     type: object
                   progressDeadlineSeconds:
                     description: |-
@@ -396,8 +393,6 @@ spec:
                     - Recreate
                     - InPlace
                     type: string
-                required:
-                - type
                 type: object
               schedulerName:
                 default: volcano

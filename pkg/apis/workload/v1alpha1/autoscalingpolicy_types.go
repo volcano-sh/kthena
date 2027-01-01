@@ -36,7 +36,7 @@ type AutoscalingPolicySpec struct {
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=100
 	// +kubebuilder:default=10
-	TolerancePercent int32 `json:"tolerancePercent"`
+	TolerancePercent *int32 `json:"tolerancePercent,omitempty"`
 	// Metrics defines the list of metrics used to evaluate scaling decisions.
 	// This is the default metric list applied to scalable units. For
 	// DisaggregatedTarget, role-level metrics override this list for that role.

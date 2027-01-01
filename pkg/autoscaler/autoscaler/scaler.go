@@ -25,6 +25,14 @@ import (
 	"k8s.io/klog/v2"
 )
 
+// tolerancePercent returns the policy tolerance, falling back to the CRD default.
+func tolerancePercent(policy *workload.AutoscalingPolicy) int32 {
+	if policy.Spec.TolerancePercent == nil {
+		return 10
+	}
+	return *policy.Spec.TolerancePercent
+}
+
 type Autoscaler struct {
 	Collector *MetricCollector
 	Status    *Status
@@ -76,7 +84,7 @@ func (autoscaler *Autoscaler) Scale(ctx context.Context, podLister listerv1.PodL
 		MinReplicas:                   autoscaler.Meta.Config.MinReplicas,
 		MaxReplicas:                   autoscaler.Meta.Config.MaxReplicas,
 		CurrentReplicas:               currentInstancesCount,
-		TolerancePercent:              autoscalePolicy.Spec.TolerancePercent,
+		TolerancePercent:              tolerancePercent(autoscalePolicy),
 		MetricTargets:                 autoscaler.Collector.MetricTargets,
 		UnreadyInstancesCountByMetric: unreadyInstancesCountByMetric,
 		ReadyInstancesMetrics:         readyInstancesMetrics,

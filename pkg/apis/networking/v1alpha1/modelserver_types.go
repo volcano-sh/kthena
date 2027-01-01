@@ -59,7 +59,7 @@ type ModelServerSpec struct {
 	// It may be omitted only when every entry in `endpoints` declares its own
 	// `port`; endpoints without an explicit `port` fall back to `workloadPort.port`.
 	// +optional
-	WorkloadPort WorkloadPort `json:"workloadPort,omitempty"`
+	WorkloadPort WorkloadPort `json:"workloadPort,omitempty,omitzero"`
 
 	// Traffic Policy for accessing the model server instance.
 	// +optional

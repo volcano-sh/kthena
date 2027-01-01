@@ -432,7 +432,7 @@ func newStabilizationTestPolicy(serverURL string, targetRef corev1.ObjectReferen
 	return &workload.AutoscalingPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "hetero-policy", Namespace: "default"},
 		Spec: workload.AutoscalingPolicySpec{
-			TolerancePercent: 10,
+			TolerancePercent: ptr(int32(10)),
 			Metrics: []workload.AutoscalingPolicyMetric{
 				{Name: "http_rps", TargetValue: resource.MustParse("10")},
 			},

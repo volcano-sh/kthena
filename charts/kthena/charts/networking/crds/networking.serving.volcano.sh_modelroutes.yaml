@@ -265,8 +265,6 @@ spec:
                     default: second
                     description: Unit is the time unit for the rate limit.
                     type: string
-                required:
-                - unit
                 type: object
               rules:
                 description: |-

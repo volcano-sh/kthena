@@ -179,7 +179,7 @@ func (autoscaler *DisaggregatedAutoscaler) Scale(ctx context.Context, podLister 
 			MinReplicas:                   roleParam.MinReplicas,
 			MaxReplicas:                   roleParam.MaxReplicas,
 			CurrentReplicas:               current,
-			TolerancePercent:              policy.Spec.TolerancePercent,
+			TolerancePercent:              tolerancePercent(policy),
 			MetricTargets:                 collector.MetricTargets,
 			UnreadyInstancesCountByMetric: unreadyInstancesCountByMetric,
 			ReadyInstancesMetrics:         readyInstancesMetrics,
