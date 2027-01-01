@@ -38,6 +38,7 @@ import (
 	networkingv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/networking/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/common"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/scheduler/plugins"
+	webhookcert "github.com/volcano-sh/kthena/pkg/webhook/cert"
 )
 
 const timeout = 30 * time.Second
@@ -82,7 +83,7 @@ func (v *KthenaRouterValidator) Run(ctx context.Context, tlsCertFile, tlsPrivate
 	// Start server
 	klog.Infof("Starting webhook server on %s", v.httpServer.Addr)
 	go func() {
-		if err := v.httpServer.ListenAndServeTLS(tlsCertFile, tlsPrivateKey); err != nil && err != http.ErrServerClosed {
+		if err := webhookcert.ListenAndServeTLS(v.httpServer, tlsCertFile, tlsPrivateKey); err != nil && err != http.ErrServerClosed {
 			klog.Fatalf("failed to listen and serve validating webhook: %v", err)
 		}
 	}()

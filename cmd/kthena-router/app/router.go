@@ -37,6 +37,7 @@ import (
 	"github.com/volcano-sh/kthena/pkg/kthena-router/datastore"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/debug"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/router"
+	webhookcert "github.com/volcano-sh/kthena/pkg/webhook/cert"
 )
 
 const (
@@ -352,7 +353,7 @@ func startListenerWithHandler(
 				}
 				klog.Fatal(msg)
 			}
-			if err := srv.ListenAndServeTLS(cfg.tlsCertFile, cfg.tlsKeyFile); err != nil && err != http.ErrServerClosed {
+			if err := webhookcert.ListenAndServeTLS(srv, cfg.tlsCertFile, cfg.tlsKeyFile); err != nil && err != http.ErrServerClosed {
 				cfg.logListenErr(err)
 			}
 			return
