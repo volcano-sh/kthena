@@ -200,8 +200,7 @@ func (n *NIXLConnector) decode(c *gin.Context, req *http.Request, decodeAddr str
 }
 
 func cloneReqBody(reqBody map[string]interface{}) map[string]interface{} {
-	// Create a deep copy of the request body
-	clone := make(map[string]interface{})
+	clone := make(map[string]interface{}, len(reqBody))
 	maps.Copy(clone, reqBody)
 	return clone
 }

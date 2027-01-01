@@ -34,6 +34,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -175,7 +176,15 @@ type KVCacheAwareBlock struct {
 //	  "pod-name-2.namespace": "1703123789"
 //	}
 func (b KVCacheAwareBlock) String(prefix string) string {
-	return fmt.Sprintf("%s%s@%d", prefix, b.ModelName, b.ChunkHash)
+	var numBuf [20]byte
+	num := strconv.AppendUint(numBuf[:0], b.ChunkHash, 10)
+	var sb strings.Builder
+	sb.Grow(len(prefix) + len(b.ModelName) + 1 + len(num))
+	sb.WriteString(prefix)
+	sb.WriteString(b.ModelName)
+	sb.WriteByte('@')
+	sb.Write(num)
+	return sb.String()
 }
 
 func NewKVCacheAware(buildCtx BuildContext) (*KVCacheAware, error) {
