@@ -121,7 +121,7 @@ Service environment variables (advanced, set via `extraEnv`):
 | Variable                           | Default    | Description                                                                    |
 | ---------------------------------- | ---------- | ------------------------------------------------------------------------------ |
 | `MODEL_TOKENIZERS`                 | `{}`       | JSON object mapping served model names to tokenizer sources (set via `models`) |
-| `MAX_TOKENIZERS`                   | `8`        | Cap on concurrently running renderers                                          |
+| `MAX_TOKENIZERS`                   | `8`        | Maximum number of models with managed renderers. A removed model's renderer may still be shutting down when its replacement starts on a different port. |
 | `WATCH_NAMESPACE`                  | `""` (all) | Restrict the ModelServer watch to one namespace. Set from the router [watch scope](./router-watch-scope.md) |
 | `WATCH_LABEL_SELECTOR`             | `""` (all) | Restrict the ModelServer watch within `WATCH_NAMESPACE` to a selector such as `team=a`. Requires `WATCH_NAMESPACE` when set. Both come from the router [watch scope](./router-watch-scope.md). |
 | `VLLM_RENDER_EXTRA_ARGS`           | —          | Extra arguments appended to every renderer command, e.g. `--trust-remote-code` |
