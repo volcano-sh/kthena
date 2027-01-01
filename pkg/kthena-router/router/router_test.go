@@ -1626,6 +1626,30 @@ func TestRouter_HandlerFunc_ExternalProviderResponseForwardingFailure(t *testing
 	assert.Equal(t, "response_forwarding", reason)
 }
 
+// TestProxyExternalRequest_StreamBreaksBeforeFirstByte verifies that the client gets
+// an error, not an empty 200, when the provider fails before it sends any data.
+func TestProxyExternalRequest_StreamBreaksBeforeFirstByte(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		serveStreamAttempt(w, 1, "", true)
+	}))
+	defer upstream.Close()
+
+	w := &closeNotifyRecorder{ResponseRecorder: httptest.NewRecorder(), closeCh: make(chan bool)}
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req, err := http.NewRequest(http.MethodPost, upstream.URL, nil)
+	require.NoError(t, err)
+
+	err = proxyExternalRequest(c, req, providers.DefaultAdapter().ResponseParser(c, "/v1/chat/completions"), false, true, "default/openai-provider", nil)
+
+	var proxyErr *externalProxyError
+	require.ErrorAs(t, err, &proxyErr)
+	assert.Equal(t, http.StatusBadGateway, proxyErr.statusCode)
+	assert.Equal(t, "response_forwarding", proxyErr.reason)
+	assert.False(t, c.Writer.Written())
+	assert.Empty(t, w.Header())
+}
+
 func TestProxyExternalRequest_AnthropicStreamAggregatesUsage(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -5174,6 +5198,154 @@ func TestProxy_ForwardsLastUpstreamError(t *testing.T) {
 	assert.EqualValues(t, 2, atomic.LoadInt32(&calls))
 }
 
+const (
+	streamTestEvent = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n"
+	streamTestDone  = "data: [DONE]\n\n"
+)
+
+// serveStreamAttempt answers a streaming request with 200, its headers and the given
+// events. With broken set, the connection is lost instead of ending the response.
+// X-Attempt is different in every attempt, to show whose headers the client got.
+func serveStreamAttempt(w http.ResponseWriter, attempt int32, events string, broken bool) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("X-Attempt", strconv.Itoa(int(attempt)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, events)
+	w.(http.Flusher).Flush()
+	if broken {
+		panic(http.ErrAbortHandler)
+	}
+}
+
+// streamAttempt is what the model server does with one streaming request.
+type streamAttempt struct {
+	events string
+	broken bool
+}
+
+// streamRetryTests describes when a broken stream may be tried on another pod: only
+// as long as the client has not received anything.
+var streamRetryTests = []struct {
+	name     string
+	attempts []streamAttempt
+	// wantCalls is the number of requests the model servers receive.
+	wantCalls int32
+	// wantBody is the stream that the client receives. When it is empty and
+	// wantFailed is set, the client receives the error of the retry loop.
+	wantBody    string
+	wantAttempt string
+	wantFailed  bool
+}{
+	{
+		name:        "breaks before the first byte, then answers",
+		attempts:    []streamAttempt{{broken: true}, {events: streamTestEvent + streamTestDone}},
+		wantCalls:   2,
+		wantBody:    streamTestEvent + streamTestDone,
+		wantAttempt: "2",
+	},
+	{
+		name:       "breaks before the first byte on every pod",
+		attempts:   []streamAttempt{{broken: true}, {broken: true}},
+		wantCalls:  2,
+		wantFailed: true,
+	},
+	{
+		name:        "breaks after the first event",
+		attempts:    []streamAttempt{{events: streamTestEvent, broken: true}, {events: streamTestEvent + streamTestDone}},
+		wantCalls:   1,
+		wantBody:    streamTestEvent,
+		wantAttempt: "1",
+		wantFailed:  true,
+	},
+	{
+		name:        "ends without data and without an error",
+		attempts:    []streamAttempt{{}, {events: streamTestEvent + streamTestDone}},
+		wantCalls:   1,
+		wantAttempt: "1",
+	},
+}
+
+func TestProxy_StreamRetry(t *testing.T) {
+	for _, tt := range streamRetryTests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls atomic.Int32
+			router := newUpstream4xxRouter(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/metrics", "/v1/models":
+					return
+				}
+				n := calls.Add(1)
+				attempt := tt.attempts[n-1]
+				serveStreamAttempt(w, n, attempt.events, attempt.broken)
+			})
+
+			w := &closeNotifyRecorder{ResponseRecorder: httptest.NewRecorder(), closeCh: make(chan bool)}
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"4xx-model","prompt":"hi","stream":true}`))
+
+			router.HandlerFunc()(c)
+
+			assert.Equal(t, tt.wantCalls, calls.Load())
+			if tt.wantFailed && tt.wantBody == "" {
+				assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+				assert.Contains(t, w.Body.String(), "request to all pods failed")
+				assert.Equal(t, []string{"application/json; charset=utf-8"}, w.Header().Values("Content-Type"))
+				assert.Empty(t, w.Header().Values("X-Attempt"))
+				return
+			}
+			assert.Equal(t, http.StatusOK, w.Code)
+			assert.Equal(t, tt.wantBody, w.Body.String())
+			assert.Equal(t, []string{"text/event-stream"}, w.Header().Values("Content-Type"))
+			assert.Equal(t, []string{tt.wantAttempt}, w.Header().Values("X-Attempt"))
+		})
+	}
+}
+
+// TestProxy_StreamClientCancelsBeforeFirstByte verifies that a client that leaves
+// while the pod has sent only its headers is not retried and gets no status.
+func TestProxy_StreamClientCancelsBeforeFirstByte(t *testing.T) {
+	router := NewRouter(datastore.New(), "../scheduler/testdata/configmap.yaml", common.NewTransportRegistry())
+	info1, info2 := newCancellationTestPods()
+	ctx := &framework.Context{BestPods: []*datastore.PodInfo{info1, info2}}
+
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	defer cancelRequest()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`)).WithContext(requestCtx)
+	w := &closeNotifyRecorder{ResponseRecorder: httptest.NewRecorder(), closeCh: make(chan bool)}
+	c, _ := gin.CreateTestContext(w)
+	c.Request = req
+
+	var attempts atomic.Int32
+	rt := cancellationRetryRoundTripper(func(req *http.Request) (*http.Response, error) {
+		attempts.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(&cancelOnReadReader{ctx: req.Context(), cancel: cancelRequest}),
+			Request:    req,
+		}, nil
+	})
+
+	err := router.proxy(c, req, ctx, true, 8000, time.Second, rt, nil)
+
+	var cancellation *requestContextCancellationError
+	assert.ErrorAs(t, err, &cancellation)
+	assert.Equal(t, int32(1), attempts.Load())
+	assert.False(t, c.Writer.Written())
+}
+
+// cancelOnReadReader is the body of a stream whose client leaves during the first read.
+type cancelOnReadReader struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (r *cancelOnReadReader) Read([]byte) (int, error) {
+	r.cancel()
+	<-r.ctx.Done()
+	return 0, r.ctx.Err()
+}
+
 func splitHostPort(t *testing.T, rawURL string) (string, int32) {
 	t.Helper()
 	u, err := url.Parse(rawURL)
@@ -5422,6 +5594,74 @@ func TestRouter_ProxyToPDDisaggregated_RetryBehavior(t *testing.T) {
 			assert.Equal(t, tt.wantSelectedPod, accessCtx.SelectedPod)
 			assert.Equal(t, tt.wantSelectedPrefillPod, accessCtx.SelectedPrefillPod)
 		})
+	}
+}
+
+// TestRouter_ProxyToPDDisaggregated_StreamRetry runs the cases of TestProxy_StreamRetry
+// for the decode stream, through the connectors and both stream parsers they use.
+func TestRouter_ProxyToPDDisaggregated_StreamRetry(t *testing.T) {
+	routes := []struct {
+		name         string
+		newConnector func() connectors.KVConnector
+		path         string
+	}{
+		{name: "http", newConnector: connectors.NewHTTPConnector, path: "/v1/chat/completions"},
+		{name: "http responses", newConnector: connectors.NewHTTPConnector, path: "/v1/responses"},
+		{name: "nixl", newConnector: connectors.NewNIXLConnector, path: "/v1/chat/completions"},
+		{name: "sglang", newConnector: connectors.NewSGLangConnector, path: "/v1/chat/completions"},
+	}
+
+	for _, route := range routes {
+		for _, tt := range streamRetryTests {
+			t.Run(route.name+"/"+tt.name, func(t *testing.T) {
+				var calls atomic.Int32
+				backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var body struct {
+						Stream bool `json:"stream"`
+					}
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+					if !body.Stream {
+						// Only the prefill request is not streamed.
+						_, _ = io.WriteString(w, `{"kv_transfer_params":{}}`)
+						return
+					}
+					n := calls.Add(1)
+					attempt := tt.attempts[n-1]
+					serveStreamAttempt(w, n, attempt.events, attempt.broken)
+				}))
+				defer backend.Close()
+				host, port := splitHostPort(t, backend.URL)
+
+				info1, info2 := newCancellationTestPods()
+				info1.Pod.Status.PodIP, info2.Pod.Status.PodIP = host, host
+				pods := []*datastore.PodInfo{info1, info2}
+				router := NewRouter(datastore.New(), "../scheduler/testdata/configmap.yaml", common.NewTransportRegistry())
+
+				w := &closeNotifyRecorder{ResponseRecorder: httptest.NewRecorder(), closeCh: make(chan bool)}
+				c, _ := gin.CreateTestContext(w)
+				c.Request = httptest.NewRequest(http.MethodPost, route.path, nil)
+
+				err := router.proxyToPDDisaggregated(c, c.Request, &framework.Context{PrefillPods: pods, DecodePods: pods},
+					route.newConnector(), ModelRequest{"model": "test-model", "stream": true}, port, 0)
+
+				assert.Equal(t, tt.wantCalls, calls.Load())
+				if tt.wantFailed {
+					assert.Error(t, err)
+				} else {
+					assert.NoError(t, err)
+				}
+				if tt.wantFailed && tt.wantBody == "" {
+					assert.Equal(t, http.StatusInternalServerError, w.Code)
+					assert.Contains(t, w.Body.String(), "all prefill/decode attempts failed")
+					assert.Equal(t, []string{"application/json; charset=utf-8"}, w.Header().Values("Content-Type"))
+					assert.Empty(t, w.Header().Values("X-Attempt"))
+					return
+				}
+				assert.Equal(t, http.StatusOK, w.Code)
+				assert.Equal(t, tt.wantBody, w.Body.String())
+				assert.Equal(t, []string{tt.wantAttempt}, w.Header().Values("X-Attempt"))
+			})
+		}
 	}
 }
 

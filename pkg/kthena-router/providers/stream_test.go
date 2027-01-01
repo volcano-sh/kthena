@@ -24,9 +24,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/volcano-sh/kthena/pkg/kthena-router/common"
 )
@@ -182,6 +184,101 @@ func TestForwardStreamReportsUsageOnce(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAwaitStreamStart(t *testing.T) {
+	tests := []struct {
+		name string
+		body io.Reader
+		// wantErr is the error that AwaitStreamStart returns.
+		wantErr error
+		// wantBody and wantReadErr are the result of reading the body afterwards.
+		wantBody    string
+		wantReadErr error
+	}{
+		{
+			name:     "complete stream",
+			body:     strings.NewReader("data: a\n\ndata: [DONE]\n\n"),
+			wantBody: "data: a\n\ndata: [DONE]\n\n",
+		},
+		{
+			name: "complete stream without data",
+			body: strings.NewReader(""),
+		},
+		{
+			name:    "connection lost before the first byte",
+			body:    iotest.ErrReader(io.ErrUnexpectedEOF),
+			wantErr: io.ErrUnexpectedEOF,
+		},
+		{
+			name:    "request cancelled before the first byte",
+			body:    iotest.ErrReader(context.Canceled),
+			wantErr: context.Canceled,
+		},
+		{
+			name:        "connection lost after the first byte",
+			body:        io.MultiReader(strings.NewReader("d"), iotest.ErrReader(io.ErrUnexpectedEOF)),
+			wantBody:    "d",
+			wantReadErr: io.ErrUnexpectedEOF,
+		},
+		{
+			name:        "first bytes and the error in one read",
+			body:        &dataAndErrReader{data: "data: a", err: io.ErrUnexpectedEOF},
+			wantBody:    "data: a",
+			wantReadErr: io.ErrUnexpectedEOF,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			closer := &closeRecorder{Reader: tt.body}
+			resp := &http.Response{Body: closer}
+
+			err := AwaitStreamStart(resp)
+
+			if tt.wantErr != nil {
+				assert.ErrorIs(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			got, readErr := io.ReadAll(resp.Body)
+			assert.Equal(t, tt.wantBody, string(got))
+			if tt.wantReadErr != nil {
+				assert.ErrorIs(t, readErr, tt.wantReadErr)
+			} else {
+				assert.NoError(t, readErr)
+			}
+			assert.NoError(t, resp.Body.Close())
+			assert.True(t, closer.closed, "closing the response body must close the upstream body")
+		})
+	}
+}
+
+// dataAndErrReader returns all its data together with err, once, and a clean EOF
+// after that.
+type dataAndErrReader struct {
+	data string
+	err  error
+	read bool
+}
+
+func (r *dataAndErrReader) Read(p []byte) (int, error) {
+	if r.read {
+		return 0, io.EOF
+	}
+	r.read = true
+	return copy(p, r.data), r.err
+}
+
+// closeRecorder is a response body that records whether it was closed.
+type closeRecorder struct {
+	io.Reader
+	closed bool
+}
+
+func (r *closeRecorder) Close() error {
+	r.closed = true
+	return nil
 }
 
 func TestForwardStreamCancellationAtEOF(t *testing.T) {
