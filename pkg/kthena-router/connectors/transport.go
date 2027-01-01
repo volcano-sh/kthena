@@ -116,7 +116,7 @@ func (e *DecodeUpstreamError) Error() string {
 
 // WriteTo forwards the captured upstream status, headers, and body to the client.
 func (e *DecodeUpstreamError) WriteTo(c *gin.Context) {
-	copyResponseHeaders(c, e.Header)
+	common.CopyResponseHeaders(c, e.Header, false)
 	c.Status(e.StatusCode)
 	_, _ = c.Writer.Write(e.Body)
 }
@@ -141,11 +141,12 @@ func decoderProxy(c *gin.Context, req *http.Request, timeout time.Duration, rt h
 		return 0, &DecodeUpstreamError{StatusCode: resp.StatusCode, Header: resp.Header.Clone(), Body: body}
 	}
 
-	copyResponseHeaders(c, resp.Header)
-	c.Status(resp.StatusCode)
-
-	// Determine if this is a streaming response
+	// Determine if this is a streaming response before copying headers so
+	// streaming Content-Length can be omitted.
 	stream := isStreamingResponse(resp)
+
+	common.CopyResponseHeaders(c, resp.Header, stream)
+	c.Status(resp.StatusCode)
 
 	// The OpenAI Responses API uses a different usage shape
 	// (input_tokens/output_tokens) and streaming terminal events
@@ -305,15 +306,6 @@ func originalRequestPath(c *gin.Context, req *http.Request) string {
 		}
 	}
 	return req.URL.Path
-}
-
-// copyResponseHeaders copies all upstream response headers onto the client response.
-func copyResponseHeaders(c *gin.Context, headers http.Header) {
-	for k, vv := range headers {
-		for _, v := range vv {
-			c.Header(k, v)
-		}
-	}
 }
 
 // AddTokenUsage adds token usage to the request body if it is not already present
