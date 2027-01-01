@@ -23,6 +23,8 @@ kthena get model-routes [flags]
 
 ```
   -A, --all-namespaces[=true|false]   List resources across all namespaces
+      --context string                Name of the kubeconfig context to use (default: current context)
+      --kubeconfig string             Path to the kubeconfig file (default: KUBECONFIG or ~/.kube/config)
   -n, --namespace string              Kubernetes namespace (default: current context namespace)
   -o, --output string                 Output format (yaml|json|table)
 ```

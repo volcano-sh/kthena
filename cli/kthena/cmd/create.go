@@ -281,7 +281,6 @@ func decodeManifest(yamlContent string) ([]*unstructured.Unstructured, error) {
 }
 
 func applyResources(resources []*unstructured.Unstructured) error {
-	// Load kubeconfig with kubectl's precedence: KUBECONFIG first, then ~/.kube/config.
 	config, err := newKubeConfig().ClientConfig()
 	if err != nil {
 		return fmt.Errorf("failed to load kubeconfig: %v", err)

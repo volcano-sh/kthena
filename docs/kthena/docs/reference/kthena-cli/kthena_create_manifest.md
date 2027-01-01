@@ -41,6 +41,13 @@ kthena create manifest [flags]
   -f, --values-file string     YAML file containing template values
 ```
 
+### Options inherited from parent commands
+
+```
+      --context string      Name of the kubeconfig context to use (default: current context)
+      --kubeconfig string   Path to the kubeconfig file (default: KUBECONFIG or ~/.kube/config)
+```
+
 ### SEE ALSO
 
 * [kthena create](kthena_create.md)	 - Create kthena resources
