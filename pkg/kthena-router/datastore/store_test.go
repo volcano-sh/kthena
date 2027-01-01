@@ -300,6 +300,46 @@ func Test_updateGaugeMetricsInfo(t *testing.T) {
 	assert.Equal(t, 0.4, podinfo.TTFT)
 }
 
+func TestUpdateGaugeMetricsInfoSkipsInvalidSamples(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value float64
+	}{
+		{"NaN", math.NaN()},
+		{"positive infinity", math.Inf(1)},
+		{"negative infinity", math.Inf(-1)},
+		{"negative", -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &PodInfo{}
+			updateGaugeMetricsInfo(pod, map[string]float64{
+				utils.KVCacheUsage: 0.5, utils.RequestWaitingNum: 3, utils.RequestRunningNum: 2,
+				utils.TPOT: 0.1, utils.TTFT: 0.2,
+			})
+
+			updateGaugeMetricsInfo(pod, map[string]float64{
+				utils.KVCacheUsage: tc.value, utils.RequestWaitingNum: tc.value, utils.RequestRunningNum: tc.value,
+				utils.TPOT: tc.value, utils.TTFT: tc.value,
+			})
+			assert.Equal(t, 0.5, pod.GPUCacheUsage)
+			assert.Equal(t, float64(3), pod.RequestWaitingNum)
+			assert.Equal(t, float64(2), pod.RequestRunningNum)
+			assert.Equal(t, 0.1, pod.TPOT)
+			assert.Equal(t, 0.2, pod.TTFT)
+
+			updateGaugeMetricsInfo(pod, map[string]float64{
+				utils.KVCacheUsage: 0, utils.RequestWaitingNum: 0, utils.RequestRunningNum: 4,
+				utils.TPOT: 0.3, utils.TTFT: 0.4,
+			})
+			assert.Zero(t, pod.GPUCacheUsage)
+			assert.Zero(t, pod.RequestWaitingNum)
+			assert.Equal(t, float64(4), pod.RequestRunningNum)
+			assert.Equal(t, 0.3, pod.TPOT)
+			assert.Equal(t, 0.4, pod.TTFT)
+		})
+	}
+}
+
 func BenchmarkUpdateGaugeMetricsInfo(b *testing.B) {
 	podinfo := &PodInfo{}
 	metrics := map[string]float64{

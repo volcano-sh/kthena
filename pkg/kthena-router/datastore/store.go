@@ -2310,7 +2310,11 @@ func updateGaugeMetricsInfo(podinfo *PodInfo, metricsInfo map[string]float64) {
 
 	for _, name := range metricsName {
 		if updateFunc, exist := gaugeUpdateFuncs[name]; exist {
-			updateFunc(podinfo, metricsInfo[name])
+			value := metricsInfo[name]
+			if value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
+				continue
+			}
+			updateFunc(podinfo, value)
 		} else {
 			klog.V(4).Infof("Unknown metric: %s", name)
 		}
