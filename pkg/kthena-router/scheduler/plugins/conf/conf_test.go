@@ -20,9 +20,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
@@ -194,6 +196,25 @@ func TestParseRouterConfigRejectsInvalidClaimFields(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("ParseRouterConfig() error = %v, want it to contain %q", err, tc.wantErr)
 			}
+		})
+	}
+}
+
+func TestParseRouterConfigRejectsDuplicatePluginFields(t *testing.T) {
+	for _, tc := range []struct {
+		field string
+		entry string
+	}{
+		{field: "name", entry: "    - name: least-latency\n      name: least-request\n"},
+		{field: "args", entry: "    - name: least-request\n      args: {maxWaitingRequests: 10}\n      args: {maxWaitingRequests: 100}\n"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "routerConfiguration.yaml")
+			if err := os.WriteFile(path, []byte("scheduler:\n  pluginConfig:\n"+tc.entry), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := ParseRouterConfig(path)
+			assert.ErrorContains(t, err, "duplicate plugin configuration field "+strconv.Quote(tc.field))
 		})
 	}
 }
