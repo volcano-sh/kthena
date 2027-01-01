@@ -86,8 +86,7 @@ accessLog:
     tenant: tid
 ```
 
-The router validates the mapping at startup. If it is invalid, the router
-reports the configuration key and the reason, then exits without starting.
+The router fails to start if `jwtClaims` violates any of these rules.
 
 - At most 8 fields.
 - Output names must match `^[a-z][a-z0-9_]*$` and be at most 64 bytes. Names
@@ -105,24 +104,6 @@ router logs this at startup. See
 When installing with Helm, set `networking.kthenaRouter.accessLog.includeUpstreamUsage`
 and `networking.kthenaRouter.accessLog.jwtClaims` instead of editing the
 ConfigMap by hand.
-
-:::note[Upgrading from a development build]
-Development builds after v1.1.0 named this setting `accessLog.claimFields`.
-Upgrade both the chart and the routers, then rename the key and keep its
-entries. Until then the old key still works with a warning. With either key the
-values now appear under `jwt_claims`, so update log queries, for example from
-`user_id` to `jwt_claims.user_id`.
-
-When both mappings are non-empty, Helm uses only `jwtClaims`. The router
-rejects a hand-written configuration with two non-empty mappings.
-
-With `--reuse-values`, Helm can restore a saved `claimFields` mapping even
-if you set it to `null`. An empty `jwtClaims: {}` leaves that mapping active.
-To stop logging mapped claims, remove both keys from your values file and
-run `helm upgrade` with `--reset-values -f values.yaml`. Include all other
-overrides you want to keep in that file because Helm resets omitted settings
-to the chart defaults.
-:::
 
 ### Watch Scope Configuration
 
