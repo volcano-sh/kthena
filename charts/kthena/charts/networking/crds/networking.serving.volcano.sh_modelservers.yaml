@@ -273,10 +273,9 @@ spec:
                     type: integer
                   protocol:
                     default: http
-                    description: The protocol of the model server. Supported values
-                      are "http" and "https". HTTPS applies only to direct inference
-                      proxying. PD traffic, metrics scraping, and model discovery
-                      use HTTP.
+                    description: |-
+                      The protocol of the model server. Supported values are "http" and "https".
+                      HTTPS applies only to direct inference proxying. PD traffic, metrics scraping, and model discovery use HTTP.
                     enum:
                     - http
                     - https
