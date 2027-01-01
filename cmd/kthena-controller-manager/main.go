@@ -253,9 +253,15 @@ func setupWebhook(ctx context.Context, wc webhookConfig) error {
 		return fmt.Errorf("TLS cert/key files not found, webhook server cannot start")
 	}
 
+	serveWebhook(ctx, server, wc.tlsCertFile, wc.tlsPrivateKey)
+	return nil
+}
+
+// serveWebhook runs the webhook server until ctx is done.
+func serveWebhook(ctx context.Context, server *http.Server, certFile, keyFile string) {
 	go func() {
 		klog.Infof("Starting webhook server on %s", server.Addr)
-		if err := server.ListenAndServeTLS(wc.tlsCertFile, wc.tlsPrivateKey); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := webhookcert.ListenAndServeTLS(server, certFile, keyFile); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			klog.Fatalf("failed to start unified webhook server: %v", err)
 		}
 	}()
@@ -263,7 +269,6 @@ func setupWebhook(ctx context.Context, wc webhookConfig) error {
 	ctxTimeout, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = server.Shutdown(ctxTimeout)
-	return nil
 }
 
 // getNamespace returns the current pod namespace or "default".
