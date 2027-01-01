@@ -48,6 +48,22 @@ func newRetryableHTTPClient() *retryablehttp.Client {
 	return retryClient
 }
 
+// newServiceTokenizerHTTPClient returns the client for calls to the tokenizer
+// service. It does not retry 503 responses: the service returns 503 when the
+// renderer for the model is at its in-flight limit or not ready, and either way
+// the router should fall back to the engine right away. Engine tokenize and
+// render calls use newRetryableHTTPClient, so engine 503s are still retried.
+func newServiceTokenizerHTTPClient() *retryablehttp.Client {
+	retryClient := newRetryableHTTPClient()
+	retryClient.CheckRetry = func(ctx context.Context, resp *http.Response, err error) (bool, error) {
+		if resp != nil && resp.StatusCode == http.StatusServiceUnavailable {
+			return false, nil
+		}
+		return retryablehttp.DefaultRetryPolicy(ctx, resp, err)
+	}
+	return retryClient
+}
+
 func newHTTPClient(baseURL string, retryClient *retryablehttp.Client) *httpClient {
 	return &httpClient{
 		client:  retryClient,

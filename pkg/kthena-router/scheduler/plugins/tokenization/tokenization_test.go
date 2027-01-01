@@ -337,6 +337,32 @@ func TestTokenizerServiceTokenizePrompt(t *testing.T) {
 		}
 	})
 
+	t.Run("service 503 is not retried but engine 503 is", func(t *testing.T) {
+		service, serviceRequests := newTokenizeTestServer(t, nil, http.StatusServiceUnavailable)
+		engine, engineRequests := newTokenizeTestServer(t, nil, http.StatusServiceUnavailable)
+		engineAddr := engine.Listener.Addr().(*net.TCPAddr)
+
+		manager := NewTokenizerManager(TokenizerManagerConfig{
+			EndpointPorts: map[string]int{EngineVLLM: engineAddr.Port},
+			Service: TokenizerServiceConfig{
+				Enabled:          true,
+				Endpoint:         service.URL,
+				FallbackToEngine: true,
+			},
+		})
+		pod := testutil.PodInfoWithEngine("pod-vllm", "default", engineAddr.IP.String(), EngineVLLM)
+
+		if _, err := manager.TokenizePrompt("test-model", prompt, []*datastore.PodInfo{pod}); err == nil {
+			t.Fatal("expected error when service and engine both return 503")
+		}
+		if serviceRequests.Load() != 1 {
+			t.Fatalf("service requests = %d, want 1", serviceRequests.Load())
+		}
+		if engineRequests.Load() <= 1 {
+			t.Fatalf("engine requests = %d, want more than 1", engineRequests.Load())
+		}
+	})
+
 	t.Run("service works without any pods", func(t *testing.T) {
 		service, _ := newTokenizeTestServer(t, []int{7}, http.StatusOK)
 
