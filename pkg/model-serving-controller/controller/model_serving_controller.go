@@ -450,7 +450,7 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 		}
 	case inPlaceState.Updating(newPod):
 		c.handleInPlaceUpdatingPod(ms, servingGroupName, newPod)
-	case utils.IsPodRunningAndReady(newPod):
+	case utils.IsPodRunningAndReady(newPod) && !shouldRecoverReadyRestart(ms, oldPod, newPod, inPlaceState):
 		klog.V(4).Infof("handleReadyPod: %s/%s", newPod.Namespace, newPod.Name)
 		if inPlaceState.InProgress() {
 			// Every patched container restarted: let the rollout finish the update.
@@ -474,6 +474,28 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 		klog.V(4).Infof("handleDefault: %s/%s", newPod.Namespace, newPod.Name)
 		c.addServingGroupAndRoleFromPod(ms, servingGroupName, newPod)
 	}
+}
+
+// A restart can first appear on a Ready Pod. With zero grace, recover on the
+// increase only, since later events retain the count of a tolerated restart.
+func shouldRecoverReadyRestart(ms *workloadv1alpha1.ModelServing, oldPod, newPod *corev1.Pod, state *inplace.State) bool {
+	if oldPod == nil || oldPod.UID != newPod.UID || recoveryDisabled(ms) {
+		return false
+	}
+	if grace := ms.Spec.Template.RestartGracePeriodSeconds; grace != nil && *grace > 0 {
+		return false
+	}
+	if !state.UnexpectedRestart(newPod) {
+		return false
+	}
+	for _, current := range newPod.Status.ContainerStatuses {
+		for _, previous := range oldPod.Status.ContainerStatuses {
+			if current.Name == previous.Name && current.RestartCount > previous.RestartCount {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (c *ModelServingController) addServingGroupAndRoleFromPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, pod *corev1.Pod) {

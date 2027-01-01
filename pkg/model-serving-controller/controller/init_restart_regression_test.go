@@ -19,11 +19,14 @@ package controller
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 
 	api "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
@@ -93,6 +96,50 @@ func TestUnexpectedRestartRecovery(t *testing.T) {
 			c.updatePod(nil, pod)
 
 			require.Equal(t, tc.recover, recovered(c, pod))
+		})
+	}
+}
+
+func TestReadyPodRestartRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		policy     api.RecoveryPolicy
+		grace      *int64
+		before     int32
+		wantDelete bool
+	}{
+		{"group recovery", api.ServingGroupRecreate, ptr.To[int64](0), 0, true},
+		{"role recovery with default grace", api.RoleRecreate, nil, 0, true},
+		{"already observed restart", api.ServingGroupRecreate, nil, 1, false},
+		{"positive grace", api.ServingGroupRecreate, ptr.To[int64](10), 0, false},
+		{"disabled by grace", api.ServingGroupRecreate, ptr.To[int64](-1), 0, false},
+		{"disabled by policy", api.NoneRestartPolicy, nil, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := createStandardModelServing("restart", 1, 1)
+			ms.UID = "restart-owner"
+			ms.Spec.RecoveryPolicy = tc.policy
+			ms.Spec.Template.RestartGracePeriodSeconds = tc.grace
+			c := newRevisionTestController(t, ms)
+			old := newRestartPod(t, c, ms, corev1.PodRunning, 0, false, tc.before)
+			current := old.DeepCopy()
+			current.Status.ContainerStatuses[0].RestartCount = 1
+			current.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+			require.NoError(t, c.podsInformer.GetIndexer().Update(current))
+
+			c.updatePod(old, current)
+
+			pods := c.kubeClientSet.CoreV1().Pods(ms.Namespace)
+			if tc.wantDelete {
+				require.Eventually(t, func() bool {
+					_, err := pods.Get(context.Background(), current.Name, metav1.GetOptions{})
+					return apierrors.IsNotFound(err)
+				}, time.Second, 10*time.Millisecond)
+			} else {
+				require.False(t, recovered(c, current))
+				_, err := pods.Get(context.Background(), current.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+			}
 		})
 	}
 }
