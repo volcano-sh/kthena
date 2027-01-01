@@ -162,7 +162,7 @@ func withMetricsEndpoint(handler http.Handler) http.Handler {
 			fmt.Fprint(w, `{"data":[]}`)
 			return
 		}
-		if r.URL.Path != "/v1/chat/completions" && r.URL.Path != "/v1/responses" {
+		if r.URL.Path != "/v1/chat/completions" && r.URL.Path != "/v1/responses" && r.URL.Path != "/v1/messages" {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
@@ -1996,6 +1996,67 @@ func doResponsesRequest(t *testing.T, router *Router, body string) (*connectors.
 	c.Set(accesslog.AccessLogContextKey, accessCtx)
 	router.HandlerFunc()(c)
 	return w, accessCtx
+}
+
+// TestRouter_HandlerFunc_InputRateLimitCountsToolOutput verifies that the output
+// of a tool counts towards the input token rate limit in every API that can
+// carry it.
+func TestRouter_HandlerFunc_InputRateLimitCountsToolOutput(t *testing.T) {
+	toolOutput := strings.Repeat("tool output ", 100)
+	tests := []struct {
+		name string
+		path string
+		body string
+	}{
+		{
+			name: "chat completions tool message",
+			path: "/v1/chat/completions",
+			body: `{"model":"tool-model","messages":[{"role":"user","content":"read it"},{"role":"tool","tool_call_id":"call_1","content":%q}]}`,
+		},
+		{
+			name: "messages tool result",
+			path: "/v1/messages",
+			body: `{"model":"tool-model","max_tokens":16,"messages":[{"role":"user","content":"read it"},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":%q}]}]}`,
+		},
+		{
+			name: "responses function call output",
+			path: "/v1/responses",
+			body: `{"model":"tool-model","input":[{"role":"user","content":"read it"},{"type":"function_call_output","call_id":"call_1","output":%q}]}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var upstreamCalls atomic.Int32
+			router, store, backend := setupTestRouter(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upstreamCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"id":"ok"}`)
+			}))
+			defer backend.Close()
+			backendURL, err := url.Parse(backend.URL)
+			require.NoError(t, err)
+			registerResponsesModelServer(t, store, backendURL, "tool-model", "")
+			// Enough for the rest of the request, but not for the tool output.
+			inputLimit := uint32(100)
+			require.NoError(t, router.loadRateLimiter.AddOrUpdateLimiter("tool-model", &aiv1alpha1.RateLimit{
+				InputTokensPerUnit: &inputLimit,
+				Unit:               aiv1alpha1.Hour,
+			}))
+
+			send := func(output string) int {
+				w := connectors.CreateTestResponseRecorder()
+				c, _ := gin.CreateTestContext(w)
+				c.Request = httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(fmt.Sprintf(tt.body, output)))
+				c.Request.Header.Set("Content-Type", "application/json")
+				router.HandlerFunc()(c)
+				return w.Code
+			}
+
+			assert.Equal(t, http.StatusOK, send("short"))
+			assert.Equal(t, http.StatusTooManyRequests, send(toolOutput))
+			assert.Equal(t, int32(1), upstreamCalls.Load(), "the rejected request must not reach the model server")
+		})
+	}
 }
 
 func TestRouter_HandlerFunc_Responses_AggregatedModelServer(t *testing.T) {

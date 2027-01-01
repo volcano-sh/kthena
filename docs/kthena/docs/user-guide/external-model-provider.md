@@ -199,7 +199,7 @@ curl http://$ROUTER_IP/v1/messages \
 
 Internal `ModelServer` targets and external providers use the same Router-level content contract: text and tool-call payloads pass through, and multimodal payloads can be forwarded to a backend that supports them. Kthena does not execute tools or translate request formats between OpenAI and Anthropic protocols.
 
-Kthena's local prompt extraction currently includes only string prompts and text-bearing content blocks. Image, audio, file, tool-definition, and other opaque content may therefore be absent from input-token estimates, input-token rate limiting, access logs, metrics, and internal prefix/KV-cache scheduling. Request-count limiting still applies, and upstream response usage continues to feed the existing output and accounting paths.
+Kthena's local prompt extraction currently includes only string prompts, text-bearing content blocks, and the text of tool outputs. Image, audio, file, tool-definition, and other opaque content may therefore be absent from input-token estimates, input-token rate limiting, access logs, metrics, and internal prefix/KV-cache scheduling. Request-count limiting still applies, and upstream response usage continues to feed the existing output and accounting paths.
 
 ## Observability and Token Accounting
 

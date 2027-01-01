@@ -266,8 +266,7 @@ var promptFields = map[common.API][]string{
 // referencesRemoteMedia reports whether the render request of a prompt holds
 // media passed by URL rather than inline in a data URL. A request rendered as
 // sent is checked itself, at any depth of its prompt fields: it may hold parts
-// that the router does not parse, such as media parts without a type, or the
-// media of a tool output.
+// that the router does not parse, such as media parts without a type.
 func referencesRemoteMedia(prompt *common.ChatMessage) bool {
 	if fields, ok := promptFields[prompt.API]; ok && prompt.Request != nil {
 		for _, field := range fields {

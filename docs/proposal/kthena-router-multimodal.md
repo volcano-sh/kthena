@@ -301,7 +301,7 @@ identifiers, so it asks the engine instead of guessing:
    where a client-provided URL could reach pod-local endpoints. The router
    checks the prompt fields of the request as sent for a media URL at any
    depth, including parts without a `type`, from which vLLM also reads media
-   URLs, and media in tool outputs, which the router does not parse. A message
+   URLs, and media in tool outputs. A message
    without `ContentParts` holding media makes the prompt unrenderable, and the
    plugin does not score the request. The result is kept for the whole
    scheduling of the request, so with Prefill-Decode Disaggregation the decode

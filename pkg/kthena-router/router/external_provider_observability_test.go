@@ -110,6 +110,7 @@ func TestExternalProviderObservabilityNonTextInputUsesLocalTextAccounting(t *tes
 		path             string
 		requestBody      string
 		responseBody     string
+		wantInputTokens  int
 		wantOutputTokens int
 	}{
 		{
@@ -126,6 +127,7 @@ func TestExternalProviderObservabilityNonTextInputUsesLocalTextAccounting(t *tes
 			path:             "/v1/responses",
 			requestBody:      `{"input":[{"type":"additional_tools","tools":[{"type":"custom","name":"shell"}]},{"type":"custom_tool_call_output","call_id":"call-1","output":"ok"}]}`,
 			responseBody:     `{"id":"resp-non-text","object":"response","usage":{"input_tokens":202,"output_tokens":3,"total_tokens":205}}`,
+			wantInputTokens:  8, // the text of the tool output
 			wantOutputTokens: 3,
 		},
 		{
@@ -156,10 +158,10 @@ func TestExternalProviderObservabilityNonTextInputUsesLocalTextAccounting(t *tes
 
 			assert.Equal(t, http.StatusOK, w.Code)
 			assert.Equal(t, 1, upstreamCalls)
-			assert.Zero(t, accessCtx.InputTokens)
+			assert.Equal(t, tt.wantInputTokens, accessCtx.InputTokens)
 			assertExternalAccessLog(t, accessCtx, fixture, http.StatusOK, 1, http.StatusOK, "", tt.wantOutputTokens)
-			assertExternalMetricDeltas(t, fixture, tt.path, http.StatusOK, "successful_request", before, 0, tt.wantOutputTokens)
-			assertExternalMetricsExposed(t, fixture, tt.path, http.StatusOK, "successful_request", 0, tt.wantOutputTokens)
+			assertExternalMetricDeltas(t, fixture, tt.path, http.StatusOK, "successful_request", before, tt.wantInputTokens, tt.wantOutputTokens)
+			assertExternalMetricsExposed(t, fixture, tt.path, http.StatusOK, "successful_request", tt.wantInputTokens, tt.wantOutputTokens)
 		})
 	}
 }

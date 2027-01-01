@@ -74,6 +74,7 @@ func ParsePrompt(body map[string]interface{}) (*common.ChatMessage, error) {
 				continue
 			}
 
+			msgs = append(msgs, parseToolResults(msgMap["content"])...)
 			msg, ok := parseMessage(role, msgMap["content"])
 			if !ok {
 				continue
@@ -115,7 +116,15 @@ func parseResponsesPrompt(instructions, input any) (*common.ChatMessage, error) 
 			if !ok {
 				continue
 			}
-			if itemType, ok := itemMap["type"].(string); ok && itemType != "" && itemType != "message" {
+			itemType, _ := itemMap["type"].(string)
+			switch itemType {
+			case "", "message":
+			case "function_call_output", "custom_tool_call_output":
+				if msg, ok := parseMessage("tool", itemMap["output"]); ok {
+					msgs = append(msgs, msg)
+				}
+				continue
+			default:
 				continue
 			}
 			role, ok := itemMap["role"].(string)
@@ -135,6 +144,28 @@ func parseResponsesPrompt(instructions, input any) (*common.ChatMessage, error) 
 		return nil, fmt.Errorf("input does not contain text")
 	}
 	return &common.ChatMessage{Messages: msgs}, nil
+}
+
+// parseToolResults returns a tool message for every Anthropic tool_result block
+// of a message content, which is the form a tool output has in Chat Completions.
+// The engine also puts them ahead of the other blocks of their message.
+func parseToolResults(content any) []common.Message {
+	contentList, ok := content.([]interface{})
+	if !ok {
+		return nil
+	}
+
+	var msgs []common.Message
+	for _, item := range contentList {
+		block, ok := item.(map[string]interface{})
+		if !ok || block["type"] != "tool_result" {
+			continue
+		}
+		if msg, ok := parseMessage("tool", block["content"]); ok {
+			msgs = append(msgs, msg)
+		}
+	}
+	return msgs
 }
 
 // parseMessage builds a message from its role and content. The content is
