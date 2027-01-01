@@ -149,7 +149,7 @@ func NewLWSController(
 			}
 			c.handleObject(new)
 		},
-		DeleteFunc: c.handleObject,
+		DeleteFunc: c.handleModelServingDelete,
 	})
 	if err != nil {
 		return nil, err
@@ -259,8 +259,9 @@ func (c *LWSController) syncHandler(ctx context.Context, key string) error {
 	} else {
 		// Never rewrite a ModelServing that this LWS did not create.
 		if !metav1.IsControlledBy(ms, lws) {
-			return fmt.Errorf("ModelServing %s/%s already exists and is not controlled by LeaderWorkerSet %s",
+			klog.Warningf("ModelServing %s/%s already exists and is not controlled by LeaderWorkerSet %s, skipping",
 				namespace, msName, lws.Name)
+			return nil
 		}
 		desiredMs := c.constructModelServing(lws)
 		if err := msplugins.PreserveChildPluginConfiguration(ms, desiredMs); err != nil {
@@ -329,6 +330,20 @@ func (c *LWSController) handleObject(obj interface{}) {
 
 		c.enqueueLWS(lws)
 		return
+	}
+}
+
+// handleModelServingDelete also enqueues the LeaderWorkerSet sharing the deleted ModelServing's name.
+func (c *LWSController) handleModelServingDelete(obj interface{}) {
+	c.handleObject(obj)
+	key, err := cache.DeletionHandlingMetaNamespaceKeyFunc(obj)
+	if err != nil {
+		utilruntime.HandleError(err)
+		return
+	}
+	namespace, name, _ := cache.SplitMetaNamespaceKey(key)
+	if _, err := c.lwsLister.LeaderWorkerSets(namespace).Get(name); err == nil {
+		c.workqueue.Add(key)
 	}
 }
 
