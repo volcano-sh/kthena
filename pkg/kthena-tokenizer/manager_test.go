@@ -21,8 +21,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
@@ -37,11 +39,19 @@ func TestHelperRenderer(t *testing.T) {
 		return
 	}
 	port := 0
+	model := ""
 	args := os.Args
-	for i, arg := range args {
-		if arg == "--port" && i+1 < len(args) {
+	for i, arg := range args[:len(args)-1] {
+		switch arg {
+		case "--port":
 			port, _ = strconv.Atoi(args[i+1])
+		case "--served-model-name":
+			model = args[i+1]
 		}
+	}
+	if model != "" && model == os.Getenv("GO_TEST_DRAINING_RENDERER") {
+		// Keep serving until the test ends the graceful shutdown.
+		signal.Ignore(syscall.SIGTERM)
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
@@ -100,6 +110,66 @@ func TestRendererManagerLifecycle(t *testing.T) {
 	_, ok = m.EndpointFor("served")
 	assert.False(t, ok)
 	assert.Empty(t, m.Snapshot())
+}
+
+func TestRendererManagerReservesPortUntilRendererExits(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	basePort := listener.Addr().(*net.TCPAddr).Port
+	require.NoError(t, listener.Close())
+	cfg := testConfig(t, basePort, map[string]string{"a": "src/a", "b": "src/b", "c": "src/c"})
+	cfg.MaxTokenizers = 1
+	t.Setenv("GO_TEST_DRAINING_RENDERER", "a")
+	m := NewRendererManager(cfg)
+	t.Cleanup(m.shutdown)
+
+	captureProcess := func(model string) (*os.Process, <-chan struct{}) {
+		t.Helper()
+		m.mu.Lock()
+		r := m.renderers[model]
+		process, done := r.cmd.Process, r.done
+		m.mu.Unlock()
+		t.Cleanup(func() {
+			_ = process.Kill()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Errorf("renderer %s did not exit during cleanup", model)
+			}
+		})
+		return process, done
+	}
+
+	m.SetModels(map[string]struct{}{"a": {}})
+	waitForStatus(t, m, "a", StatusReady)
+	process, done := captureProcess("a")
+
+	m.SetModels(map[string]struct{}{"b": {}})
+	infos := m.Snapshot()
+	require.Len(t, infos, 1)
+	require.Equal(t, "b", infos[0].Model)
+	require.NotEqual(t, cfg.RendererBasePort, infos[0].Port, "renderer a is still listening")
+	waitForStatus(t, m, "b", StatusReady)
+	captureProcess("b")
+	select {
+	case <-done:
+		t.Fatal("renderer a exited before its replacement was ready")
+	default:
+	}
+
+	require.NoError(t, process.Kill())
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("renderer a did not exit after kill")
+	}
+
+	m.SetModels(map[string]struct{}{"c": {}})
+	waitForStatus(t, m, "c", StatusReady)
+	captureProcess("c")
+	infos = m.Snapshot()
+	require.Len(t, infos, 1)
+	assert.Equal(t, cfg.RendererBasePort, infos[0].Port)
 }
 
 func TestRendererManagerSkipsUnmappedModels(t *testing.T) {
@@ -202,6 +272,10 @@ func TestRendererManagerUnloadsRendererThatNeverStarted(t *testing.T) {
 		m.SetModels(map[string]struct{}{})
 	})
 	assert.Empty(t, m.Snapshot())
+	m.mu.Lock()
+	nextPort := m.allocatePortLocked()
+	m.mu.Unlock()
+	assert.Equal(t, cfg.RendererBasePort, nextPort, "a failed spawn must release its port")
 }
 
 // crashRenderer kills a renderer's subprocess and waits for the manager to
