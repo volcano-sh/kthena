@@ -141,11 +141,18 @@ func decoderProxy(c *gin.Context, req *http.Request, timeout time.Duration, rt h
 		return 0, &DecodeUpstreamError{StatusCode: resp.StatusCode, Header: resp.Header.Clone(), Body: body}
 	}
 
-	copyResponseHeaders(c, resp.Header)
-	c.Status(resp.StatusCode)
-
 	// Determine if this is a streaming response
 	stream := isStreamingResponse(resp)
+	if stream {
+		// Until the first byte nothing is written, so the PD retry loop can still
+		// try another pair.
+		if err := providers.AwaitStreamStart(resp); err != nil {
+			return 0, fmt.Errorf("streaming decode interrupted: %w", err)
+		}
+	}
+
+	copyResponseHeaders(c, resp.Header)
+	c.Status(resp.StatusCode)
 
 	// The OpenAI Responses API uses a different usage shape
 	// (input_tokens/output_tokens) and streaming terminal events

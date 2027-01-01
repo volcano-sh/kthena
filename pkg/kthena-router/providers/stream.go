@@ -22,10 +22,31 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 
 	"github.com/gin-gonic/gin"
 	"k8s.io/klog/v2"
 )
+
+// AwaitStreamStart waits for the first byte of a streaming response and leaves the
+// whole stream readable from resp.Body. A model server sends its headers before it
+// has the first token, so it can still fail when they have arrived. Callers wait here
+// before they write the status and the headers to the client: as long as nothing is
+// written, the request can be retried or answered with an error status.
+//
+// It returns the error that ended the stream before its first byte. A stream that
+// ends cleanly without any data is not an error.
+func AwaitStreamStart(resp *http.Response) error {
+	reader := bufio.NewReader(resp.Body)
+	if _, err := reader.Peek(1); err != nil && err != io.EOF {
+		return err
+	}
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{reader, resp.Body}
+	return nil
+}
 
 // ForwardStream reads newline-delimited stream events from body and forwards them
 // to c's streaming response, using parser to extract usage as each line is read

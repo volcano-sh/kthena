@@ -1659,7 +1659,8 @@ func proxyExternalRequestWithDo(
 
 // forwardResponseWithUsageParser writes the response status/headers, then forwards
 // the body via the shared parser-driven stream/body helpers in providers, which own
-// the SSE forwarding loop generic over providers.ResponseUsageParser.
+// the SSE forwarding loop generic over providers.ResponseUsageParser. Nothing is
+// written for a stream that fails before its first byte.
 func forwardResponseWithUsageParser(
 	c *gin.Context,
 	resp *http.Response,
@@ -1667,6 +1668,11 @@ func forwardResponseWithUsageParser(
 	parser providers.ResponseUsageParser,
 	onUsage func(providers.TokenUsage),
 ) error {
+	if stream {
+		if err := providers.AwaitStreamStart(resp); err != nil {
+			return err
+		}
+	}
 	copyResponseHeaders(c, resp.Header, stream)
 	c.Status(resp.StatusCode)
 
