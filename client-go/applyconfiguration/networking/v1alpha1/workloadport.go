@@ -26,6 +26,7 @@ type WorkloadPortApplyConfiguration struct {
 	// The port of the model server. The number must be between 1 and 65535.
 	Port *int32 `json:"port,omitempty"`
 	// The protocol of the model server. Supported values are "http" and "https".
+	// HTTPS applies only to direct inference proxying. PD traffic, metrics scraping, and model discovery use HTTP.
 	Protocol *string `json:"protocol,omitempty"`
 }
 
