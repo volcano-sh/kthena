@@ -34,7 +34,12 @@ import (
 	"k8s.io/klog/v2"
 )
 
-const maxEndpointPort = 65535
+const (
+	maxEndpointPort = 65535
+
+	// tokenizeTimeout bounds a prompt tokenization request, including retries.
+	tokenizeTimeout = 10 * time.Second
+)
 
 // TokenizerServiceConfig configures the optional dedicated tokenizer service.
 // When enabled, tokenization requests are sent to the service endpoint first,
@@ -198,19 +203,24 @@ func normalizeEngine(engine string) (string, error) {
 
 // TokenizePrompt tokenizes a prompt (text or chat messages) and returns uint32 tokens.
 // When the dedicated tokenizer service is enabled, it is tried first; on failure the
-// manager falls back to engine-side tokenization if configured to do so.
+// manager falls back to engine-side tokenization if configured to do so. Tokenization
+// stops when ctx is done, without falling back.
 func (m *TokenizerManager) TokenizePrompt(
+	ctx context.Context,
 	model string,
 	prompt *common.ChatMessage,
 	pods []*datastore.PodInfo,
 ) ([]uint32, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if m.config.Service.Enabled {
 		if tokenizer := m.serviceTokenizerFor(model); tokenizer != nil {
-			tokens, err := m.tokenizeWith(tokenizer, prompt)
+			tokens, err := m.tokenizeWith(ctx, tokenizer, prompt)
 			if err == nil {
 				return tokens, nil
 			}
-			if !m.config.Service.FallbackToEngine {
+			if !m.config.Service.FallbackToEngine || ctx.Err() != nil {
 				return nil, fmt.Errorf("tokenizer service failed for model %s: %w", model, err)
 			}
 			klog.V(2).Infof("TokenizerManager: tokenizer service failed for model %s, falling back to engine: %v", model, err)
@@ -223,14 +233,17 @@ func (m *TokenizerManager) TokenizePrompt(
 	if tokenizer == nil {
 		return nil, fmt.Errorf("no tokenizer available for model %s", model)
 	}
-	return m.tokenizeWith(tokenizer, prompt)
+	return m.tokenizeWith(ctx, tokenizer, prompt)
 }
 
 // tokenizeWith tokenizes a prompt using the given tokenizer.
-func (m *TokenizerManager) tokenizeWith(tokenizer Tokenizer, prompt *common.ChatMessage) ([]uint32, error) {
+func (m *TokenizerManager) tokenizeWith(ctx context.Context, tokenizer Tokenizer, prompt *common.ChatMessage) ([]uint32, error) {
 	// Handle text prompts directly
 	if prompt.Text != "" {
-		tokens, err := tokenizer.TokenizeInputText(prompt.Text)
+		ctx, cancel := context.WithTimeout(ctx, tokenizeTimeout)
+		defer cancel()
+
+		tokens, err := tokenizer.TokenizeInputText(ctx, prompt.Text)
 		if err != nil {
 			return nil, fmt.Errorf("text tokenization failed: %w", err)
 		}
@@ -250,7 +263,7 @@ func (m *TokenizerManager) tokenizeWith(tokenizer Tokenizer, prompt *common.Chat
 			return nil, fmt.Errorf("tokenizer does not support chat template processing")
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, tokenizeTimeout)
 		defer cancel()
 
 		input := TokenizeInput{

@@ -58,8 +58,7 @@ func newRemoteTokenizer(config RemoteTokenizerConfig, client *httpClient, ownsCl
 	}, nil
 }
 
-func (t *remoteTokenizerImpl) TokenizeInputText(text string) ([]byte, error) {
-	ctx := context.Background()
+func (t *remoteTokenizerImpl) TokenizeInputText(ctx context.Context, text string) ([]byte, error) {
 	input := TokenizeInput{
 		Type:             CompletionInput,
 		Text:             text,
