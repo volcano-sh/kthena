@@ -60,6 +60,33 @@ helm upgrade --install kthena charts/kthena -n kthena-system \
   --set networking.kthenaRouter.tokenizerService.standalone.replicas=2
 ```
 
+## Mount a local tokenizer
+
+Use `extraVolumes` and `extraVolumeMounts` when a served model maps to a local
+directory. The same settings work in both deployment modes, and the mount is
+added to the tokenizer container.
+
+```yaml
+networking:
+  kthenaRouter:
+    tokenizerService:
+      enabled: true
+      models:
+        qwen3: /models/qwen3
+      extraVolumes:
+        - name: tokenizer-models
+          persistentVolumeClaim:
+            claimName: tokenizer-models
+      extraVolumeMounts:
+        - name: tokenizer-models
+          mountPath: /models
+          readOnly: true
+```
+
+Create the claim in the Helm release namespace and populate its `qwen3`
+directory with the tokenizer files. If tokenizer pods run on multiple nodes,
+choose a volume that supports access from those nodes.
+
 ## Router configuration
 
 Enable the tokenizer service in the `kvcache-aware` plugin args of the router ConfigMap (`kthena-router-config`).

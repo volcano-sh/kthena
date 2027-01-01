@@ -185,6 +185,10 @@ kthenaRouter:
     maxTokenizers: 8
     # extraEnv is appended to the tokenizer container, e.g. HF_TOKEN or HF_ENDPOINT
     extraEnv: []
+    # extraVolumes adds volumes to the pod running the tokenizer service.
+    extraVolumes: []
+    # extraVolumeMounts mounts volumes into the tokenizer container.
+    extraVolumeMounts: []
     # resources for the tokenizer container
     resources:
       limits:

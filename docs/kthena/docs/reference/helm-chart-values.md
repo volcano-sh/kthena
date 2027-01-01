@@ -59,6 +59,8 @@ A Helm chart for deploying Kthena
 | networking.kthenaRouter.tls.secretName | string | `"kthena-router-tls"` | Secret name to store the certificate and key. |
 | networking.kthenaRouter.tokenizerService.enabled | bool | `false` | Enable the dedicated tokenizer service (vLLM renderers supervised by a Go control plane). |
 | networking.kthenaRouter.tokenizerService.extraEnv | list | `[]` | Extra environment variables for the tokenizer container (e.g. HF_TOKEN). |
+| networking.kthenaRouter.tokenizerService.extraVolumeMounts | list | `[]` | Extra volume mounts for the tokenizer container. |
+| networking.kthenaRouter.tokenizerService.extraVolumes | list | `[]` | Extra volumes for the pod running the tokenizer service. |
 | networking.kthenaRouter.tokenizerService.image.pullPolicy | string | `"IfNotPresent"` | Image pull policy for the tokenizer service. |
 | networking.kthenaRouter.tokenizerService.image.repository | string | `"ghcr.io/volcano-sh/kthena-tokenizer"` | Image repository for the tokenizer service. |
 | networking.kthenaRouter.tokenizerService.image.tag | string | `"latest"` | Image tag for the tokenizer service. |
