@@ -188,6 +188,8 @@ Before you install the chart, create these two `kubernetes.io/tls` Secrets in th
 | `kthena-controller-manager-webhook-certs` | `kthena-controller-manager-webhook.<namespace>.svc` |
 | `kthena-router-webhook-certs` | `kthena-router-webhook.<namespace>.svc` |
 
+If `networking.kthenaRouter.watchScope.namespace` is set, the router uses release-specific names instead: the Secret `kthena-<release>-router-webhook-certs` and the DNS name `kthena-<release>-router-webhook.<namespace>.svc`. Long release names are shortened, so check the rendered names with `helm template`.
+
 Then set the mode and the base64-encoded CA bundle:
 
 ```yaml
