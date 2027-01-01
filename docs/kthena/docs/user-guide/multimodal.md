@@ -132,7 +132,7 @@ curl http://$ROUTER_IP/v1/chat/completions \
 Embed a local image as a base64 `data:` URI. The example builds the request body with `jq` and passes it to `curl` on standard input, because a large image does not fit in a single command-line argument:
 
 ```bash
-base64 -w0 cat.jpg > cat.b64
+base64 < cat.jpg | tr -d '\n' > cat.b64
 jq -n --rawfile img cat.b64 '{
   model: "qwen-vl",
   messages: [{
