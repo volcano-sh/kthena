@@ -1133,6 +1133,77 @@ func TestValidateModelServer(t *testing.T) {
 			expectValid: true,
 		},
 		{
+			name: "invalid session sticky header name",
+			modelServer: &networkingv1alpha1.ModelServer{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-server", Namespace: "default"},
+				Spec: networkingv1alpha1.ModelServerSpec{
+					InferenceEngine: networkingv1alpha1.VLLM,
+					WorkloadSelector: &networkingv1alpha1.WorkloadSelector{
+						MatchLabels: map[string]string{"app": "test-server"},
+					},
+					WorkloadPort: networkingv1alpha1.WorkloadPort{Port: 8000},
+					TrafficPolicy: &networkingv1alpha1.TrafficPolicy{
+						SessionSticky: &networkingv1alpha1.SessionSticky{
+							Sources: []networkingv1alpha1.SessionKeySource{
+								{Type: networkingv1alpha1.SessionKeySourceHeader, Name: "Bad Header"},
+							},
+						},
+					},
+				},
+			},
+			expectValid: false,
+			expectedReason: "validation failed:\n" +
+				"  - spec.trafficPolicy.sessionSticky.sources[0].name: " +
+				"Invalid value: \"Bad Header\": must be a valid HTTP header field name",
+		},
+		{
+			name: "invalid session sticky cookie name",
+			modelServer: &networkingv1alpha1.ModelServer{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-server", Namespace: "default"},
+				Spec: networkingv1alpha1.ModelServerSpec{
+					InferenceEngine: networkingv1alpha1.VLLM,
+					WorkloadSelector: &networkingv1alpha1.WorkloadSelector{
+						MatchLabels: map[string]string{"app": "test-server"},
+					},
+					WorkloadPort: networkingv1alpha1.WorkloadPort{Port: 8000},
+					TrafficPolicy: &networkingv1alpha1.TrafficPolicy{
+						SessionSticky: &networkingv1alpha1.SessionSticky{
+							Sources: []networkingv1alpha1.SessionKeySource{
+								{Type: networkingv1alpha1.SessionKeySourceCookie, Name: "session id"},
+							},
+						},
+					},
+				},
+			},
+			expectValid: false,
+			expectedReason: "validation failed:\n" +
+				"  - spec.trafficPolicy.sessionSticky.sources[0].name: " +
+				"Invalid value: \"session id\": must be a valid cookie name",
+		},
+		{
+			name: "valid session sticky non-header source names",
+			modelServer: &networkingv1alpha1.ModelServer{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-server", Namespace: "default"},
+				Spec: networkingv1alpha1.ModelServerSpec{
+					InferenceEngine: networkingv1alpha1.VLLM,
+					WorkloadSelector: &networkingv1alpha1.WorkloadSelector{
+						MatchLabels: map[string]string{"app": "test-server"},
+					},
+					WorkloadPort: networkingv1alpha1.WorkloadPort{Port: 8000},
+					TrafficPolicy: &networkingv1alpha1.TrafficPolicy{
+						SessionSticky: &networkingv1alpha1.SessionSticky{
+							Sources: []networkingv1alpha1.SessionKeySource{
+								{Type: networkingv1alpha1.SessionKeySourceQuery, Name: "session id"},
+								{Type: networkingv1alpha1.SessionKeySourceCookie, Name: "session_id"},
+								{Type: networkingv1alpha1.SessionKeySourceJWTClaim, Name: "user id"},
+							},
+						},
+					},
+				},
+			},
+			expectValid: true,
+		},
+		{
 			name: "invalid session sticky empty sources",
 			modelServer: &networkingv1alpha1.ModelServer{
 				TypeMeta: metav1.TypeMeta{
