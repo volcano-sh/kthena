@@ -47,7 +47,8 @@ type GroupObservation struct {
 	// Pools lists the in-scope role pools associated with this ServingGroup.
 	// Duplicates within one group are counted once toward in-flight seed groups.
 	Pools []PoolKey
-	// ReadyReplicas lists one PoolKey per RoleRunning replica in this group.
+	// ReadyReplicas lists one PoolKey per RoleRunning replica in this group whose
+	// Pods are all Ready now, or whose Pods could not be checked.
 	ReadyReplicas []PoolKey
 }
 
