@@ -383,13 +383,19 @@ func TestTokenizerServiceTokenizePrompt(t *testing.T) {
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				started, release := make(chan struct{}), make(chan struct{})
+				started, reqCanceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
 				var startOnce sync.Once
+				var cancelOnce sync.Once
 				var serviceRequests atomic.Int32
 				service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					serviceRequests.Add(1)
+					_, _ = io.Copy(io.Discard, r.Body)
 					startOnce.Do(func() { close(started) })
-					<-release
+					select {
+					case <-r.Context().Done():
+						cancelOnce.Do(func() { close(reqCanceled) })
+					case <-release:
+					}
 				}))
 				t.Cleanup(service.Close)
 				t.Cleanup(func() { close(release) })
@@ -423,6 +429,11 @@ func TestTokenizerServiceTokenizePrompt(t *testing.T) {
 
 				assert.ErrorIs(t, err, context.Canceled)
 				assert.Less(t, elapsed, 2*time.Second)
+				select {
+				case <-reqCanceled:
+				case <-time.After(2 * time.Second):
+					t.Fatal("fake tokenizer service did not observe HTTP request cancellation")
+				}
 				assert.Equal(t, int32(1), serviceRequests.Load())
 				assert.Zero(t, engineRequests.Load())
 			})
@@ -472,13 +483,19 @@ func TestTokenizerServiceTokenizePrompt(t *testing.T) {
 	})
 
 	t.Run("canceled request stops engine-only tokenization without retrying", func(t *testing.T) {
-		started, release := make(chan struct{}), make(chan struct{})
+		started, reqCanceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
 		var startOnce sync.Once
+		var cancelOnce sync.Once
 		var engineRequests atomic.Int32
 		engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			engineRequests.Add(1)
+			_, _ = io.Copy(io.Discard, r.Body)
 			startOnce.Do(func() { close(started) })
-			<-release
+			select {
+			case <-r.Context().Done():
+				cancelOnce.Do(func() { close(reqCanceled) })
+			case <-release:
+			}
 		}))
 		t.Cleanup(engine.Close)
 		t.Cleanup(func() { close(release) })
@@ -506,6 +523,11 @@ func TestTokenizerServiceTokenizePrompt(t *testing.T) {
 
 		assert.ErrorIs(t, err, context.Canceled)
 		assert.Less(t, elapsed, 2*time.Second)
+		select {
+		case <-reqCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("fake engine did not observe HTTP request cancellation")
+		}
 		assert.Equal(t, int32(1), engineRequests.Load())
 	})
 
@@ -1103,13 +1125,19 @@ func TestRemoteTokenizerWithMockServer(t *testing.T) {
 	})
 
 	t.Run("TokenizeInputText honors context cancellation", func(t *testing.T) {
-		started, release := make(chan struct{}), make(chan struct{})
+		started, reqCanceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
 		var startOnce sync.Once
+		var cancelOnce sync.Once
 		var requests atomic.Int32
 		hanging := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			requests.Add(1)
+			_, _ = io.Copy(io.Discard, r.Body)
 			startOnce.Do(func() { close(started) })
-			<-release
+			select {
+			case <-r.Context().Done():
+				cancelOnce.Do(func() { close(reqCanceled) })
+			case <-release:
+			}
 		}))
 		t.Cleanup(hanging.Close)
 		t.Cleanup(func() { close(release) })
@@ -1133,6 +1161,11 @@ func TestRemoteTokenizerWithMockServer(t *testing.T) {
 
 		_, err = tok.TokenizeInputText(ctx, "Hello world test")
 		assert.ErrorIs(t, err, context.Canceled)
+		select {
+		case <-reqCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("fake server did not observe HTTP request cancellation")
+		}
 		assert.Equal(t, int32(1), requests.Load())
 	})
 }

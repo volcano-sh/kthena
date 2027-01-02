@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -3049,15 +3050,22 @@ func TestKVCacheAware_ScoreCancelsTokenizeOnRequestContextCancel(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			started := make(chan struct{})
+			reqCanceled := make(chan struct{})
 			release := make(chan struct{})
 			var startOnce sync.Once
+			var cancelOnce sync.Once
 			var releaseOnce sync.Once
 			var serviceRequests atomic.Int32
 
 			service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				serviceRequests.Add(1)
+				_, _ = io.Copy(io.Discard, r.Body)
 				startOnce.Do(func() { close(started) })
-				<-release
+				select {
+				case <-r.Context().Done():
+					cancelOnce.Do(func() { close(reqCanceled) })
+				case <-release:
+				}
 			}))
 			t.Cleanup(service.Close)
 			t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
@@ -3125,6 +3133,12 @@ func TestKVCacheAware_ScoreCancelsTokenizeOnRequestContextCancel(t *testing.T) {
 				<-scoresCh
 				t.Fatalf("Score did not stop /tokenize after RequestContext was canceled (serviceRequests=%d, engineRequests=%d)",
 					serviceRequests.Load(), engineRequests.Load())
+			}
+
+			select {
+			case <-reqCanceled:
+			case <-time.After(2 * time.Second):
+				t.Fatal("fake tokenizer did not observe HTTP request cancellation")
 			}
 
 			assert.Equal(t, int32(1), serviceRequests.Load(), "canceled /tokenize request must not be retried")
