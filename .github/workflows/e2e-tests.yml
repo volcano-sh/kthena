@@ -23,7 +23,7 @@ jobs:
   e2e-tests:
     name: E2E (${{ matrix.category }})
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -51,6 +51,12 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: 'go.mod'
+
+      - name: Setup Node.js
+        if: matrix.category == 'router' || matrix.category == 'gateway-api'
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24.9.0'
 
       - name: Install helm
         shell: bash
