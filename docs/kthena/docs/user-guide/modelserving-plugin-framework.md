@@ -126,6 +126,8 @@ See `pkg/model-serving-controller/plugins/demo_plugin.go` for a reference implem
 
 ### Using Plugins
 
+When you create a ModelServing, the admission webhook verifies that the controller can build the plugin chain. Use registered plugin names, declare each name once, and follow each plugin's configuration and scope requirements. The API reports invalid declarations under `spec.plugins`.
+
 Kthena ships with a built-in demo plugin `demo-pod-tweaks` that can set `runtimeClassName`, add annotations, and inject environment variables. Use it to validate the plugin flow before developing your own.
 
 Kthena also ships with `headless-service`. Configure it when creating a ModelServing whose Entry and Worker Pods need generated DNS settings:

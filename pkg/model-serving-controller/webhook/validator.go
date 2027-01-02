@@ -36,6 +36,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
+	"github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
 
@@ -126,6 +127,9 @@ func parseOldModelServingForUpdate(admissionReview *admissionv1.AdmissionReview)
 func (v *ModelServingValidator) validateModelServing(modelServing *workloadv1alpha1.ModelServing) (bool, string) {
 	allErrs := modelServingValidationErrors(nil, modelServing)
 	allErrs = append(allErrs, validateCoordinatedPartitions(nil, modelServing)...)
+	if _, err := plugins.NewChain(plugins.DefaultRegistry, modelServing.Spec.Plugins); err != nil {
+		allErrs = append(allErrs, field.Invalid(field.NewPath("spec", "plugins"), field.OmitValueType{}, err.Error()))
+	}
 	return validationResult(allErrs)
 }
 
