@@ -741,3 +741,45 @@ func TestGenerateEntryPod_RoleReadyReadinessGate(t *testing.T) {
 		})
 	}
 }
+
+func TestGeneratePods_InjectedEnvVarsPrecedeTemplateEnvVars(t *testing.T) {
+	ms := &workloadv1alpha1.ModelServing{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-ms", Namespace: "default"},
+	}
+	templateEnvs := []corev1.EnvVar{
+		{Name: "WORLD_SIZE", Value: "$(" + workloadv1alpha1.GroupSizeEnv + ")"},
+		{Name: "NODE_RANK", Value: "$(" + workloadv1alpha1.WorkerIndexEnv + ")"},
+	}
+	podSpec := corev1.PodSpec{
+		Containers: []corev1.Container{
+			{Name: "main", Env: append([]corev1.EnvVar(nil), templateEnvs...)},
+		},
+		InitContainers: []corev1.Container{
+			{Name: "init", Env: append([]corev1.EnvVar(nil), templateEnvs...)},
+		},
+	}
+	role := workloadv1alpha1.Role{
+		Name:           "prefill",
+		WorkerReplicas: 1,
+		EntryTemplate:  workloadv1alpha1.PodTemplateSpec{Spec: *podSpec.DeepCopy()},
+		WorkerTemplate: &workloadv1alpha1.PodTemplateSpec{Spec: *podSpec.DeepCopy()},
+	}
+
+	assertOrder := func(t *testing.T, envs []corev1.EnvVar) {
+		t.Helper()
+		pos := make(map[string]int, len(envs))
+		for i, env := range envs {
+			pos[env.Name] = i
+		}
+		assert.Less(t, pos[workloadv1alpha1.GroupSizeEnv], pos["WORLD_SIZE"])
+		assert.Less(t, pos[workloadv1alpha1.WorkerIndexEnv], pos["NODE_RANK"])
+	}
+
+	entry := GenerateEntryPod(role, ms, "test-ms-0", "prefill-0", "rev-1", "hash-1")
+	assertOrder(t, entry.Spec.Containers[0].Env)
+	assertOrder(t, entry.Spec.InitContainers[0].Env)
+
+	worker := GenerateWorkerPod(role, ms, "test-ms-0", "prefill-0", 1, "rev-1", "hash-1")
+	assertOrder(t, worker.Spec.Containers[0].Env)
+	assertOrder(t, worker.Spec.InitContainers[0].Env)
+}
