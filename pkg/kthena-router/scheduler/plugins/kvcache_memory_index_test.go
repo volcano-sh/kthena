@@ -17,9 +17,11 @@ limitations under the License.
 package plugins
 
 import (
+	"fmt"
 	"maps"
 	"slices"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 )
@@ -763,5 +765,258 @@ func TestKVBlockMemoryIndex_EvictsOldestBlocksAtLimit(t *testing.T) {
 				t.Errorf("ownerTotals = %v, want %v", idx.ownerTotals, tt.wantTotals)
 			}
 		})
+	}
+}
+
+// indexInconsistency describes the first place where the forward index, the
+// reverse index and the per-owner totals disagree, or returns "" if they
+// describe the same set of blocks.
+func indexInconsistency(idx *KVBlockMemoryIndex) string {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	forward := 0
+	for model, modelBlocks := range idx.blocks {
+		for hash, owners := range modelBlocks {
+			if len(owners) == 0 {
+				return fmt.Sprintf("empty owner map left behind for block %d of model %q", hash, model)
+			}
+			for owner, ts := range owners {
+				forward++
+				got, ok := idx.ownerBlocks[ownerModelKey{owner: owner, model: model}][hash]
+				if !ok || got != ts {
+					return fmt.Sprintf("block %d of %q is owned by %q at %d in the forward index, reverse index has (%d, %v)", hash, model, owner, ts, got, ok)
+				}
+			}
+		}
+	}
+	reverse := 0
+	totals := make(map[string]int)
+	for key, owned := range idx.ownerBlocks {
+		if len(owned) == 0 {
+			return fmt.Sprintf("empty reverse entry left behind for %v", key)
+		}
+		reverse += len(owned)
+		totals[key.owner] += len(owned)
+	}
+	if forward != reverse {
+		return fmt.Sprintf("forward index holds %d ownership entries, reverse index %d", forward, reverse)
+	}
+	if !maps.Equal(totals, idx.ownerTotals) {
+		return fmt.Sprintf("per-owner totals %v do not match the reverse index %v", idx.ownerTotals, totals)
+	}
+	return ""
+}
+
+// TestKVBlockMemoryIndex_GCWithConcurrentEvents sweeps with the lock released
+// after every block hash while pods store, remove and clear the same blocks,
+// so block and model maps are emptied and created again in the middle of a
+// sweep. The index is checked all the time, because a later event of the same
+// pod can repair an entry that a sweep broke.
+func TestKVBlockMemoryIndex_GCWithConcurrentEvents(t *testing.T) {
+	idx := NewKVBlockMemoryIndex(0)
+	idx.gcBatch = 1
+	hashes := make([]uint64, 512)
+	for i := range hashes {
+		hashes[i] = uint64(i)
+	}
+	stale := time.Now().Add(-25 * time.Hour).Unix()
+
+	var pods sync.WaitGroup
+	for p := range 4 {
+		pods.Add(1)
+		go func() {
+			defer pods.Done()
+			owner := fmt.Sprintf("pod-%d.default", p)
+			for i := range 100 {
+				ts := time.Now().Unix()
+				if i%2 == 1 {
+					ts = stale
+				}
+				for _, event := range []KVEvent{
+					{Type: kvEventStored, BlockHashes: hashes, Timestamp: ts},
+					{Type: kvEventRemoved, BlockHashes: hashes[:len(hashes)/2]},
+					{Type: kvEventCleared},
+				} {
+					if err := idx.Apply(owner, &KVEventPayload{ModelName: "qwen", Events: []KVEvent{event}}); err != nil {
+						t.Errorf("Apply() failed: %v", err)
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	stop := make(chan struct{})
+	var background sync.WaitGroup
+	background.Add(2)
+	go func() {
+		defer background.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				// No pod is registered, so everything stored as stale goes.
+				idx.gcStaleEntries(map[string]int64{})
+			}
+		}
+	}()
+	go func() {
+		defer background.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				if problem := indexInconsistency(idx); problem != "" {
+					t.Errorf("index is inconsistent during a sweep: %s", problem)
+					return
+				}
+			}
+		}
+	}()
+	pods.Wait()
+	close(stop)
+	background.Wait()
+
+	// Blocks stored after all this are still found, and a sweep keeps them.
+	if err := idx.Apply("pod-0.default", &KVEventPayload{ModelName: "qwen", Events: []KVEvent{{Type: kvEventStored, BlockHashes: hashes, Timestamp: time.Now().Unix()}}}); err != nil {
+		t.Fatalf("Apply() failed: %v", err)
+	}
+	idx.gcStaleEntries(map[string]int64{})
+	if problem := indexInconsistency(idx); problem != "" {
+		t.Errorf("index is inconsistent after the sweeps: %s", problem)
+	}
+	if got := idx.GetBlockOwners("qwen", hashes); len(got) != len(hashes) {
+		t.Errorf("expected all %d blocks to be found, got %d", len(hashes), len(got))
+	}
+}
+
+// TestKVBlockMemoryIndex_GCYieldsToLookups checks that a lookup from another
+// goroutine finishes at every point where a running sweep has released the
+// lock, so lookups do not wait for the whole sweep.
+func TestKVBlockMemoryIndex_GCYieldsToLookups(t *testing.T) {
+	const blocks, batch = 2048, 64
+	idx := NewKVBlockMemoryIndex(0)
+	idx.gcBatch = batch
+	hashes := make([]uint64, blocks)
+	for i := range hashes {
+		hashes[i] = uint64(i)
+	}
+	if err := idx.Apply("pod-1.default", &KVEventPayload{ModelName: "qwen", Events: []KVEvent{{Type: kvEventStored, BlockHashes: hashes, Timestamp: time.Now().Unix()}}}); err != nil {
+		t.Fatalf("Apply() failed: %v", err)
+	}
+
+	// The reader does one lookup each time the sweep says it has released
+	// the lock, and the sweep goes on only after that lookup returned.
+	released := make(chan struct{})
+	lookedUp := make(chan struct{})
+	readerDone := make(chan struct{})
+	lookups, found := 0, 0
+	go func() {
+		defer close(readerDone)
+		for range released {
+			lookups++
+			found += len(idx.GetBlockOwners("qwen", hashes[:1]))
+			lookedUp <- struct{}{}
+		}
+	}()
+	idx.gcYieldHook = func() {
+		released <- struct{}{}
+		<-lookedUp
+	}
+
+	// The pod is registered, so the sweep visits every block and drops none.
+	idx.gcStaleEntries(map[string]int64{"pod-1.default": 0})
+	close(released)
+	<-readerDone
+	idx.gcYieldHook = nil
+
+	if want := blocks / batch; lookups != want {
+		t.Errorf("%d lookups finished during the sweep, expected one per batch of %d blocks, so %d", lookups, batch, want)
+	}
+	if found != lookups {
+		t.Errorf("%d of %d lookups during the sweep found the block", found, lookups)
+	}
+	if got := idx.GetBlockOwners("qwen", hashes); len(got) != len(hashes) {
+		t.Errorf("expected the sweep to keep all %d blocks, got %d", len(hashes), len(got))
+	}
+}
+
+// TestKVBlockMemoryIndex_GCKeepsOwnerJoiningDuringSweep covers a pod that is
+// missing from the live owners read before the sweep and then comes back
+// while the sweep has released the lock. Its first events carry the original
+// store times of blocks it still caches, here older than the freshness
+// window, on hashes that another pod already holds. The running sweep must
+// not drop them, because no later event would bring them back.
+func TestKVBlockMemoryIndex_GCKeepsOwnerJoiningDuringSweep(t *testing.T) {
+	const blocks = 64
+	idx := NewKVBlockMemoryIndex(0)
+	idx.gcBatch = 1
+	hashes := make([]uint64, blocks)
+	old := make([]int64, blocks)
+	longAgo := time.Now().Add(-2 * kvCacheFieldFreshDuration).Unix()
+	for i := range hashes {
+		hashes[i] = uint64(i)
+		old[i] = longAgo
+	}
+	if err := idx.Apply("pod-a.default", &KVEventPayload{ModelName: "qwen", Events: []KVEvent{{Type: kvEventStored, BlockHashes: hashes, Timestamp: time.Now().Unix()}}}); err != nil {
+		t.Fatalf("Apply() failed: %v", err)
+	}
+
+	ownedBy := func(owner string) int {
+		n := 0
+		for _, owners := range idx.GetBlockOwners("qwen", hashes) {
+			if _, ok := owners[owner]; ok {
+				n++
+			}
+		}
+		return n
+	}
+
+	// pod-b comes back at the first batch boundary, after one hash was
+	// visited and with all the others still ahead of the sweep.
+	joined := false
+	idx.gcYieldHook = func() {
+		if joined {
+			return
+		}
+		joined = true
+		if err := idx.Apply("pod-b.default", &KVEventPayload{ModelName: "qwen", Events: []KVEvent{{Type: kvEventStored, BlockHashes: hashes, Timestamps: old}}}); err != nil {
+			t.Errorf("Apply() failed: %v", err)
+		}
+	}
+	withoutB := map[string]int64{"pod-a.default": 0}
+	idx.gcStaleEntries(withoutB)
+	idx.gcYieldHook = nil
+
+	if !joined {
+		t.Fatalf("the sweep never released the lock")
+	}
+	if got := ownedBy("pod-b.default"); got != blocks {
+		t.Errorf("pod-b joined during the sweep and should keep all %d blocks, it has %d", blocks, got)
+	}
+	if problem := indexInconsistency(idx); problem != "" {
+		t.Errorf("index is inconsistent after the sweep: %s", problem)
+	}
+
+	// The next sweep sees pod-b as registered and keeps its blocks.
+	idx.gcStaleEntries(map[string]int64{"pod-a.default": 0, "pod-b.default": 0})
+	if got := ownedBy("pod-b.default"); got != blocks {
+		t.Errorf("pod-b is registered and should keep all %d blocks, it has %d", blocks, got)
+	}
+
+	// Only the sweep it joined in spares it: if it is still not registered
+	// on a later sweep, its old blocks are dropped as before.
+	idx.gcStaleEntries(withoutB)
+	if got := ownedBy("pod-b.default"); got != 0 {
+		t.Errorf("pod-b is gone and its old blocks should be dropped, it still has %d", got)
+	}
+	if got := ownedBy("pod-a.default"); got != blocks {
+		t.Errorf("pod-a should keep all %d blocks, it has %d", blocks, got)
+	}
+	if problem := indexInconsistency(idx); problem != "" {
+		t.Errorf("index is inconsistent after the last sweep: %s", problem)
 	}
 }

@@ -95,6 +95,11 @@ type ownerModelKey struct {
 // exists to bound router memory.
 const defaultMaxBlocksPerPod = 1 << 20
 
+// memoryGCBatch is the number of block hashes a GC sweep visits before it
+// releases the write lock for a moment, so that lookups and KV events are not
+// blocked for the whole sweep.
+const memoryGCBatch = 4096
+
 // KVBlockMemoryIndex is an in-memory replacement for the Redis block matrix.
 // It stores which pod (owner) currently caches which standardized token block
 // hash, per model, together with the time the block was last stored.
@@ -110,6 +115,14 @@ type KVBlockMemoryIndex struct {
 	ownerBlocks map[ownerModelKey]map[uint64]int64
 	// owner -> number of blocks held across all models
 	ownerTotals map[string]int
+	// gcBatch is memoryGCBatch, kept as a field so tests can lower it.
+	gcBatch int
+	// gcStored holds the owners that stored blocks since the running GC sweep
+	// started. It is nil when no sweep is running.
+	gcStored map[string]struct{}
+	// gcYieldHook, if set, is called every time a sweep has released the
+	// lock. Only tests set it.
+	gcYieldHook func()
 }
 
 // NewKVBlockMemoryIndex creates an index that holds at most maxBlocksPerOwner
@@ -123,6 +136,7 @@ func NewKVBlockMemoryIndex(maxBlocksPerOwner int) *KVBlockMemoryIndex {
 		blocks:            make(map[string]map[uint64]map[string]int64),
 		ownerBlocks:       make(map[ownerModelKey]map[uint64]int64),
 		ownerTotals:       make(map[string]int),
+		gcBatch:           memoryGCBatch,
 	}
 }
 
@@ -176,6 +190,9 @@ func clampStoreTime(ts, now int64) int64 {
 func (idx *KVBlockMemoryIndex) storeLocked(model, owner string, hashes []uint64, timestamp int64, timestamps []int64, now int64) int {
 	if len(hashes) == 0 {
 		return 0
+	}
+	if idx.gcStored != nil {
+		idx.gcStored[owner] = struct{}{}
 	}
 	key := ownerModelKey{owner: owner, model: model}
 	modelBlocks, owned := idx.ownerModelLocked(key)
@@ -384,24 +401,40 @@ func (idx *KVBlockMemoryIndex) RemoveOwner(owner string) {
 // except those written before the owner's containers last started (see
 // staleOwnership), because a block that keeps getting hits is never re-stored.
 //
-// The full map is traversed while holding the write lock, blocking concurrent
-// lookups for the duration of the sweep. This is a deliberate simplicity
-// trade-off: the index size is bounded by the aggregate engine KV cache
-// capacity (one entry per cached block per pod), so a sweep is pure in-memory
-// work finishing in milliseconds even at millions of entries, and it runs
-// only once per kvCacheGCInterval (hourly). If the pause ever becomes a
-// problem, the sweep can be made incremental, like the cursor-based SCAN GC
-// of the Redis backend.
+// The full map is traversed under the write lock, but the lock is released
+// for a moment after every gcBatch block hashes, so a sweep over millions of
+// entries does not block lookups and KV events until it is done. The index
+// can change while the lock is released. A block hash is always finished
+// before the lock is released, so nothing read for it is used afterwards, and
+// ranging over a map that is modified in between is safe in Go: removed
+// entries are not visited, and new ones that are missed are left to the next
+// sweep.
+//
+// live is read before the sweep starts, so a pod that joins while the lock is
+// released is missing from it. Its first events carry the original store
+// times of the blocks it still caches, which can be older than the freshness
+// window, and a block that only gets hits is never stored again. So an owner
+// that is missing from live but stored blocks during this sweep is left
+// alone. The next sweep reads live again and decides then.
 func (idx *KVBlockMemoryIndex) gcStaleEntries(live map[string]int64) {
 	now := time.Now()
 
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
+	idx.gcStored = make(map[string]struct{})
+	defer func() { idx.gcStored = nil }()
+
+	visited := 0
 	for model, modelBlocks := range idx.blocks {
 		for hash, owners := range modelBlocks {
 			for owner, ts := range owners {
 				if staleOwnership(owner, ts, live, now) {
+					if _, registered := live[owner]; !registered {
+						if _, stored := idx.gcStored[owner]; stored {
+							continue
+						}
+					}
 					delete(owners, owner)
 					key := ownerModelKey{owner: owner, model: model}
 					owned := idx.ownerBlocks[key]
@@ -417,8 +450,18 @@ func (idx *KVBlockMemoryIndex) gcStaleEntries(live map[string]int64) {
 			if len(owners) == 0 {
 				delete(modelBlocks, hash)
 			}
+			if visited++; visited%idx.gcBatch == 0 {
+				idx.mu.Unlock()
+				if idx.gcYieldHook != nil {
+					idx.gcYieldHook()
+				}
+				idx.mu.Lock()
+			}
 		}
-		if len(modelBlocks) == 0 {
+		// While the lock was released, modelBlocks may have been emptied,
+		// dropped from idx.blocks and replaced by a new map for the same
+		// model, so look at the current one.
+		if len(idx.blocks[model]) == 0 {
 			delete(idx.blocks, model)
 		}
 	}
