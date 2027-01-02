@@ -224,6 +224,7 @@ const sidebars: SidebarsConfig = {
                 { type: 'doc', id: 'reference/kthena-cli/kthena_describe_template', label: 'Describe template' },
               ],
             },
+            { type: 'doc', id: 'reference/kthena-cli-kubectl-ai', label: 'kubectl-ai integration' },
           ],
         },
         {
