@@ -36,3 +36,35 @@ func addSoftSessionAffinity(ctx *framework.Context, scores map[*datastore.PodInf
 		}
 	}
 }
+
+// preferSoftBoundOnTie keeps the bound backend first when Soft totals are equal.
+// A strictly higher peer score still wins.
+func preferSoftBoundOnTie(ctx *framework.Context, selected []*datastore.PodInfo, scores map[*datastore.PodInfo]int, podName string) []*datastore.PodInfo {
+	if ctx == nil || !ctx.StickySoft || podName == "" || len(selected) == 0 || selected[0] == nil {
+		return selected
+	}
+	if selected[0].GetPodNamespacedName().Name == podName {
+		return selected
+	}
+	var bound *datastore.PodInfo
+	for pod := range scores {
+		if pod != nil && pod.GetPodNamespacedName().Name == podName {
+			bound = pod
+			break
+		}
+	}
+	if bound == nil || scores[bound] != scores[selected[0]] {
+		return selected
+	}
+	out := make([]*datastore.PodInfo, 0, len(selected))
+	out = append(out, bound)
+	for _, pod := range selected {
+		if pod != bound {
+			out = append(out, pod)
+		}
+	}
+	if len(out) > len(selected) {
+		return out[:len(selected)]
+	}
+	return out
+}

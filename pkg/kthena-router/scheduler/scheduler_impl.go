@@ -123,7 +123,7 @@ func (s *SchedulerImpl) Schedule(ctx *framework.Context, pods []*datastore.PodIn
 		klog.V(4).Info("Running score plugins for decode pod")
 		scores := s.RunScorePlugins(chain.Scores(), decodePods, ctx)
 		addSoftSessionAffinity(ctx, scores, ctx.StickyPodName)
-		topNDecodePods := TopNPodInfos(scores, topN)
+		topNDecodePods := preferSoftBoundOnTie(ctx, TopNPodInfos(scores, topN), scores, ctx.StickyPodName)
 
 		for _, decodePod := range topNDecodePods {
 			decodePodName := decodePod.GetPodNamespacedName()
@@ -149,6 +149,9 @@ func (s *SchedulerImpl) Schedule(ctx *framework.Context, pods []*datastore.PodIn
 				addSoftSessionAffinity(ctx, scores, ctx.StickyPrefillPodName)
 			}
 			bestPrefillPod := TopNPodInfos(scores, 1)
+			if decodePodName.Name == ctx.StickyPodName {
+				bestPrefillPod = preferSoftBoundOnTie(ctx, bestPrefillPod, scores, ctx.StickyPrefillPodName)
+			}
 			if len(bestPrefillPod) == 0 {
 				klog.V(4).InfoS("no valid prefill pods after scoring, skipping",
 					"decode instance", decodePodName)
@@ -185,7 +188,7 @@ func (s *SchedulerImpl) Schedule(ctx *framework.Context, pods []*datastore.PodIn
 	klog.V(4).Info("Running score plugins for PD aggregated pod")
 	scores := s.RunScorePlugins(chain.Scores(), pods, ctx)
 	addSoftSessionAffinity(ctx, scores, ctx.StickyPodName)
-	ctx.BestPods = TopNPodInfos(scores, topN)
+	ctx.BestPods = preferSoftBoundOnTie(ctx, TopNPodInfos(scores, topN), scores, ctx.StickyPodName)
 
 	return nil
 }
