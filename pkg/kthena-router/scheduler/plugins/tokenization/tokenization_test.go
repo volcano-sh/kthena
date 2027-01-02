@@ -17,16 +17,22 @@ limitations under the License.
 package tokenization
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/volcano-sh/kthena/pkg/kthena-router/common"
 	"github.com/volcano-sh/kthena/pkg/kthena-router/datastore"
@@ -244,7 +250,7 @@ func TestTokenizerServiceTokenizePrompt(t *testing.T) {
 		})
 		pod := testutil.PodInfoWithEngine("pod-vllm", "default", engineAddr.IP.String(), EngineVLLM)
 
-		tokens, err := manager.TokenizePrompt("test-model", prompt, []*datastore.PodInfo{pod})
+		tokens, err := manager.TokenizePrompt(context.Background(), "test-model", prompt, []*datastore.PodInfo{pod})
 		if err != nil {
 			t.Fatalf("TokenizePrompt failed: %v", err)
 		}
@@ -275,7 +281,7 @@ func TestTokenizerServiceTokenizePrompt(t *testing.T) {
 			t.Fatal("expected a service tokenizer")
 		}
 		for i := 0; i < 3; i++ {
-			if _, err := manager.TokenizePrompt("test-model", prompt, nil); err != nil {
+			if _, err := manager.TokenizePrompt(context.Background(), "test-model", prompt, nil); err != nil {
 				t.Fatalf("TokenizePrompt failed: %v", err)
 			}
 		}
@@ -299,7 +305,7 @@ func TestTokenizerServiceTokenizePrompt(t *testing.T) {
 		})
 		pod := testutil.PodInfoWithEngine("pod-vllm", "default", engineAddr.IP.String(), EngineVLLM)
 
-		tokens, err := manager.TokenizePrompt("test-model", prompt, []*datastore.PodInfo{pod})
+		tokens, err := manager.TokenizePrompt(context.Background(), "test-model", prompt, []*datastore.PodInfo{pod})
 		if err != nil {
 			t.Fatalf("TokenizePrompt failed: %v", err)
 		}
@@ -329,7 +335,7 @@ func TestTokenizerServiceTokenizePrompt(t *testing.T) {
 		})
 		pod := testutil.PodInfoWithEngine("pod-vllm", "default", engineAddr.IP.String(), EngineVLLM)
 
-		if _, err := manager.TokenizePrompt("test-model", prompt, []*datastore.PodInfo{pod}); err == nil {
+		if _, err := manager.TokenizePrompt(context.Background(), "test-model", prompt, []*datastore.PodInfo{pod}); err == nil {
 			t.Fatal("expected error when service fails and fallback is disabled")
 		}
 		if engineRequests.Load() != 0 {
@@ -349,13 +355,240 @@ func TestTokenizerServiceTokenizePrompt(t *testing.T) {
 			},
 		})
 
-		tokens, err := manager.TokenizePrompt("test-model", prompt, nil)
+		tokens, err := manager.TokenizePrompt(context.Background(), "test-model", prompt, nil)
 		if err != nil {
 			t.Fatalf("TokenizePrompt failed: %v", err)
 		}
 		if !reflect.DeepEqual(tokens, []uint32{7}) {
 			t.Fatalf("tokens = %v, want [7]", tokens)
 		}
+	})
+
+	t.Run("canceled request stops tokenization without retrying or falling back", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			prompt *common.ChatMessage
+		}{
+			{
+				name:   "text prompt",
+				prompt: &common.ChatMessage{Text: "hello"},
+			},
+			{
+				name: "chat prompt",
+				prompt: &common.ChatMessage{
+					Messages: []common.Message{{Role: "user", Content: "hello"}},
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				started, reqCanceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				var startOnce sync.Once
+				var cancelOnce sync.Once
+				var serviceRequests atomic.Int32
+				service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					serviceRequests.Add(1)
+					_, _ = io.Copy(io.Discard, r.Body)
+					startOnce.Do(func() { close(started) })
+					select {
+					case <-r.Context().Done():
+						cancelOnce.Do(func() { close(reqCanceled) })
+					case <-release:
+					}
+				}))
+				t.Cleanup(service.Close)
+				t.Cleanup(func() { close(release) })
+
+				engine, engineRequests := newTokenizeTestServer(t, []int{4, 5}, http.StatusOK)
+				engineAddr := engine.Listener.Addr().(*net.TCPAddr)
+				pod := testutil.PodInfoWithEngine("pod-vllm", "default", engineAddr.IP.String(), EngineVLLM)
+
+				manager := NewTokenizerManager(TokenizerManagerConfig{
+					EndpointPorts: map[string]int{EngineVLLM: engineAddr.Port},
+					Service: TokenizerServiceConfig{
+						Enabled:          true,
+						Endpoint:         service.URL,
+						FallbackToEngine: true,
+					},
+				})
+
+				ctx, cancel := context.WithCancel(context.Background())
+				t.Cleanup(cancel)
+				go func() {
+					select {
+					case <-started:
+						cancel()
+					case <-ctx.Done():
+					}
+				}()
+
+				start := time.Now()
+				_, err := manager.TokenizePrompt(ctx, "test-model", tc.prompt, []*datastore.PodInfo{pod})
+				elapsed := time.Since(start)
+
+				assert.ErrorIs(t, err, context.Canceled)
+				assert.Less(t, elapsed, 2*time.Second)
+				select {
+				case <-reqCanceled:
+				case <-time.After(2 * time.Second):
+					t.Fatal("fake tokenizer service did not observe HTTP request cancellation")
+				}
+				assert.Equal(t, int32(1), serviceRequests.Load())
+				assert.Zero(t, engineRequests.Load())
+			})
+		}
+	})
+
+	t.Run("canceled request during retry backoff stops without retrying or falling back", func(t *testing.T) {
+		var serviceRequests atomic.Int32
+		service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			serviceRequests.Add(1)
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		t.Cleanup(service.Close)
+
+		engine, engineRequests := newTokenizeTestServer(t, []int{4, 5}, http.StatusOK)
+		engineAddr := engine.Listener.Addr().(*net.TCPAddr)
+		pod := testutil.PodInfoWithEngine("pod-vllm", "default", engineAddr.IP.String(), EngineVLLM)
+
+		manager := NewTokenizerManager(TokenizerManagerConfig{
+			EndpointPorts: map[string]int{EngineVLLM: engineAddr.Port},
+			Service: TokenizerServiceConfig{
+				Enabled:          true,
+				Endpoint:         service.URL,
+				FallbackToEngine: true,
+			},
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+
+		origBackoff := manager.client.Backoff
+		manager.client.Backoff = func(min, max time.Duration, attemptNum int, resp *http.Response) time.Duration {
+			// Cancel after CheckRetry has scheduled a retry so Do aborts in its backoff wait.
+			cancel()
+			return origBackoff(min, max, attemptNum, resp)
+		}
+
+		start := time.Now()
+		_, err := manager.TokenizePrompt(ctx, "test-model", prompt, []*datastore.PodInfo{pod})
+		elapsed := time.Since(start)
+
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Less(t, elapsed, 500*time.Millisecond)
+		assert.Equal(t, int32(1), serviceRequests.Load())
+		assert.Zero(t, engineRequests.Load())
+	})
+
+	t.Run("canceled request stops engine-only tokenization without retrying", func(t *testing.T) {
+		started, reqCanceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var startOnce sync.Once
+		var cancelOnce sync.Once
+		var engineRequests atomic.Int32
+		engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			engineRequests.Add(1)
+			_, _ = io.Copy(io.Discard, r.Body)
+			startOnce.Do(func() { close(started) })
+			select {
+			case <-r.Context().Done():
+				cancelOnce.Do(func() { close(reqCanceled) })
+			case <-release:
+			}
+		}))
+		t.Cleanup(engine.Close)
+		t.Cleanup(func() { close(release) })
+
+		engineAddr := engine.Listener.Addr().(*net.TCPAddr)
+		pod := testutil.PodInfoWithEngine("pod-vllm", "default", engineAddr.IP.String(), EngineVLLM)
+
+		manager := NewTokenizerManager(TokenizerManagerConfig{
+			EndpointPorts: map[string]int{EngineVLLM: engineAddr.Port},
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go func() {
+			select {
+			case <-started:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+
+		start := time.Now()
+		_, err := manager.TokenizePrompt(ctx, "test-model", prompt, []*datastore.PodInfo{pod})
+		elapsed := time.Since(start)
+
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Less(t, elapsed, 2*time.Second)
+		select {
+		case <-reqCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("fake engine did not observe HTTP request cancellation")
+		}
+		assert.Equal(t, int32(1), engineRequests.Load())
+	})
+
+	t.Run("already canceled context makes no requests", func(t *testing.T) {
+		service, serviceRequests := newTokenizeTestServer(t, []int{1, 2}, http.StatusOK)
+		engine, engineRequests := newTokenizeTestServer(t, []int{4, 5}, http.StatusOK)
+		engineAddr := engine.Listener.Addr().(*net.TCPAddr)
+		pod := testutil.PodInfoWithEngine("pod-vllm", "default", engineAddr.IP.String(), EngineVLLM)
+
+		manager := NewTokenizerManager(TokenizerManagerConfig{
+			EndpointPorts: map[string]int{EngineVLLM: engineAddr.Port},
+			Service: TokenizerServiceConfig{
+				Enabled:          true,
+				Endpoint:         service.URL,
+				FallbackToEngine: true,
+			},
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, err := manager.TokenizePrompt(ctx, "test-model", prompt, []*datastore.PodInfo{pod})
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Zero(t, serviceRequests.Load())
+		assert.Zero(t, engineRequests.Load())
+	})
+
+	t.Run("parent deadline is honored without retrying or falling back", func(t *testing.T) {
+		release := make(chan struct{})
+		var serviceRequests atomic.Int32
+		service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			serviceRequests.Add(1)
+			<-release
+		}))
+		t.Cleanup(service.Close)
+		t.Cleanup(func() { close(release) })
+
+		engine, engineRequests := newTokenizeTestServer(t, []int{4, 5}, http.StatusOK)
+		engineAddr := engine.Listener.Addr().(*net.TCPAddr)
+		pod := testutil.PodInfoWithEngine("pod-vllm", "default", engineAddr.IP.String(), EngineVLLM)
+
+		manager := NewTokenizerManager(TokenizerManagerConfig{
+			EndpointPorts: map[string]int{EngineVLLM: engineAddr.Port},
+			Service: TokenizerServiceConfig{
+				Enabled:          true,
+				Endpoint:         service.URL,
+				FallbackToEngine: true,
+			},
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		t.Cleanup(cancel)
+
+		start := time.Now()
+		_, err := manager.TokenizePrompt(ctx, "test-model", prompt, []*datastore.PodInfo{pod})
+		elapsed := time.Since(start)
+
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Less(t, elapsed, 2*time.Second)
+		assert.Equal(t, int32(1), serviceRequests.Load())
+		assert.Zero(t, engineRequests.Load())
 	})
 }
 
@@ -388,7 +621,7 @@ func TestTokenizerManagerReusesHTTPConnections(t *testing.T) {
 	prompt := &common.ChatMessage{Text: "hello"}
 
 	for range requests {
-		if _, err := manager.TokenizePrompt("test-model", prompt, []*datastore.PodInfo{pod}); err != nil {
+		if _, err := manager.TokenizePrompt(context.Background(), "test-model", prompt, []*datastore.PodInfo{pod}); err != nil {
 			t.Fatalf("TokenizePrompt failed: %v", err)
 		}
 	}
@@ -401,9 +634,10 @@ func TestTokenizerManagerReusesHTTPConnections(t *testing.T) {
 // Test error types
 func TestErrorTypes(t *testing.T) {
 	t.Run("ErrTokenizationFailed", func(t *testing.T) {
+		cause := fmt.Errorf("underlying error")
 		err := ErrTokenizationFailed{
 			Message: "test error",
-			Cause:   fmt.Errorf("underlying error"),
+			Cause:   cause,
 		}
 
 		// The actual error message format includes "tokenization failed: " prefix
@@ -411,9 +645,11 @@ func TestErrorTypes(t *testing.T) {
 		if err.Error() != expected {
 			t.Errorf("Expected error message '%s', got '%s'", expected, err.Error())
 		}
+		assert.ErrorIs(t, err, cause)
 	})
 
 	t.Run("ErrHTTPRequest", func(t *testing.T) {
+		cause := errors.New("connection reset")
 		err := ErrHTTPRequest{
 			StatusCode: 404,
 			Message:    "Not Found",
@@ -424,6 +660,7 @@ func TestErrorTypes(t *testing.T) {
 		if err.Error() != expected {
 			t.Errorf("Expected error message '%s', got '%s'", expected, err.Error())
 		}
+		assert.ErrorIs(t, ErrHTTPRequest{StatusCode: 502, Message: "Bad Gateway", Cause: cause}, cause)
 	})
 }
 
@@ -875,7 +1112,7 @@ func TestRemoteTokenizerWithMockServer(t *testing.T) {
 
 	// Test TokenizeInputText
 	t.Run("TokenizeInputText", func(t *testing.T) {
-		result, err := tokenizer.TokenizeInputText("Hello world test")
+		result, err := tokenizer.TokenizeInputText(context.Background(), "Hello world test")
 		if err != nil {
 			t.Fatalf("TokenizeInputText failed: %v", err)
 		}
@@ -885,6 +1122,51 @@ func TestRemoteTokenizerWithMockServer(t *testing.T) {
 		if len(result) != expectedLen {
 			t.Errorf("Expected %d bytes, got %d", expectedLen, len(result))
 		}
+	})
+
+	t.Run("TokenizeInputText honors context cancellation", func(t *testing.T) {
+		started, reqCanceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var startOnce sync.Once
+		var cancelOnce sync.Once
+		var requests atomic.Int32
+		hanging := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			_, _ = io.Copy(io.Discard, r.Body)
+			startOnce.Do(func() { close(started) })
+			select {
+			case <-r.Context().Done():
+				cancelOnce.Do(func() { close(reqCanceled) })
+			case <-release:
+			}
+		}))
+		t.Cleanup(hanging.Close)
+		t.Cleanup(func() { close(release) })
+
+		tok, err := NewRemoteTokenizer(RemoteTokenizerConfig{
+			Engine:   EngineVLLM,
+			Endpoint: hanging.URL,
+			Model:    "test-model",
+		})
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go func() {
+			select {
+			case <-started:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+
+		_, err = tok.TokenizeInputText(ctx, "Hello world test")
+		assert.ErrorIs(t, err, context.Canceled)
+		select {
+		case <-reqCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("fake server did not observe HTTP request cancellation")
+		}
+		assert.Equal(t, int32(1), requests.Load())
 	})
 }
 
@@ -922,7 +1204,7 @@ func TestRemoteTokenizerSGLangMockServer(t *testing.T) {
 		t.Fatalf("Failed to create tokenizer: %v", err)
 	}
 
-	result, err := tokenizer.TokenizeInputText("Hello world test")
+	result, err := tokenizer.TokenizeInputText(context.Background(), "Hello world test")
 	if err != nil {
 		t.Fatalf("TokenizeInputText failed: %v", err)
 	}
@@ -972,7 +1254,7 @@ func TestErrorScenarios(t *testing.T) {
 			t.Fatalf("Failed to create tokenizer: %v", err)
 		}
 
-		_, err = tokenizer.TokenizeInputText("test")
+		_, err = tokenizer.TokenizeInputText(context.Background(), "test")
 		if err == nil {
 			t.Error("Expected error for HTTP 500")
 		}
@@ -1004,7 +1286,7 @@ func TestErrorScenarios(t *testing.T) {
 			t.Fatalf("Failed to create tokenizer: %v", err)
 		}
 
-		_, err = tokenizer.TokenizeInputText("test")
+		_, err = tokenizer.TokenizeInputText(context.Background(), "test")
 		if err == nil {
 			t.Error("Expected error for invalid JSON")
 		}
@@ -1105,7 +1387,7 @@ func TestConcurrentAccess(t *testing.T) {
 
 	for i := 0; i < numRequests; i++ {
 		go func(id int) {
-			_, err := tokenizer.TokenizeInputText(fmt.Sprintf("test request %d", id))
+			_, err := tokenizer.TokenizeInputText(context.Background(), fmt.Sprintf("test request %d", id))
 			results <- err
 		}(i)
 	}
@@ -1159,7 +1441,7 @@ func BenchmarkTokenizeInputText(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _ = tokenizer.TokenizeInputText("Hello world test benchmark")
+		_, _ = tokenizer.TokenizeInputText(context.Background(), "Hello world test benchmark")
 	}
 }
 
@@ -1178,7 +1460,7 @@ func TestTokenizerManagerTokenizePrompt(t *testing.T) {
 	t.Run("Empty pods", func(t *testing.T) {
 		prompt := common.ChatMessage{Text: "Hello world"}
 
-		_, err := manager.TokenizePrompt("test-model", &prompt, []*datastore.PodInfo{})
+		_, err := manager.TokenizePrompt(context.Background(), "test-model", &prompt, []*datastore.PodInfo{})
 		if err == nil {
 			t.Error("Expected error for empty pods")
 		}
@@ -1188,7 +1470,7 @@ func TestTokenizerManagerTokenizePrompt(t *testing.T) {
 	t.Run("Empty prompt", func(t *testing.T) {
 		prompt := common.ChatMessage{}
 
-		_, err := manager.TokenizePrompt("test-model", &prompt, []*datastore.PodInfo{})
+		_, err := manager.TokenizePrompt(context.Background(), "test-model", &prompt, []*datastore.PodInfo{})
 		if err == nil {
 			t.Error("Expected error for empty prompt")
 		}

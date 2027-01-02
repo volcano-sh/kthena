@@ -347,22 +347,25 @@ func (t *KVCacheAware) Close() error {
 	return nil
 }
 
+func requestContext(ctx *framework.Context) context.Context {
+	if ctx != nil && ctx.RequestContext != nil {
+		return ctx.RequestContext
+	}
+	return context.Background()
+}
+
 func (t *KVCacheAware) normalizeAndTokenizePrompt(ctx *framework.Context, pods []*datastore.PodInfo) ([]uint32, error) {
 	if t.tokenizerManager == nil {
 		return nil, fmt.Errorf("tokenizer manager not available")
 	}
-	return t.tokenizerManager.TokenizePrompt(ctx.UpstreamModel, ctx.Prompt, pods)
+	return t.tokenizerManager.TokenizePrompt(requestContext(ctx), ctx.UpstreamModel, ctx.Prompt, pods)
 }
 
 func (t *KVCacheAware) renderPrompt(ctx *framework.Context, pods []*datastore.PodInfo) ([]uint32, []tokenization.MultiModalPlaceholder, error) {
 	if t.tokenizerManager == nil {
 		return nil, nil, fmt.Errorf("tokenizer manager not available")
 	}
-	requestCtx := ctx.RequestContext
-	if requestCtx == nil {
-		requestCtx = context.Background()
-	}
-	result, err := t.tokenizerManager.RenderPrompt(requestCtx, ctx.UpstreamModel, ctx.Prompt, pods)
+	result, err := t.tokenizerManager.RenderPrompt(requestContext(ctx), ctx.UpstreamModel, ctx.Prompt, pods)
 	if err != nil {
 		return nil, nil, err
 	}

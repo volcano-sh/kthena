@@ -20,7 +20,7 @@ import "context"
 
 // Tokenizer provides basic text tokenization functionality for converting text to tokens
 type Tokenizer interface {
-	TokenizeInputText(string) ([]byte, error)
+	TokenizeInputText(ctx context.Context, text string) ([]byte, error)
 }
 
 // ExtendedTokenizer extends the basic Tokenizer with advanced features like

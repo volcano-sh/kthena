@@ -21,11 +21,13 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -3026,4 +3028,121 @@ func TestKVCacheAware_Close(t *testing.T) {
 			t.Errorf("Close must be idempotent, got error %v", err)
 		}
 	})
+}
+
+func TestKVCacheAware_ScoreCancelsTokenizeOnRequestContextCancel(t *testing.T) {
+	tests := []struct {
+		name   string
+		prompt *common.ChatMessage
+	}{
+		{
+			name:   "text prompt",
+			prompt: &common.ChatMessage{Text: "hello world"},
+		},
+		{
+			name: "chat prompt",
+			prompt: &common.ChatMessage{
+				Messages: []common.Message{{Role: "user", Content: "hello"}},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			started := make(chan struct{})
+			reqCanceled := make(chan struct{})
+			release := make(chan struct{})
+			var startOnce sync.Once
+			var cancelOnce sync.Once
+			var releaseOnce sync.Once
+			var serviceRequests atomic.Int32
+
+			service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				serviceRequests.Add(1)
+				_, _ = io.Copy(io.Discard, r.Body)
+				startOnce.Do(func() { close(started) })
+				select {
+				case <-r.Context().Done():
+					cancelOnce.Do(func() { close(reqCanceled) })
+				case <-release:
+				}
+			}))
+			t.Cleanup(service.Close)
+			t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+			var engineRequests atomic.Int32
+			engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				engineRequests.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"count":  2,
+					"tokens": []int{1, 2},
+				})
+			}))
+			t.Cleanup(engine.Close)
+
+			engineAddr := engine.Listener.Addr().(*net.TCPAddr)
+			pod := datastore.NewPodInfo(&v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod-vllm", Namespace: "default"},
+				Status:     v1.PodStatus{PodIP: engineAddr.IP.String()},
+			}, tokenization.EngineVLLM)
+
+			plugin := &KVCacheAware{
+				name:             KVCacheAwarePluginName,
+				maxBlocksToMatch: 128,
+				keyPrefix:        kvCacheKeyPrefix,
+				indexMode:        kvCacheIndexModeMemory,
+				memoryIndex:      NewKVBlockMemoryIndex(0),
+				processor:        &TokenBlockProcessor{blockSize: 16},
+				tokenizerManager: tokenization.NewTokenizerManager(tokenization.TokenizerManagerConfig{
+					EndpointPorts: map[string]int{tokenization.EngineVLLM: engineAddr.Port},
+					Service: tokenization.TokenizerServiceConfig{
+						Enabled:          true,
+						Endpoint:         service.URL,
+						FallbackToEngine: true,
+					},
+				}),
+			}
+
+			reqCtx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			go func() {
+				select {
+				case <-started:
+					cancel()
+				case <-reqCtx.Done():
+				}
+			}()
+
+			ctx := &framework.Context{
+				RequestContext: reqCtx,
+				UpstreamModel:  "test-model",
+				Prompt:         tt.prompt,
+			}
+
+			scoresCh := make(chan map[*datastore.PodInfo]int, 1)
+			go func() {
+				scoresCh <- plugin.Score(ctx, []*datastore.PodInfo{pod})
+			}()
+
+			select {
+			case scores := <-scoresCh:
+				assert.Nil(t, scores)
+			case <-time.After(2 * time.Second):
+				releaseOnce.Do(func() { close(release) })
+				<-scoresCh
+				t.Fatalf("Score did not stop /tokenize after RequestContext was canceled (serviceRequests=%d, engineRequests=%d)",
+					serviceRequests.Load(), engineRequests.Load())
+			}
+
+			select {
+			case <-reqCanceled:
+			case <-time.After(2 * time.Second):
+				t.Fatal("fake tokenizer did not observe HTTP request cancellation")
+			}
+
+			assert.Equal(t, int32(1), serviceRequests.Load(), "canceled /tokenize request must not be retried")
+			assert.Zero(t, engineRequests.Load(), "canceled /tokenize request must not fall back to engine")
+		})
+	}
 }
