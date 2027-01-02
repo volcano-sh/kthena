@@ -14,12 +14,22 @@
 
 import os
 import subprocess
+import sys
 import unittest
 from unittest.mock import MagicMock, patch
 
 from kthena.downloader.base import get_downloader
 from kthena.downloader.downloader import download_model
 from kthena.downloader.s3 import S3Downloader
+
+
+# Kept here because the tests patch subprocess.Popen.
+REAL_POPEN = subprocess.Popen
+
+
+def fake_aws(script):
+    """Return a Popen replacement that runs a Python script instead of the AWS CLI."""
+    return lambda cmd, **kwargs: REAL_POPEN([sys.executable, "-c", script], **kwargs)
 
 
 class TestDownloadModel(unittest.TestCase):
@@ -161,34 +171,34 @@ class TestDownloadModel(unittest.TestCase):
         self.assertNotIn("AWS_ACCESS_KEY_ID", env)
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
 
-    @patch("kthena.downloader.s3.subprocess.run")
+    @patch("kthena.downloader.s3.subprocess.Popen")
     @patch.object(S3Downloader, "_execute_command")
-    def test_s3_download_fails_when_source_has_no_files(self, mock_execute, mock_run):
-        mock_run.return_value = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+    def test_s3_download_fails_when_source_has_no_files(self, mock_execute, mock_popen):
+        mock_popen.side_effect = fake_aws("")
 
         with self.assertRaises(FileNotFoundError) as context:
             S3Downloader(model_uri=self.source).download(self.output_dir)
 
         self.assertIn(self.source, str(context.exception))
 
-    @patch("kthena.downloader.s3.subprocess.run")
+    @patch("kthena.downloader.s3.subprocess.Popen")
     @patch.object(S3Downloader, "_execute_command")
-    def test_s3_download_succeeds_when_source_has_files(self, mock_execute, mock_run):
-        mock_run.return_value = subprocess.CompletedProcess(
-            [], 0, stdout="(dryrun) download: s3://fake_bucket/fake_path/config.json\n", stderr=""
+    def test_s3_download_succeeds_when_source_has_files(self, mock_execute, mock_popen):
+        mock_popen.side_effect = fake_aws(
+            "print('(dryrun) download: s3://fake_bucket/fake_path/config.json')"
         )
 
         S3Downloader(model_uri=self.source).download(self.output_dir)
 
         mock_execute.assert_called_once()
-        command = mock_run.call_args.args[0]
+        command = mock_popen.call_args.args[0]
         self.assertIn("--dryrun", command)
         self.assertIn(self.source, command)
 
-    @patch("kthena.downloader.s3.subprocess.run")
+    @patch("kthena.downloader.s3.subprocess.Popen")
     @patch.object(S3Downloader, "_execute_command")
-    def test_s3_download_succeeds_when_source_check_errors(self, mock_execute, mock_run):
-        mock_run.return_value = subprocess.CompletedProcess([], 1, stdout="", stderr="timeout")
+    def test_s3_download_succeeds_when_source_check_errors(self, mock_execute, mock_popen):
+        mock_popen.side_effect = fake_aws("import sys; sys.exit('timeout')")
 
         with self.assertLogs("kthena.downloader.logger", level="WARNING") as logs:
             S3Downloader(model_uri=self.source).download(self.output_dir)

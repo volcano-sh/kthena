@@ -14,6 +14,7 @@
 
 import os
 import subprocess
+import tempfile
 
 from kthena.downloader.base import ModelDownloader, parse_bucket_from_model_url
 from kthena.downloader.logger import setup_logger
@@ -75,11 +76,20 @@ class S3Downloader(ModelDownloader):
         # "aws s3 sync" exits 0 when nothing matches the source. A dry-run copy
         # selects the same objects, but also lists files that are already cached.
         cmd = ['aws', 's3', 'cp', '--recursive', '--dryrun', source, destination]
-        result = subprocess.run(cmd, env=env, capture_output=True, text=True)
-        if result.returncode != 0:
+        has_files = False
+        # stderr goes to a file because an unread pipe could fill up and block the command.
+        with tempfile.TemporaryFile(mode='w+') as stderr:
+            with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=stderr, text=True) as process:
+                for line in process.stdout:
+                    if line.strip():
+                        has_files = True
+            stderr.seek(0)
+            error = stderr.read().strip()
+
+        if process.returncode != 0:
             # The sync has already succeeded, so don't fail the download here.
-            logger.warning(f"Could not check that {source} contains files: {result.stderr.strip()}")
-        elif not result.stdout.strip():
+            logger.warning(f"Could not check that {source} contains files: {error}")
+        elif not has_files:
             raise FileNotFoundError(f"No files found under {source}")
 
     def download(self, output_dir: str):
