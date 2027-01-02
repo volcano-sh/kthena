@@ -223,8 +223,9 @@ func addEnvVars(container *corev1.Container, newEnvVars ...corev1.EnvVar) {
 			retainedEnvVars = append(retainedEnvVars, env)
 		}
 	}
-	// Merge existing variables that are retained and newly added variables
-	container.Env = append(retainedEnvVars, newEnvVars...)
+	// Place newly added (controller-injected) variables before retained template
+	// variables so dependent $(VAR) references in template env values expand.
+	container.Env = append(append([]corev1.EnvVar(nil), newEnvVars...), retainedEnvVars...)
 }
 
 // newModelServingOwnerRef creates an OwnerReference pointing to the given ModelServing.
