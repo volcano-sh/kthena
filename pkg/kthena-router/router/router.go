@@ -899,6 +899,10 @@ func (r *Router) doLoadbalance(c *gin.Context, modelRequest ModelRequest) error 
 	if stickyBindingOK {
 		ctx.StickyPodName = stickyBinding.Pod
 		ctx.StickyPrefillPodName = stickyBinding.PrefillPod
+		if sessionsticky.Soft(stickySpec) {
+			ctx.StickySoft = true
+			ctx.StickyWeight = sessionsticky.SoftWeight(stickySpec)
+		}
 	}
 
 	err = r.scheduler.Schedule(ctx, pods)
@@ -1059,13 +1063,19 @@ func (r *Router) finalizeSessionSticky(
 		selected.Pod = podName
 	}
 	reqCtx := c.Request.Context()
+	ttl := sessionsticky.TTL(stickySpec)
+	if sessionsticky.Soft(stickySpec) && prevOK && !prev.Equal(selected) {
+		if _, err := r.sessionStickyStore.Rebind(reqCtx, stickyStoreKey, prev, selected, ttl); err != nil {
+			klog.Errorf("session sticky rebind: %v", err)
+		}
+		return
+	}
 	if prevOK && !prev.Equal(selected) {
 		r.sessionStickyStore.Delete(reqCtx, stickyStoreKey)
 		klog.InfoS("session sticky: mapped binding no longer selectable, cleared",
 			"key", stickyStoreKey, "prev", prev.String(), "selected", selected.String())
 	}
 
-	ttl := sessionsticky.TTL(stickySpec)
 	if _, err := r.sessionStickyStore.Commit(reqCtx, stickyStoreKey, selected, ttl); err != nil {
 		klog.Errorf("session sticky commit: %v", err)
 	}

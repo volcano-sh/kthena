@@ -243,8 +243,20 @@ type ConnectionPool struct {
 	IdleTimeout *metav1.Duration `json:"idleTimeout,omitempty"`
 }
 
+// SessionAffinityMode selects how a binding participates in scheduling.
+// +kubebuilder:validation:Enum=Hard;Soft
+type SessionAffinityMode string
+
+const (
+	// SessionAffinityModeHard pins a still-selectable bound backend and skips scoring.
+	SessionAffinityModeHard SessionAffinityMode = "Hard"
+	// SessionAffinityModeSoft scores the bound backend as a weighted preference.
+	SessionAffinityModeSoft SessionAffinityMode = "Soft"
+)
+
 // SessionSticky configures per-ModelServer session key extraction and binding TTL.
 // The backing store (memory vs Redis) is configured in the router process, not here.
+// +kubebuilder:validation:XValidation:rule="!has(self.weight) || (has(self.mode) && self.mode == 'Soft')", message="sessionSticky.weight is only valid when mode is Soft"
 type SessionSticky struct {
 	// SessionAffinitySeconds is binding TTL in seconds.
 	// Once the session has been idle for more than the specified duration, the session becomes invalid.
@@ -256,6 +268,17 @@ type SessionSticky struct {
 	// +kubebuilder:validation:MaxItems=16
 	// +optional
 	Sources []SessionKeySource `json:"sources,omitempty"`
+	// Mode is Hard or Soft. Omitted or Hard keeps the current pin-and-skip-score
+	// behavior. Soft keeps scoring and adds a weighted affinity bonus to the
+	// bound backend.
+	// +optional
+	Mode SessionAffinityMode `json:"mode,omitempty"`
+	// Weight is the Soft affinity score multiplier. The bound backend receives
+	// 100 * weight extra score. Valid only when mode is Soft. When unset, Soft
+	// uses 2.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	Weight *int32 `json:"weight,omitempty"`
 }
 
 // SessionKeySourceType identifies how a session key fragment is read.

@@ -647,6 +647,24 @@ _Appears in:_
 | `plugins` _[Plugins](#plugins)_ | Plugins declares which filter and score plugins are enabled, with<br />their score weights. An empty section means no plugins of that kind<br />are enabled by this profile. |  |  |
 
 
+#### SessionAffinityMode
+
+_Underlying type:_ _string_
+
+SessionAffinityMode selects how a binding participates in scheduling.
+
+_Validation:_
+- Enum: [Hard Soft]
+
+_Appears in:_
+- [SessionSticky](#sessionsticky)
+
+| Field | Description |
+| --- | --- |
+| `Hard` | SessionAffinityModeHard pins a still-selectable bound backend and skips scoring.<br /> |
+| `Soft` | SessionAffinityModeSoft scores the bound backend as a weighted preference.<br /> |
+
+
 #### SessionKeySource
 
 
@@ -700,6 +718,8 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `sessionAffinitySeconds` _integer_ | SessionAffinitySeconds is binding TTL in seconds.<br />Once the session has been idle for more than the specified duration, the session becomes invalid.<br />When unset, the default is 300 (5 minutes). |  | Minimum: 1 <br /> |
 | `sources` _[SessionKeySource](#sessionkeysource) array_ | Sources are evaluated in order; the first non-empty extracted value is the session key. |  | MaxItems: 16 <br /> |
+| `mode` _[SessionAffinityMode](#sessionaffinitymode)_ | Mode is Hard or Soft. Omitted or Hard keeps the current pin-and-skip-score<br />behavior. Soft keeps scoring and adds a weighted affinity bonus to the<br />bound backend. |  | Enum: [Hard Soft] <br /> |
+| `weight` _integer_ | Weight is the Soft affinity score multiplier. The bound backend receives<br />100 * weight extra score. Valid only when mode is Soft. When unset, Soft<br />uses 2. |  | Minimum: 1 <br /> |
 
 
 #### StringMatch

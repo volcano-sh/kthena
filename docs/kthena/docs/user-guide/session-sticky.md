@@ -15,7 +15,9 @@ Omit `trafficPolicy.sessionSticky` when you want normal load balancing inside th
 1. `ModelRoute` selects a destination ModelServer.
 2. If that ModelServer has `sessionSticky`, the router evaluates `sources` in order and takes the first non-empty value as the session key. An empty key skips sticky for that request.
 3. The router looks up a binding keyed by ModelServer identity + session key.
-4. If a valid binding remains selectable, scheduling pins that Pod (or Prefill/Decode pair); the pinned backend bypasses scoring. Otherwise the stale binding is cleared and a new backend is chosen, then committed.
+4. `mode` decides how a valid binding is used:
+   - **Hard** (default): if the bound Pod (or Prefill/Decode pair) remains selectable, scheduling pins it and skips scoring. Otherwise the stale binding is cleared and a new backend is chosen.
+   - **Soft**: scheduling still runs the score plugins. The bound backend receives an extra `100 * weight` score, so it stays preferred unless load or cache scores outweigh that bonus. A different winner is written back to the binding store.
 5. Each successful sticky schedule refreshes the TTL (sliding expiry).
 
 ## Configure ModelServer
@@ -26,6 +28,8 @@ Enable sticky with a non-nil `spec.trafficPolicy.sessionSticky`. There is no sep
 | ----- | ----------- |
 | `sources` | Ordered list (max 16). Required and non-empty when sticky is set. First non-empty extraction wins. |
 | `sessionAffinitySeconds` | Binding TTL in seconds. Optional; default **300**. Minimum **1** when set. |
+| `mode` | `Hard` (default) pins a selectable binding. `Soft` keeps scoring and treats the binding as a weighted preference. |
+| `weight` | Soft-only affinity multiplier. Optional; default **2**. Minimum **1**. Rejected unless `mode` is `Soft`. |
 
 ```yaml
 apiVersion: networking.serving.volcano.sh/v1alpha1
@@ -44,6 +48,7 @@ spec:
   trafficPolicy:
     timeout: 10s
     sessionSticky:
+      mode: Hard
       sessionAffinitySeconds: 300
       sources:
         - type: Header
@@ -158,7 +163,7 @@ After the bound Pod (or either side of a PD pair) becomes unselectable, the next
 
 ## PD-disaggregated ModelServers
 
-When the ModelServer has a `PDGroup`, sticky binds the **complete Prefill/Decode pair**. A half pair is never preferred. If either side fails filters or leaves the selectable set, the binding is cleared and a new pair is selected.
+When the ModelServer has a `PDGroup`, sticky binds the **complete Prefill/Decode pair**. A half pair is never preferred. In Hard mode, if either side fails filters or leaves the selectable set, the binding is cleared and a new pair is selected. In Soft mode, Decode and Prefill each receive the affinity bonus when they match the bound pair, and scoring may still choose a different complete pair.
 
 ## Limitations
 

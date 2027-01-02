@@ -59,3 +59,28 @@ func TestMemoryStoreClose_StopsTheSweeper(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, binding, got)
 }
+
+func TestMemoryStoreRebind(t *testing.T) {
+	store := NewMemoryStore()
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	ctx := context.Background()
+
+	first := Binding{ModelServer: "ms", Pod: "pod-a"}
+	second := Binding{ModelServer: "ms", Pod: "pod-b"}
+	third := Binding{ModelServer: "ms", Pod: "pod-c"}
+
+	got, err := store.Rebind(ctx, "k", Binding{}, first, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, first, got)
+
+	got, err = store.Rebind(ctx, "k", first, second, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, second, got)
+
+	got, err = store.Rebind(ctx, "k", first, third, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, second, got, "a newer binding must win the compare-and-swap")
+
+	_, err = store.Rebind(ctx, "k", second, Binding{ModelServer: "ms"}, time.Minute)
+	require.Error(t, err)
+}

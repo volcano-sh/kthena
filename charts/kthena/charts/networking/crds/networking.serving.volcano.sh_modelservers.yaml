@@ -208,6 +208,15 @@ spec:
                       affinity for this ModelServer. It does not override ModelRoute weighted
                       selection among ModelServers.
                     properties:
+                      mode:
+                        description: |-
+                          Mode is Hard or Soft. Omitted or Hard keeps the current pin-and-skip-score
+                          behavior. Soft keeps scoring and adds a weighted affinity bonus to the
+                          bound backend.
+                        enum:
+                        - Hard
+                        - Soft
+                        type: string
                       sessionAffinitySeconds:
                         description: |-
                           SessionAffinitySeconds is binding TTL in seconds.
@@ -243,7 +252,19 @@ spec:
                           type: object
                         maxItems: 16
                         type: array
+                      weight:
+                        description: |-
+                          Weight is the Soft affinity score multiplier. The bound backend receives
+                          100 * weight extra score. Valid only when mode is Soft. When unset, Soft
+                          uses 2.
+                        format: int32
+                        minimum: 1
+                        type: integer
                     type: object
+                    x-kubernetes-validations:
+                    - message: sessionSticky.weight is only valid when mode is Soft
+                      rule: '!has(self.weight) || (has(self.mode) && self.mode ==
+                        ''Soft'')'
                   timeout:
                     description: |-
                       Timeout bounds how long the router waits for the backend to start responding,

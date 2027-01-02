@@ -86,10 +86,11 @@ func (s *SchedulerImpl) Schedule(ctx *framework.Context, pods []*datastore.PodIn
 
 		var decodeCandidates []*datastore.PodInfo
 		var prefillCandidates []*datastore.PodInfo
-		// PD session sticky: pin a complete Prefill/Decode pair, then skip Score
-		// (same as aggregated sticky). Half a pair is never preferred.
+		// PD Hard sticky: pin a complete Prefill/Decode pair, then skip Score
+		// (same as aggregated Hard sticky). Half a pair is never preferred.
+		// Soft sticky falls through to scoring and adds an affinity bonus.
 		// 1. Require both sticky names; otherwise fall through to normal scoring.
-		if ctx.StickyPodName != "" && ctx.StickyPrefillPodName != "" {
+		if !ctx.StickySoft && ctx.StickyPodName != "" && ctx.StickyPrefillPodName != "" {
 			// 2. Sticky decode must still be in the filtered decode list.
 			stickyDecodeIndex := slices.IndexFunc(decodePods, func(pod *datastore.PodInfo) bool {
 				return pod != nil && pod.GetPodNamespacedName().Name == ctx.StickyPodName
@@ -121,7 +122,8 @@ func (s *SchedulerImpl) Schedule(ctx *framework.Context, pods []*datastore.PodIn
 
 		klog.V(4).Info("Running score plugins for decode pod")
 		scores := s.RunScorePlugins(chain.Scores(), decodePods, ctx)
-		topNDecodePods := TopNPodInfos(scores, topN)
+		addSoftSessionAffinity(ctx, scores, ctx.StickyPodName)
+		topNDecodePods := preferSoftBoundOnTie(ctx, TopNPodInfos(scores, topN), scores, ctx.StickyPodName)
 
 		for _, decodePod := range topNDecodePods {
 			decodePodName := decodePod.GetPodNamespacedName()
@@ -143,7 +145,13 @@ func (s *SchedulerImpl) Schedule(ctx *framework.Context, pods []*datastore.PodIn
 
 			klog.V(4).Info("Running score plugins for prefill pod")
 			scores = s.RunScorePlugins(chain.Scores(), selectedPods, ctx)
+			if decodePodName.Name == ctx.StickyPodName {
+				addSoftSessionAffinity(ctx, scores, ctx.StickyPrefillPodName)
+			}
 			bestPrefillPod := TopNPodInfos(scores, 1)
+			if decodePodName.Name == ctx.StickyPodName {
+				bestPrefillPod = preferSoftBoundOnTie(ctx, bestPrefillPod, scores, ctx.StickyPrefillPodName)
+			}
 			if len(bestPrefillPod) == 0 {
 				klog.V(4).InfoS("no valid prefill pods after scoring, skipping",
 					"decode instance", decodePodName)
@@ -166,7 +174,7 @@ func (s *SchedulerImpl) Schedule(ctx *framework.Context, pods []*datastore.PodIn
 		return err
 	}
 
-	if ctx.StickyPodName != "" {
+	if !ctx.StickySoft && ctx.StickyPodName != "" {
 		for _, p := range pods {
 			if p.GetPodNamespacedName().Name == ctx.StickyPodName {
 				// Sticky pod already passed filters; skip score plugins.
@@ -179,7 +187,8 @@ func (s *SchedulerImpl) Schedule(ctx *framework.Context, pods []*datastore.PodIn
 
 	klog.V(4).Info("Running score plugins for PD aggregated pod")
 	scores := s.RunScorePlugins(chain.Scores(), pods, ctx)
-	ctx.BestPods = TopNPodInfos(scores, topN)
+	addSoftSessionAffinity(ctx, scores, ctx.StickyPodName)
+	ctx.BestPods = preferSoftBoundOnTie(ctx, TopNPodInfos(scores, topN), scores, ctx.StickyPodName)
 
 	return nil
 }
