@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -272,4 +273,22 @@ func TestModelServerPorts(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResourceAge(t *testing.T) {
+	tests := []struct {
+		name string
+		age  time.Duration
+		want string
+	}{
+		{name: "seconds", age: 90 * time.Second, want: "90s"},
+		{name: "hours and minutes", age: 3*time.Hour + 5*time.Minute + 30*time.Second, want: "3h5m"},
+		{name: "days", age: 21*24*time.Hour + 30*time.Minute, want: "21d"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, resourceAge(metav1.NewTime(time.Now().Add(-tt.age))))
+		})
+	}
+	assert.Equal(t, "<unknown>", resourceAge(metav1.Time{}))
 }

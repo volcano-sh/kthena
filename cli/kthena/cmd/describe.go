@@ -163,7 +163,7 @@ func runDescribeModelBooster(cmd *cobra.Command, args []string) error {
 	fmt.Println("================")
 	fmt.Printf("Namespace: %s\n", model.Namespace)
 	fmt.Printf("Created: %s\n", model.CreationTimestamp.Time.Format(time.RFC3339))
-	fmt.Printf("Age: %s\n\n", time.Since(model.CreationTimestamp.Time).Truncate(time.Second))
+	fmt.Printf("Age: %s\n\n", resourceAge(model.CreationTimestamp))
 
 	// Output the full resource as YAML
 	data, err := yaml.Marshal(model)
@@ -198,7 +198,7 @@ func runDescribeModelServing(cmd *cobra.Command, args []string) error {
 	fmt.Println("================")
 	fmt.Printf("Namespace: %s\n", modelServing.Namespace)
 	fmt.Printf("Created: %s\n", modelServing.CreationTimestamp.Time.Format(time.RFC3339))
-	fmt.Printf("Age: %s\n\n", time.Since(modelServing.CreationTimestamp.Time).Truncate(time.Second))
+	fmt.Printf("Age: %s\n\n", resourceAge(modelServing.CreationTimestamp))
 
 	// Output the full resource as YAML
 	data, err := yaml.Marshal(modelServing)
@@ -233,7 +233,7 @@ func runDescribeAutoscalingPolicy(cmd *cobra.Command, args []string) error {
 	fmt.Println("================")
 	fmt.Printf("Namespace: %s\n", policy.Namespace)
 	fmt.Printf("Created: %s\n", policy.CreationTimestamp.Time.Format(time.RFC3339))
-	fmt.Printf("Age: %s\n\n", time.Since(policy.CreationTimestamp.Time).Truncate(time.Second))
+	fmt.Printf("Age: %s\n\n", resourceAge(policy.CreationTimestamp))
 
 	// Output the full resource as YAML
 	data, err := yaml.Marshal(policy)
@@ -267,7 +267,7 @@ func runDescribeModelRoute(cmd *cobra.Command, args []string) error {
 	fmt.Println("================")
 	fmt.Printf("Namespace: %s\n", route.Namespace)
 	fmt.Printf("Created: %s\n", route.CreationTimestamp.Time.Format(time.RFC3339))
-	fmt.Printf("Age: %s\n\n", time.Since(route.CreationTimestamp.Time).Truncate(time.Second))
+	fmt.Printf("Age: %s\n\n", resourceAge(route.CreationTimestamp))
 
 	data, err := yaml.Marshal(route)
 	if err != nil {
@@ -301,7 +301,7 @@ func runDescribeModelServer(cmd *cobra.Command, args []string) error {
 	fmt.Println("================")
 	fmt.Printf("Namespace: %s\n", server.Namespace)
 	fmt.Printf("Created: %s\n", server.CreationTimestamp.Time.Format(time.RFC3339))
-	fmt.Printf("Age: %s\n\n", time.Since(server.CreationTimestamp.Time).Truncate(time.Second))
+	fmt.Printf("Age: %s\n\n", resourceAge(server.CreationTimestamp))
 
 	data, err := yaml.Marshal(server)
 	if err != nil {
