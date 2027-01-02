@@ -33,6 +33,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
+	"github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins"
 )
 
 func pluginImmutableFixture() *workloadv1alpha1.ModelServing {
@@ -65,6 +66,10 @@ func TestModelServingValidatorPluginsImmutable(t *testing.T) {
 		allowed bool
 	}{
 		{name: "unchanged", allowed: true},
+		{name: "unchanged legacy plugin", allowed: true, mutate: func(old, next *workloadv1alpha1.ModelServing) {
+			old.Spec.Plugins[0].Name, next.Spec.Plugins[0].Name = "unregistered-legacy-plugin", "unregistered-legacy-plugin"
+			next.Spec.Replicas = ptr.To[int32](2)
+		}},
 		{name: "add first plugin", mutate: func(old, _ *workloadv1alpha1.ModelServing) { old.Spec.Plugins = nil }},
 		{name: "add plugin", mutate: func(old, _ *workloadv1alpha1.ModelServing) { old.Spec.Plugins = old.Spec.Plugins[:1] }},
 		{name: "delete one", mutate: func(_, next *workloadv1alpha1.ModelServing) { next.Spec.Plugins = next.Spec.Plugins[:1] }},
@@ -171,13 +176,71 @@ func TestModelServingValidatorPluginsImmutable(t *testing.T) {
 }
 
 func TestModelServingValidatorPluginsCreate(t *testing.T) {
-	for _, configured := range []bool{false, true} {
-		ms := pluginImmutableFixture()
-		if !configured {
-			ms.Spec.Plugins = nil
-		}
-		response := admitPlugins(t, admissionv1.Create, nil, ms)
-		require.True(t, response.Allowed, "%+v", response.Result)
+	headless := workloadv1alpha1.PluginSpec{Name: plugins.HeadlessServicePluginName, Type: workloadv1alpha1.PluginTypeBuiltIn}
+	headlessAll := headless
+	headlessAll.Scope = &workloadv1alpha1.PluginScope{Target: workloadv1alpha1.PluginTargetAll}
+	headlessEntry := headless
+	headlessEntry.Scope = &workloadv1alpha1.PluginScope{Target: workloadv1alpha1.PluginTargetEntry}
+	headlessWorker := headless
+	headlessWorker.Scope = &workloadv1alpha1.PluginScope{Target: workloadv1alpha1.PluginTargetWorker}
+	tests := []struct {
+		name    string
+		plugins []workloadv1alpha1.PluginSpec
+		wantErr string
+	}{
+		{name: "no plugins"},
+		{name: "registered plugins", plugins: pluginImmutableFixture().Spec.Plugins},
+		{name: "headless default target", plugins: []workloadv1alpha1.PluginSpec{headless}},
+		{name: "headless All target", plugins: []workloadv1alpha1.PluginSpec{headlessAll}},
+		{
+			name:    "unknown plugin",
+			plugins: []workloadv1alpha1.PluginSpec{{Name: "headless-services", Type: workloadv1alpha1.PluginTypeBuiltIn}},
+			wantErr: "plugin headless-services not registered",
+		},
+		{
+			name:    "duplicate plugin",
+			plugins: []workloadv1alpha1.PluginSpec{headless, headlessAll},
+			wantErr: "plugin headless-service is configured more than once",
+		},
+		{
+			name:    "headless Entry target",
+			plugins: []workloadv1alpha1.PluginSpec{headlessEntry},
+			wantErr: "scope.target must be All or omitted",
+		},
+		{
+			name:    "headless Worker target",
+			plugins: []workloadv1alpha1.PluginSpec{headlessWorker},
+			wantErr: "scope.target must be All or omitted",
+		},
+		{
+			name:    "unsupported plugin type",
+			plugins: []workloadv1alpha1.PluginSpec{{Name: plugins.HeadlessServicePluginName, Type: "Webhook"}},
+			wantErr: "unsupported type Webhook",
+		},
+		{
+			name: "invalid plugin config",
+			plugins: []workloadv1alpha1.PluginSpec{{
+				Name:   plugins.DemoPluginName,
+				Type:   workloadv1alpha1.PluginTypeBuiltIn,
+				Config: &apiextensionsv1.JSON{Raw: []byte(`{"annotations":42}`)},
+			}},
+			wantErr: "build plugin demo-pod-tweaks",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ms := pluginImmutableFixture()
+			ms.Spec.Plugins = tt.plugins
+			response := admitPlugins(t, admissionv1.Create, nil, ms)
+			if tt.wantErr == "" {
+				require.True(t, response.Allowed, "%+v", response.Result)
+				return
+			}
+			require.False(t, response.Allowed)
+			require.NotNil(t, response.Result)
+			require.Contains(t, response.Result.Message, "spec.plugins: Invalid value")
+			require.Contains(t, response.Result.Message, tt.wantErr)
+		})
 	}
 }
 

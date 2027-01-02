@@ -32,6 +32,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
+	"github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins"
 )
 
 func immutableAdmissionModelServing(strategy workloadv1alpha1.RolloutStrategyType) *workloadv1alpha1.ModelServing {
@@ -41,7 +42,10 @@ func immutableAdmissionModelServing(strategy workloadv1alpha1.RolloutStrategyTyp
 			SchedulerName: "volcano", Replicas: ptr.To[int32](1),
 			RecoveryPolicy:  workloadv1alpha1.NoneRestartPolicy,
 			RolloutStrategy: &workloadv1alpha1.RolloutStrategy{Type: strategy},
-			Plugins:         []workloadv1alpha1.PluginSpec{{Name: "demo-pod-tweaks"}, {Name: "lws"}},
+			Plugins: []workloadv1alpha1.PluginSpec{
+				{Name: plugins.DemoPluginName, Type: workloadv1alpha1.PluginTypeBuiltIn},
+				{Name: plugins.LWSLabelsPluginName, Type: workloadv1alpha1.PluginTypeBuiltIn},
+			},
 		},
 	}
 	for _, name := range []string{"prefill", "decode"} {
@@ -111,7 +115,7 @@ func TestImmutableModelServingUpdateAdmission(t *testing.T) {
 				}},
 				{name: "nil plugins to empty", prepare: func(ms *modelServing) { ms.Spec.Plugins = nil }, change: func(ms *modelServing) { ms.Spec.Plugins = []workloadv1alpha1.PluginSpec{} }},
 				{name: "empty plugins to nil", prepare: func(ms *modelServing) { ms.Spec.Plugins = []workloadv1alpha1.PluginSpec{} }, change: func(ms *modelServing) { ms.Spec.Plugins = nil }},
-				{name: "default plugin type", change: func(ms *modelServing) { ms.Spec.Plugins[0].Type = workloadv1alpha1.PluginTypeBuiltIn }},
+				{name: "default plugin type", change: func(ms *modelServing) { ms.Spec.Plugins[0].Type = "" }},
 				{name: "empty scope", change: func(ms *modelServing) { ms.Spec.Plugins[0].Scope = &workloadv1alpha1.PluginScope{} }},
 				{name: "explicit All scope", change: func(ms *modelServing) {
 					ms.Spec.Plugins[0].Scope = &workloadv1alpha1.PluginScope{Target: workloadv1alpha1.PluginTargetAll, Roles: []string{}}
