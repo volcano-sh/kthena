@@ -15,10 +15,12 @@ kthenaRouter:
     # -- Kubernetes Service type used to expose kthena-router.
     type: LoadBalancer
   tls:
+    # Enable TLS for the router server. Requires global.certManagementMode to be cert-manager or manual.
     enabled: false
-    # The DNS name to use for the certificate.
+    # The DNS name to use for the certificate. Only used in cert-manager mode.
     dnsName: ""
     # The name of the secret to store the certificate and key.
+    # In manual mode, create this kubernetes.io/tls Secret in the release namespace.
     secretName: "kthena-router-tls"
   webhook:
     enabled: true

@@ -54,9 +54,9 @@ A Helm chart for deploying Kthena
 | networking.kthenaRouter.sessionBoost.timeout | string | `"30s"` | Maximum time a request may wait in the session-boost queue before it is<br/> rejected with HTTP 504. Defaults to `30s`; set a non-positive duration<br/> (e.g. `0s`) to disable it (bounded only by client disconnect). |
 | networking.kthenaRouter.strategy | object | `{}` | Deployment update strategy for the router pods; empty keeps the Kubernetes default (RollingUpdate). |
 | networking.kthenaRouter.terminationGracePeriodSeconds | int | `330` | The router will drain all in-flight requests before forcefully closing connections. |
-| networking.kthenaRouter.tls.dnsName | string | `"your-domain.com"` | DNS name to use for the certificate. |
-| networking.kthenaRouter.tls.enabled | bool | `false` | Enable TLS for Kthena Router server. |
-| networking.kthenaRouter.tls.secretName | string | `"kthena-router-tls"` | Secret name to store the certificate and key. |
+| networking.kthenaRouter.tls.dnsName | string | `"your-domain.com"` | DNS name to use for the certificate. Only used in `cert-manager` mode. |
+| networking.kthenaRouter.tls.enabled | bool | `false` | Enable TLS for Kthena Router server. Requires `global.certManagementMode` to be `cert-manager` or `manual`. |
+| networking.kthenaRouter.tls.secretName | string | `"kthena-router-tls"` | Secret name to store the certificate and key. In `manual` mode, create this `kubernetes.io/tls` Secret in the release namespace. |
 | networking.kthenaRouter.tokenizerService.enabled | bool | `false` | Enable the dedicated tokenizer service (vLLM renderers supervised by a Go control plane). |
 | networking.kthenaRouter.tokenizerService.extraEnv | list | `[]` | Extra environment variables for the tokenizer container (e.g. HF_TOKEN). |
 | networking.kthenaRouter.tokenizerService.image.pullPolicy | string | `"IfNotPresent"` | Image pull policy for the tokenizer service. |
