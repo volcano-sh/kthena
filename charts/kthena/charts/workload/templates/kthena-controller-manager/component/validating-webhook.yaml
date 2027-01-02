@@ -18,7 +18,7 @@ webhooks:
     timeoutSeconds: 30
     clientConfig:
       service:
-        name: kthena-controller-manager-webhook
+        name: {{ .Values.controllerManager.webhook.tls.serviceName | toYaml }}
         namespace: {{ .Release.Namespace }}
         path: "/validate/modelbooster"
         port: 443
@@ -38,7 +38,7 @@ webhooks:
     timeoutSeconds: 30
     clientConfig:
       service:
-        name: kthena-controller-manager-webhook
+        name: {{ .Values.controllerManager.webhook.tls.serviceName | toYaml }}
         namespace: {{ .Release.Namespace }}
         path: "/validate/autoscalingpolicy"
         port: 443
@@ -58,7 +58,7 @@ webhooks:
     timeoutSeconds: 30
     clientConfig:
       service:
-        name: kthena-controller-manager-webhook
+        name: {{ .Values.controllerManager.webhook.tls.serviceName | toYaml }}
         namespace: {{ .Release.Namespace }}
         path: "/validate-workload-ai-v1alpha1-modelserving"
         port: 443
@@ -79,7 +79,7 @@ webhooks:
     timeoutSeconds: {{ .Values.controllerManager.evictionWebhook.timeoutSeconds }}
     clientConfig:
       service:
-        name: kthena-controller-manager-webhook
+        name: {{ .Values.controllerManager.webhook.tls.serviceName | toYaml }}
         namespace: {{ .Release.Namespace }}
         path: "/validate-eviction"
         port: 443

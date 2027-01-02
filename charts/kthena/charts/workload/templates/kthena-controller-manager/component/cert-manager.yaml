@@ -14,8 +14,8 @@ metadata:
   namespace: {{ .Release.Namespace }}
 spec:
   dnsNames:
-    - kthena-controller-manager-webhook.{{ .Release.Namespace }}.svc
-    - kthena-controller-manager-webhook.{{ .Release.Namespace }}.svc.cluster.local
+    - {{ .Values.controllerManager.webhook.tls.serviceName }}.{{ .Release.Namespace }}.svc
+    - {{ .Values.controllerManager.webhook.tls.serviceName }}.{{ .Release.Namespace }}.svc.cluster.local
   issuerRef:
     kind: Issuer
     name: kthena-controller-manager-webhook-issuer

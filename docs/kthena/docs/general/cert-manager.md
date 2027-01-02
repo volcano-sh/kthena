@@ -64,8 +64,38 @@ global:
     - A self-signed CA certificate
     - A server certificate signed by the CA
     - A private key
-4. The certificates are stored in a Kubernetes secret with a fixed name
+4. The server stores the certificates in the configured Kubernetes Secret
 5. If multiple pods start simultaneously, the first one creates the secret; others detect the existing secret and use it
+
+### Rename the controller manager webhook Service during an upgrade
+
+In `auto` mode, the controller manager reuses the certificate in the existing
+Secret without checking whether it covers the new Service name. Changing only
+`serviceName` can cause TLS verification to fail when the API server calls the webhook.
+
+Choose an unused Secret name in the release namespace and set `certSecretName`
+and `serviceName` in the same upgrade. This example uses the local chart from
+the repository root and an existing `kthena` release in `kthena-system`.
+
+```bash
+helm upgrade kthena ./charts/kthena --namespace kthena-system --reuse-values \
+  --set-string workload.controllerManager.webhook.tls.serviceName=demo-webhook \
+  --set-string workload.controllerManager.webhook.tls.certSecretName=demo-webhook-certs
+kubectl -n kthena-system rollout status deployment/kthena-controller-manager
+```
+
+The first new Pod creates the Secret with a certificate for the new Service.
+The controller manager updates the CA bundle in both the mutating and validating
+webhook configurations. Admission requests can fail during the rollout.
+Keep the old Secret until you no longer need to roll back.
+
+Verify that the certificate includes `demo-webhook.kthena-system.svc` in its
+subject alternative names.
+
+```bash
+kubectl -n kthena-system get secret demo-webhook-certs -o jsonpath='{.data.tls\.crt}' \
+  | base64 -d | openssl x509 -noout -ext subjectAltName
+```
 
 ### RBAC Requirements
 
@@ -130,7 +160,7 @@ networking:
 
 Webhook certificates are automatically configured when cert-manager is enabled. Each subchart (workload, networking) creates its own webhook certificates with internal DNS names:
 
-- `kthena-controller-manager-webhook.<namespace>.svc` and `kthena-controller-manager-webhook.<namespace>.svc.cluster.local` (Workload)
+- `<serviceName>.<namespace>.svc` and `<serviceName>.<namespace>.svc.cluster.local` (Workload). The default `workload.controllerManager.webhook.tls.serviceName` is `kthena-controller-manager-webhook`.
 - `kthena-router-webhook.<namespace>.svc` and `kthena-router-webhook.<namespace>.svc.cluster.local` (Networking)
 
 ## Mode 3: Manual Certificate Management
