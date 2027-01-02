@@ -533,6 +533,7 @@ func TestScheduleSoftSessionAffinity(t *testing.T) {
 		want         string
 	}{
 		{name: "soft affinity keeps the bound pod when the bonus wins", pluginWeight: 1, softWeight: 2, want: "pod-b"},
+		{name: "soft affinity keeps the bound pod when totals tie", pluginWeight: 2, softWeight: 2, want: "pod-b"},
 		{name: "soft affinity yields when load score wins", pluginWeight: 3, softWeight: 2, want: "pod-a"},
 	}
 
